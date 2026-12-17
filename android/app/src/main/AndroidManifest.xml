@@ -1,8 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!--
+      Android 11+ (API 30+) explicit package visibility declarations (Play-policy compliant):
+      - Enables Google Play Integrity IPC (com.android.vending / com.google.android.gms / BIND_INTEGRITY_SERVICE)
+        on both Play and Direct builds.
+      - Enables Tier 2 root/hooking management app detection without QUERY_ALL_PACKAGES.
+    -->
+    <queries>
+        <package android:name="com.android.vending" />
+        <package android:name="com.google.android.gms" />
+        <package android:name="com.topjohnwu.magisk" />
+        <package android:name="io.github.vvb2060.magisk" />
+        <package android:name="eu.chainfire.supersu" />
+        <package android:name="com.noshufou.android.su" />
+        <package android:name="com.koushikdutta.superuser" />
+        <package android:name="de.robv.android.xposed.installer" />
+        <package android:name="org.lsposed.manager" />
+        <package android:name="me.weishu.kernelsu" />
+        <intent>
+            <action android:name="com.google.android.play.core.integrityservice.BIND_INTEGRITY_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"

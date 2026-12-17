@@ -30,6 +30,7 @@ import {
   resolveCoinDcxEffectiveSafetyMarginPct,
   resolveCoinDcxMaxNotionalForLeverage,
 } from '../services/trading/CoinDcxRealMath';
+import { formatIntegrityReasonLabel } from './mobileNativeBridge';
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
@@ -1636,6 +1637,8 @@ export const MobileCoinDcxLivePanel: React.FC<{
   exitingPositionIds?: ReadonlySet<string>;
   cancellingOrderIds?: ReadonlySet<string>;
   updatingTpSlPositionIds?: ReadonlySet<string>;
+  deviceIntegrityBlocked?: boolean;
+  deviceIntegrityReasons?: string[];
   onRefresh: () => void;
   onOpenConnectModal: () => void;
   onExitPosition: (positionId: string) => void;
@@ -1655,6 +1658,8 @@ export const MobileCoinDcxLivePanel: React.FC<{
   exitingPositionIds,
   cancellingOrderIds,
   updatingTpSlPositionIds,
+  deviceIntegrityBlocked = false,
+  deviceIntegrityReasons = [],
   onRefresh,
   onOpenConnectModal,
   onExitPosition,
@@ -1766,6 +1771,35 @@ export const MobileCoinDcxLivePanel: React.FC<{
 
   return (
     <div data-testid="mobile-coindcx-live-dashboard" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      {deviceIntegrityBlocked && (
+        <div
+          data-testid="mobile-coindcx-live-integrity-banner"
+          style={{
+            padding: '10px 12px',
+            borderRadius: 11,
+            backgroundColor: 'rgba(239, 68, 68, 0.14)',
+            border: '1px solid rgba(239, 68, 68, 0.45)',
+            color: '#fca5a5',
+            fontSize: 11.5,
+            lineHeight: 1.45,
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 8,
+          }}
+        >
+          <ShieldAlert size={16} color="#ef4444" style={{ flexShrink: 0, marginTop: 1 }} />
+          <div>
+            <div style={{ fontWeight: 800, color: '#fecaca', marginBottom: 2 }}>
+              Live Trading Restricted — Device Integrity Alert
+            </div>
+            <div>
+              {deviceIntegrityReasons.length > 0
+                ? deviceIntegrityReasons.map(formatIntegrityReasonLabel).join(' · ')
+                : 'Rooted, hooked, or debugged runtime detected. New live orders, TP/SL edits, and cancels are blocked.'}
+            </div>
+          </div>
+        </div>
+      )}
       {/* Live Account Status & Wallet Card */}
       <div
         style={{

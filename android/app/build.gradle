@@ -17,6 +17,20 @@ def releaseStorePassword = System.getenv("INSIDERVIEW_STORE_PASSWORD") ?: keysto
 def releaseKeyAlias = System.getenv("INSIDERVIEW_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias", "")
 def releaseKeyPassword = System.getenv("INSIDERVIEW_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword", "")
 def hasReleaseKeystore = releaseStoreFilePath && rootProject.file(releaseStoreFilePath).exists() && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
+def expectedReleaseCertSha256 = (System.getenv("INSIDERVIEW_RELEASE_CERT_SHA256") ?: "").trim().toLowerCase()
+if (!expectedReleaseCertSha256 && hasReleaseKeystore) {
+    try {
+        def ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType())
+        rootProject.file(releaseStoreFilePath).withInputStream { ks.load(it, releaseStorePassword.toCharArray()) }
+        def cert = ks.getCertificate(releaseKeyAlias)
+        if (cert != null) {
+            def md = java.security.MessageDigest.getInstance("SHA-256")
+            expectedReleaseCertSha256 = md.digest(cert.getEncoded()).collect { String.format("%02x", it) }.join("")
+        }
+    } catch (Exception e) {
+        logger.warn("Unable to compute EXPECTED_RELEASE_SIGNING_CERT_SHA256 from keystore: " + e.message)
+    }
+}
 
 android {
     namespace = "com.insiderview.mobile"
@@ -25,8 +39,9 @@ android {
         applicationId "com.insiderview.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 45
-        versionName "0.2.0-beta.39"
+        versionCode 46
+        versionName "0.2.0-beta.40"
+        buildConfigField "String", "EXPECTED_RELEASE_SIGNING_CERT_SHA256", "\"${expectedReleaseCertSha256}\""
         resourceConfigurations += ["en"]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
@@ -58,7 +73,7 @@ android {
                 storePassword releaseStorePassword
                 keyAlias releaseKeyAlias
                 keyPassword releaseKeyPassword
-                enableV1Signing true
+                enableV1Signing false
                 enableV2Signing true
                 enableV3Signing true
                 enableV4Signing true
@@ -91,6 +106,8 @@ android {
 dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.biometric:biometric:1.1.0"
+    implementation "com.google.android.play:integrity:1.4.0"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
     implementation project(':capacitor-android')

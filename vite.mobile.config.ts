@@ -13,12 +13,23 @@ const pkgJson = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json
 };
 const appVersion = String(pkgJson.version || '0.2.0-beta.4').trim();
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   define: {
     __APP_VERSION__: JSON.stringify(appVersion),
   },
   plugins: [
     react(),
+    {
+      name: 'insiderview-mobile-dev-csp',
+      transformIndexHtml(html) {
+        if (command !== 'serve') return html;
+        // Relax strict production CSP ONLY during local `vite serve` so React Fast Refresh & HMR work cleanly
+        return html.replace(
+          /<meta\s+http-equiv="Content-Security-Policy"[^>]*>/i,
+          `<meta http-equiv="Content-Security-Policy" content="default-src 'self' http://localhost:* http://127.0.0.1:*; script-src 'self' 'unsafe-inline' 'unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https: wss: http://localhost:* http://127.0.0.1:* ws://localhost:* ws://127.0.0.1:*; object-src 'none'; base-uri 'self';" />`,
+        );
+      },
+    },
     {
       name: 'insiderview-mobile-index-entry',
       closeBundle() {
@@ -84,4 +95,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

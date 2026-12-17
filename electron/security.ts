@@ -50,17 +50,41 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
         "frame-ancestors 'none'",
       ].join('; ');
 
+  // Packaged Electron Desktop loads bundled `dist/index.html` over `file://` (`Origin: null`).
+  // Rewrite Origin ONLY for our official Edge Worker requests inside the trusted Electron app so
+  // the public Worker keeps strict non-wildcard CORS without ever allowlisting `null` globally.
+  if (!isDev) {
+    const workerUrlFilter = { urls: ['https://*.workers.dev/*'] };
+    session.defaultSession.webRequest.onBeforeSendHeaders(workerUrlFilter, (details, callback) => {
+      const reqHeaders = { ...(details.requestHeaders ?? {}) };
+      const existingOriginKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === 'origin');
+      const curOrigin = existingOriginKey ? String(reqHeaders[existingOriginKey] || '') : '';
+      if (!curOrigin || curOrigin === 'null') {
+        if (existingOriginKey) delete reqHeaders[existingOriginKey];
+        reqHeaders['Origin'] = 'https://app.insiderview.in';
+      }
+      callback({ requestHeaders: reqHeaders });
+    });
+  }
+
   session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
     const headers = Object.entries(details.responseHeaders ?? {});
     const existingCsp = headers
       .filter(([name]) => name.toLowerCase() === 'content-security-policy')
       .flatMap(([, values]) => values ?? []);
-    callback({
-      responseHeaders: {
-        ...Object.fromEntries(headers.filter(([name]) => name.toLowerCase() !== 'content-security-policy')),
-        'Content-Security-Policy': [...existingCsp, cspDirectives],
-      },
-    });
+    const nextHeaders: Record<string, string[]> = {
+      ...Object.fromEntries(headers.filter(([name]) => name.toLowerCase() !== 'content-security-policy')),
+      'Content-Security-Policy': [...existingCsp, cspDirectives],
+    };
+    if (!isDev && /^https:\/\/[^/]+\.workers\.dev(\/|$)/i.test(details.url)) {
+      const acaoKey = Object.keys(nextHeaders).find((k) => k.toLowerCase() === 'access-control-allow-origin');
+      const acaoVals = acaoKey ? nextHeaders[acaoKey] : [];
+      if (acaoKey && acaoVals?.some((v) => v === 'https://app.insiderview.in')) {
+        delete nextHeaders[acaoKey];
+        nextHeaders['Access-Control-Allow-Origin'] = ['*'];
+      }
+    }
+    callback({ responseHeaders: nextHeaders });
   });
 
   // Deny all browser permission requests (camera, microphone, geolocation, notifications, etc.)

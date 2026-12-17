@@ -33,6 +33,7 @@ export interface UnifiedLatestReleasePayload {
     downloadUrl: string;
     sizeBytes: number;
     sha256Url: string | null;
+    sha256?: string | null;
   } | null;
 }
 
@@ -173,15 +174,33 @@ function extractAssetsFromGithubRelease(rel: GithubReleaseRecord) {
   const winLatestYml = assets.find(
     (a) => typeof a.name === 'string' && a.name.toLowerCase() === 'latest.yml',
   );
-  const androidApk = assets.find(
+  const apkCandidates = assets.filter(
     (a) =>
       typeof a.name === 'string' &&
       a.name.toLowerCase().endsWith('.apk') &&
       Boolean(a.browser_download_url),
   );
-  const sha256Asset = assets.find(
-    (a) => typeof a.name === 'string' && a.name.toLowerCase().includes('sha256'),
-  );
+  // Prefer signed release APK over any debug/unsigned APK attached to the same release
+  const androidApk =
+    apkCandidates.find((a) => {
+      const low = a.name!.toLowerCase();
+      return !low.includes('debug') && !low.includes('unsigned');
+    }) ?? apkCandidates[0];
+  // Prefer exact SHA256SUMS.txt manifest; if falling back to *.sha256, require matching the APK name (never .exe.sha256!)
+  const androidApkLow = androidApk?.name?.toLowerCase() || '';
+  const sha256Asset =
+    assets.find(
+      (a) =>
+        typeof a.name === 'string' &&
+        Boolean(a.browser_download_url) &&
+        a.name.toLowerCase() === 'sha256sums.txt',
+    ) ??
+    assets.find((a) => {
+      if (typeof a.name !== 'string' || !a.browser_download_url) return false;
+      const low = a.name.toLowerCase();
+      if (low.includes('sha256sums')) return true;
+      return Boolean(androidApkLow) && low === `${androidApkLow}.sha256`;
+    });
   return { winExe, winLatestYml, androidApk, sha256Asset };
 }
 
@@ -257,18 +276,73 @@ function pickBestReleaseForPlatform(
   );
 }
 
+const MAX_SHA256_MANIFEST_BYTES = 64 * 1024;
+
+async function fetchReleaseWithTimeout(
+  fetchFn: ReleaseFetchLike,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    return await fetchFn(url, controller ? { ...init, signal: controller.signal } : init);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+}
+
+function isTrustedGithubAssetUrl(
+  rawUrl: string,
+  owner: string,
+  repo: string,
+  isRedirectHop: boolean,
+): boolean {
+  if (!rawUrl || !rawUrl.startsWith('https://') || rawUrl.length > 2048) return false;
+  const lowerRaw = rawUrl.toLowerCase();
+  if (rawUrl.includes('\\') || lowerRaw.includes('%2e') || lowerRaw.includes('%2f') || lowerRaw.includes('%5c')) {
+    return false;
+  }
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443')) {
+      return false;
+    }
+    const host = u.hostname.toLowerCase();
+    const expectedPrefix = `/${owner}/${repo}/releases/download/`.toLowerCase();
+    if (host === 'github.com' || host === 'www.github.com') {
+      return u.pathname.toLowerCase().startsWith(expectedPrefix);
+    }
+    if (
+      isRedirectHop &&
+      (host === 'objects.githubusercontent.com' || host === 'release-assets.githubusercontent.com')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 async function probeHeadAsset(
   fetchFn: ReleaseFetchLike,
   url: string,
 ): Promise<{ exists: boolean; sizeBytes: number }> {
   try {
-    const res = await fetchFn(url, {
-      method: 'HEAD',
-      redirect: 'follow',
-      headers: {
-        'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+    const res = await fetchReleaseWithTimeout(
+      fetchFn,
+      url,
+      {
+        method: 'HEAD',
+        redirect: 'follow',
+        headers: {
+          'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+        },
       },
-    });
+      5_000,
+    );
     if (res.ok || res.status === 302 || res.status === 301) {
       const sizeBytes = Number(res.headers?.get?.('content-length')) || 0;
       return { exists: true, sizeBytes };
@@ -286,12 +360,17 @@ async function resolveFromGithubAtom(
   webOrigin: string,
   platform: ReleasePlatformTarget,
 ): Promise<UnifiedLatestReleasePayload | null> {
-  const atomRes = await fetchFn(`https://github.com/${owner}/${repo}/releases.atom`, {
-    headers: {
-      Accept: 'application/atom+xml, application/xml, text/xml',
-      'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+  const atomRes = await fetchReleaseWithTimeout(
+    fetchFn,
+    `https://github.com/${owner}/${repo}/releases.atom`,
+    {
+      headers: {
+        Accept: 'application/atom+xml, application/xml, text/xml',
+        'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+      },
     },
-  });
+    6_000,
+  );
   if (!atomRes.ok) return null;
 
   const xml = await atomRes.text();
@@ -346,7 +425,8 @@ async function resolveFromGithubAtom(
             fileName: apkFileName,
             downloadUrl: apkUrl,
             sizeBytes: apkProbe.sizeBytes,
-            sha256Url: shaProbe.exists ? shaUrl : null,
+            // Keep shaUrl even if HEAD was rejected (403/405 on signed CDN); enricher handles 404 cleanly
+            sha256Url: shaProbe.exists ? shaUrl : shaUrl,
           }
         : null,
     };
@@ -473,6 +553,173 @@ async function writeD1ReleaseSnapshot(
  * 3. Persists the highest valid release in D1 `system_kv_cache` and enforces a strict
  *    monotonic guard so clients NEVER regress to an older cached intermediate release.
  */
+/**
+ * Parses a standard `sha256sum` (GNU or BSD) file and extracts the exact
+ * 64-character lowercase SHA-256 hex digest matching the target APK filename.
+ * When `targetFileName` is provided, NEVER returns an unrelated APK's digest.
+ */
+export function parseSha256FromSumsText(
+  text: string,
+  targetFileName?: string | null,
+  opts?: { allowBareHex?: boolean },
+): string | null {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const cleanTargetRaw = (targetFileName || '').trim();
+  const cleanTarget = (cleanTargetRaw.split(/[\\/]/).pop() || cleanTargetRaw).toLowerCase();
+
+  // Only accept bare 64-hex digest when explicitly scoped to a single-file checksum or no target specified
+  if (/^[a-fA-F0-9]{64}$/.test(raw)) {
+    return opts?.allowBareHex || !cleanTarget ? raw.toLowerCase() : null;
+  }
+
+  const lines = raw.split(/\r?\n/);
+  const releaseApkMatches: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    // GNU sha256sum: `[\]<64-hex> [*]<filename>` OR BSD `SHA256 (<filename>) = <64-hex>`
+    let hash: string | null = null;
+    let rawName: string | null = null;
+    const gnu = /^\\?([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(trimmed);
+    if (gnu) {
+      hash = gnu[1].toLowerCase();
+      rawName = gnu[2].trim();
+    } else {
+      const bsd = /^SHA256\s*\((.+)\)\s*=\s*([a-fA-F0-9]{64})$/i.exec(trimmed);
+      if (bsd) {
+        rawName = bsd[1].trim();
+        hash = bsd[2].toLowerCase();
+      }
+    }
+    if (!hash || !rawName) continue;
+    const baseName = (rawName.split(/[\\/]/).pop() || rawName).toLowerCase();
+    if (cleanTarget && (baseName === cleanTarget || rawName.toLowerCase() === cleanTarget)) {
+      return hash;
+    }
+    if (baseName.endsWith('.apk') && !baseName.includes('debug') && !baseName.includes('unsigned')) {
+      releaseApkMatches.push(hash);
+    }
+  }
+  // Never substitute another file's hash when an explicit targetFileName was given and didn't match!
+  if (cleanTarget) return null;
+  return releaseApkMatches.length === 1 ? releaseApkMatches[0] : null;
+}
+
+async function readBoundedUtf8Text(res: Response, maxBytes = MAX_SHA256_MANIFEST_BYTES): Promise<string | null> {
+  const cl = Number(res.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) return null;
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(value);
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+  const text = await res.text();
+  return text.length <= maxBytes ? text : null;
+}
+
+async function enrichAndroidApkSha256(
+  payload: UnifiedLatestReleasePayload,
+  fetchFn: ReleaseFetchLike,
+  owner: string,
+  repo: string,
+): Promise<UnifiedLatestReleasePayload> {
+  if (!payload.android || !payload.android.sha256Url || payload.android.sha256) {
+    return payload;
+  }
+  const initialUrl = payload.android.sha256Url;
+  if (!isTrustedGithubAssetUrl(initialUrl, owner, repo, false)) {
+    return payload;
+  }
+  try {
+    let currentUrl = initialUrl;
+    let res: Response | null = null;
+    for (let hop = 0; hop < 4; hop += 1) {
+      res = await fetchReleaseWithTimeout(
+        fetchFn,
+        currentUrl,
+        {
+          redirect: 'manual',
+          headers: {
+            Accept: 'text/plain, */*',
+            'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+          },
+        },
+        4_000,
+      );
+      if (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308) {
+        const location = res.headers?.get?.('location') || res.headers?.get?.('Location') || '';
+        if (!location) return payload;
+        const resolved = new URL(location, currentUrl).toString();
+        if (!isTrustedGithubAssetUrl(resolved, owner, repo, true)) {
+          return payload;
+        }
+        currentUrl = resolved;
+        res = null;
+        continue;
+      }
+      break;
+    }
+    if (res && res.ok) {
+      const text = await readBoundedUtf8Text(res, MAX_SHA256_MANIFEST_BYTES);
+      if (text) {
+        const allowBareHex = initialUrl.toLowerCase().endsWith(`${payload.android.fileName.toLowerCase()}.sha256`);
+        const parsed = parseSha256FromSumsText(text, payload.android.fileName, { allowBareHex });
+        if (parsed) {
+          return {
+            ...payload,
+            android: {
+              ...payload.android,
+              sha256: parsed,
+            },
+          };
+        }
+      }
+    }
+  } catch {
+    // Best-effort checksum enrichment; APK signing certificate pinning still runs on-device
+  }
+  return payload;
+}
+
+function didReleaseSnapshotChange(
+  prev: UnifiedLatestReleasePayload | null,
+  next: UnifiedLatestReleasePayload,
+): boolean {
+  if (!prev) return true;
+  return (
+    prev.version !== next.version ||
+    prev.tagName !== next.tagName ||
+    prev.android?.downloadUrl !== next.android?.downloadUrl ||
+    prev.android?.sha256 !== next.android?.sha256 ||
+    prev.android?.sha256Url !== next.android?.sha256Url ||
+    prev.windows?.downloadUrl !== next.windows?.downloadUrl
+  );
+}
+
 export async function resolveLatestReleasePayload(
   env: WorkerEnv,
   fetchFn: ReleaseFetchLike,
@@ -504,15 +751,19 @@ export async function resolveLatestReleasePayload(
       ghHeaders.Authorization = `Bearer ${token}`;
     }
 
-    let ghRes = await fetchFn(
+    let ghRes = await fetchReleaseWithTimeout(
+      fetchFn,
       `https://api.github.com/repos/${owner}/${repo}/releases?per_page=50`,
       { headers: ghHeaders },
+      6_000,
     );
 
     if (ghRes.status === 404) {
-      ghRes = await fetchFn(
+      ghRes = await fetchReleaseWithTimeout(
+        fetchFn,
         `https://api.github.com/repos/${owner}/${repo}/releases/latest`,
         { headers: ghHeaders },
+        6_000,
       );
     }
 
@@ -550,24 +801,54 @@ export async function resolveLatestReleasePayload(
   const storedSnapshot = await readD1ReleaseSnapshot(env, platform);
 
   if (livePayload) {
+    livePayload = await enrichAndroidApkSha256(livePayload, fetchFn, owner, repo);
     if (
       storedSnapshot &&
       hasRequiredAsset(storedSnapshot, platform) &&
       compareReleaseSemverAsc(storedSnapshot.version, livePayload.version) > 0
     ) {
+      const healed = await enrichAndroidApkSha256(storedSnapshot, fetchFn, owner, repo);
+      if (didReleaseSnapshotChange(storedSnapshot, healed)) {
+        await writeD1ReleaseSnapshot(env, platform, healed);
+      }
       return {
         status: 200,
-        payload: { ...storedSnapshot, source: 'd1-snapshot' },
+        payload: { ...healed, source: 'd1-snapshot' },
       };
     }
-    await writeD1ReleaseSnapshot(env, platform, livePayload);
+    // Preserve previously verified android.sha256 for the same version+APK if transient SHA256SUMS fetch failed
+    if (
+      storedSnapshot &&
+      compareReleaseSemverAsc(storedSnapshot.version, livePayload.version) === 0 &&
+      storedSnapshot.android?.sha256 &&
+      livePayload.android &&
+      !livePayload.android.sha256 &&
+      storedSnapshot.android.fileName === livePayload.android.fileName &&
+      storedSnapshot.android.downloadUrl === livePayload.android.downloadUrl
+    ) {
+      livePayload = {
+        ...livePayload,
+        android: {
+          ...livePayload.android,
+          sha256: storedSnapshot.android.sha256,
+          sha256Url: livePayload.android.sha256Url ?? storedSnapshot.android.sha256Url,
+        },
+      };
+    }
+    if (didReleaseSnapshotChange(storedSnapshot, livePayload)) {
+      await writeD1ReleaseSnapshot(env, platform, livePayload);
+    }
     return { status: 200, payload: livePayload };
   }
 
   if (storedSnapshot) {
+    const healed = await enrichAndroidApkSha256(storedSnapshot, fetchFn, owner, repo);
+    if (didReleaseSnapshotChange(storedSnapshot, healed)) {
+      await writeD1ReleaseSnapshot(env, platform, healed);
+    }
     return {
       status: 200,
-      payload: { ...storedSnapshot, source: 'd1-snapshot' },
+      payload: { ...healed, source: 'd1-snapshot' },
     };
   }
 

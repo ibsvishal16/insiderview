@@ -3,12 +3,18 @@
  * backed by Insiderview Cloud Edge Worker encrypted per-user vault (`/api/coindcx/*`).
  */
 
+import { sharedCloudSyncClient } from './cloudSyncClient';
 import type {
   CoinDcxInstrumentSpec,
   CoinDcxMarginCurrency,
   CoinDcxMarginMode,
   CoinDcxMarketType,
 } from './trading/CoinDcxRealMath';
+
+function getClientDeviceHeader(): Record<string, string> {
+  const deviceId = sharedCloudSyncClient.getState().deviceId;
+  return deviceId ? { 'X-Device-Id': deviceId } : {};
+}
 
 export type {
   CoinDcxInstrumentSpec,
@@ -27,6 +33,37 @@ export interface CoinDcxLiveStatus {
   defaultMarginMode: CoinDcxMarginMode;
   connectedAtMs: number | null;
   updatedAtMs: number | null;
+  withdrawOffAttested?: boolean;
+}
+
+export interface SecurityTradingRiskCaps {
+  enabled: boolean;
+  maxOrderNotionalInr: number | null;
+  maxDailyOrderNotionalInr: number | null;
+  maxDailyOrders: number | null;
+  maxLeverage: number | null;
+  cooldownUntilMs: number;
+  killSwitchActive: boolean;
+  withdrawOffAttested: boolean;
+  withdrawAttestedAtMs: number | null;
+  updatedAtMs: number | null;
+  todayOrderCount: number;
+  todayNotionalInr: number;
+  vaultIsolationMode: 'dedicated_vmk' | 'legacy_jwt_fallback';
+}
+
+export interface SecurityAuditLogEntry {
+  id: string;
+  seq: number;
+  eventType: string;
+  severity: 'info' | 'warn' | 'critical';
+  summary: string;
+  metadata: Record<string, unknown> | null;
+  ipHash: string | null;
+  deviceId: string | null;
+  prevHash: string;
+  entryHash: string;
+  createdAtMs: number;
 }
 
 export interface CoinDcxSpotBalance {
@@ -308,7 +345,9 @@ export async function connectCoinDcxLiveApi(
     defaultMarginCurrency?: CoinDcxMarginCurrency;
     defaultLeverage?: number;
     defaultMarginMode?: CoinDcxMarginMode;
+    withdrawDisabledConfirmed?: boolean;
   },
+  extraHeaders?: Record<string, string>,
 ): Promise<{ ok: boolean; message?: string; error?: string; status?: CoinDcxLiveStatus }> {
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{
@@ -324,6 +363,8 @@ export async function connectCoinDcxLiveApi(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...getClientDeviceHeader(),
+          ...(extraHeaders || {}),
         },
         body: JSON.stringify(params),
       },
@@ -349,6 +390,7 @@ export async function updateCoinDcxLivePrefs(
     defaultLeverage?: number;
     defaultMarginMode?: CoinDcxMarginMode;
   },
+  extraHeaders?: Record<string, string>,
 ): Promise<{ ok: boolean; status?: CoinDcxLiveStatus; error?: string }> {
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{
@@ -363,6 +405,7 @@ export async function updateCoinDcxLivePrefs(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...(extraHeaders || {}),
         },
         body: JSON.stringify(params),
       },
@@ -391,6 +434,7 @@ export async function disconnectCoinDcxLiveApi(
         headers: {
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...getClientDeviceHeader(),
         },
       },
       10_000,
@@ -436,6 +480,7 @@ export async function submitCoinDcxLiveOrder(
   workerUrl: string,
   authToken: string,
   order: CoinDcxPlaceOrderRequest,
+  extraHeaders?: Record<string, string>,
 ): Promise<CoinDcxPlaceOrderResponse> {
   try {
     const res = await fetchCoinDcxJsonWithTimeout<CoinDcxPlaceOrderResponse>(
@@ -446,6 +491,8 @@ export async function submitCoinDcxLiveOrder(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...getClientDeviceHeader(),
+          ...(extraHeaders || {}),
         },
         body: JSON.stringify(order),
       },
@@ -482,6 +529,7 @@ export async function exitCoinDcxLivePosition(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...getClientDeviceHeader(),
         },
         body: JSON.stringify({ positionId }),
       },
@@ -502,6 +550,7 @@ export async function updateCoinDcxLivePositionTpSl(
   workerUrl: string,
   authToken: string,
   params: { positionId: string; pair?: string; slPrice?: number | null; tpPrice?: number | null },
+  extraHeaders?: Record<string, string>,
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
@@ -512,6 +561,8 @@ export async function updateCoinDcxLivePositionTpSl(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...getClientDeviceHeader(),
+          ...(extraHeaders || {}),
         },
         body: JSON.stringify(params),
       },
@@ -532,6 +583,7 @@ export async function cancelCoinDcxLiveOrderRequest(
   workerUrl: string,
   authToken: string,
   params: { orderId: string; marketType?: CoinDcxMarketType },
+  extraHeaders?: Record<string, string>,
 ): Promise<{ ok: boolean; message?: string; error?: string }> {
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
@@ -542,6 +594,8 @@ export async function cancelCoinDcxLiveOrderRequest(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
           Accept: 'application/json',
+          ...getClientDeviceHeader(),
+          ...(extraHeaders || {}),
         },
         body: JSON.stringify(params),
       },
@@ -555,5 +609,165 @@ export async function cancelCoinDcxLiveOrderRequest(
     };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Failed to cancel order.' };
+  }
+}
+
+export type SecurityRiskCapsFetchResult =
+  | { ok: true; caps: SecurityTradingRiskCaps }
+  | { ok: false; status?: number; error: string };
+
+export async function fetchSecurityRiskCaps(
+  workerUrl: string,
+  authToken: string | null | undefined,
+): Promise<SecurityRiskCapsFetchResult> {
+  if (!workerUrl || !authToken) {
+    return { ok: false, error: 'Sign in required to load server risk caps.' };
+  }
+  const exec = (token: string) =>
+    fetchCoinDcxJsonWithTimeout<{ ok?: boolean; caps?: SecurityTradingRiskCaps; error?: string }>(
+      `${cleanBase(workerUrl)}/api/security/risk-caps`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          ...getClientDeviceHeader(),
+        },
+        cache: 'no-store',
+      },
+      10_000,
+    );
+  try {
+    let res = await exec(authToken);
+    if (res.status === 401 && sharedCloudSyncClient.getState().refreshToken) {
+      const refreshed = await sharedCloudSyncClient.refreshSession();
+      if (refreshed) res = await exec(refreshed);
+    }
+    if (!res.ok || !res.data?.ok || !res.data.caps) {
+      return {
+        ok: false,
+        status: res.status,
+        error: res.data?.error || `Failed to load risk caps (HTTP ${res.status}).`,
+      };
+    }
+    return { ok: true, caps: res.data.caps };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error loading risk caps.' };
+  }
+}
+
+export async function updateSecurityRiskCaps(
+  workerUrl: string,
+  authToken: string,
+  params: {
+    enabled?: boolean;
+    maxOrderNotionalInr?: number | null;
+    maxDailyOrderNotionalInr?: number | null;
+    maxDailyOrders?: number | null;
+    maxLeverage?: number | null;
+    killSwitchHours?: number | null;
+  },
+  extraHeaders?: Record<string, string>,
+): Promise<{ ok: boolean; caps?: SecurityTradingRiskCaps; error?: string }> {
+  const exec = (token: string) =>
+    fetchCoinDcxJsonWithTimeout<{
+      ok?: boolean;
+      caps?: SecurityTradingRiskCaps;
+      error?: string;
+    }>(
+      `${cleanBase(workerUrl)}/api/security/risk-caps`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          ...getClientDeviceHeader(),
+          ...(extraHeaders || {}),
+        },
+        body: JSON.stringify(params),
+      },
+      12_000,
+    );
+  try {
+    let res = await exec(authToken);
+    if (res.status === 401 && sharedCloudSyncClient.getState().refreshToken) {
+      const refreshed = await sharedCloudSyncClient.refreshSession();
+      if (refreshed) res = await exec(refreshed);
+    }
+    const json = res.data;
+    return {
+      ok: Boolean(res.ok && json?.ok),
+      caps: json?.caps,
+      error: json?.error || (!res.ok ? `Failed to update risk caps (HTTP ${res.status}).` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error updating risk caps.' };
+  }
+}
+
+export type SecurityAuditLogFetchResult =
+  | {
+      ok: true;
+      events: SecurityAuditLogEntry[];
+      chainValid: boolean;
+      verifiedCount: number;
+      vaultIsolationMode?: 'dedicated_vmk' | 'legacy_jwt_fallback';
+    }
+  | {
+      ok: false;
+      status?: number;
+      error: string;
+    };
+
+export async function fetchSecurityAuditLog(
+  workerUrl: string,
+  authToken: string | null | undefined,
+  limit = 25,
+): Promise<SecurityAuditLogFetchResult> {
+  if (!workerUrl || !authToken) {
+    return { ok: false, error: 'Sign in required to verify audit log.' };
+  }
+  const exec = (token: string) =>
+    fetchCoinDcxJsonWithTimeout<{
+      ok?: boolean;
+      events?: SecurityAuditLogEntry[];
+      chainValid?: boolean;
+      verifiedCount?: number;
+      vaultIsolationMode?: 'dedicated_vmk' | 'legacy_jwt_fallback';
+      error?: string;
+    }>(
+      `${cleanBase(workerUrl)}/api/security/audit-log?limit=${encodeURIComponent(String(limit))}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/json',
+          ...getClientDeviceHeader(),
+        },
+        cache: 'no-store',
+      },
+      10_000,
+    );
+  try {
+    let res = await exec(authToken);
+    if (res.status === 401 && sharedCloudSyncClient.getState().refreshToken) {
+      const refreshed = await sharedCloudSyncClient.refreshSession();
+      if (refreshed) res = await exec(refreshed);
+    }
+    if (!res.ok || !res.data?.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: res.data?.error || `Audit log verification failed (HTTP ${res.status}).`,
+      };
+    }
+    return {
+      ok: true,
+      events: Array.isArray(res.data.events) ? res.data.events : [],
+      chainValid: Boolean(res.data.chainValid),
+      verifiedCount: Number(res.data.verifiedCount || 0),
+      vaultIsolationMode: res.data.vaultIsolationMode,
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Network error loading audit log.' };
   }
 }

@@ -7,14 +7,18 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  EyeOff,
   FileText,
+  Fingerprint,
   Flame,
   Link2,
+  Lock,
   LogOut,
   Moon,
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
   Sparkles,
@@ -26,7 +30,12 @@ import {
   Vibrate,
   X,
 } from 'lucide-react';
-import { DEFAULT_CLOUD_SYNC_URL, isSameInstrumentId, type CloudSyncState } from '../services/cloudSyncClient';
+import {
+  DEFAULT_CLOUD_SYNC_URL,
+  isSameInstrumentId,
+  sharedCloudSyncClient,
+  type CloudSyncState,
+} from '../services/cloudSyncClient';
 import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
@@ -47,7 +56,12 @@ import {
   formatPendingOrderTypeLabel,
   type MobilePendingOrder,
 } from './MobileOrderLinesOverlay';
-import { isNativeCapacitorApp, openNativeExternalBrowser } from './mobileNativeBridge';
+import {
+  formatIntegrityReasonLabel,
+  isNativeCapacitorApp,
+  openNativeExternalBrowser,
+  type NativeDeviceIntegrityStatus,
+} from './mobileNativeBridge';
 import {
   fetchCloudPushStatus,
   type CloudPushStatusResult,
@@ -63,10 +77,12 @@ import {
 } from '../services/userBrokerClient';
 import { MobileBrokerConnectModal } from './MobileBrokerConnectModal';
 import { MobileCoinDcxLivePanel } from './MobileCoinDcxLivePanel';
-import type {
-  CoinDcxLiveAccount,
-  CoinDcxLiveStatus,
-  CoinDcxMarketType,
+import {
+  fetchSecurityAuditLog,
+  type CoinDcxLiveAccount,
+  type CoinDcxLiveStatus,
+  type CoinDcxMarketType,
+  type SecurityAuditLogEntry,
 } from '../services/coindcxLiveClient';
 
 export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
@@ -1374,6 +1390,8 @@ export const MobileTradeAlertsScreen: React.FC<{
   exitingCoinDcxPositionIds?: ReadonlySet<string>;
   cancellingCoinDcxOrderIds?: ReadonlySet<string>;
   updatingCoinDcxTpSlIds?: ReadonlySet<string>;
+  deviceIntegrityBlocked?: boolean;
+  deviceIntegrityReasons?: string[];
   onRefreshCoinDcxLive?: () => void;
   onOpenCoinDcxConnect?: () => void;
   onExitCoinDcxPosition?: (positionId: string) => void;
@@ -1412,6 +1430,8 @@ export const MobileTradeAlertsScreen: React.FC<{
   exitingCoinDcxPositionIds,
   cancellingCoinDcxOrderIds,
   updatingCoinDcxTpSlIds,
+  deviceIntegrityBlocked = false,
+  deviceIntegrityReasons = [],
   onRefreshCoinDcxLive,
   onOpenCoinDcxConnect,
   onExitCoinDcxPosition,
@@ -1820,6 +1840,8 @@ export const MobileTradeAlertsScreen: React.FC<{
             exitingPositionIds={exitingCoinDcxPositionIds}
             cancellingOrderIds={cancellingCoinDcxOrderIds}
             updatingTpSlPositionIds={updatingCoinDcxTpSlIds}
+            deviceIntegrityBlocked={deviceIntegrityBlocked}
+            deviceIntegrityReasons={deviceIntegrityReasons}
             onRefresh={onRefreshCoinDcxLive || NOOP_VOID}
             onOpenConnectModal={onOpenCoinDcxConnect || NOOP_VOID}
             onExitPosition={onExitCoinDcxPosition || NOOP_VOID}
@@ -2419,11 +2441,22 @@ export const MobileMenuScreen: React.FC<{
   alertsCount: number;
   favoritesCount: number;
   onSignOut: () => void;
+  onSignOutAllDevices?: () => Promise<void> | void;
   onAccountDeleted?: () => void;
   onManualRetrySync?: () => void;
   allowCoinDcxRealTrading?: boolean;
   coinDcxLiveStatus?: CoinDcxLiveStatus | null;
   onOpenCoinDcxConnect?: () => void;
+  biometricAvailable?: boolean;
+  biometricAppLockEnabled?: boolean;
+  onToggleBiometricAppLock?: () => void;
+  biometricOrderLockEnabled?: boolean;
+  onToggleBiometricOrderLock?: () => void;
+  hardwareKeystoreActive?: boolean;
+  screenPrivacyEnabled?: boolean;
+  onToggleScreenPrivacy?: () => void;
+  deviceIntegrity?: NativeDeviceIntegrityStatus | null;
+  onSensitiveModalChange?: (open: boolean) => void;
 }> = memo(({
   palette: P,
   cloudState,
@@ -2444,11 +2477,22 @@ export const MobileMenuScreen: React.FC<{
   alertsCount,
   favoritesCount,
   onSignOut,
+  onSignOutAllDevices,
   onAccountDeleted,
   onManualRetrySync,
   allowCoinDcxRealTrading = false,
   coinDcxLiveStatus = null,
   onOpenCoinDcxConnect,
+  biometricAvailable = false,
+  biometricAppLockEnabled = false,
+  onToggleBiometricAppLock,
+  biometricOrderLockEnabled = true,
+  onToggleBiometricOrderLock,
+  hardwareKeystoreActive = false,
+  screenPrivacyEnabled = true,
+  onToggleScreenPrivacy,
+  deviceIntegrity = null,
+  onSensitiveModalChange,
 }) => {
   const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
   const [brokerConnections, setBrokerConnections] = useState<UserBrokerConnectionItem[]>([]);
@@ -2459,21 +2503,114 @@ export const MobileMenuScreen: React.FC<{
   const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [confirmLogoutAll, setConfirmLogoutAll] = useState(false);
+  const [logoutAllBusy, setLogoutAllBusy] = useState(false);
+  const logoutAllResetTimerRef = useRef<number | null>(null);
+  const [auditLogOpen, setAuditLogOpen] = useState(false);
+  const [auditLogLoading, setAuditLogLoading] = useState(false);
+  const [auditLogError, setAuditLogError] = useState<string | null>(null);
+  const [auditShowAll, setAuditShowAll] = useState(false);
+  const [auditLogData, setAuditLogData] = useState<{
+    events: SecurityAuditLogEntry[];
+    chainValid: boolean;
+    vaultIsolationMode?: 'dedicated_vmk' | 'legacy_jwt_fallback';
+  } | null>(null);
+  const auditReqSeqRef = useRef(0);
+  const menuMountedRef = useRef(true);
+
+  useEffect(() => {
+    menuMountedRef.current = true;
+    return () => {
+      menuMountedRef.current = false;
+    };
+  }, []);
+
+  // Reset audit log state cleanly on sign-out or account switch (preventing cross-account leak)
+  useEffect(() => {
+    auditReqSeqRef.current += 1;
+    setAuditLogData(null);
+    setAuditLogError(null);
+    setAuditLogOpen(false);
+    setAuditShowAll(false);
+    setAuditLogLoading(false);
+  }, [cloudState.user?.id, Boolean(cloudState.token || cloudState.refreshToken)]);
+
+  const loadSecurityAuditLog = async () => {
+    if (!cloudState.token && !cloudState.refreshToken) return;
+    const reqSeq = ++auditReqSeqRef.current;
+    setAuditLogLoading(true);
+    setAuditLogError(null);
+    try {
+      const cs = sharedCloudSyncClient.getState();
+      const fresh = cs.token || cs.refreshToken ? await sharedCloudSyncClient.ensureFreshAccessToken() : null;
+      const tok = fresh || (!cs.token && !cs.refreshToken ? cloudState.token : null);
+      if (!menuMountedRef.current || auditReqSeqRef.current !== reqSeq) return;
+      if (!tok) {
+        setAuditLogData(null);
+        setAuditLogError('Cloud session expired. Sign in again to verify audit log.');
+        return;
+      }
+      const res = await fetchSecurityAuditLog(workerUrl, tok, 25);
+      if (!menuMountedRef.current || auditReqSeqRef.current !== reqSeq) return;
+      if (res.ok) {
+        setAuditLogData({
+          events: res.events,
+          chainValid: res.chainValid,
+          vaultIsolationMode: res.vaultIsolationMode,
+        });
+        setAuditLogError(null);
+      } else {
+        setAuditLogData(null);
+        setAuditLogError(res.error || 'Could not verify audit log right now.');
+      }
+    } finally {
+      if (menuMountedRef.current && auditReqSeqRef.current === reqSeq) {
+        setAuditLogLoading(false);
+      }
+    }
+  };
+
+  useEffect(() => {
+    onSensitiveModalChange?.(Boolean(selectedBrokerId || deleteModalOpen || auditLogOpen));
+    return () => {
+      onSensitiveModalChange?.(false);
+    };
+  }, [selectedBrokerId, deleteModalOpen, auditLogOpen, onSensitiveModalChange]);
   const legalUrls = useMemo(() => getLegalUrls(workerUrl), [workerUrl]);
 
   useEffect(() => {
-    if (!cloudState.token) {
+    return () => {
+      if (logoutAllResetTimerRef.current !== null) {
+        window.clearTimeout(logoutAllResetTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!cloudState.token && !cloudState.refreshToken) {
       setBrokerConnections([]);
       setCloudPushStatus(null);
       return;
     }
     let active = true;
-    void fetchUserBrokerConnections(workerUrl, cloudState.token).then((list) => {
-      if (active) setBrokerConnections(list);
+    const resolveToken = async (): Promise<string | null> => {
+      const fresh = await sharedCloudSyncClient.ensureFreshAccessToken();
+      // Support unit tests that pass a mock cloudState.token directly without adopting into sharedCloudSyncClient
+      if (fresh) return fresh;
+      return !sharedCloudSyncClient.getState().token && cloudState.token ? cloudState.token : null;
+    };
+    void resolveToken().then((tok) => {
+      if (!active || !tok) return;
+      void fetchUserBrokerConnections(workerUrl, tok).then((list) => {
+        if (active) setBrokerConnections(list);
+      });
     });
     const fetchPush = () => {
-      void fetchCloudPushStatus({ serverUrl: workerUrl, authToken: cloudState.token! }).then((status) => {
-        if (active) setCloudPushStatus(status);
+      void resolveToken().then((tok) => {
+        if (!active || !tok) return;
+        void fetchCloudPushStatus({ serverUrl: workerUrl, authToken: tok }).then((status) => {
+          if (active) setCloudPushStatus(status);
+        });
       });
     };
     fetchPush();
@@ -2483,17 +2620,25 @@ export const MobileMenuScreen: React.FC<{
       active = false;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [workerUrl, cloudState.token, notificationsEnabled]);
+  }, [workerUrl, cloudState.token, cloudState.refreshToken, notificationsEnabled]);
 
   const handleConfirmDeleteAccount = async () => {
-    if (!cloudState.token || deleteBusy) return;
+    if ((!cloudState.token && !cloudState.refreshToken) || deleteBusy) return;
     if (deleteConfirmInput.trim().toUpperCase() !== 'DELETE') {
       setDeleteError('Type DELETE in capital letters to confirm.');
       return;
     }
     setDeleteBusy(true);
     setDeleteError(null);
-    const res = await deleteCloudUserAccount(workerUrl, cloudState.token, 'DELETE');
+    const freshToken =
+      (await sharedCloudSyncClient.ensureFreshAccessToken()) ||
+      (!sharedCloudSyncClient.getState().token ? cloudState.token : null);
+    if (!freshToken) {
+      setDeleteBusy(false);
+      setDeleteError('Session expired. Please sign in again to delete your account.');
+      return;
+    }
+    const res = await deleteCloudUserAccount(workerUrl, freshToken, 'DELETE');
     setDeleteBusy(false);
     if (!res.ok) {
       setDeleteError(res.error || 'Could not delete account. Please try again.');
@@ -3298,7 +3443,7 @@ export const MobileMenuScreen: React.FC<{
             </span>
             <ChevronRight size={14} color={P.muted} />
           </button>
-          {cloudState.token && (
+          {(cloudState.token || cloudState.refreshToken) && (
             <button
               type="button"
               data-testid="mobile-delete-account-open-btn"
@@ -3334,30 +3479,617 @@ export const MobileMenuScreen: React.FC<{
         </div>
       </div>
 
-      {/* Sign Out */}
-      <button
-        type="button"
-        data-testid="mobile-menu-logout-btn"
-        onClick={onSignOut}
-        style={{
-          padding: '11px 12px',
-          borderRadius: 12,
-          border: '1px solid rgba(239, 68, 68, 0.42)',
-          backgroundColor: 'rgba(239, 68, 68, 0.1)',
-          color: sem.dangerText,
-          fontSize: 13,
-          fontWeight: 800,
-          display: 'inline-flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          gap: 7,
-          cursor: 'pointer',
-          flexShrink: 0,
-        }}
-      >
-        <LogOut size={15} />
-        Sign Out
-      </button>
+      {/* Security & Device Protection (Tier 1 Hardening) */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0 }}>
+        <div
+          style={{
+            fontSize: 10.5,
+            fontWeight: 800,
+            color: P.muted,
+            letterSpacing: '0.08em',
+            textTransform: 'uppercase',
+            padding: '0 4px',
+          }}
+        >
+          Security &amp; Device Protection
+        </div>
+        <div
+          style={{
+            borderRadius: 14,
+            backgroundColor: P.surface,
+            border: `1px solid ${P.border}`,
+            overflow: 'hidden',
+            display: 'flex',
+            flexDirection: 'column',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '10px 12px',
+              borderBottom: `1px solid ${P.border}`,
+              gap: 10,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+              <ShieldCheck size={15} color={P.green} />
+              <div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                  {hardwareKeystoreActive ? 'Android Hardware Keystore Vault' : 'Encrypted Session Rotation'}
+                </div>
+                <div style={{ fontSize: 10, color: P.muted }}>
+                  {hardwareKeystoreActive
+                    ? 'AES-256-GCM hardware vault · 1h rotating JWT'
+                    : 'Short-lived 1h JWT · server-side revocation active'}
+                </div>
+              </div>
+            </div>
+            <span
+              style={{
+                fontSize: 9.5,
+                fontWeight: 800,
+                padding: '3px 7px',
+                borderRadius: 999,
+                backgroundColor: 'rgba(16, 185, 129, 0.14)',
+                color: P.green,
+                border: '1px solid rgba(16, 185, 129, 0.35)',
+                flexShrink: 0,
+              }}
+            >
+              ACTIVE
+            </span>
+          </div>
+
+          {deviceIntegrity && (
+            <div
+              data-testid="mobile-menu-device-integrity-row"
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '10px 12px',
+                borderBottom: `1px solid ${P.border}`,
+                gap: 10,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                {deviceIntegrity.riskLevel === 'blocked' ? (
+                  <ShieldAlert size={15} color="#ef4444" style={{ flexShrink: 0 }} />
+                ) : deviceIntegrity.riskLevel === 'warn' ? (
+                  <ShieldAlert size={15} color="#f59e0b" style={{ flexShrink: 0 }} />
+                ) : (
+                  <ShieldCheck size={15} color={P.green} style={{ flexShrink: 0 }} />
+                )}
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                    Device Integrity &amp; Anti-Tamper
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 10,
+                      color: deviceIntegrity.riskLevel === 'blocked' ? '#fca5a5' : P.muted,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {deviceIntegrity.riskLevel === 'blocked'
+                      ? `Live trading blocked: ${deviceIntegrity.reasons.map(formatIntegrityReasonLabel).join(' · ') || 'compromised device'}`
+                      : deviceIntegrity.riskLevel === 'warn'
+                        ? deviceIntegrity.reasons.map(formatIntegrityReasonLabel).join(' · ') || 'Runtime warning detected'
+                        : deviceIntegrity.isNative
+                          ? 'TLS SPKI pinning · APK cert pinning · Clean runtime'
+                          : 'HTTPS + server-verified session integrity'}
+                  </div>
+                </div>
+              </div>
+              <span
+                data-testid="mobile-menu-device-integrity-badge"
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  padding: '3px 7px',
+                  borderRadius: 999,
+                  backgroundColor:
+                    deviceIntegrity.riskLevel === 'blocked'
+                      ? 'rgba(239, 68, 68, 0.16)'
+                      : deviceIntegrity.riskLevel === 'warn'
+                        ? 'rgba(245, 158, 11, 0.16)'
+                        : 'rgba(16, 185, 129, 0.14)',
+                  color:
+                    deviceIntegrity.riskLevel === 'blocked'
+                      ? '#f87171'
+                      : deviceIntegrity.riskLevel === 'warn'
+                        ? '#fbbf24'
+                        : P.green,
+                  border:
+                    deviceIntegrity.riskLevel === 'blocked'
+                      ? '1px solid rgba(239, 68, 68, 0.4)'
+                      : deviceIntegrity.riskLevel === 'warn'
+                        ? '1px solid rgba(245, 158, 11, 0.4)'
+                        : '1px solid rgba(16, 185, 129, 0.35)',
+                  flexShrink: 0,
+                }}
+              >
+                {deviceIntegrity.riskLevel === 'blocked'
+                  ? 'BLOCKED'
+                  : deviceIntegrity.riskLevel === 'warn'
+                    ? 'WARN'
+                    : 'VERIFIED'}
+              </span>
+            </div>
+          )}
+
+          {isNativeCapacitorApp() && onToggleScreenPrivacy && (
+            <button
+              type="button"
+              role="switch"
+              data-testid="mobile-menu-screen-privacy-toggle"
+              aria-checked={screenPrivacyEnabled}
+              onClick={onToggleScreenPrivacy}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '11px 12px',
+                background: 'transparent',
+                border: 'none',
+                borderBottom: `1px solid ${P.border}`,
+                textAlign: 'left',
+                cursor: 'pointer',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                <EyeOff size={15} color={P.accentText} />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>
+                    Screen Capture Privacy
+                  </div>
+                  <div style={{ fontSize: 10, color: P.muted }}>
+                    {biometricAvailable && biometricAppLockEnabled
+                      ? 'Always enforced while Biometric App Lock is ON'
+                      : 'Auto-block screenshots & Recents on login, API keys & live trades'}
+                  </div>
+                </div>
+              </div>
+              <div
+                style={{
+                  width: 38,
+                  height: 22,
+                  borderRadius: 999,
+                  backgroundColor: screenPrivacyEnabled ? P.accent : P.borderStrong,
+                  padding: 2,
+                  display: 'inline-flex',
+                  justifyContent: screenPrivacyEnabled ? 'flex-end' : 'flex-start',
+                  alignItems: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <div style={{ width: 18, height: 18, borderRadius: '50%', backgroundColor: '#ffffff' }} />
+              </div>
+            </button>
+          )}
+
+          {onToggleBiometricAppLock && (
+            <button
+              type="button"
+              role="switch"
+              data-testid="mobile-menu-biometric-app-lock-toggle"
+              aria-checked={biometricAvailable && biometricAppLockEnabled}
+              disabled={!biometricAvailable}
+              onClick={onToggleBiometricAppLock}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '11px 12px',
+                background: 'transparent',
+                border: 'none',
+                borderBottom: `1px solid ${P.border}`,
+                textAlign: 'left',
+                cursor: biometricAvailable ? 'pointer' : 'not-allowed',
+                opacity: biometricAvailable ? 1 : 0.55,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                <Fingerprint size={16} color={P.accentText} />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>
+                    Biometric App Lock
+                  </div>
+                  <div style={{ fontSize: 10, color: P.muted }}>
+                    {biometricAvailable
+                      ? 'Require Fingerprint / Face / PIN after 30s away'
+                      : 'Enroll fingerprint or screen lock in Android Settings'}
+                  </div>
+                </div>
+              </div>
+              <div
+                style={{
+                  width: 38,
+                  height: 22,
+                  borderRadius: 999,
+                  backgroundColor: biometricAvailable && biometricAppLockEnabled ? P.accent : P.borderStrong,
+                  padding: 2,
+                  display: 'inline-flex',
+                  justifyContent: biometricAvailable && biometricAppLockEnabled ? 'flex-end' : 'flex-start',
+                  alignItems: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <div style={{ width: 18, height: 18, borderRadius: '50%', backgroundColor: '#ffffff' }} />
+              </div>
+            </button>
+          )}
+
+          {allowCoinDcxRealTrading && onToggleBiometricOrderLock && (
+            <button
+              type="button"
+              role="switch"
+              data-testid="mobile-menu-biometric-order-lock-toggle"
+              aria-checked={biometricAvailable && biometricOrderLockEnabled}
+              disabled={!biometricAvailable}
+              onClick={onToggleBiometricOrderLock}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '11px 12px',
+                background: 'transparent',
+                border: 'none',
+                textAlign: 'left',
+                cursor: biometricAvailable ? 'pointer' : 'not-allowed',
+                opacity: biometricAvailable ? 1 : 0.55,
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                <Lock size={15} color={P.accentText} />
+                <div>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>
+                    Biometric Live Order Gate
+                  </div>
+                  <div style={{ fontSize: 10, color: P.muted }}>
+                    {biometricAvailable
+                      ? 'Confirm with Biometrics / PIN before every live order'
+                      : 'Available on native Android devices with screen lock'}
+                  </div>
+                </div>
+              </div>
+              <div
+                style={{
+                  width: 38,
+                  height: 22,
+                  borderRadius: 999,
+                  backgroundColor: biometricAvailable && biometricOrderLockEnabled ? P.accent : P.borderStrong,
+                  padding: 2,
+                  display: 'inline-flex',
+                  justifyContent: biometricAvailable && biometricOrderLockEnabled ? 'flex-end' : 'flex-start',
+                  alignItems: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <div style={{ width: 18, height: 18, borderRadius: '50%', backgroundColor: '#ffffff' }} />
+              </div>
+            </button>
+          )}
+
+          {(cloudState.token || cloudState.refreshToken) && (
+            <div style={{ borderTop: `1px solid ${P.border}` }}>
+              <button
+                type="button"
+                data-testid="mobile-menu-audit-log-toggle"
+                onClick={() => {
+                  const next = !auditLogOpen;
+                  setAuditLogOpen(next);
+                  if (next && !auditLogData) {
+                    void loadSecurityAuditLog();
+                  }
+                }}
+                style={{
+                  width: '100%',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  padding: '11px 12px',
+                  background: 'transparent',
+                  border: 'none',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                  <FileText size={15} color={P.accentText} />
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: P.textStrong }}>
+                      Security &amp; Trade Audit Log
+                    </div>
+                    <div style={{ fontSize: 10, color: P.muted }}>
+                      Immutable hash-chained logins, API links &amp; live orders
+                    </div>
+                  </div>
+                </div>
+                {auditLogOpen ? <ChevronUp size={15} color={P.muted} /> : <ChevronDown size={15} color={P.muted} />}
+              </button>
+
+              {auditLogOpen && (
+                <div
+                  data-testid="mobile-menu-audit-log-panel"
+                  style={{
+                    padding: '0 12px 12px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                      <span
+                        data-testid="mobile-menu-audit-chain-badge"
+                        style={{
+                          fontSize: 9.5,
+                          fontWeight: 800,
+                          padding: '2px 7px',
+                          borderRadius: 999,
+                          backgroundColor: auditLogLoading
+                            ? 'rgba(59,130,246,0.14)'
+                            : auditLogError || !auditLogData
+                              ? 'rgba(245,158,11,0.16)'
+                              : !auditLogData.chainValid
+                                ? 'rgba(239,68,68,0.18)'
+                                : 'rgba(16,185,129,0.14)',
+                          color: auditLogLoading
+                            ? P.accentText
+                            : auditLogError || !auditLogData
+                              ? '#fbbf24'
+                              : !auditLogData.chainValid
+                                ? '#f87171'
+                                : P.green,
+                          border: auditLogLoading
+                            ? '1px solid rgba(59,130,246,0.35)'
+                            : auditLogError || !auditLogData
+                              ? '1px solid rgba(245,158,11,0.4)'
+                              : !auditLogData.chainValid
+                                ? '1px solid rgba(239,68,68,0.45)'
+                                : '1px solid rgba(16,185,129,0.35)',
+                        }}
+                      >
+                        {auditLogLoading
+                          ? 'VERIFYING...'
+                          : auditLogError || !auditLogData
+                            ? 'VERIFICATION FAILED'
+                            : !auditLogData.chainValid
+                              ? 'CHAIN TAMPER ALERT'
+                              : 'SHA-256 CHAIN VERIFIED'}
+                      </span>
+                      {auditLogData?.vaultIsolationMode && (
+                        <span
+                          data-testid="mobile-menu-vault-mode-badge"
+                          style={{
+                            fontSize: 9,
+                            fontWeight: 800,
+                            padding: '2px 6px',
+                            borderRadius: 999,
+                            backgroundColor:
+                              auditLogData.vaultIsolationMode === 'dedicated_vmk'
+                                ? 'rgba(16,185,129,0.12)'
+                                : 'rgba(245,158,11,0.14)',
+                            color: auditLogData.vaultIsolationMode === 'dedicated_vmk' ? P.green : '#fbbf24',
+                            border:
+                              auditLogData.vaultIsolationMode === 'dedicated_vmk'
+                                ? '1px solid rgba(16,185,129,0.3)'
+                                : '1px solid rgba(245,158,11,0.35)',
+                          }}
+                        >
+                          {auditLogData.vaultIsolationMode === 'dedicated_vmk' ? 'DEDICATED VMK' : 'LEGACY VAULT'}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="mobile-menu-audit-refresh-btn"
+                      disabled={auditLogLoading}
+                      onClick={() => void loadSecurityAuditLog()}
+                      style={{
+                        padding: '3px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${P.borderStrong}`,
+                        backgroundColor: P.surfaceAlt,
+                        color: P.text,
+                        fontSize: 10,
+                        fontWeight: 700,
+                        cursor: auditLogLoading ? 'wait' : 'pointer',
+                      }}
+                    >
+                      {auditLogError ? 'Retry' : 'Refresh'}
+                    </button>
+                  </div>
+
+                  {auditLogError && (
+                    <div
+                      data-testid="mobile-menu-audit-error"
+                      style={{
+                        padding: '8px 10px',
+                        borderRadius: 8,
+                        backgroundColor: 'rgba(245,158,11,0.12)',
+                        border: '1px solid rgba(245,158,11,0.4)',
+                        color: '#fbbf24',
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      {auditLogError}
+                    </div>
+                  )}
+
+                  {auditLogData && !auditLogData.chainValid && (
+                    <div
+                      data-testid="mobile-menu-audit-tamper-banner"
+                      style={{
+                        padding: '9px 10px',
+                        borderRadius: 8,
+                        backgroundColor: 'rgba(239,68,68,0.16)',
+                        border: '1px solid rgba(239,68,68,0.55)',
+                        color: '#fca5a5',
+                        fontSize: 10.5,
+                        fontWeight: 800,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      SECURITY ALERT: Cryptographic SHA-256 audit chain integrity check failed (missing or modified entries detected). Enable the 24h Kill Switch, tap Sign Out All Devices, and rotate your exchange API keys immediately.
+                    </div>
+                  )}
+
+                  {auditLogData && auditLogData.events.length === 0 ? (
+                    <div style={{ fontSize: 10.5, color: P.muted, padding: '6px 0' }}>
+                      No security or live-trade events recorded yet.
+                    </div>
+                  ) : auditLogData ? (
+                    <>
+                      {(auditShowAll ? auditLogData.events : auditLogData.events.slice(0, 10)).map((ev) => (
+                        <div
+                          key={ev.id}
+                          style={{
+                            padding: '7px 9px',
+                            borderRadius: 8,
+                            backgroundColor: P.inputBg,
+                            border: `1px solid ${ev.severity === 'warn' || ev.severity === 'critical' ? 'rgba(245,158,11,0.35)' : P.border}`,
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 2,
+                            minWidth: 0,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 6, fontSize: 10 }}>
+                            <span
+                              style={{
+                                fontWeight: 800,
+                                minWidth: 0,
+                                overflowWrap: 'anywhere',
+                                color:
+                                  ev.severity === 'critical'
+                                    ? '#f87171'
+                                    : ev.severity === 'warn'
+                                      ? '#fbbf24'
+                                      : P.accentText,
+                              }}
+                            >
+                              #{ev.seq} · {ev.eventType}
+                            </span>
+                            <span style={{ color: P.muted, flexShrink: 0, whiteSpace: 'nowrap' }}>
+                              {new Date(ev.createdAtMs).toLocaleDateString([], { month: 'short', day: 'numeric' })}{' '}
+                              {new Date(ev.createdAtMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 10.5, color: P.text, lineHeight: 1.35, overflowWrap: 'anywhere' }}>
+                            {ev.summary}
+                          </div>
+                        </div>
+                      ))}
+                      {auditLogData.events.length > 10 && (
+                        <button
+                          type="button"
+                          onClick={() => setAuditShowAll((v) => !v)}
+                          style={{
+                            padding: '5px 8px',
+                            borderRadius: 7,
+                            border: `1px solid ${P.borderStrong}`,
+                            backgroundColor: P.surfaceAlt,
+                            color: P.accentText,
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {auditShowAll ? 'Show Less' : `Show All (${auditLogData.events.length})`}
+                        </button>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Sign Out & Sign Out All Devices */}
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flexShrink: 0 }}>
+        {(cloudState.token || cloudState.refreshToken) && onSignOutAllDevices && (
+          <button
+            type="button"
+            data-testid="mobile-menu-logout-all-btn"
+            disabled={logoutAllBusy}
+            onClick={() => {
+              if (!confirmLogoutAll) {
+                setConfirmLogoutAll(true);
+                if (logoutAllResetTimerRef.current !== null) {
+                  window.clearTimeout(logoutAllResetTimerRef.current);
+                }
+                logoutAllResetTimerRef.current = window.setTimeout(() => {
+                  logoutAllResetTimerRef.current = null;
+                  setConfirmLogoutAll(false);
+                }, 4_000);
+                return;
+              }
+              if (logoutAllResetTimerRef.current !== null) {
+                window.clearTimeout(logoutAllResetTimerRef.current);
+                logoutAllResetTimerRef.current = null;
+              }
+              setConfirmLogoutAll(false);
+              setLogoutAllBusy(true);
+              void Promise.resolve(onSignOutAllDevices()).finally(() => setLogoutAllBusy(false));
+            }}
+            style={{
+              padding: '10px 12px',
+              borderRadius: 12,
+              border: `1px solid ${confirmLogoutAll ? 'rgba(245, 158, 11, 0.7)' : P.borderStrong}`,
+              backgroundColor: confirmLogoutAll ? 'rgba(245, 158, 11, 0.14)' : P.surface,
+              color: confirmLogoutAll ? '#fbbf24' : P.textStrong,
+              fontSize: 12,
+              fontWeight: 800,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 7,
+              cursor: logoutAllBusy ? 'wait' : 'pointer',
+              opacity: logoutAllBusy ? 0.6 : 1,
+            }}
+          >
+            <ShieldCheck size={14} />
+            {logoutAllBusy
+              ? 'Revoking all sessions…'
+              : confirmLogoutAll
+                ? 'Tap again to revoke ALL devices'
+                : 'Sign Out All Devices'}
+          </button>
+        )}
+
+        <button
+          type="button"
+          data-testid="mobile-menu-logout-btn"
+          onClick={onSignOut}
+          style={{
+            padding: '11px 12px',
+            borderRadius: 12,
+            border: '1px solid rgba(239, 68, 68, 0.42)',
+            backgroundColor: 'rgba(239, 68, 68, 0.1)',
+            color: sem.dangerText,
+            fontSize: 13,
+            fontWeight: 800,
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 7,
+            cursor: 'pointer',
+            flexShrink: 0,
+          }}
+        >
+          <LogOut size={15} />
+          Sign Out
+        </button>
+      </div>
       </div>
     </div>
 
@@ -3370,6 +4102,8 @@ export const MobileMenuScreen: React.FC<{
         authToken={cloudState.token}
         connection={brokerConnections.find((b) => b.brokerId === selectedBrokerId) ?? null}
         hapticsEnabled={hapticsEnabled}
+        deviceIntegrityBlocked={Boolean(deviceIntegrity?.liveTradingBlocked)}
+        deviceIntegrityReasons={deviceIntegrity?.reasons}
         onUpdated={(next) => setBrokerConnections(next)}
         onClose={() => setSelectedBrokerId(null)}
       />

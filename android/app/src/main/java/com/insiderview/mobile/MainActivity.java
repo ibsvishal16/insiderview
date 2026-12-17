@@ -1,17 +1,25 @@
 package com.insiderview.mobile;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.Display;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
 import androidx.activity.SystemBarStyle;
 import androidx.core.splashscreen.SplashScreen;
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+
+    static final String SECURITY_PREFS_NAME = "insiderview_security_prefs_v1";
+    static final String PREF_COLD_START_PRIVACY = "cold_start_screen_privacy";
+    static final String PREF_RECENTS_PRIVACY = "recents_screenshot_blocked";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -21,9 +29,77 @@ public class MainActivity extends BridgeActivity {
             SystemBarStyle.dark(Color.TRANSPARENT),
             SystemBarStyle.dark(Color.TRANSPARENT)
         );
+        // Tier 2 Cold-Start Screen Privacy: apply FLAG_SECURE & Recents blocking synchronously
+        // BEFORE WebView renders frame 0 so login/balances never leak before JS hydration completes.
+        applyColdStartScreenPrivacy();
         registerPlugin(InsiderviewNativePlugin.class);
+        // Disable WebView DevTools debugging strictly based on compile-time !BuildConfig.DEBUG
+        // (cannot be bypassed by repackaging AndroidManifest.xml with android:debuggable="true")
+        try {
+            if (!BuildConfig.DEBUG) {
+                WebView.setWebContentsDebuggingEnabled(false);
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
         super.onCreate(savedInstanceState);
+        hardenWebViewSecurity();
         applyHighRefreshRateDisplayMode();
+    }
+
+    @Override
+    protected void load() {
+        super.load();
+        hardenWebViewSecurity();
+    }
+
+    private void applyColdStartScreenPrivacy() {
+        try {
+            SharedPreferences prefs = getApplicationContext().getSharedPreferences(
+                SECURITY_PREFS_NAME,
+                Context.MODE_PRIVATE
+            );
+            boolean coldStartPrivacy = prefs.getBoolean(PREF_COLD_START_PRIVACY, true);
+            boolean recentsBlocked = prefs.getBoolean(PREF_RECENTS_PRIVACY, true);
+            Window window = getWindow();
+            if (window != null && coldStartPrivacy) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                setRecentsScreenshotEnabled(!recentsBlocked);
+            }
+        } catch (Exception ignored) {
+            // Best-effort cold-start privacy
+        }
+    }
+
+    /**
+     * Tier 1 & Tier 2 Android WebView Security Hardening:
+     * - Disables remote WebView DevTools debugging in release builds (!BuildConfig.DEBUG)
+     * - Disables file://, content://, universal file access, geolocation & mixed HTTP content
+     * - Enables Google Safe Browsing on Android 8+ (API 26+)
+     */
+    @SuppressWarnings("deprecation")
+    private void hardenWebViewSecurity() {
+        try {
+            if (!BuildConfig.DEBUG) {
+                WebView.setWebContentsDebuggingEnabled(false);
+            }
+            if (this.bridge != null && this.bridge.getWebView() != null) {
+                WebSettings settings = this.bridge.getWebView().getSettings();
+                settings.setAllowFileAccess(false);
+                settings.setAllowContentAccess(false);
+                settings.setAllowFileAccessFromFileURLs(false);
+                settings.setAllowUniversalAccessFromFileURLs(false);
+                settings.setGeolocationEnabled(false);
+                settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    settings.setSafeBrowsingEnabled(true);
+                }
+            }
+        } catch (Exception ignored) {
+            // Never block startup on OEM WebView quirks
+        }
     }
 
     @Override

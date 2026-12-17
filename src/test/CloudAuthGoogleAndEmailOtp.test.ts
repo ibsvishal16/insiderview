@@ -542,7 +542,7 @@ describe('Cloud Auth — 6-Digit Email OTP & Direct Google OAuth 2.0 (PKCE)', ()
     expect(initRes.status).toBe(200);
     const initData = (await initRes.json()) as { ok: boolean; state: string; authUrl: string };
     expect(initData.ok).toBe(true);
-    expect(initData.state.startsWith('iv1.')).toBe(true);
+    expect(initData.state.startsWith('iv2.')).toBe(true);
     expect(initData.state.length).toBeGreaterThan(150);
 
     // Confirm row did NOT exist after init failure

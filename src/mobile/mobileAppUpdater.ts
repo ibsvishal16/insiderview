@@ -15,6 +15,8 @@ export interface MobileUpdateCheckResult {
   apkDownloadUrl: string | null;
   apkFileName: string | null;
   apkSizeBytes: number;
+  apkSha256?: string | null;
+  apkSha256Url?: string | null;
   releaseUrl: string | null;
   releaseNotes: string | null;
   publishedAt: string | null;
@@ -33,6 +35,8 @@ interface EdgeReleaseResponse {
     fileName?: string;
     downloadUrl?: string;
     sizeBytes?: number;
+    sha256?: string | null;
+    sha256Url?: string | null;
   } | null;
 }
 
@@ -48,6 +52,115 @@ interface GithubReleaseApiItem {
     size?: number;
     browser_download_url?: string;
   }>;
+}
+
+function normalizeSha256Hex(raw?: string | null): string | null {
+  const clean = String(raw || '').trim().toLowerCase();
+  return /^[a-f0-9]{64}$/.test(clean) ? clean : null;
+}
+
+/**
+ * Parses a standard `SHA256SUMS.txt` (GNU or BSD) file and extracts the 64-character lowercase
+ * SHA-256 hex digest matching the target APK file name.
+ * When `apkFileName` is specified, NEVER falls back to an unrelated APK's hash.
+ */
+export function parseApkSha256FromSums(
+  text: string,
+  apkFileName?: string | null,
+  opts?: { allowBareHex?: boolean },
+): string | null {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  const cleanTargetRaw = (apkFileName || '').trim();
+  const cleanTarget = (cleanTargetRaw.split(/[\\/]/).pop() || cleanTargetRaw).toLowerCase();
+  const bare = normalizeSha256Hex(raw);
+  if (bare) {
+    return opts?.allowBareHex || !cleanTarget ? bare : null;
+  }
+  const lines = raw.split(/\r?\n/);
+  const releaseApkMatches: string[] = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let hash: string | null = null;
+    let rawName: string | null = null;
+    const gnu = /^\\?([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(trimmed);
+    if (gnu) {
+      hash = gnu[1].toLowerCase();
+      rawName = gnu[2].trim();
+    } else {
+      const bsd = /^SHA256\s*\((.+)\)\s*=\s*([a-fA-F0-9]{64})$/i.exec(trimmed);
+      if (bsd) {
+        rawName = bsd[1].trim();
+        hash = bsd[2].toLowerCase();
+      }
+    }
+    if (!hash || !rawName) continue;
+    const baseName = (rawName.split(/[\\/]/).pop() || rawName).toLowerCase();
+    if (cleanTarget && (baseName === cleanTarget || rawName.toLowerCase() === cleanTarget)) {
+      return hash;
+    }
+    if (baseName.endsWith('.apk') && !baseName.includes('debug') && !baseName.includes('unsigned')) {
+      releaseApkMatches.push(hash);
+    }
+  }
+  if (cleanTarget) return null;
+  return releaseApkMatches.length === 1 ? releaseApkMatches[0] : null;
+}
+
+function isTrustedSha256Url(rawUrl?: string | null): boolean {
+  if (!rawUrl || !rawUrl.startsWith('https://') || rawUrl.length > 2048) return false;
+  const lowerRaw = rawUrl.toLowerCase();
+  if (rawUrl.includes('\\') || lowerRaw.includes('%2e') || lowerRaw.includes('%2f') || lowerRaw.includes('%5c')) {
+    return false;
+  }
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443')) {
+      return false;
+    }
+    const host = u.hostname.toLowerCase();
+    if (host === 'github.com' || host === 'www.github.com') {
+      return u.pathname
+        .toLowerCase()
+        .startsWith(`/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/download/`.toLowerCase());
+    }
+    return host === 'insiderview-cloud-sync.insiderview-app.workers.dev';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Resolves the expected 64-char SHA-256 hex checksum for a discovered APK update.
+ * Uses the Edge-embedded `apkSha256` directly when available, otherwise fetches
+ * the release's trusted `SHA256SUMS.txt` asset with a bounded 5s timeout.
+ */
+export async function resolveExpectedApkSha256(
+  update: MobileUpdateCheckResult | null | undefined,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | null> {
+  if (!update) return null;
+  const direct = normalizeSha256Hex(update.apkSha256);
+  if (direct) return direct;
+  if (!isTrustedSha256Url(update.apkSha256Url)) return null;
+  try {
+    const res = await fetchWithTimeout(
+      fetchImpl,
+      update.apkSha256Url!,
+      { headers: { Accept: 'text/plain, */*' }, cache: 'no-store' },
+      5_000,
+    );
+    if (!res.ok) return null;
+    const text = await res.text();
+    const allowBareHex = Boolean(
+      update.apkFileName &&
+        update.apkSha256Url?.toLowerCase().endsWith(`${update.apkFileName.toLowerCase()}.sha256`),
+    );
+    return parseApkSha256FromSums(text, update.apkFileName, { allowBareHex });
+  } catch {
+    return null;
+  }
 }
 
 function buildResultFromEdge(
@@ -69,6 +182,8 @@ function buildResultFromEdge(
     apkDownloadUrl: payload.android?.downloadUrl ?? null,
     apkFileName: payload.android?.fileName ?? null,
     apkSizeBytes: Number(payload.android?.sizeBytes) || 0,
+    apkSha256: normalizeSha256Hex(payload.android?.sha256),
+    apkSha256Url: payload.android?.sha256Url ?? null,
     releaseUrl:
       payload.releaseUrl ||
       `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/tag/${payload.tagName || `v${latestVersion}`}`,
@@ -81,13 +196,39 @@ function buildResultFromEdge(
 
 function findApkAsset(rel: GithubReleaseApiItem) {
   const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  const apks = assets.filter(
+    (a) =>
+      typeof a.name === 'string' &&
+      a.name.toLowerCase().endsWith('.apk') &&
+      Boolean(a.browser_download_url),
+  );
+  return (
+    apks.find((a) => {
+      const low = a.name!.toLowerCase();
+      return !low.includes('debug') && !low.includes('unsigned');
+    }) ??
+    apks[0] ??
+    null
+  );
+}
+
+function findSha256Asset(rel: GithubReleaseApiItem, apkFileName?: string | null) {
+  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+  const apkLow = (apkFileName || '').trim().toLowerCase();
   return (
     assets.find(
       (a) =>
         typeof a.name === 'string' &&
-        a.name.toLowerCase().endsWith('.apk') &&
-        Boolean(a.browser_download_url),
-    ) || null
+        Boolean(a.browser_download_url) &&
+        a.name.toLowerCase() === 'sha256sums.txt',
+    ) ??
+    assets.find((a) => {
+      if (typeof a.name !== 'string' || !a.browser_download_url) return false;
+      const low = a.name.toLowerCase();
+      if (low.includes('sha256sums')) return true;
+      return Boolean(apkLow) && low === `${apkLow}.sha256`;
+    }) ??
+    null
   );
 }
 
@@ -102,6 +243,7 @@ function buildResultFromGithub(
     rel.tag_name.replace(/^v/i, '').trim();
   if (!latestVersion) return null;
   const apk = findApkAsset(rel);
+  const sha = findSha256Asset(rel, apk?.name);
   const isNewer = compareAppSemver(latestVersion, currentVersion) > 0;
   return {
     status: isNewer ? 'update-available' : 'up-to-date',
@@ -111,6 +253,8 @@ function buildResultFromGithub(
     apkDownloadUrl: apk?.browser_download_url ?? null,
     apkFileName: apk?.name ?? null,
     apkSizeBytes: Number(apk?.size) || 0,
+    apkSha256: null,
+    apkSha256Url: sha?.browser_download_url ?? null,
     releaseUrl:
       rel.html_url ||
       `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/tag/${rel.tag_name}`,
@@ -157,6 +301,8 @@ function buildResultFromAtomXml(
     apkDownloadUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/download/${encodeURIComponent(top.tagName)}/${apkFileName}`,
     apkFileName,
     apkSizeBytes: 0,
+    apkSha256: null,
+    apkSha256Url: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/download/${encodeURIComponent(top.tagName)}/SHA256SUMS.txt`,
     releaseUrl: `https://github.com/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/tag/${encodeURIComponent(top.tagName)}`,
     releaseNotes: null,
     publishedAt: top.publishedAt,
@@ -172,6 +318,7 @@ function buildResultFromAtomXml(
 export function shouldReplaceDiscoveredUpdate(
   prev: MobileUpdateCheckResult | null,
   next: MobileUpdateCheckResult,
+  opts?: { allowClearOnUpToDate?: boolean },
 ): boolean {
   if (!prev) return true;
   if (prev.currentVersion !== next.currentVersion) return true;
@@ -180,15 +327,19 @@ export function shouldReplaceDiscoveredUpdate(
   }
   if (prev.status === 'update-available' && prev.latestVersion) {
     if (next.status === 'up-to-date') {
-      // Only clear if the newly checked latestVersion is genuinely <= currentVersion and >= prev (rare)
+      if (opts?.allowClearOnUpToDate) return true;
       return !next.latestVersion
         ? false
         : compareAppSemver(next.latestVersion, prev.latestVersion) >= 0;
     }
-    if (next.status === 'update-available' && next.latestVersion) {
+    if (next.status === 'update-available') {
+      if (!next.latestVersion) return false;
       const cmp = compareAppSemver(next.latestVersion, prev.latestVersion);
       if (cmp < 0) return false; // Never step backwards to an older intermediate release
-      if (cmp === 0 && prev.apkDownloadUrl && !next.apkDownloadUrl) return false;
+      if (cmp === 0) {
+        if (prev.apkDownloadUrl && !next.apkDownloadUrl) return false;
+        if (prev.apkSha256 && !next.apkSha256) return false;
+      }
       return true;
     }
   }
@@ -228,7 +379,7 @@ export async function checkForMobileAppUpdate(opts?: {
   const currentVersion = (opts?.currentVersion || APP_VERSION).trim();
   const baseUrl = (opts?.serverUrl || DEFAULT_CLOUD_SYNC_URL).replace(/\/+$/, '');
   const fetchFn = opts?.fetchImpl ?? fetch;
-  const edgeUrl = `${baseUrl}/api/app/latest-release${opts?.forceRefresh ? '?refresh=true' : ''}`;
+  const edgeUrl = `${baseUrl}/api/app/latest-release?platform=android${opts?.forceRefresh ? '&refresh=true' : ''}`;
 
   let edgeCandidate: MobileUpdateCheckResult | null = null;
 

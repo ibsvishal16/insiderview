@@ -8,7 +8,9 @@ const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 const PBKDF2_ITERATIONS = 100_000;
-const DEFAULT_JWT_TTL_SEC = 30 * 24 * 3600; // 30 days
+export const ACCESS_TOKEN_TTL_SEC = 60 * 60; // 1 hour short-lived access JWT
+export const REFRESH_TOKEN_TTL_SEC = 30 * 24 * 3600; // 30 days rotating refresh token
+const DEFAULT_JWT_TTL_SEC = ACCESS_TOKEN_TTL_SEC;
 
 function toHex(bytes: Uint8Array): string {
   let out = '';
@@ -125,6 +127,27 @@ export interface JwtClaims {
   iss: string;
   iat: number;
   exp: number;
+  /** Unique JWT ID for single-device logout revocation */
+  jti?: string;
+  /** User session token version for instant all-device revocation */
+  tv?: number;
+}
+
+export function generateJwtId(): string {
+  const bytes = new Uint8Array(12);
+  crypto.getRandomValues(bytes);
+  return `jti_${toHex(bytes)}`;
+}
+
+export function generateOpaqueRefreshToken(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  return `ivrt_${base64UrlEncode(bytes)}`;
+}
+
+export async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(input));
+  return toHex(new Uint8Array(digest));
 }
 
 async function importHmacKey(secret: string): Promise<CryptoKey> {
@@ -145,6 +168,8 @@ export async function signJwt(
   const nowSec = Math.floor(Date.now() / 1000);
   const fullClaims: JwtClaims = {
     ...claims,
+    jti: claims.jti || generateJwtId(),
+    tv: typeof claims.tv === 'number' && Number.isFinite(claims.tv) ? Math.max(1, Math.floor(claims.tv)) : 1,
     iat: nowSec,
     exp: nowSec + ttlSec,
   };
@@ -164,9 +189,18 @@ export async function verifyJwt(
   const parts = String(token || '').trim().split('.');
   if (parts.length !== 3) return null;
   const [headerB64, payloadB64, sigB64] = parts;
+  const headerBytes = base64UrlDecode(headerB64);
   const sigBytes = base64UrlDecode(sigB64);
   const payloadBytes = base64UrlDecode(payloadB64);
-  if (!sigBytes || !payloadBytes) return null;
+  if (!headerBytes || !sigBytes || !payloadBytes) return null;
+
+  try {
+    const header = JSON.parse(textDecoder.decode(headerBytes)) as { alg?: unknown; typ?: unknown };
+    if (!header || header.alg !== 'HS256') return null;
+    if (header.typ !== undefined && header.typ !== 'JWT') return null;
+  } catch {
+    return null;
+  }
 
   const key = await importHmacKey(secret);
   const validSig = await crypto.subtle.verify(
@@ -178,9 +212,20 @@ export async function verifyJwt(
   if (!validSig) return null;
 
   try {
-    const parsed = JSON.parse(textDecoder.decode(payloadBytes)) as JwtClaims;
-    if (!parsed || typeof parsed.sub !== 'string' || typeof parsed.exp !== 'number') return null;
-    if (parsed.exp <= Math.floor(Date.now() / 1000)) return null;
+    const parsed = JSON.parse(textDecoder.decode(payloadBytes)) as JwtClaims & { nbf?: unknown };
+    if (!parsed || typeof parsed.sub !== 'string' || !parsed.sub.trim()) return null;
+    if (typeof parsed.exp !== 'number' || !Number.isFinite(parsed.exp)) return null;
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (parsed.exp <= nowSec) return null;
+    if (typeof parsed.iat === 'number' && parsed.iat > nowSec + 60) return null;
+    if (parsed.nbf !== undefined && (typeof parsed.nbf !== 'number' || parsed.nbf > nowSec + 60)) return null;
+    if (parsed.jti !== undefined && (typeof parsed.jti !== 'string' || !parsed.jti.trim())) return null;
+    if (
+      parsed.tv !== undefined &&
+      (typeof parsed.tv !== 'number' || !Number.isInteger(parsed.tv) || parsed.tv < 1)
+    ) {
+      return null;
+    }
     if (expectedIssuer && parsed.iss !== expectedIssuer) return null;
     return parsed;
   } catch {

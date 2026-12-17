@@ -1,5 +1,5 @@
 import React, { memo, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, ExternalLink, KeyRound, Link2, ShieldCheck, Star, Trash2, X } from 'lucide-react';
+import { CheckCircle2, ExternalLink, KeyRound, Link2, ShieldAlert, ShieldCheck, Star, Trash2, X } from 'lucide-react';
 import {
   INDIAN_BROKERS_LIST,
   connectUserBrokerAccount,
@@ -10,7 +10,16 @@ import {
   type IndianBrokerMeta,
   type UserBrokerConnectionItem,
 } from '../services/userBrokerClient';
-import { openNativeExternalBrowser, triggerMobileHaptic } from './mobileNativeBridge';
+import { sharedCloudSyncClient } from '../services/cloudSyncClient';
+import {
+  authenticateNativeBiometric,
+  formatIntegrityReasonLabel,
+  getNativeBiometricStatus,
+  getNativeDeviceIntegrityStatus,
+  isNativeCapacitorApp,
+  openNativeExternalBrowser,
+  triggerMobileHaptic,
+} from './mobileNativeBridge';
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
@@ -22,6 +31,8 @@ export const MobileBrokerConnectModal: React.FC<{
   authToken: string | null;
   connection: UserBrokerConnectionItem | null;
   hapticsEnabled?: boolean;
+  deviceIntegrityBlocked?: boolean;
+  deviceIntegrityReasons?: string[];
   onUpdated: (connections: UserBrokerConnectionItem[]) => void;
   onClose: () => void;
 }> = memo(({
@@ -32,6 +43,8 @@ export const MobileBrokerConnectModal: React.FC<{
   authToken,
   connection,
   hapticsEnabled = true,
+  deviceIntegrityBlocked = false,
+  deviceIntegrityReasons = [],
   onUpdated,
   onClose,
 }) => {
@@ -70,6 +83,14 @@ export const MobileBrokerConnectModal: React.FC<{
     setFields((prev) => ({ ...prev, [key]: val }));
   };
 
+  const resolveBrokerAuthToken = async (): Promise<string | null> => {
+    const cs = sharedCloudSyncClient.getState();
+    if (cs.token || cs.refreshToken) {
+      return sharedCloudSyncClient.ensureFreshAccessToken();
+    }
+    return authToken;
+  };
+
   const handleDirectBrokerLogin = async () => {
     if (busy) return;
     if (!authToken) {
@@ -81,7 +102,12 @@ export const MobileBrokerConnectModal: React.FC<{
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await requestBrokerDirectLoginUrl(workerUrl, authToken, {
+      const freshToken = await resolveBrokerAuthToken();
+      if (!freshToken) {
+        setFeedback({ ok: false, text: 'Cloud session expired. Please sign in again.' });
+        return;
+      }
+      const res = await requestBrokerDirectLoginUrl(workerUrl, freshToken, {
         brokerId: broker.id,
         apiKey: fields.apiKey || fields.appKey,
         appId: fields.appId,
@@ -104,9 +130,34 @@ export const MobileBrokerConnectModal: React.FC<{
     }
   };
 
+  const requireBrokerBiometricGate = async (title: string, subtitle: string): Promise<string | null> => {
+    const bioStatus = await getNativeBiometricStatus();
+    if (isNativeCapacitorApp() && bioStatus.reason === 'error') {
+      return 'Device security verification unavailable. Please try again.';
+    }
+    if (bioStatus.available) {
+      const bioAuth = await authenticateNativeBiometric({
+        title,
+        subtitle,
+        allowDeviceCredential: true,
+      });
+      if (!bioAuth.authenticated) {
+        return bioAuth.errorMessage || 'Biometric verification cancelled.';
+      }
+    }
+    return null;
+  };
+
   const handleSubmitConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
+    if (deviceIntegrityBlocked) {
+      setFeedback({
+        ok: false,
+        text: 'Broker credential linking is blocked because rooted, hooked, or debugged device integrity risks were detected.',
+      });
+      return;
+    }
     if (!authToken) {
       setFeedback({ ok: false, text: 'Sign in first to save encrypted broker credentials.' });
       return;
@@ -116,7 +167,31 @@ export const MobileBrokerConnectModal: React.FC<{
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await connectUserBrokerAccount(workerUrl, authToken, {
+      // Tier 2 Security: fail-closed live integrity & biometric gate before encrypting broker API credentials
+      if (isNativeCapacitorApp()) {
+        const liveIntegrity = await getNativeDeviceIntegrityStatus();
+        if (!liveIntegrity.ok || liveIntegrity.liveTradingBlocked) {
+          setFeedback({
+            ok: false,
+            text: `Blocked for your safety: ${liveIntegrity.reasons.map(formatIntegrityReasonLabel).join(', ') || 'device integrity check failed'}.`,
+          });
+          return;
+        }
+      }
+      const bioErr = await requireBrokerBiometricGate(
+        `Authorize ${broker.name} Link`,
+        'Verify identity before encrypting broker API credentials',
+      );
+      if (bioErr) {
+        setFeedback({ ok: false, text: `${bioErr} Credentials were not saved.` });
+        return;
+      }
+      const freshToken = await resolveBrokerAuthToken();
+      if (!freshToken) {
+        setFeedback({ ok: false, text: 'Cloud session expired. Please sign in again.' });
+        return;
+      }
+      const res = await connectUserBrokerAccount(workerUrl, freshToken, {
         brokerId: broker.id,
         mode: connectMode,
         authCodeOrUrl: authCodeOrUrl.trim() || undefined,
@@ -140,7 +215,12 @@ export const MobileBrokerConnectModal: React.FC<{
     const reqBrokerId = broker.id;
     setBusy(true);
     try {
-      const res = await setPrimaryBrokerAccount(workerUrl, authToken, broker.id);
+      const freshToken = await resolveBrokerAuthToken();
+      if (!freshToken) {
+        setFeedback({ ok: false, text: 'Cloud session expired. Please sign in again.' });
+        return;
+      }
+      const res = await setPrimaryBrokerAccount(workerUrl, freshToken, broker.id);
       if (activeBrokerReqRef.current !== reqBrokerId) return;
       if (res.ok && res.connections) {
         triggerMobileHaptic('success', hapticsEnabled);
@@ -159,7 +239,20 @@ export const MobileBrokerConnectModal: React.FC<{
     const reqBrokerId = broker.id;
     setBusy(true);
     try {
-      const res = await disconnectUserBrokerAccount(workerUrl, authToken, broker.id);
+      const bioErr = await requireBrokerBiometricGate(
+        `Disconnect ${broker.name}`,
+        'Verify identity before erasing saved broker credentials',
+      );
+      if (bioErr) {
+        setFeedback({ ok: false, text: bioErr });
+        return;
+      }
+      const freshToken = await resolveBrokerAuthToken();
+      if (!freshToken) {
+        setFeedback({ ok: false, text: 'Cloud session expired. Please sign in again.' });
+        return;
+      }
+      const res = await disconnectUserBrokerAccount(workerUrl, freshToken, broker.id);
       if (activeBrokerReqRef.current !== reqBrokerId) return;
       if (res.ok && res.connections) {
         triggerMobileHaptic('medium', hapticsEnabled);
@@ -259,7 +352,10 @@ export const MobileBrokerConnectModal: React.FC<{
             type="button"
             data-testid="mobile-broker-modal-close"
             aria-label="Close Broker Connect"
-            onClick={onClose}
+            disabled={busy}
+            onClick={() => {
+              if (!busy) onClose();
+            }}
             style={{
               width: 34,
               height: 34,
@@ -269,13 +365,43 @@ export const MobileBrokerConnectModal: React.FC<{
               color: P.muted,
               display: 'grid',
               placeItems: 'center',
-              cursor: 'pointer',
+              cursor: busy ? 'not-allowed' : 'pointer',
               flexShrink: 0,
             }}
           >
             <X size={16} />
           </button>
         </div>
+
+        {deviceIntegrityBlocked && (
+          <div
+            data-testid="mobile-broker-integrity-block-banner"
+            style={{
+              padding: '9px 11px',
+              borderRadius: 10,
+              backgroundColor: 'rgba(239, 68, 68, 0.14)',
+              border: '1px solid rgba(239, 68, 68, 0.45)',
+              color: '#fca5a5',
+              fontSize: 11,
+              lineHeight: 1.45,
+              display: 'flex',
+              alignItems: 'flex-start',
+              gap: 8,
+            }}
+          >
+            <ShieldAlert size={15} color="#ef4444" style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <div style={{ fontWeight: 800, color: '#fecaca', marginBottom: 2 }}>
+                Broker Credential Linking Blocked
+              </div>
+              <div>
+                {deviceIntegrityReasons.length > 0
+                  ? deviceIntegrityReasons.map(formatIntegrityReasonLabel).join(' · ')
+                  : 'Rooted, hooked, or debugged runtime detected. Use a clean device to link broker API keys.'}
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Connected Status Banner */}
         {connection?.connected && (

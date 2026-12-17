@@ -1,10 +1,19 @@
 import {
+  ACCESS_TOKEN_TTL_SEC,
   generateUserId,
   hashPassword,
   isValidEmail,
   normalizeEmail,
-  signJwt,
 } from './auth';
+import {
+  DEFAULT_ALLOWED_ORIGINS,
+  SECURITY_RESPONSE_HEADERS,
+  isOriginAllowed,
+  issueSessionTokens,
+  revokeAllUserSessions,
+  storeOAuthRefreshToken,
+  takeOAuthRefreshToken,
+} from './sessionSecurity';
 import type { D1DatabaseLike, WorkerEnv } from './types';
 
 export type AuthFetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -56,22 +65,60 @@ interface StatelessOAuthStatePayload {
   ro: string | null;
   exp: number;
   n: string;
+  did?: string | null;
+}
+
+async function deriveOAuthStateAesKey(secret: string): Promise<CryptoKey> {
+  const hash = await crypto.subtle.digest('SHA-256', encoder.encode(`iv_oauth_state_aes_v2:${secret}`));
+  return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+function base64UrlDecodeBytes(b64u: string): Uint8Array<ArrayBuffer> {
+  const bin = base64UrlDecodeToString(b64u);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
 }
 
 async function signStatelessOAuthState(
   payload: StatelessOAuthStatePayload,
   secret: string,
 ): Promise<string> {
-  const encoded = base64UrlEncode(encoder.encode(JSON.stringify(payload)));
-  const sig = await hmacSha256Base64Url(`iv_oauth_v1.${encoded}`, secret);
-  return `iv1.${encoded}.${sig}`;
+  // Encrypt PKCE code_verifier & metadata with AES-256-GCM so code_verifier never travels in plaintext URLs
+  const key = await deriveOAuthStateAesKey(secret);
+  const iv = new Uint8Array(new ArrayBuffer(12));
+  crypto.getRandomValues(iv);
+  const plain = encoder.encode(JSON.stringify(payload));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
+  return `iv2.${base64UrlEncode(iv)}.${base64UrlEncode(new Uint8Array(ct))}`;
 }
 
 async function verifyStatelessOAuthState(
   state: string,
   secret: string,
 ): Promise<StatelessOAuthStatePayload | null> {
-  if (!secret || !state.startsWith('iv1.')) return null;
+  if (!secret) return null;
+  if (state.startsWith('iv2.')) {
+    const parts = state.split('.');
+    if (parts.length !== 3) return null;
+    const [, ivB64, ctB64] = parts;
+    if (!ivB64 || !ctB64) return null;
+    try {
+      const key = await deriveOAuthStateAesKey(secret);
+      const iv = base64UrlDecodeBytes(ivB64);
+      const ct = base64UrlDecodeBytes(ctB64);
+      if (iv.length !== 12 || ct.length < 16) return null;
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+      const parsed = JSON.parse(new TextDecoder().decode(plain)) as StatelessOAuthStatePayload;
+      if (!parsed || typeof parsed.cv !== 'string' || typeof parsed.exp !== 'number') return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+  if (!state.startsWith('iv1.')) return null;
   const parts = state.split('.');
   if (parts.length !== 3) return null;
   const [, encoded, sig] = parts;
@@ -190,15 +237,19 @@ function buildOtpCacheKey(email: string): Request {
   });
 }
 
-const memoryOtpStore = new Map<
-  string,
-  { id: string; code_hash: string; salt: string; attempts: number; max_attempts: number; expires_at_ms: number }
->();
+interface CachedOtpRecord {
+  id: string;
+  purpose?: string;
+  code_hash: string;
+  salt: string;
+  attempts: number;
+  max_attempts: number;
+  expires_at_ms: number;
+}
 
-async function putOtpCache(
-  email: string,
-  row: { id: string; code_hash: string; salt: string; attempts: number; max_attempts: number; expires_at_ms: number },
-): Promise<void> {
+const memoryOtpStore = new Map<string, CachedOtpRecord>();
+
+async function putOtpCache(email: string, row: CachedOtpRecord): Promise<void> {
   memoryOtpStore.set(email, row);
   const cache = getWorkerEdgeCache();
   if (!cache) return;
@@ -215,9 +266,7 @@ async function putOtpCache(
   }
 }
 
-async function getOtpCache(
-  email: string,
-): Promise<{ id: string; code_hash: string; salt: string; attempts: number; max_attempts: number; expires_at_ms: number } | null> {
+async function getOtpCache(email: string): Promise<CachedOtpRecord | null> {
   const mem = memoryOtpStore.get(email);
   if (mem) return mem;
   const cache = getWorkerEdgeCache();
@@ -225,20 +274,14 @@ async function getOtpCache(
   try {
     const hit = await cache.match(buildOtpCacheKey(email));
     if (!hit) return null;
-    return (await hit.json()) as {
-      id: string;
-      code_hash: string;
-      salt: string;
-      attempts: number;
-      max_attempts: number;
-      expires_at_ms: number;
-    };
+    return (await hit.json()) as CachedOtpRecord;
   } catch {
     return null;
   }
 }
 
-async function deleteOtpCache(email: string): Promise<void> {
+export async function deleteOtpCache(email: string): Promise<void> {
+  if (!email) return;
   memoryOtpStore.delete(email);
   const cache = getWorkerEdgeCache();
   if (cache) await cache.delete(buildOtpCacheKey(email)).catch(() => {});
@@ -339,13 +382,10 @@ function escapeHtml(raw: string): string {
 function isAllowedWebReturnOrigin(rawOrigin: string, env: WorkerEnv): boolean {
   try {
     const u = new URL(rawOrigin);
-    if (u.origin === 'https://insiderview-web.pages.dev') return true;
-    if (u.protocol === 'https:' && u.hostname.endsWith('.insiderview-web.pages.dev')) return true;
-    const configured = (env.WEB_APP_ORIGIN || '').trim();
-    if (configured) {
-      const allowedList = configured.split(',').map((s) => s.trim()).filter(Boolean);
-      if (allowedList.includes(u.origin)) return true;
-    }
+    const configured = [env.WEB_APP_ORIGIN || '', env.ALLOWED_ORIGINS || '', DEFAULT_ALLOWED_ORIGINS]
+      .filter(Boolean)
+      .join(',');
+    if (configured && isOriginAllowed(u.origin, configured)) return true;
     if (
       (u.protocol === 'http:' || u.protocol === 'https:') &&
       (u.hostname === 'localhost' || u.hostname === '127.0.0.1')
@@ -490,8 +530,9 @@ export async function handleEmailOtpRequest(
   const otpId = `otp_${randomHex(12)}`;
   const expiresAtMs = nowMs + EMAIL_OTP_TTL_MS;
 
-  const otpRecord = {
+  const otpRecord: CachedOtpRecord = {
     id: otpId,
+    purpose,
     code_hash: codeHash,
     salt,
     attempts: 0,
@@ -564,6 +605,7 @@ export async function handleEmailOtpVerify(
   jwtSecret: string,
   jwtIssuer: string,
   nowMs = Date.now(),
+  deviceId?: string | null,
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const email = normalizeEmail(body?.email || '');
   const code = String(body?.code || '').replace(/\D/g, '').trim();
@@ -575,24 +617,48 @@ export async function handleEmailOtpVerify(
     return { status: 400, payload: { ok: false, error: 'Please enter the 6-digit verification code.' } };
   }
 
-  let row = await env.DB.prepare(
-    `SELECT id, code_hash, salt, attempts, max_attempts, expires_at_ms
+  // Query latest OTP row WITHOUT filtering consumed_at_ms so a consumed D1 row NEVER falls back
+  // to stale isolate/Edge cache (prevents cross-PoP consumed-OTP resurrection!)
+  const latestDbRow = await env.DB.prepare(
+    `SELECT id, purpose, code_hash, salt, attempts, max_attempts, expires_at_ms, consumed_at_ms
      FROM email_otps
-     WHERE email = ? AND consumed_at_ms IS NULL
+     WHERE email = ?
      ORDER BY created_at_ms DESC
      LIMIT 1`,
   )
     .bind(email)
     .first<{
       id: string;
+      purpose?: string | null;
       code_hash: string;
       salt: string;
       attempts: number;
       max_attempts: number;
       expires_at_ms: number;
-    }>();
+      consumed_at_ms: number | null;
+    }>()
+    .catch(() => null);
 
-  if (!row) {
+  let row: (CachedOtpRecord & { fromDb?: boolean }) | null = null;
+  if (latestDbRow) {
+    if (latestDbRow.consumed_at_ms !== null && latestDbRow.consumed_at_ms !== undefined) {
+      await deleteOtpCache(email);
+      return {
+        status: 400,
+        payload: { ok: false, error: 'No active verification code found. Please request a new code.' },
+      };
+    }
+    row = {
+      id: latestDbRow.id,
+      purpose: latestDbRow.purpose || 'login',
+      code_hash: latestDbRow.code_hash,
+      salt: latestDbRow.salt,
+      attempts: latestDbRow.attempts,
+      max_attempts: latestDbRow.max_attempts,
+      expires_at_ms: latestDbRow.expires_at_ms,
+      fromDb: true,
+    };
+  } else {
     row = await getOtpCache(email);
   }
 
@@ -600,6 +666,13 @@ export async function handleEmailOtpVerify(
     return {
       status: 400,
       payload: { ok: false, error: 'No active verification code found. Please request a new code.' },
+    };
+  }
+
+  if (row.purpose === 'reset') {
+    return {
+      status: 400,
+      payload: { ok: false, error: 'This code was issued for password reset. Please request a sign-in code.' },
     };
   }
 
@@ -627,8 +700,10 @@ export async function handleEmailOtpVerify(
     const nextAttempts = attempts + 1;
     await putOtpCache(email, { ...row, attempts: nextAttempts });
     try {
-      await env.DB.prepare('UPDATE email_otps SET attempts = ? WHERE id = ?')
-        .bind(nextAttempts, row.id)
+      await env.DB.prepare(
+        'UPDATE email_otps SET attempts = attempts + 1 WHERE id = ? AND attempts < max_attempts AND consumed_at_ms IS NULL',
+      )
+        .bind(row.id)
         .run();
     } catch {
       // Edge cache updated
@@ -647,10 +722,10 @@ export async function handleEmailOtpVerify(
     };
   }
 
-  // Consume OTP & lookup existing user in parallel (saves 1 full D1 round-trip!)
+  // Atomically consume OTP (prevents parallel double-consume race) & lookup existing user
   await deleteOtpCache(email);
-  const [, foundUser] = await Promise.all([
-    env.DB.prepare('UPDATE email_otps SET consumed_at_ms = ? WHERE id = ?')
+  const [consumeRes, foundUser] = await Promise.all([
+    env.DB.prepare('UPDATE email_otps SET consumed_at_ms = ? WHERE id = ? AND consumed_at_ms IS NULL')
       .bind(nowMs, row.id)
       .run()
       .catch(() => null),
@@ -658,6 +733,12 @@ export async function handleEmailOtpVerify(
       .bind(email)
       .first<{ id: string; email: string; display_name: string }>(),
   ]);
+  if (row.fromDb && consumeRes && consumeRes.meta && typeof consumeRes.meta.changes === 'number' && consumeRes.meta.changes === 0) {
+    return {
+      status: 400,
+      payload: { ok: false, error: 'This verification code has already been used. Please request a new code.' },
+    };
+  }
   let existing = foundUser;
 
   let isNewUser = false;
@@ -680,21 +761,21 @@ export async function handleEmailOtpVerify(
     existing = { id: userId, email, display_name: displayName };
   }
 
-  const token = await signJwt(
-    {
-      sub: existing.id,
-      email: existing.email,
-      name: existing.display_name,
-      iss: jwtIssuer,
-    },
+  const issued = await issueSessionTokens(
+    env,
+    { id: existing.id, email: existing.email, displayName: existing.display_name },
     jwtSecret,
+    jwtIssuer,
+    { deviceId: deviceId || null, nowMs },
   );
 
   return {
     status: 200,
     payload: {
       ok: true,
-      token,
+      token: issued.token,
+      refreshToken: issued.refreshToken,
+      expiresInSec: issued.expiresInSec,
       isNewUser,
       authProvider: 'email_otp',
       user: {
@@ -716,6 +797,7 @@ export async function handlePasswordResetWithOtp(
   jwtSecret: string,
   jwtIssuer: string,
   nowMs = Date.now(),
+  deviceId?: string | null,
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const email = normalizeEmail(body?.email || '');
   const code = String(body?.code || '').replace(/\D/g, '').trim();
@@ -734,24 +816,47 @@ export async function handlePasswordResetWithOtp(
     };
   }
 
-  let row = await env.DB.prepare(
-    `SELECT id, code_hash, salt, attempts, max_attempts, expires_at_ms
+  // Query latest OTP row WITHOUT filtering consumed_at_ms so consumed reset codes NEVER resurrect from cache!
+  const latestDbRow = await env.DB.prepare(
+    `SELECT id, purpose, code_hash, salt, attempts, max_attempts, expires_at_ms, consumed_at_ms
      FROM email_otps
-     WHERE email = ? AND consumed_at_ms IS NULL
+     WHERE email = ?
      ORDER BY created_at_ms DESC
      LIMIT 1`,
   )
     .bind(email)
     .first<{
       id: string;
+      purpose?: string | null;
       code_hash: string;
       salt: string;
       attempts: number;
       max_attempts: number;
       expires_at_ms: number;
-    }>();
+      consumed_at_ms: number | null;
+    }>()
+    .catch(() => null);
 
-  if (!row) {
+  let row: (CachedOtpRecord & { fromDb?: boolean }) | null = null;
+  if (latestDbRow) {
+    if (latestDbRow.consumed_at_ms !== null && latestDbRow.consumed_at_ms !== undefined) {
+      await deleteOtpCache(email);
+      return {
+        status: 400,
+        payload: { ok: false, error: 'No active reset code found. Please request a new 6-digit code.' },
+      };
+    }
+    row = {
+      id: latestDbRow.id,
+      purpose: latestDbRow.purpose || 'reset',
+      code_hash: latestDbRow.code_hash,
+      salt: latestDbRow.salt,
+      attempts: latestDbRow.attempts,
+      max_attempts: latestDbRow.max_attempts,
+      expires_at_ms: latestDbRow.expires_at_ms,
+      fromDb: true,
+    };
+  } else {
     row = await getOtpCache(email);
   }
 
@@ -759,6 +864,12 @@ export async function handlePasswordResetWithOtp(
     return {
       status: 400,
       payload: { ok: false, error: 'No active reset code found. Please request a new 6-digit code.' },
+    };
+  }
+  if (row.purpose && row.purpose !== 'reset') {
+    return {
+      status: 400,
+      payload: { ok: false, error: 'Please request a dedicated password reset code.' },
     };
   }
   if (Number(row.expires_at_ms) <= nowMs) {
@@ -780,9 +891,16 @@ export async function handlePasswordResetWithOtp(
   const candidateHash = await hashOtpCode(email, code, row.salt);
   if (!timingSafeEqualStrings(candidateHash, row.code_hash)) {
     const nextAttempts = attempts + 1;
-    await env.DB.prepare('UPDATE email_otps SET attempts = ? WHERE id = ?')
-      .bind(nextAttempts, row.id)
-      .run();
+    await putOtpCache(email, { ...row, attempts: nextAttempts });
+    try {
+      await env.DB.prepare(
+        'UPDATE email_otps SET attempts = attempts + 1 WHERE id = ? AND attempts < max_attempts AND consumed_at_ms IS NULL',
+      )
+        .bind(row.id)
+        .run();
+    } catch {
+      // Cache already incremented
+    }
     const remaining = Math.max(0, maxAttempts - nextAttempts);
     return {
       status: 401,
@@ -797,15 +915,24 @@ export async function handlePasswordResetWithOtp(
     };
   }
 
-  const [newPasswordHash, , foundUser] = await Promise.all([
+  // Delete OTP cache immediately AND atomically consume in D1 to prevent replay or double-consume!
+  await deleteOtpCache(email);
+  const [newPasswordHash, consumeRes, foundUser] = await Promise.all([
     hashPassword(newPassword),
-    env.DB.prepare('UPDATE email_otps SET consumed_at_ms = ? WHERE id = ?')
+    env.DB.prepare('UPDATE email_otps SET consumed_at_ms = ? WHERE id = ? AND consumed_at_ms IS NULL')
       .bind(nowMs, row.id)
-      .run(),
+      .run()
+      .catch(() => null),
     env.DB.prepare('SELECT id, email, display_name FROM users WHERE email = ?')
       .bind(email)
       .first<{ id: string; email: string; display_name: string }>(),
   ]);
+  if (row.fromDb && consumeRes && consumeRes.meta && typeof consumeRes.meta.changes === 'number' && consumeRes.meta.changes === 0) {
+    return {
+      status: 400,
+      payload: { ok: false, error: 'This reset code has already been used. Please request a new code.' },
+    };
+  }
 
   let userRecord = foundUser;
   if (userRecord) {
@@ -823,14 +950,14 @@ export async function handlePasswordResetWithOtp(
     userRecord = { id: userId, email, display_name: displayName };
   }
 
-  const token = await signJwt(
-    {
-      sub: userRecord.id,
-      email: userRecord.email,
-      name: userRecord.display_name,
-      iss: jwtIssuer,
-    },
+  // Immediately invalidate all previously issued access JWTs & refresh tokens before issuing fresh session
+  await revokeAllUserSessions(env, userRecord.id, nowMs);
+  const issued = await issueSessionTokens(
+    env,
+    { id: userRecord.id, email: userRecord.email, displayName: userRecord.display_name },
     jwtSecret,
+    jwtIssuer,
+    { deviceId: deviceId || null, nowMs },
   );
 
   return {
@@ -838,7 +965,9 @@ export async function handlePasswordResetWithOtp(
     payload: {
       ok: true,
       passwordReset: true,
-      token,
+      token: issued.token,
+      refreshToken: issued.refreshToken,
+      expiresInSec: issued.expiresInSec,
       user: {
         id: userRecord.id,
         email: userRecord.email,
@@ -854,6 +983,7 @@ export async function handleGoogleOAuthInit(
   body: { clientType?: string; returnOrigin?: string } | null,
   nowMs = Date.now(),
   jwtSecret = '',
+  deviceId?: string | null,
 ): Promise<{ status: number; payload: Record<string, unknown> }> {
   const clientId = (env.GOOGLE_CLIENT_ID || '').trim();
   const clientSecret = (env.GOOGLE_CLIENT_SECRET || '').trim();
@@ -887,6 +1017,7 @@ export async function handleGoogleOAuthInit(
   const codeChallenge = base64UrlEncode(await sha256Bytes(codeVerifier));
   const expiresAtMs = nowMs + OAUTH_SESSION_TTL_MS;
   const effectiveSecret = (jwtSecret || env.JWT_SECRET || '').trim();
+  const cleanDid = String(deviceId || '').trim().slice(0, 128) || null;
   const state = effectiveSecret
     ? await signStatelessOAuthState(
         {
@@ -895,6 +1026,7 @@ export async function handleGoogleOAuthInit(
           ro: safeReturnOrigin,
           exp: expiresAtMs,
           n: randomBase64Url(12),
+          did: cleanDid,
         },
         effectiveSecret,
       )
@@ -947,6 +1079,8 @@ function renderOAuthCallbackHtml(opts: {
   clientType: string;
   returnOrigin: string | null;
   token?: string;
+  refreshToken?: string | null;
+  expiresInSec?: number;
   user?: { id: string; email: string; displayName: string; avatarUrl?: string | null };
 }): Response {
   const mobileDeepLink = `com.insiderview.mobile://oauth-done?ok=${opts.ok ? '1' : '0'}`;
@@ -963,6 +1097,8 @@ function renderOAuthCallbackHtml(opts: {
                 type: 'insiderview-google-auth',
                 ok: opts.ok,
                 token: opts.token || null,
+                refreshToken: opts.refreshToken || null,
+                expiresInSec: opts.expiresInSec || null,
                 user: opts.user || null,
                 error: opts.ok ? null : opts.message,
               }).replace(/</g, '\\u003c')};
@@ -1038,6 +1174,8 @@ function renderOAuthCallbackHtml(opts: {
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
+      'Content-Security-Policy': "frame-ancestors 'none'",
+      ...SECURITY_RESPONSE_HEADERS,
     },
   });
 }
@@ -1049,6 +1187,12 @@ export async function handleGoogleOAuthCallback(
   jwtIssuer: string,
   fetchFn: AuthFetchLike,
   nowMs = Date.now(),
+  onAuthCompleted?: (info: {
+    userId: string;
+    email: string;
+    displayName: string;
+    deviceId: string | null;
+  }) => Promise<void>,
 ): Promise<Response> {
   const state = (url.searchParams.get('state') || '').trim();
   const code = (url.searchParams.get('code') || '').trim();
@@ -1075,6 +1219,34 @@ export async function handleGoogleOAuthCallback(
 
   const stateless = await verifyStatelessOAuthState(state, jwtSecret);
   if (stateless) {
+    if (isOAuthStateConsumed(state, nowMs)) {
+      return renderOAuthCallbackHtml({
+        ok: false,
+        title: 'Sign-In Session Expired',
+        message: 'This Google sign-in link was already used. Please try again from Insiderview.',
+        clientType: stateless.ct,
+        returnOrigin: stateless.ro,
+      });
+    }
+    // Check D1 so a finalized/completed session can never be overwritten by a forged error callback
+    let existingDbStatus: string | null = null;
+    try {
+      const dbRow = await env.DB.prepare('SELECT status FROM oauth_pending_sessions WHERE state = ?')
+        .bind(state)
+        .first<{ status?: string }>();
+      existingDbStatus = dbRow?.status || null;
+    } catch {
+      existingDbStatus = null;
+    }
+    if (existingDbStatus && existingDbStatus !== 'pending') {
+      return renderOAuthCallbackHtml({
+        ok: false,
+        title: 'Sign-In Session Expired',
+        message: 'This Google sign-in session was already completed. Please return to Insiderview.',
+        clientType: stateless.ct,
+        returnOrigin: stateless.ro,
+      });
+    }
     session = {
       state,
       code_verifier: stateless.cv,
@@ -1188,7 +1360,7 @@ export async function handleGoogleOAuthCallback(
 
     const googleSub = String(profile?.sub || '').trim();
     const email = normalizeEmail(profile?.email || '');
-    const emailVerified = profile?.email_verified !== false;
+    const emailVerified = profile?.email_verified === true;
     if (!googleSub || !isValidEmail(email) || !emailVerified) {
       throw new Error('Google account must have a verified email address.');
     }
@@ -1250,15 +1422,23 @@ export async function handleGoogleOAuthCallback(
       // Best-effort profile metadata refresh — never block Google Sign-In on D1 write quota!
     }
 
-    const jwt = await signJwt(
-      {
-        sub: userRow.id,
-        email: userRow.email,
-        name: userRow.display_name,
-        iss: jwtIssuer,
-      },
+    const callbackDeviceId = stateless?.did || null;
+    const issued = await issueSessionTokens(
+      env,
+      { id: userRow.id, email: userRow.email, displayName: userRow.display_name },
       jwtSecret,
+      jwtIssuer,
+      { deviceId: callbackDeviceId, nowMs },
     );
+    const jwt = issued.token;
+    if (onAuthCompleted) {
+      await onAuthCompleted({
+        userId: userRow.id,
+        email: userRow.email,
+        displayName: userRow.display_name,
+        deviceId: callbackDeviceId,
+      });
+    }
 
     const userPayload = {
       id: userRow.id,
@@ -1275,6 +1455,8 @@ export async function handleGoogleOAuthCallback(
         status: 'completed',
         authProvider: 'google',
         token: jwt,
+        refreshToken: issued.refreshToken,
+        expiresInSec: issued.expiresInSec,
         user: userPayload,
       },
       nowMs,
@@ -1304,6 +1486,7 @@ export async function handleGoogleOAuthCallback(
     } catch {
       // Edge cache delivers completed session to Mobile/Desktop poll with 0 D1 writes!
     }
+    await storeOAuthRefreshToken(env, state, issued.refreshToken, session.expires_at_ms);
 
     return renderOAuthCallbackHtml({
       ok: true,
@@ -1317,6 +1500,8 @@ export async function handleGoogleOAuthCallback(
       clientType: session.client_type,
       returnOrigin: session.return_origin,
       token: jwt,
+      refreshToken: issued.refreshToken,
+      expiresInSec: issued.expiresInSec,
       user: userPayload,
     });
   } catch (err) {
@@ -1476,6 +1661,7 @@ export async function handleGoogleOAuthPoll(
     };
   }
 
+  const d1RefreshToken = await takeOAuthRefreshToken(env, cleanState, nowMs);
   return {
     status: 200,
     payload: {
@@ -1483,6 +1669,8 @@ export async function handleGoogleOAuthPoll(
       status: 'completed',
       authProvider: 'google',
       token: row.token,
+      refreshToken: d1RefreshToken,
+      expiresInSec: ACCESS_TOKEN_TTL_SEC,
       user: parsedUser,
     },
   };

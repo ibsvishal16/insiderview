@@ -61,6 +61,7 @@ export interface CloudSyncLocalSnapshot {
 export interface CloudSyncState {
   serverUrl: string;
   token: string | null;
+  refreshToken?: string | null;
   user: CloudSyncUser | null;
   deviceId: string;
   autoSyncEnabled: boolean;
@@ -69,6 +70,55 @@ export interface CloudSyncState {
   syncing: boolean;
   /** Tracks local tombstones (`entityType::entityKey` -> deletedAtMs) so deletes propagate to other devices. */
   tombstones: Record<string, number>;
+}
+
+const NATIVE_ACCESS_TOKEN_KEY = 'cloud_access_token';
+const NATIVE_REFRESH_TOKEN_KEY = 'cloud_refresh_token';
+
+interface NativeKeystoreBridge {
+  setSecureSecret?: (opts: { key: string; value: string | null }) => Promise<{ ok: boolean }>;
+  getSecureSecret?: (opts: { key: string }) => Promise<{ ok: boolean; value: string | null }>;
+  deleteSecureSecret?: (opts: { key: string }) => Promise<{ ok: boolean }>;
+}
+
+function getNativeKeystoreBridge(): NativeKeystoreBridge | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const cap = (
+      window as Window & {
+        Capacitor?: {
+          isNativePlatform?: () => boolean;
+          Plugins?: { InsiderviewNative?: NativeKeystoreBridge };
+        };
+      }
+    ).Capacitor;
+    if (!cap?.isNativePlatform?.()) return null;
+    const plugin = cap.Plugins?.InsiderviewNative;
+    if (
+      plugin &&
+      typeof plugin.setSecureSecret === 'function' &&
+      typeof plugin.getSecureSecret === 'function'
+    ) {
+      return plugin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function decodeJwtExpiryMs(token: string | null | undefined): number | null {
+  try {
+    const parts = String(token || '').trim().split('.');
+    if (parts.length !== 3) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '==='.slice((b64.length + 3) % 4);
+    const jsonStr = typeof atob === 'function' ? atob(padded) : Buffer.from(padded, 'base64').toString('utf8');
+    const parsed = JSON.parse(jsonStr) as { exp?: number };
+    return typeof parsed?.exp === 'number' && Number.isFinite(parsed.exp) ? parsed.exp * 1000 : null;
+  } catch {
+    return null;
+  }
 }
 
 export interface CloudSyncResult {
@@ -134,6 +184,7 @@ export function loadCloudSyncState(): CloudSyncState {
   const fallback: CloudSyncState = {
     serverUrl: DEFAULT_CLOUD_SYNC_URL,
     token: null,
+    refreshToken: null,
     user: null,
     deviceId: createDeviceId(),
     autoSyncEnabled: true,
@@ -150,6 +201,7 @@ export function loadCloudSyncState(): CloudSyncState {
     const parsed = JSON.parse(raw) as Partial<CloudSyncState>;
     const rawServerUrl = normalizeCloudServerUrl(parsed.serverUrl || DEFAULT_CLOUD_SYNC_URL);
     const hasToken = typeof parsed.token === 'string' && parsed.token.length > 10;
+    const hasRefresh = typeof parsed.refreshToken === 'string' && parsed.refreshToken.length > 16;
     const resolvedServerUrl =
       !hasToken && rawServerUrl === LEGACY_LOCAL_CLOUD_SYNC_URL
         ? DEFAULT_CLOUD_SYNC_URL
@@ -157,6 +209,7 @@ export function loadCloudSyncState(): CloudSyncState {
     return {
       serverUrl: resolvedServerUrl,
       token: hasToken ? parsed.token! : null,
+      refreshToken: hasRefresh ? parsed.refreshToken! : null,
       user:
         parsed.user && typeof parsed.user.email === 'string' && typeof parsed.user.id === 'string'
           ? {
@@ -177,10 +230,41 @@ export function loadCloudSyncState(): CloudSyncState {
   }
 }
 
-export function saveCloudSyncState(state: CloudSyncState, persistMode: 'local' | 'session' = 'local'): void {
+export function saveCloudSyncState(
+  state: CloudSyncState,
+  persistMode: 'local' | 'session' = 'local',
+  opts?: { allowVaultDelete?: boolean; skipVaultWrite?: boolean },
+): void {
+  const nativeVault = getNativeKeystoreBridge();
+  const allowVaultDelete = opts?.allowVaultDelete !== false;
+  // On native Android Capacitor builds, NEVER store bearer JWT or refreshToken in plaintext localStorage!
+  // - When persistMode === 'local': encrypt & commit both secrets in hardware-backed Android Keystore.
+  // - When persistMode === 'session' ("Keep me signed in" unchecked): NEVER persist secrets in Keystore!
+  // - Never delete Keystore secrets before boot hydration finishes unless explicitly requested (e.g. logout).
+  if (nativeVault && !opts?.skipVaultWrite) {
+    if (persistMode === 'session') {
+      if (allowVaultDelete) {
+        void nativeVault.deleteSecureSecret?.({ key: NATIVE_ACCESS_TOKEN_KEY }).catch(() => {});
+        void nativeVault.deleteSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY }).catch(() => {});
+      }
+    } else {
+      if (state.token) {
+        void nativeVault.setSecureSecret?.({ key: NATIVE_ACCESS_TOKEN_KEY, value: state.token }).catch(() => {});
+      } else if (allowVaultDelete) {
+        void nativeVault.deleteSecureSecret?.({ key: NATIVE_ACCESS_TOKEN_KEY }).catch(() => {});
+      }
+      if (state.refreshToken) {
+        void nativeVault.setSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY, value: state.refreshToken }).catch(() => {});
+      } else if (allowVaultDelete) {
+        void nativeVault.deleteSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY }).catch(() => {});
+      }
+    }
+  }
+
   const serialized = JSON.stringify({
     serverUrl: state.serverUrl,
-    token: state.token,
+    token: nativeVault && persistMode === 'local' ? null : state.token,
+    refreshToken: nativeVault && persistMode === 'local' ? null : (state.refreshToken ?? null),
     user: state.user,
     deviceId: state.deviceId,
     autoSyncEnabled: state.autoSyncEnabled,
@@ -198,6 +282,7 @@ export function saveCloudSyncState(state: CloudSyncState, persistMode: 'local' |
         JSON.stringify({
           serverUrl: state.serverUrl,
           token: null,
+          refreshToken: null,
           user: null,
           deviceId: state.deviceId,
           autoSyncEnabled: state.autoSyncEnabled,
@@ -490,6 +575,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
 export class CloudSyncClient {
   private state: CloudSyncState;
   private persistMode: 'local' | 'session' = 'local';
+  private nativeVaultHydrated: boolean;
   private readonly fetchFn: (input: string, init?: RequestInit) => Promise<Response>;
   private readonly listeners = new Set<(state: CloudSyncState) => void>();
 
@@ -499,6 +585,7 @@ export class CloudSyncClient {
   }) {
     const loaded = loadCloudSyncState();
     this.state = { ...loaded, ...(options?.initialState ?? {}) };
+    this.nativeVaultHydrated = !getNativeKeystoreBridge();
     try {
       const sessionStore = getStorageBackend('session');
       if (sessionStore?.getItem(STORAGE_KEY)) {
@@ -526,8 +613,16 @@ export class CloudSyncClient {
     };
   }
 
-  private emit(persist = true): void {
-    if (persist) saveCloudSyncState(this.state, this.persistMode);
+  private emit(
+    persist = true,
+    persistOpts?: { allowVaultDelete?: boolean; skipVaultWrite?: boolean },
+  ): void {
+    if (persist) {
+      saveCloudSyncState(this.state, this.persistMode, {
+        allowVaultDelete: persistOpts?.allowVaultDelete ?? this.nativeVaultHydrated,
+        skipVaultWrite: persistOpts?.skipVaultWrite,
+      });
+    }
     const snap = this.getState();
     for (const cb of this.listeners) {
       try {
@@ -588,53 +683,167 @@ export class CloudSyncClient {
     }
   }
 
-  private applyAuthenticatedCloudUser(token: string, user: CloudSyncUser): void {
+  private applyAuthenticatedCloudUser(
+    token: string,
+    user: CloudSyncUser,
+    refreshToken?: string | null,
+  ): void {
     const prevEmail = this.state.user?.email?.trim().toLowerCase() || '';
     const nextEmail = user.email.trim().toLowerCase();
-    if (prevEmail && prevEmail !== nextEmail) {
+    const accountChanged = Boolean(prevEmail && prevEmail !== nextEmail);
+    if (accountChanged) {
       this.state.tombstones = {};
       this.state.lastSyncedAtMs = null;
+      this.state.refreshToken = null;
     }
     this.state.token = token;
+    if (refreshToken !== undefined) {
+      this.state.refreshToken = refreshToken || null;
+    } else {
+      // Never retain an unrelated previous refresh token when adoptSession omits refreshToken
+      this.state.refreshToken = null;
+    }
     this.state.user = {
       id: user.id,
       email: nextEmail,
       displayName: user.displayName || nextEmail.split('@')[0] || 'Trader',
     };
     this.state.lastSyncError = null;
-    this.emit(true);
+    this.nativeVaultHydrated = true;
+    this.emit(true, { allowVaultDelete: true });
+  }
+
+  /**
+   * Hydrates auth tokens from hardware-backed Android Keystore on native boot and
+   * automatically migrates/scrubs any legacy plaintext token left in `localStorage`.
+   */
+  public async hydrateFromNativeSecureVault(): Promise<boolean> {
+    const nativeVault = getNativeKeystoreBridge();
+    if (!nativeVault) {
+      this.nativeVaultHydrated = true;
+      return false;
+    }
+    try {
+      // If persistMode === 'session' or user metadata is absent (rememberMe=false after restart),
+      // never resurrect persistent Keystore secrets — scrub any leftover vault keys cleanly.
+      if (this.persistMode === 'session' || !this.state.user) {
+        await Promise.all([
+          nativeVault.deleteSecureSecret?.({ key: NATIVE_ACCESS_TOKEN_KEY }).catch(() => {}),
+          nativeVault.deleteSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY }).catch(() => {}),
+        ]);
+        this.nativeVaultHydrated = true;
+        return false;
+      }
+
+      const [vaultAccessRes, vaultRefreshRes] = await Promise.all([
+        nativeVault.getSecureSecret?.({ key: NATIVE_ACCESS_TOKEN_KEY }),
+        nativeVault.getSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY }),
+      ]);
+      const vaultAccess =
+        vaultAccessRes?.ok && typeof vaultAccessRes.value === 'string' && vaultAccessRes.value.length > 10
+          ? vaultAccessRes.value
+          : null;
+      const vaultRefresh =
+        vaultRefreshRes?.ok && typeof vaultRefreshRes.value === 'string' && vaultRefreshRes.value.length > 16
+          ? vaultRefreshRes.value
+          : null;
+
+      // Legacy migration: if a pre-Tier-1 build left plaintext token in localStorage, move it to Keystore
+      // and ONLY scrub localStorage after confirming native Keystore committed cleanly!
+      if (!vaultAccess && this.state.token) {
+        const accessSaved = await nativeVault.setSecureSecret?.({
+          key: NATIVE_ACCESS_TOKEN_KEY,
+          value: this.state.token,
+        });
+        let refreshSavedOk = true;
+        if (this.state.refreshToken) {
+          const refreshSaved = await nativeVault.setSecureSecret?.({
+            key: NATIVE_REFRESH_TOKEN_KEY,
+            value: this.state.refreshToken,
+          });
+          refreshSavedOk = Boolean(refreshSaved?.ok);
+        }
+        this.nativeVaultHydrated = true;
+        if (accessSaved?.ok && refreshSavedOk) {
+          // Scrub plaintext tokens from localStorage without re-writing Keystore a second time
+          saveCloudSyncState(this.state, this.persistMode, { skipVaultWrite: true });
+        }
+        return true;
+      }
+
+      this.nativeVaultHydrated = true;
+      if (vaultAccess || vaultRefresh) {
+        const hadLegacyPlaintext = Boolean(this.state.token || this.state.refreshToken);
+        const changed = vaultAccess !== this.state.token || vaultRefresh !== (this.state.refreshToken ?? null);
+        this.state.token = vaultAccess ?? this.state.token;
+        this.state.refreshToken = vaultRefresh ?? this.state.refreshToken ?? null;
+        if (hadLegacyPlaintext) {
+          // Scrub legacy plaintext localStorage without re-encrypting identical Keystore secrets
+          saveCloudSyncState(this.state, this.persistMode, { skipVaultWrite: true });
+        }
+        if (changed) {
+          this.emit(false);
+        }
+        return true;
+      }
+      return false;
+    } catch {
+      this.nativeVaultHydrated = true;
+      return false;
+    }
+  }
+
+  private buildAuthHeaders(opts?: { json?: boolean; accept?: boolean; authToken?: string | null }): Record<string, string> {
+    const headers: Record<string, string> = {};
+    if (opts?.json !== false) headers['Content-Type'] = 'application/json';
+    if (opts?.accept) headers.Accept = 'application/json';
+    if (this.state.deviceId) headers['X-Device-Id'] = this.state.deviceId;
+    if (opts?.authToken) headers.Authorization = `Bearer ${opts.authToken}`;
+    return headers;
   }
 
   public async register(email: string, password: string, displayName?: string): Promise<CloudSyncUser> {
     const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/register`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, password, displayName }),
     });
-    const data = (await res.json()) as { ok?: boolean; token?: string; user?: CloudSyncUser; error?: string };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      token?: string;
+      refreshToken?: string | null;
+      user?: CloudSyncUser;
+      error?: string;
+    };
     if (!res.ok || !data.ok || !data.token || !data.user) {
       throw new Error(data.error || `Registration failed (HTTP ${res.status})`);
     }
-    this.applyAuthenticatedCloudUser(data.token, data.user);
+    this.applyAuthenticatedCloudUser(data.token, data.user, data.refreshToken ?? null);
     return this.state.user!;
   }
 
   public async login(email: string, password: string): Promise<CloudSyncUser> {
     const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/login`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, password }),
     });
-    const data = (await res.json()) as { ok?: boolean; token?: string; user?: CloudSyncUser; error?: string };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      token?: string;
+      refreshToken?: string | null;
+      user?: CloudSyncUser;
+      error?: string;
+    };
     if (!res.ok || !data.ok || !data.token || !data.user) {
       throw new Error(data.error || `Login failed (HTTP ${res.status})`);
     }
-    this.applyAuthenticatedCloudUser(data.token, data.user);
+    this.applyAuthenticatedCloudUser(data.token, data.user, data.refreshToken ?? null);
     return this.state.user!;
   }
 
-  public adoptSession(token: string, user: CloudSyncUser): void {
-    this.applyAuthenticatedCloudUser(token, user);
+  public adoptSession(token: string, user: CloudSyncUser, refreshToken?: string | null): void {
+    this.applyAuthenticatedCloudUser(token, user, refreshToken);
   }
 
   public async getAuthProviders(): Promise<{
@@ -720,12 +929,13 @@ export class CloudSyncClient {
   ): Promise<{ token: string; user: CloudSyncUser; isNewUser: boolean }> {
     const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/otp/verify`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, code, displayName }),
     });
     const data = (await res.json()) as {
       ok?: boolean;
       token?: string;
+      refreshToken?: string | null;
       user?: CloudSyncUser;
       isNewUser?: boolean;
       error?: string;
@@ -733,7 +943,7 @@ export class CloudSyncClient {
     if (!res.ok || !data.ok || !data.token || !data.user) {
       throw new Error(data.error || `Verification failed (HTTP ${res.status})`);
     }
-    this.adoptSession(data.token, data.user);
+    this.adoptSession(data.token, data.user, data.refreshToken ?? null);
     return {
       token: data.token,
       user: data.user,
@@ -748,19 +958,20 @@ export class CloudSyncClient {
   ): Promise<{ token: string; user: CloudSyncUser }> {
     const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/password/reset`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, code, newPassword }),
     });
     const data = (await res.json()) as {
       ok?: boolean;
       token?: string;
+      refreshToken?: string | null;
       user?: CloudSyncUser;
       error?: string;
     };
     if (!res.ok || !data.ok || !data.token || !data.user) {
       throw new Error(data.error || `Password reset failed (HTTP ${res.status})`);
     }
-    this.adoptSession(data.token, data.user);
+    this.adoptSession(data.token, data.user, data.refreshToken ?? null);
     return { token: data.token, user: data.user };
   }
 
@@ -770,7 +981,7 @@ export class CloudSyncClient {
   ): Promise<{ state: string; authUrl: string; expiresAtMs: number }> {
     const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/google/init`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.buildAuthHeaders(),
       body: JSON.stringify({ clientType, returnOrigin }),
     });
     const data = (await res.json()) as {
@@ -805,12 +1016,13 @@ export class CloudSyncClient {
   > {
     const res = await this.fetchFn(
       `${this.state.serverUrl}/api/auth/google/poll?state=${encodeURIComponent(state)}`,
-      { method: 'GET', headers: { Accept: 'application/json' } },
+      { method: 'GET', headers: this.buildAuthHeaders({ json: false, accept: true }) },
     );
     const data = (await res.json()) as {
       ok?: boolean;
       status?: string;
       token?: string;
+      refreshToken?: string | null;
       user?: CloudSyncUser;
       error?: string;
     };
@@ -818,7 +1030,7 @@ export class CloudSyncClient {
       return { status: 'pending' };
     }
     if (data.status === 'completed' && data.token && data.user) {
-      this.adoptSession(data.token, data.user);
+      this.adoptSession(data.token, data.user, data.refreshToken ?? null);
       return { status: 'completed', token: data.token, user: data.user };
     }
     return {
@@ -828,9 +1040,111 @@ export class CloudSyncClient {
   }
 
   private inFlightSyncPromise: Promise<CloudSyncResult> | null = null;
+  private inFlightRefreshPromise: Promise<string | null> | null = null;
 
-  public logout(options?: { preserveTombstones?: boolean }): void {
+  /**
+   * Rotates the stored 30-day refresh token for a fresh 1-hour short-lived Access JWT.
+   * Single-flight deduplicated so concurrent 401s never trigger false reuse-detection!
+   */
+  public async refreshSession(): Promise<string | null> {
+    const refreshToken = this.state.refreshToken;
+    if (!refreshToken) return null;
+    if (this.inFlightRefreshPromise) return this.inFlightRefreshPromise;
+
+    const task = (async (): Promise<string | null> => {
+      try {
+        const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/refresh`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Device-Id': this.state.deviceId,
+          },
+          body: JSON.stringify({ refreshToken }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          token?: string;
+          refreshToken?: string | null;
+          user?: CloudSyncUser;
+        };
+        if (!res.ok || !data.ok || !data.token) {
+          if (res.status === 401) {
+            this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
+          }
+          return null;
+        }
+        // Durable commit to native Keystore BEFORE returning so process kill right after refresh
+        // never replays the consumed refresh token!
+        const nativeVault = getNativeKeystoreBridge();
+        if (nativeVault && this.persistMode === 'local') {
+          await Promise.all([
+            nativeVault.setSecureSecret?.({ key: NATIVE_ACCESS_TOKEN_KEY, value: data.token }).catch(() => {}),
+            data.refreshToken
+              ? nativeVault.setSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY, value: data.refreshToken }).catch(() => {})
+              : nativeVault.deleteSecureSecret?.({ key: NATIVE_REFRESH_TOKEN_KEY }).catch(() => {}),
+          ]);
+        }
+        const nextUser = data.user || this.state.user;
+        if (nextUser) {
+          this.state.token = data.token;
+          this.state.refreshToken = data.refreshToken ?? null;
+          this.state.user = {
+            id: nextUser.id,
+            email: nextUser.email.trim().toLowerCase(),
+            displayName: nextUser.displayName || nextUser.email.split('@')[0] || 'Trader',
+          };
+          this.state.lastSyncError = null;
+          this.nativeVaultHydrated = true;
+          this.emit(true, { skipVaultWrite: Boolean(nativeVault && this.persistMode === 'local') });
+        } else {
+          this.state.token = data.token;
+          this.state.refreshToken = data.refreshToken ?? null;
+          this.emit(true, { skipVaultWrite: Boolean(nativeVault && this.persistMode === 'local') });
+        }
+        return data.token;
+      } catch {
+        return null;
+      } finally {
+        this.inFlightRefreshPromise = null;
+      }
+    })();
+
+    this.inFlightRefreshPromise = task;
+    return task;
+  }
+
+  /**
+   * Ensures the current Access JWT has at least 5 minutes left before expiry,
+   * proactively rotating via the refresh token when nearing expiry.
+   * Returns `null` if the token is already expired and rotation failed (never returns a dead JWT).
+   */
+  public async ensureFreshAccessToken(): Promise<string | null> {
+    if (!this.state.token) {
+      if (this.state.refreshToken) {
+        return this.refreshSession();
+      }
+      return null;
+    }
+    const expMs = decodeJwtExpiryMs(this.state.token);
+    const now = Date.now();
+    if (expMs !== null && expMs - now < 5 * 60 * 1000 && this.state.refreshToken) {
+      const rotated = await this.refreshSession();
+      if (rotated) return rotated;
+    }
+    if (expMs !== null && expMs <= now + 5_000) {
+      return null;
+    }
+    return this.state.token;
+  }
+
+  public logout(options?: { preserveTombstones?: boolean; skipRemoteRevoke?: boolean }): void {
+    const prevToken = this.state.token;
+    const prevRefresh = this.state.refreshToken ?? null;
+    const serverUrl = this.state.serverUrl;
+    const deviceId = this.state.deviceId;
+
     this.state.token = null;
+    this.state.refreshToken = null;
     this.state.user = null;
     this.state.lastSyncedAtMs = null;
     this.state.lastSyncError = null;
@@ -844,14 +1158,96 @@ export class CloudSyncClient {
       // Non-fatal
     }
     this.persistMode = 'local';
-    this.emit(true);
+    this.nativeVaultHydrated = true;
+    this.emit(true, { allowVaultDelete: true });
+
+    // Best-effort instant server-side jti & refresh token revocation (also works when 1h JWT expired via refreshToken!)
+    if (!options?.skipRemoteRevoke && (prevToken || prevRefresh) && serverUrl) {
+      void this.revokeRemoteSession({
+        serverUrl,
+        token: prevToken,
+        refreshToken: prevRefresh,
+        deviceId,
+      });
+    }
+  }
+
+  public async revokeRemoteSession(params: {
+    serverUrl: string;
+    token: string | null;
+    refreshToken: string | null;
+    deviceId: string;
+  }): Promise<void> {
+    if ((!params.token && !params.refreshToken) || !params.serverUrl) return;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Device-Id': params.deviceId,
+    };
+    if (params.token) {
+      headers.Authorization = `Bearer ${params.token}`;
+    }
+    try {
+      await this.fetchFn(`${params.serverUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ refreshToken: params.refreshToken }),
+      });
+    } catch {
+      // Best-effort remote revocation
+    }
+  }
+
+  /**
+   * Immediately revokes EVERY active JWT & refresh token for this account across all devices
+   * (`POST /api/auth/logout-all`) and signs out this device locally.
+   */
+  public async logoutAllDevices(): Promise<{ ok: boolean; error?: string }> {
+    let token = await this.ensureFreshAccessToken();
+    const serverUrl = this.state.serverUrl;
+    const deviceId = this.state.deviceId;
+    if (!token) {
+      this.logout({ skipRemoteRevoke: true });
+      return {
+        ok: false,
+        error: 'Could not verify session with server (offline or expired). Sign in again and retry Sign Out All Devices to revoke remote sessions.',
+      };
+    }
+    const postLogoutAll = (bearer: string) =>
+      this.fetchFn(`${serverUrl}/api/auth/logout-all`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${bearer}`,
+          'X-Device-Id': deviceId,
+        },
+        body: '{}',
+      });
+    try {
+      let res = await postLogoutAll(token);
+      if (res.status === 401 && this.state.refreshToken) {
+        const refreshed = await this.refreshSession();
+        if (refreshed) {
+          token = refreshed;
+          res = await postLogoutAll(token);
+        }
+      }
+      const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      this.logout({ skipRemoteRevoke: true });
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || `Logout all failed (HTTP ${res.status})` };
+      }
+      return { ok: true };
+    } catch (err) {
+      this.logout({ skipRemoteRevoke: true });
+      return { ok: false, error: err instanceof Error ? err.message : 'Network error' };
+    }
   }
 
   public async syncNow(
     localSnapshotOrGetter: CloudSyncLocalSnapshot | (() => CloudSyncLocalSnapshot),
     opts?: { deltaOnly?: boolean; skipPushIfClean?: boolean },
   ): Promise<CloudSyncResult> {
-    if (!this.state.token) {
+    if (!this.state.token && !this.state.refreshToken) {
       throw new Error('Please sign in to Cloud Sync first.');
     }
     if (this.inFlightSyncPromise) {
@@ -868,11 +1264,16 @@ export class CloudSyncClient {
       this.emit(false);
 
       try {
-        const headers: Record<string, string> = {
+        const activeToken = await this.ensureFreshAccessToken();
+        if (!activeToken) {
+          throw new Error('Cloud session expired. Please sign in again.');
+        }
+        const buildHeaders = (tok: string): Record<string, string> => ({
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${this.state.token}`,
+          Authorization: `Bearer ${tok}`,
           'X-Device-Id': this.state.deviceId,
-        };
+        });
+        let currentToken = activeToken;
 
         const pullSinceMs =
           opts?.deltaOnly && this.state.lastSyncedAtMs && this.state.lastSyncedAtMs > 5_000
@@ -880,10 +1281,20 @@ export class CloudSyncClient {
             : 0;
 
         const pullRemote = async (): Promise<{ remoteEntities: CloudSyncEntityRecord[]; serverTimeMs: number }> => {
-          const pullRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
+          let pullRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
             method: 'GET',
-            headers,
+            headers: buildHeaders(currentToken),
           });
+          if (pullRes.status === 401 && this.state.refreshToken) {
+            const rotated = await this.refreshSession();
+            if (rotated) {
+              currentToken = rotated;
+              pullRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
+                method: 'GET',
+                headers: buildHeaders(currentToken),
+              });
+            }
+          }
           const pullJson = (await pullRes.json()) as {
             ok?: boolean;
             serverTimeMs?: number;
@@ -891,7 +1302,7 @@ export class CloudSyncClient {
             error?: string;
           };
           if (pullRes.status === 401) {
-            this.logout({ preserveTombstones: true });
+            this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
             throw new Error('Cloud session expired. Please sign in again.');
           }
           if (!pullRes.ok || !pullJson.ok) {
@@ -907,14 +1318,25 @@ export class CloudSyncClient {
           let count = 0;
           for (let i = 0; i < entities.length; i += 400) {
             const chunk = entities.slice(i, i + 400);
-            const pushRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/push`, {
+            let pushRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/push`, {
               method: 'POST',
-              headers,
+              headers: buildHeaders(currentToken),
               body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
             });
+            if (pushRes.status === 401 && this.state.refreshToken) {
+              const rotated = await this.refreshSession();
+              if (rotated) {
+                currentToken = rotated;
+                pushRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/push`, {
+                  method: 'POST',
+                  headers: buildHeaders(currentToken),
+                  body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
+                });
+              }
+            }
             const pushJson = (await pushRes.json()) as { ok?: boolean; accepted?: number; error?: string };
             if (pushRes.status === 401) {
-              this.logout({ preserveTombstones: true });
+              this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
               throw new Error('Cloud session expired. Please sign in again.');
             }
             if (!pushRes.ok || !pushJson.ok) {

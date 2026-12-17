@@ -1,8 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Insiderview Mobile — Strict HTTPS-Only Network Security Policy.
-  Blocks cleartext HTTP traffic in release and production environments
-  and trusts only verified system Certificate Authorities.
+  Insiderview Mobile — Strict HTTPS-Only Network Security Policy & Tier 2 TLS Pinning.
+  - Blocks all cleartext HTTP traffic in production.
+  - Trusts only verified system Certificate Authorities (never user-installed MITM proxy CAs).
+  - Enforces SPKI SHA-256 certificate pinning on the Insiderview Cloud Sync Worker using
+    verified primary + full Cloudflare Universal SSL & Backup Root CA pins so Cloudflare CA
+    rotations never break connectivity while blocking rogue/proxy MITM certificates.
 -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
@@ -10,4 +13,41 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">insiderview-cloud-sync.insiderview-app.workers.dev</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+        <pin-set expiration="2028-06-01">
+            <!-- Primary live chain: ISRG Root X1 (Let's Encrypt RSA, valid through 2035) -->
+            <pin digest="SHA-256">C5+lpZ7tcVwmwQIMcRtPbsQtWLABXhQzejna0wHFr8M=</pin>
+            <!-- Primary live chain: ISRG Root X2 (Let's Encrypt ECDSA, valid through 2040) -->
+            <pin digest="SHA-256">diGVwiVYbubAI3RW4hB9xU8e/CH2GnkuvVFZE8zmgzI=</pin>
+            <!-- Cloudflare CA: Google Trust Services GTS Root R1 (RSA, valid through 2036) -->
+            <pin digest="SHA-256">hxqRlPTu1bMS/0DITB1SSu0vd4u/8l8TjPgfaAp63Gc=</pin>
+            <!-- Cloudflare CA: Google Trust Services GTS Root R3 (ECC, valid through 2036) -->
+            <pin digest="SHA-256">QXnt2YHvdHR3tJYmQIr0Paosp6t/nggsEGD4QJZ3Q0g=</pin>
+            <!-- Cloudflare CA: Google Trust Services GTS Root R4 (ECDSA, valid through 2036) -->
+            <pin digest="SHA-256">mEflZT5enoR1FuXLgYYGqnVEoZvmf9c2bVBpiOjYQ0c=</pin>
+            <!-- Cloudflare backup CA: DigiCert Global Root G2 (RSA, valid through 2038) -->
+            <pin digest="SHA-256">i7WTqTvh0OioIruIfFR4kMPnBqrS2rdiVPl/s2uC/CY=</pin>
+            <!-- Cloudflare backup CA: DigiCert Global Root G3 (ECC, valid through 2038) -->
+            <pin digest="SHA-256">uUwZgwDOxcBXrQcntwu+kYFpkiVkOaezL0WYEZ3anJc=</pin>
+            <!-- Cloudflare backup CA: SSL.com Root Certification Authority ECC (valid through 2041) -->
+            <pin digest="SHA-256">oyD01TTXvpfBro3QSZc1vIlcMjrdLTiL/M9mLCPX+Zo=</pin>
+            <!-- Cloudflare backup CA: SSL.com Root Certification Authority RSA (valid through 2041) -->
+            <pin digest="SHA-256">0cRTd+vc1hjNFlHcLgLCHXUeWqn80bNDH/bs9qMTSPo=</pin>
+            <!-- Cloudflare Backup CA: Sectigo USERTrust RSA Certification Authority (valid through 2038) -->
+            <pin digest="SHA-256">x4QzPSC810K5/cMjb05Qm4k3Bw5zBn4lTdO/nEW/Td4=</pin>
+            <!-- Cloudflare Backup CA: Sectigo USERTrust ECC Certification Authority (valid through 2038) -->
+            <pin digest="SHA-256">ICGRfpgmOUXIWcQ/HXPLQTkFPEFPoDyjvH7ohhQpjzs=</pin>
+            <!-- Cloudflare Backup CA: Sectigo Public Server Authentication Root R46 (valid through 2046) -->
+            <pin digest="SHA-256">Douxi77vs4G+Ib/BogbTFymEYq0QSFXwSgVCaZcI09Q=</pin>
+            <!-- Cloudflare Backup CA: Sectigo Public Server Authentication Root E46 (valid through 2046) -->
+            <pin digest="SHA-256">sLVjNUaFYfW7n6EtgBeEpjOlcnBdNPMrZDRF36iwBdE=</pin>
+            <!-- GTS Cross-Sign Anchor: GlobalSign Root CA - R3 (valid through 2029) & R46 (2046) -->
+            <pin digest="SHA-256">cGuxAXyFXFkWm61cF4HPWX8S0srS9j0aSqN0k4AP+4A=</pin>
+            <pin digest="SHA-256">rn+WLLnmp9v3uDP7GPqbcaiRdd+UnCMrap73yz3yu/w=</pin>
+        </pin-set>
+    </domain-config>
 </network-security-config>

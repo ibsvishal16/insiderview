@@ -18,10 +18,34 @@ import {
   hashPassword,
   isValidEmail,
   normalizeEmail,
-  signJwt,
   verifyJwt,
   verifyPassword,
 } from './auth';
+import {
+  DEFAULT_ALLOWED_ORIGINS,
+  SECURITY_RESPONSE_HEADERS,
+  checkSlidingWindowRateLimit,
+  getHashedClientIp,
+  isJwtSessionRevoked,
+  isOriginAllowed,
+  issueIntegrityChallengeNonce,
+  issueSessionTokens,
+  pruneSecurityTables,
+  resetSlidingWindowRateLimit,
+  revokeAllUserSessions,
+  revokeRefreshTokenByPossession,
+  revokeSingleSession,
+  rotateRefreshToken,
+  verifyPlayIntegrityRequest,
+} from './sessionSecurity';
+import {
+  appendSecurityAuditEvent,
+  getUserTradingRiskCaps,
+  listSecurityAuditEvents,
+  recordLoginDeviceAndAlertIfNew,
+  updateUserTradingRiskCaps,
+  type UpdateRiskCapsInput,
+} from './tier3Security';
 import { resolveLatestReleasePayload } from './latestRelease';
 import {
   getAuthProvidersInfo,
@@ -136,27 +160,29 @@ const VALID_ENTITY_TYPES = new Set<SyncEntityType>([
 ]);
 
 function buildCorsHeaders(env: WorkerEnv, request: Request): Record<string, string> {
-  const configured = (env.ALLOWED_ORIGINS || '*').trim();
-  const reqOrigin = request.headers.get('Origin') || '*';
-  const allowOrigin =
-    configured === '*'
-      ? '*'
-      : configured
-          .split(',')
-          .map((o) => o.trim())
-          .includes(reqOrigin)
-        ? reqOrigin
-        : configured.split(',')[0].trim();
+  const configured = (env.ALLOWED_ORIGINS || DEFAULT_ALLOWED_ORIGINS).trim();
+  const reqOrigin = (request.headers.get('Origin') || '').trim();
 
   const headers: Record<string, string> = {
-    'Access-Control-Allow-Origin': allowOrigin,
     'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Device-Id',
+    'Access-Control-Allow-Headers':
+      'Content-Type, Authorization, X-Device-Id, X-Integrity-Token, X-Integrity-Nonce, X-Client-Platform',
     'Access-Control-Max-Age': '86400',
   };
-  if (allowOrigin !== '*') {
+
+  if (configured === '*') {
+    headers['Access-Control-Allow-Origin'] = '*';
+  } else if (reqOrigin && isOriginAllowed(reqOrigin, configured)) {
+    headers['Access-Control-Allow-Origin'] = reqOrigin;
+    headers['Vary'] = 'Origin';
+  } else if (!reqOrigin) {
+    // Non-browser native / curl / Electron backend requests carry no Origin header; omit wildcard reflection
+    headers['Vary'] = 'Origin';
+  } else {
+    // Untrusted browser Origin: intentionally omit Access-Control-Allow-Origin so browser blocks cross-origin reads
     headers['Vary'] = 'Origin';
   }
+
   return headers;
 }
 
@@ -170,10 +196,31 @@ function jsonResponse(
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      ...SECURITY_RESPONSE_HEADERS,
       ...corsHeaders,
       ...extraHeaders,
     },
   });
+}
+
+function isCentralHubAdmin(env: WorkerEnv, claims: { email?: string }): boolean {
+  const configured = String(env.ADMIN_USER_EMAILS || '').trim();
+  if (!configured) return true;
+  const allowSet = new Set(
+    configured
+      .split(',')
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+  );
+  if (allowSet.size === 0) return true;
+  return allowSet.has(String(claims.email || '').trim().toLowerCase());
+}
+
+function extractBearerToken(request: Request): string | null {
+  const authHeader = request.headers.get('Authorization') || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  return match ? match[1].trim() : null;
 }
 
 async function readJsonBody<T>(request: Request): Promise<T | null> {
@@ -197,21 +244,35 @@ function getJwtIssuer(env: WorkerEnv): string {
 }
 
 async function authenticateRequest(request: Request, env: WorkerEnv) {
-  const authHeader = request.headers.get('Authorization') || '';
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  if (!match) return null;
-  return verifyJwt(match[1], getJwtSecret(env), getJwtIssuer(env));
+  const rawToken = extractBearerToken(request);
+  if (!rawToken) return null;
+  const claims = await verifyJwt(rawToken, getJwtSecret(env), getJwtIssuer(env));
+  if (!claims) return null;
+  if (await isJwtSessionRevoked(env, claims, rawToken)) {
+    return null;
+  }
+  return claims;
 }
 
 export async function handleWorkerRequest(
   request: Request,
   env: WorkerEnv,
   customFetchFn?: FetchLike,
+  ctx?: { waitUntil?: (promise: Promise<unknown>) => void },
 ): Promise<Response> {
   const fetchFn: FetchLike = customFetchFn ?? ((input, init) => fetch(input, init));
+  const waitUntilFn = ctx?.waitUntil ? (p: Promise<unknown>) => ctx.waitUntil?.(p) : undefined;
   const cors = buildCorsHeaders(env, request);
   if (request.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: cors });
+    const reqOrigin = (request.headers.get('Origin') || '').trim();
+    const configured = (env.ALLOWED_ORIGINS || DEFAULT_ALLOWED_ORIGINS).trim();
+    if (reqOrigin && configured !== '*' && !isOriginAllowed(reqOrigin, configured)) {
+      return new Response(null, {
+        status: 403,
+        headers: { ...SECURITY_RESPONSE_HEADERS, Vary: 'Origin' },
+      });
+    }
+    return new Response(null, { status: 204, headers: { ...SECURITY_RESPONSE_HEADERS, ...cors } });
   }
 
   const url = new URL(request.url);
@@ -232,21 +293,37 @@ export async function handleWorkerRequest(
 
   // 2. Auth: Register
   if (pathname === '/api/auth/register' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:register:${ipHash}`,
+      maxAttempts: 5,
+      windowMs: 60 * 60 * 1000,
+      blockMs: 60 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many registration attempts. Please try again later.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+
     const body = await readJsonBody<{ email?: string; password?: string; displayName?: string }>(request);
     const email = normalizeEmail(body?.email || '');
     const password = String(body?.password || '');
     const displayName = String(body?.displayName || email.split('@')[0] || 'Trader').trim().slice(0, 64);
 
     if (!isValidEmail(email)) {
-      return jsonResponse({ ok: false, error: 'Please enter a valid email address.' }, 400, cors);
+      return jsonResponse({ ok: false, error: 'Please enter a valid email address.' }, 400, cors, { 'Cache-Control': 'no-store' });
     }
     if (password.length < 8 || password.length > 128) {
-      return jsonResponse({ ok: false, error: 'Password must be between 8 and 128 characters.' }, 400, cors);
+      return jsonResponse({ ok: false, error: 'Password must be between 8 and 128 characters.' }, 400, cors, { 'Cache-Control': 'no-store' });
     }
 
     const existing = await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind(email).first<{ id: string }>();
     if (existing) {
-      return jsonResponse({ ok: false, error: 'An account with this email already exists. Please sign in.' }, 409, cors);
+      return jsonResponse({ ok: false, error: 'An account with this email already exists. Please sign in.' }, 409, cors, { 'Cache-Control': 'no-store' });
     }
 
     const userId = generateUserId();
@@ -261,23 +338,43 @@ export async function handleWorkerRequest(
     } catch (err) {
       const msg = err instanceof Error ? err.message : '';
       if (/UNIQUE constraint failed/i.test(msg)) {
-        return jsonResponse({ ok: false, error: 'An account with this email already exists. Please sign in.' }, 409, cors);
+        return jsonResponse({ ok: false, error: 'An account with this email already exists. Please sign in.' }, 409, cors, { 'Cache-Control': 'no-store' });
       }
       throw err;
     }
 
-    const token = await signJwt(
-      { sub: userId, email, name: displayName, iss: getJwtIssuer(env) },
+    const deviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
+    const issued = await issueSessionTokens(
+      env,
+      { id: userId, email, displayName },
       getJwtSecret(env),
+      getJwtIssuer(env),
+      { deviceId, nowMs },
     );
+    // Seed initial baseline known device so any subsequent login from an unrecognized device triggers alert!
+    await recordLoginDeviceAndAlertIfNew(env, {
+      userId,
+      email,
+      displayName,
+      request,
+      deviceId,
+      loginMethod: 'register',
+      fetchFn,
+      nowMs,
+      seedOnly: true,
+      waitUntil: waitUntilFn,
+    });
     return jsonResponse(
       {
         ok: true,
-        token,
+        token: issued.token,
+        refreshToken: issued.refreshToken,
+        expiresInSec: issued.expiresInSec,
         user: { id: userId, email, displayName },
       },
       201,
       cors,
+      { 'Cache-Control': 'no-store' },
     );
   }
 
@@ -287,7 +384,47 @@ export async function handleWorkerRequest(
     const email = normalizeEmail(body?.email || '');
     const password = String(body?.password || '');
     if (!email || !password) {
-      return jsonResponse({ ok: false, error: 'Email and password are required.' }, 400, cors);
+      return jsonResponse({ ok: false, error: 'Email and password are required.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+
+    const ipHash = await getHashedClientIp(request);
+    const loginBucket = `auth:login:${ipHash}:${email}`;
+    const [rlPair, rlIp, rlEmail] = await Promise.all([
+      checkSlidingWindowRateLimit(env, {
+        bucketKey: loginBucket,
+        maxAttempts: 8,
+        windowMs: 15 * 60 * 1000,
+        blockMs: 15 * 60 * 1000,
+        failClosed: true,
+      }),
+      checkSlidingWindowRateLimit(env, {
+        bucketKey: `auth:login:ip:${ipHash}`,
+        maxAttempts: 30,
+        windowMs: 15 * 60 * 1000,
+        blockMs: 15 * 60 * 1000,
+        failClosed: true,
+      }),
+      checkSlidingWindowRateLimit(env, {
+        bucketKey: `auth:login:email:${email}`,
+        maxAttempts: 25,
+        windowMs: 15 * 60 * 1000,
+        blockMs: 15 * 60 * 1000,
+        failClosed: true,
+      }),
+    ]);
+    const blockedRl = !rlPair.allowed ? rlPair : !rlIp.allowed ? rlIp : !rlEmail.allowed ? rlEmail : null;
+    if (blockedRl) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: blockedRl.unavailable
+            ? 'Authentication temporarily unavailable. Please retry in a moment.'
+            : `Too many failed login attempts. Try again in ${Math.ceil(blockedRl.retryAfterSec / 60)} min.`,
+        },
+        blockedRl.unavailable ? 503 : 429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(blockedRl.retryAfterSec) },
+      );
     }
 
     const user = await env.DB.prepare(
@@ -297,29 +434,164 @@ export async function handleWorkerRequest(
       .first<{ id: string; email: string; password_hash: string; display_name: string }>();
 
     if (!user || !(await verifyPassword(password, user.password_hash))) {
-      return jsonResponse({ ok: false, error: 'Invalid email or password.' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Invalid email or password.' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
 
-    const token = await signJwt(
-      { sub: user.id, email: user.email, name: user.display_name, iss: getJwtIssuer(env) },
+    await resetSlidingWindowRateLimit(env, loginBucket);
+    const deviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
+    const issued = await issueSessionTokens(
+      env,
+      { id: user.id, email: user.email, displayName: user.display_name },
       getJwtSecret(env),
+      getJwtIssuer(env),
+      { deviceId },
     );
+    await recordLoginDeviceAndAlertIfNew(env, {
+      userId: user.id,
+      email: user.email,
+      displayName: user.display_name,
+      request,
+      deviceId,
+      loginMethod: 'password',
+      fetchFn,
+      waitUntil: waitUntilFn,
+    });
     return jsonResponse(
       {
         ok: true,
-        token,
+        token: issued.token,
+        refreshToken: issued.refreshToken,
+        expiresInSec: issued.expiresInSec,
         user: { id: user.id, email: user.email, displayName: user.display_name },
       },
       200,
       cors,
+      { 'Cache-Control': 'no-store' },
     );
+  }
+
+  // 3b. Auth: Rotate Refresh Token -> fresh 1h Access JWT + new Refresh Token
+  if (pathname === '/api/auth/refresh' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:refresh:${ipHash}`,
+      maxAttempts: 30,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many token refresh requests. Please try again later.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const body = await readJsonBody<{ refreshToken?: string }>(request);
+    const rawRefresh = String(body?.refreshToken || '').trim();
+    if (!rawRefresh) {
+      return jsonResponse({ ok: false, error: 'refreshToken is required.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const deviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
+    const rotated = await rotateRefreshToken(env, rawRefresh, getJwtSecret(env), getJwtIssuer(env), { deviceId });
+    return jsonResponse(
+      rotated.ok
+        ? {
+            ok: true,
+            token: rotated.token,
+            refreshToken: rotated.refreshToken,
+            expiresInSec: rotated.expiresInSec,
+            user: rotated.user,
+          }
+        : { ok: false, code: rotated.code, error: rotated.error || 'Refresh failed.' },
+      rotated.status,
+      cors,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
+  // 3c. Auth: Single-Device Logout (revokes current Access JWT jti/hash + refreshToken + device push token; also supports expired-JWT refresh revocation)
+  if (pathname === '/api/auth/logout' && request.method === 'POST') {
+    const body = await readJsonBody<{ refreshToken?: string }>(request);
+    const rawRefresh = String(body?.refreshToken || '').trim();
+    const rawToken = extractBearerToken(request);
+    const reqDeviceId = (request.headers.get('X-Device-Id') || '').trim();
+    const cleanupDevicePushToken = async (uid: string | null) => {
+      if (!uid || !reqDeviceId) return;
+      try {
+        await env.DB.prepare('DELETE FROM push_device_tokens WHERE user_id = ? AND device_id = ?')
+          .bind(uid, reqDeviceId)
+          .run();
+      } catch {
+        // Best-effort push token cleanup on sign-out
+      }
+    };
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      // Allow revoking a valid 30-day refreshToken by proof-of-possession even if 1h Access JWT expired!
+      if (rawRefresh.startsWith('ivrt_') && rawRefresh.length >= 24) {
+        const ipHash = await getHashedClientIp(request);
+        const rl = await checkSlidingWindowRateLimit(env, {
+          bucketKey: `auth:logout:${ipHash}`,
+          maxAttempts: 30,
+          windowMs: 15 * 60 * 1000,
+          blockMs: 15 * 60 * 1000,
+        });
+        if (!rl.allowed) {
+          return jsonResponse({ ok: false, error: 'Too many logout requests.' }, 429, cors, {
+            'Retry-After': String(rl.retryAfterSec),
+          });
+        }
+        try {
+          const res = await revokeRefreshTokenByPossession(env, rawRefresh);
+          if (res.userId) {
+            await cleanupDevicePushToken(res.userId);
+          }
+          return jsonResponse({ ok: true, revoked: 'refresh_token' }, 200, cors);
+        } catch {
+          return jsonResponse({ ok: false, error: 'Unable to revoke session right now.' }, 503, cors);
+        }
+      }
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    try {
+      await revokeSingleSession(env, claims, rawRefresh || null, rawToken);
+      await cleanupDevicePushToken(claims.sub);
+      return jsonResponse({ ok: true, revoked: 'current_session' }, 200, cors);
+    } catch {
+      return jsonResponse({ ok: false, error: 'Unable to revoke session right now.' }, 503, cors);
+    }
+  }
+
+  // 3d. Auth: Sign Out All Devices (bumps user token_version & revokes all refresh tokens immediately)
+  if (pathname === '/api/auth/logout-all' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    try {
+      const nextVersion = await revokeAllUserSessions(env, claims.sub);
+      const ipHash = await getHashedClientIp(request);
+      await appendSecurityAuditEvent(env, {
+        userId: claims.sub,
+        eventType: 'AUTH_LOGOUT_ALL',
+        severity: 'warn',
+        summary: 'Revoked active sessions on all devices',
+        metadata: { tokenVersion: nextVersion },
+        ipHash,
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+      return jsonResponse({ ok: true, revoked: 'all_sessions', tokenVersion: nextVersion }, 200, cors);
+    } catch {
+      return jsonResponse({ ok: false, error: 'Unable to revoke all sessions right now.' }, 503, cors);
+    }
   }
 
   // 4. Auth: Current User
   if (pathname === '/api/auth/me' && request.method === 'GET') {
     const claims = await authenticateRequest(request, env);
     if (!claims) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     return jsonResponse(
       {
@@ -328,6 +600,7 @@ export async function handleWorkerRequest(
       },
       200,
       cors,
+      { 'Cache-Control': 'no-store' },
     );
   }
 
@@ -343,38 +616,160 @@ export async function handleWorkerRequest(
 
   // 4c. Auth: 6-Digit Email OTP Request & Verify
   if (pathname === '/api/auth/otp/request' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:otp:req:${ipHash}`,
+      maxAttempts: 15,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many verification code requests from this network.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{ email?: string; purpose?: string }>(request);
     const out = await handleEmailOtpRequest(env, body, fetchFn);
     return jsonResponse(out.payload, out.status, cors);
   }
 
   if (pathname === '/api/auth/otp/verify' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:otp:verify:${ipHash}`,
+      maxAttempts: 15,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many OTP verification attempts. Please wait and try again.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{ email?: string; code?: string; displayName?: string }>(request);
-    const out = await handleEmailOtpVerify(env, body, getJwtSecret(env), getJwtIssuer(env));
+    const reqDeviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
+    const out = await handleEmailOtpVerify(env, body, getJwtSecret(env), getJwtIssuer(env), Date.now(), reqDeviceId);
+    if (out.status === 200 && out.payload?.ok && out.payload?.user) {
+      const u = out.payload.user as { id?: string; email?: string; displayName?: string };
+      if (u.id && u.email) {
+        await recordLoginDeviceAndAlertIfNew(env, {
+          userId: u.id,
+          email: u.email,
+          displayName: u.displayName || 'Trader',
+          request,
+          deviceId: reqDeviceId,
+          loginMethod: 'email_otp',
+          fetchFn,
+          waitUntil: waitUntilFn,
+        });
+      }
+    }
     return jsonResponse(out.payload, out.status, cors);
   }
 
   if (pathname === '/api/auth/password/reset' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:pwreset:${ipHash}`,
+      maxAttempts: 10,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many password reset attempts. Please try again later.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{ email?: string; code?: string; newPassword?: string }>(request);
-    const out = await handlePasswordResetWithOtp(env, body, getJwtSecret(env), getJwtIssuer(env));
+    const reqDeviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
+    const out = await handlePasswordResetWithOtp(env, body, getJwtSecret(env), getJwtIssuer(env), Date.now(), reqDeviceId);
+    if (out.status === 200 && out.payload?.ok && out.payload?.user) {
+      const u = out.payload.user as { id?: string; email?: string; displayName?: string };
+      if (u.id) {
+        await appendSecurityAuditEvent(env, {
+          userId: u.id,
+          eventType: 'AUTH_PASSWORD_RESET',
+          severity: 'warn',
+          summary: 'Account password reset completed via Email OTP; old sessions revoked',
+          ipHash,
+          deviceId: reqDeviceId,
+        });
+        if (u.email) {
+          await recordLoginDeviceAndAlertIfNew(env, {
+            userId: u.id,
+            email: u.email,
+            displayName: u.displayName || 'Trader',
+            request,
+            deviceId: reqDeviceId,
+            loginMethod: 'password_reset',
+            fetchFn,
+            waitUntil: waitUntilFn,
+          });
+        }
+      }
+    }
     return jsonResponse(out.payload, out.status, cors);
   }
 
   // 4d. Auth: Direct Google OAuth 2.0 + PKCE (Desktop system browser + Web PWA popup + Mobile APK)
   if (pathname === '/api/auth/google/init' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:google:init:${ipHash}`,
+      maxAttempts: 20,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many sign-in attempts. Please wait a moment.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{ clientType?: string; returnOrigin?: string }>(request);
-    const out = await handleGoogleOAuthInit(env, url.origin, body, Date.now(), getJwtSecret(env));
+    const reqDeviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
+    const out = await handleGoogleOAuthInit(env, url.origin, body, Date.now(), getJwtSecret(env), reqDeviceId);
     return jsonResponse(out.payload, out.status, cors);
   }
 
   if (pathname === '/api/auth/google/callback' && request.method === 'GET') {
-    return handleGoogleOAuthCallback(env, url, getJwtSecret(env), getJwtIssuer(env), fetchFn);
+    return handleGoogleOAuthCallback(
+      env,
+      url,
+      getJwtSecret(env),
+      getJwtIssuer(env),
+      fetchFn,
+      Date.now(),
+      async (info) => {
+        await recordLoginDeviceAndAlertIfNew(env, {
+          userId: info.userId,
+          email: info.email,
+          displayName: info.displayName,
+          request,
+          deviceId: info.deviceId,
+          loginMethod: 'google_oauth',
+          fetchFn,
+          waitUntil: waitUntilFn,
+        });
+      },
+    );
   }
 
   if (pathname === '/api/auth/google/poll' && request.method === 'GET') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:google:poll:${ipHash}`,
+      maxAttempts: 180,
+      windowMs: 5 * 60 * 1000,
+      blockMs: 5 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, status: 'error', error: 'Too many OAuth poll requests.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const state = url.searchParams.get('state') || '';
     const out = await handleGoogleOAuthPoll(env, state, Date.now(), getJwtSecret(env));
-    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
+    return jsonResponse(out.payload, out.status, cors);
   }
 
   // 5. Cloud Sync: Pull (Full or Delta by sinceMs)
@@ -473,7 +868,7 @@ export async function handleWorkerRequest(
              updated_at_ms = excluded.updated_at_ms,
              device_id = excluded.device_id
            WHERE excluded.updated_at_ms > sync_entities.updated_at_ms
-              OR excluded.deleted != sync_entities.deleted`,
+              OR (excluded.updated_at_ms = sync_entities.updated_at_ms AND excluded.deleted > sync_entities.deleted)`,
         ).bind(claims.sub, item.entityType, entityKey, payloadJson, deletedFlag, updatedAtMs, deviceId),
       );
     }
@@ -795,9 +1190,12 @@ export async function handleWorkerRequest(
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
     }
+    if (!isCentralHubAdmin(env, claims)) {
+      return jsonResponse({ ok: false, error: 'Admin permission required for Central FYERS Hub.' }, 403, cors);
+    }
     const useWorkerCallback = url.searchParams.get('useWorkerCallback') === '1';
     const out = await buildFyersCentralOAuthStart(env, url.origin, { useWorkerCallback });
-    return jsonResponse(out, out.ok ? 200 : 400, cors, { 'Cache-Control': 'no-store' });
+    return jsonResponse(out, out.ok ? 200 : 400, cors);
   }
 
   if (pathname === '/api/fyers/oauth/callback' && request.method === 'GET') {
@@ -809,16 +1207,44 @@ export async function handleWorkerRequest(
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
     }
+    if (!isCentralHubAdmin(env, claims)) {
+      return jsonResponse({ ok: false, error: 'Admin permission required for Central FYERS Hub.' }, 403, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `fyers:central:${claims.sub}`,
+      maxAttempts: 10,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many FYERS Hub changes. Please wait.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{ authCodeOrUrl?: string }>(request);
     const raw = String(body?.authCodeOrUrl || '').trim();
     const out = await exchangeFyersAuthCodeForCentralHub(env, raw, fetchFn);
-    return jsonResponse(out, out.ok ? 200 : 400, cors, { 'Cache-Control': 'no-store' });
+    return jsonResponse(out, out.ok ? 200 : 400, cors);
   }
 
   if (pathname === '/api/fyers/central-config' && request.method === 'POST') {
     const claims = await authenticateRequest(request, env);
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    if (!isCentralHubAdmin(env, claims)) {
+      return jsonResponse({ ok: false, error: 'Admin permission required for Central FYERS Hub.' }, 403, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `fyers:central:${claims.sub}`,
+      maxAttempts: 10,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many FYERS Hub changes. Please wait.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
     }
     const body = await readJsonBody<{
       appId?: string;
@@ -845,13 +1271,27 @@ export async function handleWorkerRequest(
       },
       fetchFn,
     );
-    return jsonResponse(result, result.ok ? 200 : 400, cors, { 'Cache-Control': 'no-store' });
+    return jsonResponse(result, result.ok ? 200 : 400, cors);
   }
 
   if (pathname === '/api/fyers/refresh' && request.method === 'POST') {
     const claims = await authenticateRequest(request, env);
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    if (!isCentralHubAdmin(env, claims)) {
+      return jsonResponse({ ok: false, error: 'Admin permission required for Central FYERS Hub.' }, 403, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `fyers:central:${claims.sub}`,
+      maxAttempts: 10,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many FYERS refresh attempts. Please wait.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
     }
     const authHeader = await getCentralFyersAuthHeader(env, fetchFn, { forceRefresh: true });
     const status = await getFyersCentralStatus(env);
@@ -865,7 +1305,6 @@ export async function handleWorkerRequest(
       },
       authHeader ? 200 : 400,
       cors,
-      { 'Cache-Control': 'no-store' },
     );
   }
 
@@ -873,6 +1312,9 @@ export async function handleWorkerRequest(
     const claims = await authenticateRequest(request, env);
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Sign in to Insiderview Cloud Sync first.' }, 401, cors);
+    }
+    if (!isCentralHubAdmin(env, claims)) {
+      return jsonResponse({ ok: false, error: 'Admin permission required for Central FYERS Hub.' }, 403, cors);
     }
     const existing = await resolveCentralFyersCredentials(env);
     if (existing?.source === 'env_secrets') {
@@ -884,13 +1326,10 @@ export async function handleWorkerRequest(
         },
         400,
         cors,
-        { 'Cache-Control': 'no-store' },
       );
     }
     const status = await clearFyersCentralVaultConfig(env);
-    return jsonResponse({ ok: true, message: 'Central FYERS Cloud Hub disconnected.', status }, 200, cors, {
-      'Cache-Control': 'no-store',
-    });
+    return jsonResponse({ ok: true, message: 'Central FYERS Cloud Hub disconnected.', status }, 200, cors);
   }
 
   // Live Server-Sent Events (SSE) real-time quote push stream (packs ~36 ticks into 1 Worker request = ultra-fast & Free-Tier safe!)
@@ -989,6 +1428,7 @@ export async function handleWorkerRequest(
     return new Response(stream, {
       status: 200,
       headers: {
+        ...SECURITY_RESPONSE_HEADERS,
         ...cors,
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache, no-store, no-transform',
@@ -1093,6 +1533,18 @@ export async function handleWorkerRequest(
 
   // 9. Production Crash/Vitals Telemetry & Background Alert Push Token Registry
   if (pathname === '/api/telemetry/report' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `telemetry:${ipHash}`,
+      maxAttempts: 60,
+      windowMs: 60 * 1000,
+      blockMs: 5 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, accepted: 0, error: 'Telemetry rate limit reached.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     try {
       const rawText = await request.text();
       const res = await ingestTelemetryBatch(env.DB, rawText);
@@ -1179,6 +1631,17 @@ export async function handleWorkerRequest(
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `push:send:${session.sub}`,
+      maxAttempts: 15,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Push notification rate limit reached.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     try {
       const res = await sendTestPushToUser(env, session.sub);
       return jsonResponse(res, res.ok ? 200 : 400, cors);
@@ -1195,6 +1658,17 @@ export async function handleWorkerRequest(
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `push:send:${session.sub}`,
+      maxAttempts: 30,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Push alert rate limit reached.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
     }
     const body = await readJsonBody<{
       title?: string;
@@ -1231,19 +1705,32 @@ export async function handleWorkerRequest(
   if (pathname === '/privacy' && request.method === 'GET') {
     return new Response(renderPrivacyPolicyHtml(url.origin), {
       status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+        ...SECURITY_RESPONSE_HEADERS,
+      },
     });
   }
   if (pathname === '/terms' && request.method === 'GET') {
     return new Response(renderTermsAndDisclaimerHtml(), {
       status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=3600' },
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'public, max-age=3600',
+        ...SECURITY_RESPONSE_HEADERS,
+      },
     });
   }
   if (pathname === '/account-delete' && request.method === 'GET') {
     return new Response(renderWebAccountDeletionHtml(url.origin), {
       status: 200,
-      headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+      headers: {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Security-Policy': "frame-ancestors 'none'",
+        ...SECURITY_RESPONSE_HEADERS,
+      },
     });
   }
   if (pathname === '/api/auth/account' && request.method === 'DELETE') {
@@ -1263,6 +1750,19 @@ export async function handleWorkerRequest(
     return jsonResponse(res, res.ok ? 200 : 500, cors);
   }
   if (pathname === '/api/auth/account/delete-by-credentials' && request.method === 'POST') {
+    const ipHash = await getHashedClientIp(request);
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:delcred:${ipHash}`,
+      maxAttempts: 6,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+      failClosed: true,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many account deletion attempts. Please wait and try again.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{ email?: string; password?: string; confirmText?: string }>(request);
     if (String(body?.confirmText || '').trim().toUpperCase() !== 'DELETE') {
       return jsonResponse({ ok: false, error: 'Type DELETE to confirm permanent account deletion.' }, 400, cors);
@@ -1291,7 +1791,8 @@ export async function handleWorkerRequest(
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ...SECURITY_RESPONSE_HEADERS,
       },
     });
   }
@@ -1330,6 +1831,34 @@ export async function handleWorkerRequest(
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `brokers:connect:${session.sub}`,
+      maxAttempts: 8,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many broker connection attempts. Please wait.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
+    const brokerIntegrity = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/brokers/connect',
+    );
+    if (!brokerIntegrity.ok) {
+      return jsonResponse(
+        { ok: false, error: brokerIntegrity.error || 'Device integrity check failed.' },
+        brokerIntegrity.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
     const body = await readJsonBody<{
       brokerId?: string;
       mode?: 'oauth' | 'manual';
@@ -1350,6 +1879,17 @@ export async function handleWorkerRequest(
       url.origin,
       fetchFn,
     );
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'BROKER_CONNECTED',
+        severity: 'info',
+        summary: `Connected Indian broker vault (${String(body?.brokerId || 'broker').toUpperCase()})`,
+        metadata: { brokerId: String(body?.brokerId || '') },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors);
   }
   if (pathname === '/api/brokers/set-primary' && request.method === 'POST') {
@@ -1368,6 +1908,17 @@ export async function handleWorkerRequest(
     }
     const brokerId = url.searchParams.get('brokerId') || '';
     const res = await disconnectUserBroker(env, session.sub, brokerId);
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'BROKER_DISCONNECTED',
+        severity: 'warn',
+        summary: `Disconnected & erased Indian broker vault (${brokerId.toUpperCase()})`,
+        metadata: { brokerId },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors);
   }
 
@@ -1385,23 +1936,100 @@ export async function handleWorkerRequest(
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:connect:${session.sub}`,
+      maxAttempts: 6,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many CoinDCX connection attempts. Please wait before trying again.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const integrityCheck = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/coindcx/connect',
+    );
+    if (!integrityCheck.ok) {
+      return jsonResponse(
+        { ok: false, error: integrityCheck.error || 'Device integrity check failed.' },
+        integrityCheck.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
     const body = await readJsonBody<{
       apiKey?: string;
       apiSecret?: string;
       defaultMarginCurrency?: string;
       defaultLeverage?: number;
       defaultMarginMode?: string;
+      withdrawDisabledConfirmed?: boolean;
     }>(request);
     if (!body) {
       return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400, cors, { 'Cache-Control': 'no-store' });
     }
     const res = await connectCoinDcxLiveAccount(env, session.sub, body, fetchFn);
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'COINDCX_CONNECTED',
+        severity: 'warn',
+        summary: `CoinDCX Live API linked (${res.body.status?.maskedKey || 'verified'}; Withdraw-OFF attested: ${body.withdrawDisabledConfirmed ? 'YES' : 'NO'})`,
+        metadata: {
+          maskedKey: res.body.status?.maskedKey || null,
+          withdrawOffAttested: Boolean(body.withdrawDisabledConfirmed),
+        },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/coindcx/preferences' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:prefs:${session.sub}`,
+      maxAttempts: 20,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many preference updates. Please pause briefly.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const integrityCheck = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/coindcx/preferences',
+    );
+    if (!integrityCheck.ok) {
+      return jsonResponse(
+        { ok: false, error: integrityCheck.error || 'Device integrity check failed.' },
+        integrityCheck.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
     }
     const body = await readJsonBody<{
       defaultMarginCurrency?: string;
@@ -1440,7 +2068,31 @@ export async function handleWorkerRequest(
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:disconnect:${session.sub}`,
+      maxAttempts: 10,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many disconnect requests. Please wait briefly.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
     const res = await disconnectCoinDcxLiveAccount(env, session.sub);
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'COINDCX_DISCONNECTED',
+        severity: 'warn',
+        summary: 'CoinDCX Live API credentials permanently erased',
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/coindcx/account' && request.method === 'GET') {
@@ -1456,6 +2108,43 @@ export async function handleWorkerRequest(
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:order:${session.sub}`,
+      maxAttempts: 25,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+      failClosed: true,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: rl.unavailable
+            ? 'Order rate-limiter temporarily unavailable. Please retry in a moment.'
+            : 'Order rate limit reached. Please pause briefly before sending more orders.',
+        },
+        rl.unavailable ? 503 : 429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const integrityCheck = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/coindcx/order',
+    );
+    if (!integrityCheck.ok) {
+      return jsonResponse(
+        { ok: false, error: integrityCheck.error || 'Device integrity check failed.' },
+        integrityCheck.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
     }
     const body = await readJsonBody<{
       marketType?: CoinDcxMarketType;
@@ -1538,6 +2227,10 @@ export async function handleWorkerRequest(
         clientOrderId: body.clientOrderId,
       },
       fetchFn,
+      {
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      },
     );
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
@@ -1546,14 +2239,71 @@ export async function handleWorkerRequest(
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
+    // Separate higher-burst risk-reducing bucket so emergency exits are never blocked by order bursts
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:risk_reduce:${session.sub}`,
+      maxAttempts: 60,
+      windowMs: 60 * 1000,
+      blockMs: 30 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Position exit rate limit reached. Please pause briefly.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
     const body = await readJsonBody<{ positionId?: string }>(request);
     const res = await exitCoinDcxFuturesPosition(env, session.sub, String(body?.positionId || ''), fetchFn);
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'COINDCX_POSITION_EXIT',
+        severity: 'info',
+        summary: `Exited CoinDCX Futures position (${String(body?.positionId || '').slice(0, 12)})`,
+        metadata: { positionId: String(body?.positionId || '') },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/coindcx/position/tpsl' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:risk_reduce:${session.sub}`,
+      maxAttempts: 60,
+      windowMs: 60 * 1000,
+      blockMs: 30 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'TP/SL rate limit reached. Please pause briefly.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const tpSlIntegrity = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/coindcx/position/tpsl',
+    );
+    if (!tpSlIntegrity.ok) {
+      return jsonResponse(
+        { ok: false, error: tpSlIntegrity.error || 'Device integrity check failed.' },
+        tpSlIntegrity.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
     }
     const body = await readJsonBody<{
       positionId?: string;
@@ -1591,12 +2341,54 @@ export async function handleWorkerRequest(
       },
       fetchFn,
     );
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'COINDCX_TPSL_UPDATED',
+        severity: 'info',
+        summary: `Updated CoinDCX TP/SL on ${body.pair || body.positionId} (SL: ${parsedSl ?? '—'}, TP: ${parsedTp ?? '—'})`,
+        metadata: { positionId: String(body.positionId || ''), pair: body.pair || null, slPrice: parsedSl, tpPrice: parsedTp },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/coindcx/order/cancel' && request.method === 'POST') {
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `coindcx:risk_reduce:${session.sub}`,
+      maxAttempts: 60,
+      windowMs: 60 * 1000,
+      blockMs: 30 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Order cancel rate limit reached. Please pause briefly.' },
+        429,
+        cors,
+        { 'Cache-Control': 'no-store', 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const cancelIntegrity = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/coindcx/order/cancel',
+    );
+    if (!cancelIntegrity.ok) {
+      return jsonResponse(
+        { ok: false, error: cancelIntegrity.error || 'Device integrity check failed.' },
+        cancelIntegrity.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
     }
     const body = await readJsonBody<{ orderId?: string; marketType?: CoinDcxMarketType }>(request);
     const cancelMktRaw = String(body?.marketType ?? 'FUTURES').trim().toUpperCase();
@@ -1609,7 +2401,175 @@ export async function handleWorkerRequest(
       { orderId: String(body?.orderId || ''), marketType: cancelMktRaw },
       fetchFn,
     );
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'COINDCX_ORDER_CANCELLED',
+        severity: 'info',
+        summary: `Cancelled CoinDCX ${cancelMktRaw} order (${String(body?.orderId || '').slice(0, 12)})`,
+        metadata: { orderId: String(body?.orderId || ''), marketType: cancelMktRaw },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
     return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  // 9d. Tier 2 Security: Single-Use Play Integrity Challenge Nonce
+  if (pathname === '/api/security/integrity/nonce' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const ipHash = await getHashedClientIp(request);
+    const [userRl, ipRl] = await Promise.all([
+      checkSlidingWindowRateLimit(env, {
+        bucketKey: `security:integrity_nonce:u:${session.sub}`,
+        maxAttempts: 15,
+        windowMs: 60 * 1000,
+        blockMs: 60 * 1000,
+        failClosed: true,
+      }),
+      checkSlidingWindowRateLimit(env, {
+        bucketKey: `security:integrity_nonce:ip:${ipHash}`,
+        maxAttempts: 30,
+        windowMs: 60 * 1000,
+        blockMs: 60 * 1000,
+        failClosed: true,
+      }),
+    ]);
+    if (!userRl.allowed || !ipRl.allowed) {
+      const unavailable = Boolean(userRl.unavailable || ipRl.unavailable);
+      return jsonResponse(
+        {
+          ok: false,
+          error: unavailable
+            ? 'Integrity challenge service temporarily unavailable.'
+            : 'Too many integrity challenge requests. Please wait briefly.',
+        },
+        unavailable ? 503 : 429,
+        cors,
+        {
+          'Cache-Control': 'no-store',
+          'Retry-After': String(Math.max(userRl.retryAfterSec, ipRl.retryAfterSec, 1)),
+        },
+      );
+    }
+    const body = await readJsonBody<{ purpose?: string }>(request).catch(() => null);
+    try {
+      const challenge = await issueIntegrityChallengeNonce(
+        env,
+        session.sub,
+        getJwtSecret(env),
+        Date.now(),
+        body?.purpose || 'any',
+      );
+      return jsonResponse(
+        {
+          ok: true,
+          nonce: challenge.nonce,
+          expiresAtMs: challenge.expiresAtMs,
+          purpose: challenge.purpose,
+          playIntegrityEnabled: String(env.PLAY_INTEGRITY_ENABLED || '').trim().toLowerCase() === 'true',
+          cloudProjectNumber: (env.PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER || '').trim() || null,
+        },
+        200,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    } catch {
+      return jsonResponse(
+        { ok: false, error: 'Integrity challenge service temporarily unavailable.' },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+  }
+
+  // 9e. Tier 3 Security: Per-User Trading Risk Caps, Kill Switch & Immutable Audit Log
+  if (pathname === '/api/security/risk-caps' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    try {
+      const caps = await getUserTradingRiskCaps(env, session.sub);
+      return jsonResponse({ ok: true, caps }, 200, cors, { 'Cache-Control': 'no-store' });
+    } catch {
+      return jsonResponse(
+        { ok: false, error: 'Trading risk controls are temporarily unavailable. Please retry.' },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+  }
+  if (pathname === '/api/security/risk-caps' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `security:risk_caps:${session.sub}`,
+      maxAttempts: 20,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+      failClosed: true,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many risk-cap updates. Please pause briefly.' }, 429, cors, {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
+    const integrityCheck = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/security/risk-caps',
+    );
+    if (!integrityCheck.ok) {
+      return jsonResponse(
+        { ok: false, error: integrityCheck.error || 'Device integrity check failed.' },
+        integrityCheck.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const body = await readJsonBody<UpdateRiskCapsInput>(request);
+    if (!body || typeof body !== 'object') {
+      return jsonResponse({ ok: false, error: 'Invalid JSON request body.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const out = await updateUserTradingRiskCaps(env, session.sub, body, {
+      ipHash: await getHashedClientIp(request),
+      deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+    });
+    return jsonResponse(out.body, out.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/security/audit-log' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `security:audit_log:${session.sub}`,
+      maxAttempts: 30,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many audit log requests. Please pause briefly.' }, 429, cors, {
+        'Cache-Control': 'no-store',
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
+    const limit = Number(url.searchParams.get('limit') || '30');
+    const audit = await listSecurityAuditEvents(env, session.sub, limit);
+    return jsonResponse(audit, audit.ok ? 200 : 503, cors, { 'Cache-Control': 'no-store' });
   }
 
   // 10. Unified Multi-Platform Latest Release Metadata (Web + Windows Desktop + Android APK)
@@ -1621,13 +2581,19 @@ export async function handleWorkerRequest(
       repo: 'insiderview',
       platform,
     });
+    const androidMeta = resolved.status === 200 && resolved.payload.ok ? resolved.payload.android : null;
+    const missingSha = Boolean(androidMeta?.sha256Url && !androidMeta?.sha256);
     return jsonResponse(
       resolved.payload,
       resolved.status,
       cors,
       {
         'Cache-Control':
-          resolved.status === 200 ? 'public, max-age=30, s-maxage=30' : 'no-store',
+          resolved.status === 200
+            ? missingSha
+              ? 'public, max-age=5, s-maxage=5'
+              : 'public, max-age=30, s-maxage=30'
+            : 'no-store',
       },
     );
   }
@@ -1646,6 +2612,7 @@ export default {
     // Never serve shared edge cache for authenticated requests (preserves personal Indian broker quote routing!).
     try {
       const url = new URL(request.url);
+      const normPath = url.pathname.replace(/\/+$/, '') || '/';
       const isLiveBypass =
         url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
       const hasAuthHeader = Boolean(request.headers.get('Authorization'));
@@ -1653,16 +2620,16 @@ export default {
         request.method === 'GET' &&
         !isLiveBypass &&
         !hasAuthHeader &&
-        (url.pathname === '/api/market/candles' ||
-          url.pathname === '/api/market/quote' ||
-          url.pathname === '/api/market/depth' ||
-          url.pathname === '/api/market/tickers' ||
-          url.pathname === '/api/market/symbols' ||
-          url.pathname === '/api/market/instruments' ||
-          url.pathname === '/api/options/chain' ||
-          url.pathname === '/api/app/latest-release' ||
-          url.pathname === '/api/coindcx/instrument' ||
-          url.pathname.startsWith('/api/scanner/'));
+        (normPath === '/api/market/candles' ||
+          normPath === '/api/market/quote' ||
+          normPath === '/api/market/depth' ||
+          normPath === '/api/market/tickers' ||
+          normPath === '/api/market/symbols' ||
+          normPath === '/api/market/instruments' ||
+          normPath === '/api/options/chain' ||
+          normPath === '/api/app/latest-release' ||
+          normPath === '/api/coindcx/instrument' ||
+          normPath.startsWith('/api/scanner/'));
 
       const edgeCache =
         isCacheableMarketGet &&
@@ -1672,17 +2639,42 @@ export default {
           : null;
 
       if (edgeCache) {
-        const bypassRead =
+        let bypassRead =
           url.searchParams.get('refresh') === 'true' || url.searchParams.get('forceRefresh') === 'true';
         const cacheUrl = new URL(url.toString());
-        cacheUrl.searchParams.delete('refresh');
-        cacheUrl.searchParams.delete('forceRefresh');
+        cacheUrl.pathname = normPath;
+        if (normPath === '/api/app/latest-release') {
+          // Canonicalize query params to prevent cache-busting DoS against GitHub API & D1
+          const rawPlat = (url.searchParams.get('platform') || '').trim().toLowerCase();
+          const canonPlat =
+            rawPlat === 'android' || rawPlat === 'windows' || rawPlat === 'web' ? rawPlat : 'all';
+          cacheUrl.search = `?platform=${canonPlat}`;
+          if (bypassRead) {
+            const ipHash = await getHashedClientIp(request);
+            const refreshRl = await checkSlidingWindowRateLimit(env, {
+              bucketKey: `release:refresh:${ipHash}`,
+              maxAttempts: 3,
+              windowMs: 60 * 1000,
+              blockMs: 60 * 1000,
+            });
+            if (!refreshRl.allowed) {
+              bypassRead = false;
+            }
+          }
+        } else {
+          cacheUrl.searchParams.delete('refresh');
+          cacheUrl.searchParams.delete('forceRefresh');
+        }
         const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
         if (!bypassRead) {
           const cached = await edgeCache.match(cacheKey);
           if (cached) {
             const cors = buildCorsHeaders(env, request);
             const patchedHeaders = new Headers(cached.headers);
+            patchedHeaders.delete('Access-Control-Allow-Origin');
+            for (const [hk, hv] of Object.entries(SECURITY_RESPONSE_HEADERS)) {
+              patchedHeaders.set(hk, hv);
+            }
             for (const [hk, hv] of Object.entries(cors)) {
               patchedHeaders.set(hk, hv);
             }
@@ -1693,7 +2685,7 @@ export default {
             });
           }
         }
-        const fresh = await handleWorkerRequest(request, env);
+        const fresh = await handleWorkerRequest(request, env, undefined, ctx);
         const cc = (fresh.headers.get('Cache-Control') || '').toLowerCase();
         const cacheAllowed = fresh.status === 200 && !cc.includes('no-store') && !cc.includes('private');
         if (cacheAllowed) {
@@ -1707,7 +2699,7 @@ export default {
         return fresh;
       }
 
-      return await handleWorkerRequest(request, env);
+      return await handleWorkerRequest(request, env, undefined, ctx);
     } catch (err) {
       console.error('[insiderview-worker] unhandled error:', err instanceof Error ? err.message : err);
       return jsonResponse({ ok: false, error: 'Internal server error.' }, 500, buildCorsHeaders(env, request), {
@@ -1735,6 +2727,7 @@ export default {
         pruneExpiredOhlcBuffer(env.DB),
         pruneExpiredAuthArtifacts(env.DB),
         pruneExpiredTelemetryEvents(env.DB),
+        pruneSecurityTables(env),
         ensureCentralFyersTokenFresh(env),
         evaluateBackgroundAlertsAndPush(env),
       );

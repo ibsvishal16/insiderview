@@ -18,6 +18,7 @@ const capacitorConfig: CapacitorConfig = {
   android: {
     backgroundColor: '#0B0F19',
     resolveServiceWorkerRequests: false,
+    webContentsDebuggingEnabled: false,
   },
   plugins: {
     SystemBars: {

@@ -485,7 +485,14 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     const conn = await connectCoinDcxLiveAccount(
       env,
       'user_1',
-      { apiKey, apiSecret, defaultMarginCurrency: 'INR', defaultLeverage: 10, defaultMarginMode: 'isolated' },
+      {
+        apiKey,
+        apiSecret,
+        defaultMarginCurrency: 'INR',
+        defaultLeverage: 10,
+        defaultMarginMode: 'isolated',
+        withdrawDisabledConfirmed: true,
+      },
       mockFetch,
     );
     expect(conn.status).toBe(200);
@@ -904,7 +911,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
       return new Response('{}', { status: 404 });
     });
 
-    await connectCoinDcxLiveAccount(env, 'user_spot', { apiKey, apiSecret }, mockFetch);
+    await connectCoinDcxLiveAccount(env, 'user_spot', { apiKey, apiSecret, withdrawDisabledConfirmed: true }, mockFetch);
     const acct = await fetchCoinDcxLiveAccount(env, 'user_spot', mockFetch);
     expect(acct.status).toBe(200);
     expect(walletMethod).toBe('GET');
@@ -1236,7 +1243,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
       }
       return new Response('upstream unavailable', { status: 503 });
     });
-    await connectCoinDcxLiveAccount(env, 'user_aud', { apiKey, apiSecret }, failSpecFetch);
+    await connectCoinDcxLiveAccount(env, 'user_aud', { apiKey, apiSecret, withdrawDisabledConfirmed: true }, failSpecFetch);
     const fallbackBlocked = await placeCoinDcxLiveOrder(
       env,
       'user_aud',

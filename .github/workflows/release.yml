@@ -300,6 +300,14 @@ jobs:
           node -v
           ./node_modules/.bin/wrangler --version
           set +e
+          yes | ./node_modules/.bin/wrangler d1 migrations apply insiderview-sync-db --remote > /tmp/wrangler-d1-mig.log 2>&1
+          MIG_EC=$?
+          set -e
+          cat /tmp/wrangler-d1-mig.log
+          if [[ $MIG_EC -ne 0 ]]; then
+            echo "::warning::D1 migrations apply exited $MIG_EC (ensure CLOUDFLARE_API_TOKEN has D1 Edit permission)."
+          fi
+          set +e
           ./node_modules/.bin/wrangler deploy --keep-vars > /tmp/wrangler-worker.log 2>&1
           WRANGLER_EC=$?
           set -e

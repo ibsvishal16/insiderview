@@ -354,7 +354,10 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
   }
 
   const notionalQuote = quantizedQty * quantizedPrice;
-  if (spec.minNotional > 0 && quantizedQty > 0 && quantizedPrice > 0 && notionalQuote < spec.minNotional - 1e-6) {
+  if (!Number.isFinite(notionalQuote) || (quantizedQty > 0 && quantizedPrice > 0 && notionalQuote <= 0)) {
+    blockingErrors.push('Order notional value is out of valid finite range.');
+  }
+  if (spec.minNotional > 0 && quantizedQty > 0 && quantizedPrice > 0 && Number.isFinite(notionalQuote) && notionalQuote < spec.minNotional - 1e-6) {
     const step = Math.max(spec.quantityIncrement, 1e-12);
     const minQtyForNotional = Math.ceil(spec.minNotional / quantizedPrice / step - 1e-10) * step;
     blockingErrors.push(

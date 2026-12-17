@@ -6,7 +6,12 @@
  */
 
 import { isValidEmail, normalizeEmail, verifyPassword } from './auth';
+import { deleteOtpCache } from './authOAuthOtp';
+import { revokeAllUserSessions } from './sessionSecurity';
 import type { WorkerEnv } from './types';
+
+const DUMMY_PBKDF2_HASH =
+  'pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
 
 export interface AccountDeletionResult {
   ok: boolean;
@@ -43,22 +48,75 @@ export async function permanentlyDeleteUserAccount(
   }
 
   const clearedScopes: string[] = [];
-  const tryDelete = async (scope: string, sql: string, ...binds: unknown[]) => {
+  const criticalFailures: string[] = [];
+  const tryDelete = async (scope: string, sql: string, critical: boolean, ...binds: unknown[]) => {
     try {
       await env.DB.prepare(sql).bind(...binds).run();
       clearedScopes.push(scope);
-    } catch {
-      // Table may not be initialized in fresh/test D1 instances
+    } catch (err) {
+      const msg = String(err instanceof Error ? err.message : err || '').toLowerCase();
+      const missingTable = msg.includes('no such table') || msg.includes('no such column');
+      if (critical && !missingTable) {
+        criticalFailures.push(scope);
+      }
     }
   };
 
-  await tryDelete('sync_entities', 'DELETE FROM sync_entities WHERE user_id = ?', cleanUserId);
-  await tryDelete('push_device_tokens', 'DELETE FROM push_device_tokens WHERE user_id = ?', cleanUserId);
-  await tryDelete('user_broker_connections', 'DELETE FROM user_broker_connections WHERE user_id = ?', cleanUserId);
+  // Delete all dependent user data BEFORE deleting `users` or revoking the caller's session so
+  // any transient D1 error leaves the account intact and allows the user to cleanly retry!
+  await tryDelete('user_broker_connections', 'DELETE FROM user_broker_connections WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('coindcx_order_idempotency', 'DELETE FROM coindcx_order_idempotency WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('user_trading_risk_caps', 'DELETE FROM user_trading_risk_caps WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('user_daily_trading_usage', 'DELETE FROM user_daily_trading_usage WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('user_known_devices', 'DELETE FROM user_known_devices WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('security_audit_logs', 'DELETE FROM security_audit_logs WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('oauth_identities', 'DELETE FROM oauth_identities WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('sync_entities', 'DELETE FROM sync_entities WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('push_device_tokens', 'DELETE FROM push_device_tokens WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('revoked_jwt_ids', 'DELETE FROM revoked_jwt_ids WHERE user_id = ?', false, cleanUserId);
+  await tryDelete('security_integrity_nonces', 'DELETE FROM security_integrity_nonces WHERE user_id = ?', false, cleanUserId);
   if (resolvedEmail) {
-    await tryDelete('email_otps', 'DELETE FROM email_otps WHERE email = ?', resolvedEmail);
+    await deleteOtpCache(resolvedEmail);
+    await tryDelete('email_otps', 'DELETE FROM email_otps WHERE email = ?', false, resolvedEmail);
   }
-  await tryDelete('users', 'DELETE FROM users WHERE id = ?', cleanUserId);
+
+  if (criticalFailures.length > 0) {
+    return {
+      ok: false,
+      deleted: false,
+      userId: cleanUserId,
+      clearedScopes,
+      error: `Account deletion could not complete cleanly (${criticalFailures.join(', ')}). Please retry.`,
+    };
+  }
+
+  // All sensitive child data erased cleanly — now revoke all active sessions & delete the user record
+  try {
+    await revokeAllUserSessions(env, cleanUserId);
+  } catch {
+    criticalFailures.push('session_revocation');
+  }
+  await tryDelete('user_refresh_tokens', 'DELETE FROM user_refresh_tokens WHERE user_id = ?', true, cleanUserId);
+  if (criticalFailures.length > 0) {
+    return {
+      ok: false,
+      deleted: false,
+      userId: cleanUserId,
+      clearedScopes,
+      error: `Account deletion could not revoke all sessions cleanly (${criticalFailures.join(', ')}). Please retry.`,
+    };
+  }
+  await tryDelete('users', 'DELETE FROM users WHERE id = ?', true, cleanUserId);
+
+  if (criticalFailures.length > 0) {
+    return {
+      ok: false,
+      deleted: false,
+      userId: cleanUserId,
+      clearedScopes,
+      error: `Account deletion could not complete cleanly (${criticalFailures.join(', ')}). Please retry.`,
+    };
+  }
 
   return {
     ok: true,
@@ -90,9 +148,16 @@ export async function deleteAccountByEmailAndPassword(
     .first<{ id: string; email: string; password_hash: string }>();
 
   if (!user) {
+    // Run constant-work dummy PBKDF2 check & return generic 401 to prevent email enumeration
+    await verifyPassword(password, DUMMY_PBKDF2_HASH);
     return {
-      status: 404,
-      body: { ok: false, deleted: false, error: 'No Insiderview account found for that email address.' },
+      status: 401,
+      body: {
+        ok: false,
+        deleted: false,
+        error:
+          'Invalid email or password. If you signed up with Google Sign-In, sign in inside the Insiderview app and use Menu -> Delete Account.',
+      },
     };
   }
 
@@ -104,7 +169,7 @@ export async function deleteAccountByEmailAndPassword(
         ok: false,
         deleted: false,
         error:
-          'Incorrect password. If you signed up with Google Sign-In, sign in inside the Insiderview app and use Menu -> Delete Account.',
+          'Invalid email or password. If you signed up with Google Sign-In, sign in inside the Insiderview app and use Menu -> Delete Account.',
       },
     };
   }

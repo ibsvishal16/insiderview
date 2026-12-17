@@ -40,6 +40,28 @@ export interface WorkerEnv {
   FCM_SERVICE_ACCOUNT_JSON?: string;
   /** Optional GitHub PAT for higher GitHub Releases API quota (Worker also falls back to zero-rate-limit releases.atom) */
   GITHUB_TOKEN?: string;
+  /** Optional comma-separated admin emails allowed to mutate global Central FYERS Hub credentials */
+  ADMIN_USER_EMAILS?: string;
+  /** Optional Tier 2 Play Integrity enforcement flag ("true" enables server-side attestation checks) */
+  PLAY_INTEGRITY_ENABLED?: string;
+  /** Optional Tier 2 flag ("true" requires Play Integrity even for non-Play clients on live order endpoints) */
+  PLAY_INTEGRITY_REQUIRE_ALL?: string;
+  /** Expected Android package name for Play Integrity verification (defaults to com.insiderview.mobile) */
+  PLAY_INTEGRITY_PACKAGE_NAME?: string;
+  /** Public numeric Google Cloud project number linked to Play Console Integrity API */
+  PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER?: string;
+  /** Cloudflare secret_text: Google Service Account JSON with playintegrity scope */
+  PLAY_INTEGRITY_SERVICE_ACCOUNT_JSON?: string;
+  /** Optional comma-separated pinned release signing certificate SHA-256 digests (64-hex or Base64URL) */
+  PLAY_INTEGRITY_CERT_SHA256?: string;
+  /** Optional "true" flag to require Google Play appLicensingVerdict === "LICENSED" */
+  PLAY_INTEGRITY_REQUIRE_LICENSED?: string;
+  /** Tier 3: Dedicated AES-256-GCM master secret isolating broker/exchange vaults from JWT_SECRET */
+  VAULT_MASTER_KEY?: string;
+  /** Tier 3: Optional previous VAULT_MASTER_KEY for zero-downtime key rotation */
+  VAULT_MASTER_KEY_PREV?: string;
+  /** Optional sender email for new-device security login alerts (defaults to OTP_FROM_EMAIL) */
+  SECURITY_ALERT_FROM_EMAIL?: string;
 }
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';

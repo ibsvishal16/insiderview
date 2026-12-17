@@ -1,0 +1,131 @@
+name: Security Automation (Audit, CodeQL & Regression Gate)
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "30 2 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  dependency-audit-and-security-tests:
+    name: Dependency Audit & Tier 1-3 Security Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            cloudflare/worker/package-lock.json
+
+      - name: Install dependencies (Root & Cloudflare Worker)
+        run: |
+          npm ci
+          npm --prefix cloudflare/worker ci
+
+      - name: Audit production npm dependencies (Root)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit npm dependencies (Cloudflare Worker)
+        working-directory: cloudflare/worker
+        run: npm audit --audit-level=high
+
+      - name: TypeScript App, Worker Typecheck & Wrangler Dry-Run
+        run: |
+          npm run typecheck
+          npx tsc -p cloudflare/worker/tsconfig.json --noEmit
+          npm --prefix cloudflare/worker exec -- wrangler deploy --dry-run
+
+      - name: Run Tier 1, Tier 2 & Tier 3 Security Regression Suites
+        run: |
+          npx vitest run \
+            src/mobile/__tests__/mobileTier1Security.test.tsx \
+            src/mobile/__tests__/mobileTier2Security.test.tsx \
+            src/mobile/__tests__/mobileTier3Security.test.tsx \
+            src/test/CloudAuthGoogleAndEmailOtp.test.ts \
+            src/test/UnifiedReleaseSystem.test.ts
+
+  codeql-sast:
+    name: CodeQL SAST (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ["javascript-typescript", "java-kotlin"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24 (for Capacitor Android sync)
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Setup Java 21 (for Android Java CodeQL)
+        if: matrix.language == 'java-kotlin'
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Setup Android SDK (API 37 + Licenses)
+        if: matrix.language == 'java-kotlin'
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$SDK_ROOT" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || \
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37" || true
+
+      - name: Prepare Mobile Assets & Sync Capacitor Android
+        if: matrix.language == 'java-kotlin'
+        run: |
+          npm ci
+          npm run build:mobile
+          npx cap sync android
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+          queries: security-extended
+
+      - name: Compile Android Java Sources for CodeQL
+        if: matrix.language == 'java-kotlin'
+        shell: bash
+        run: |
+          sed -i 's/\r$//' android/gradlew
+          chmod +x android/gradlew
+          cd android && ./gradlew compileDirectReleaseJavaWithJavac --no-daemon
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

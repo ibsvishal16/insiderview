@@ -308,19 +308,60 @@ function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-async function deriveVaultAesKey(env: WorkerEnv): Promise<CryptoKey> {
-  const rawSecret = (env.JWT_SECRET || 'insiderview-local-dev-jwt-secret-change-in-production').trim();
+async function deriveFyersVaultKeyHkdf(secret: string, cacheKey: string): Promise<CryptoKey> {
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HKDF' }, false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: enc.encode('insiderview-fyers-central-vault-salt-v3'),
+      info: enc.encode(`fyers-central-vault-v3|${cacheKey}`),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+async function deriveLegacyFyersVaultKey(secret: string, domain: string): Promise<CryptoKey> {
   const keyMaterial = await crypto.subtle.digest(
     'SHA-256',
-    new TextEncoder().encode(`fyers-vault-v1:${rawSecret}`),
+    new TextEncoder().encode(`${domain}:${secret}`),
   );
   return crypto.subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
-async function encryptVaultJson(obj: unknown, env: WorkerEnv): Promise<string> {
-  const key = await deriveVaultAesKey(env);
+async function encryptVaultJson(obj: unknown, env: WorkerEnv, cacheKey: string): Promise<string> {
+  const vmk = String(env.VAULT_MASTER_KEY || '').trim();
+  if (vmk.length > 0 && vmk.length < 16) {
+    throw new Error('Server VAULT_MASTER_KEY is too short (minimum 16 characters required).');
+  }
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const plain = new TextEncoder().encode(JSON.stringify(obj));
+  const enc = new TextEncoder();
+  const plain = enc.encode(JSON.stringify(obj));
+
+  if (vmk.length >= 16) {
+    const kid = (await sha256Hex(`iv-fyers-kid-v3:${vmk}`)).slice(0, 8);
+    const key = await deriveFyersVaultKeyHkdf(vmk, cacheKey);
+    const aad = enc.encode(`fyers-central-vault-v3:${cacheKey}`);
+    const cipher = new Uint8Array(
+      await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, plain),
+    );
+    return JSON.stringify({
+      v: 3,
+      kid,
+      iv: bytesToBase64(iv),
+      ct: bytesToBase64(cipher),
+    });
+  }
+
+  const rawSecret = String(env.JWT_SECRET || '').trim();
+  if (rawSecret.length < 16) {
+    throw new Error('Server VAULT_MASTER_KEY or JWT_SECRET is not configured for Central FYERS Vault.');
+  }
+  const key = await deriveLegacyFyersVaultKey(rawSecret, 'fyers-vault-v1');
   const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
   return JSON.stringify({
     v: 1,
@@ -329,17 +370,64 @@ async function encryptVaultJson(obj: unknown, env: WorkerEnv): Promise<string> {
   });
 }
 
-async function decryptVaultJson<T>(packedJson: string, env: WorkerEnv): Promise<T | null> {
+async function decryptVaultJsonDetailed<T>(
+  packedJson: string,
+  env: WorkerEnv,
+  cacheKey: string,
+): Promise<{ data: T | null; needsReEncrypt: boolean }> {
   try {
-    const parsed = JSON.parse(packedJson) as { v?: number; iv?: string; ct?: string };
-    if (!parsed?.iv || !parsed?.ct) return null;
-    const key = await deriveVaultAesKey(env);
+    const parsed = JSON.parse(packedJson) as { v?: number; kid?: string; iv?: string; ct?: string };
+    if (!parsed?.iv || !parsed?.ct) return { data: null, needsReEncrypt: false };
     const iv = base64ToBytes(parsed.iv);
     const ct = base64ToBytes(parsed.ct);
-    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
-    return JSON.parse(new TextDecoder().decode(plain)) as T;
+    const vmk = String(env.VAULT_MASTER_KEY || '').trim();
+    const vmkPrev = String(env.VAULT_MASTER_KEY_PREV || '').trim();
+    const jwtSecret = String(env.JWT_SECRET || '').trim();
+    const enc = new TextEncoder();
+
+    if (parsed.v === 3) {
+      const aad = enc.encode(`fyers-central-vault-v3:${cacheKey}`);
+      const attempts: Array<{ secret: string; isPrev: boolean }> = [];
+      if (vmk.length >= 16) attempts.push({ secret: vmk, isPrev: false });
+      if (vmkPrev.length >= 16 && vmkPrev !== vmk) attempts.push({ secret: vmkPrev, isPrev: true });
+      for (const { secret, isPrev } of attempts) {
+        try {
+          const key = await deriveFyersVaultKeyHkdf(secret, cacheKey);
+          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ct);
+          return { data: JSON.parse(new TextDecoder().decode(plain)) as T, needsReEncrypt: isPrev && vmk.length >= 16 };
+        } catch {
+          // Try previous rotation key
+        }
+      }
+      return { data: null, needsReEncrypt: false };
+    }
+
+    if (parsed.v === 2 && parsed.kid === 'vmk') {
+      const aad = enc.encode('fyers-central-vault-v2');
+      for (const secret of [vmk, vmkPrev].filter((s) => s.length >= 16)) {
+        try {
+          const key = await deriveLegacyFyersVaultKey(secret, 'fyers-vault-v2-vmk');
+          const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, ct);
+          return { data: JSON.parse(new TextDecoder().decode(plain)) as T, needsReEncrypt: vmk.length >= 16 };
+        } catch {
+          // Try previous rotation key
+        }
+      }
+      return { data: null, needsReEncrypt: false };
+    }
+
+    for (const secret of [jwtSecret, vmk, vmkPrev].filter((s) => s.length >= 16)) {
+      try {
+        const key = await deriveLegacyFyersVaultKey(secret, 'fyers-vault-v1');
+        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+        return { data: JSON.parse(new TextDecoder().decode(plain)) as T, needsReEncrypt: vmk.length >= 16 };
+      } catch {
+        // Try next candidate
+      }
+    }
+    return { data: null, needsReEncrypt: false };
   } catch {
-    return null;
+    return { data: null, needsReEncrypt: false };
   }
 }
 
@@ -454,8 +542,23 @@ export async function resolveCentralFyersCredentials(
           .bind(KV_CREDS_KEY)
           .first<{ value_json?: string }>();
         if (row?.value_json) {
-          const decrypted = await decryptVaultJson<Omit<FyersCentralCredentials, 'source'>>(row.value_json, env);
+          const { data: decrypted, needsReEncrypt } = await decryptVaultJsonDetailed<
+            Omit<FyersCentralCredentials, 'source'>
+          >(row.value_json, env, KV_CREDS_KEY);
           if (decrypted?.appId) {
+            if (needsReEncrypt) {
+              try {
+                const upgraded = await encryptVaultJson(decrypted, env, KV_CREDS_KEY);
+                await env.DB.prepare(
+                  `UPDATE system_kv_cache SET value_json = ?1, updated_at_ms = ?2
+                   WHERE cache_key = ?3 AND value_json = ?4`,
+                )
+                  .bind(upgraded, Date.now(), KV_CREDS_KEY, row.value_json)
+                  .run();
+              } catch {
+                // Best-effort CAS lazy upgrade to current VAULT_MASTER_KEY
+              }
+            }
             return {
               appId: normalizeFyersAppId(decrypted.appId),
               secretKey: (decrypted.secretKey || '').trim(),
@@ -527,9 +630,26 @@ async function readStoredRefreshToken(
       .bind(KV_REFRESH_KEY)
       .first<{ value_json?: string }>();
     if (!row?.value_json) return null;
-    const dec = await decryptVaultJson<FyersStoredRefreshToken>(row.value_json, env);
+    const { data: dec, needsReEncrypt } = await decryptVaultJsonDetailed<FyersStoredRefreshToken>(
+      row.value_json,
+      env,
+      KV_REFRESH_KEY,
+    );
     if (!dec?.refreshToken || dec.appId !== expectedAppId) return null;
     if (dec.expiresAtMs <= Date.now()) return null;
+    if (needsReEncrypt) {
+      try {
+        const upgraded = await encryptVaultJson(dec, env, KV_REFRESH_KEY);
+        await env.DB.prepare(
+          `UPDATE system_kv_cache SET value_json = ?1, updated_at_ms = ?2
+           WHERE cache_key = ?3 AND value_json = ?4`,
+        )
+          .bind(upgraded, Date.now(), KV_REFRESH_KEY, row.value_json)
+          .run();
+      } catch {
+        // Best-effort CAS lazy upgrade
+      }
+    }
     return dec;
   } catch {
     return null;
@@ -548,7 +668,7 @@ async function writeStoredRefreshToken(
     savedAtMs: nowMs,
     expiresAtMs: nowMs + FYERS_REFRESH_TOKEN_TTL_MS,
   };
-  const encrypted = await encryptVaultJson(payload, env);
+  const encrypted = await encryptVaultJson(payload, env, KV_REFRESH_KEY);
   await writeKvJson(env.DB, KV_REFRESH_KEY, JSON.parse(encrypted), payload.expiresAtMs);
   return payload;
 }
@@ -636,7 +756,10 @@ export async function executeFyersV3RefreshToken(
 }
 
 async function signOAuthState(payload: string, env: WorkerEnv): Promise<string> {
-  const secret = (env.JWT_SECRET || 'insiderview-local-dev-jwt-secret-change-in-production').trim();
+  const secret = String(env.JWT_SECRET || env.VAULT_MASTER_KEY || '').trim();
+  if (secret.length < 16) {
+    throw new Error('Server JWT_SECRET is not configured for FYERS OAuth state signing.');
+  }
   const hex = await sha256Hex(`fyers-oauth-state:${secret}:${payload}`);
   return `${payload}.${hex.slice(0, 24)}`;
 }
@@ -1342,6 +1465,7 @@ export async function saveFyersCentralVaultConfig(
       accessToken: secretKey && fyersId && pin && totpKey ? undefined : generatedToken,
     },
     env,
+    KV_CREDS_KEY,
   );
   const nowMs = Date.now();
   const expiresAtMs = computeNextFyersTokenExpiryMs(nowMs);

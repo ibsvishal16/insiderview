@@ -18,12 +18,19 @@
 
 import type { WorkerEnv } from './types';
 import {
-  decryptBrokerCredentials,
+  decryptBrokerCredentialsDetailed,
   encryptBrokerCredentials,
   ensureUserBrokersSchema,
   maskBrokerLabel,
   type BrokerFetchLike,
 } from './userBrokers';
+import {
+  appendSecurityAuditEvent,
+  getUserTradingRiskCaps,
+  recordWithdrawOffAttestation,
+  refundPreTradeRiskQuota,
+  reservePreTradeRiskQuota,
+} from './tier3Security';
 import {
   computeCoinDcxOrderAudit,
   quantizeNearestTick,
@@ -60,6 +67,7 @@ export interface CoinDcxLiveStatusView {
   defaultMarginMode: CoinDcxMarginMode;
   connectedAtMs: number | null;
   updatedAtMs: number | null;
+  withdrawOffAttested?: boolean;
 }
 
 export interface CoinDcxSpotBalanceItem {
@@ -539,6 +547,7 @@ export async function fetchCoinDcxInstrumentSpec(
   // Spot instrument lookup via `/exchange/v1/markets_details` + live `/exchange/ticker` price
   const market = normalizeCoinDcxSpotMarket(params.symbol, params.pair);
   const spotTickersPromise = fetchCoinDcxSpotTickerMap(fetchFn);
+  const usdtInrPromise = fetchCoinDcxUsdtInrRate(fetchFn);
   let list = cachedSpotMarkets && now - cachedSpotMarkets.fetchedAtMs < 60_000 ? cachedSpotMarkets.list : null;
   if (!list) {
     try {
@@ -555,7 +564,7 @@ export async function fetchCoinDcxInstrumentSpec(
       // non-fatal
     }
   }
-  const spotTickers = await spotTickersPromise;
+  const [spotTickers, usdtInrRate] = await Promise.all([spotTickersPromise, usdtInrPromise]);
   const spotLivePrice = spotTickers[market] ?? null;
 
   const matchingMarkets = list?.filter(
@@ -573,6 +582,12 @@ export async function fetchCoinDcxInstrumentSpec(
     const targetCcy = String(hit.target_currency_short_name || market.replace(/(?:INR|USDT)$/i, '')).toUpperCase();
     const hitMarketKey = String(hit.coindcx_name || market).toUpperCase();
     const liveSpotPx = spotTickers[hitMarketKey] ?? spotLivePrice;
+    const spotUsdtInr =
+      usdtInrRate && Number.isFinite(usdtInrRate) && usdtInrRate > 10
+        ? usdtInrRate
+        : spotTickers.USDTINR && Number.isFinite(spotTickers.USDTINR) && spotTickers.USDTINR > 10
+          ? spotTickers.USDTINR
+          : null;
     return {
       marketType: 'SPOT',
       pair: hitMarketKey,
@@ -582,7 +597,7 @@ export async function fetchCoinDcxInstrumentSpec(
       quoteCurrency: quoteCcy,
       baseCurrency: targetCcy,
       marginCurrency: quoteCcy === 'INR' ? 'INR' : 'USDT',
-      usdtInrConversionRate: null,
+      usdtInrConversionRate: quoteCcy === 'INR' ? null : spotUsdtInr,
       livePrice: liveSpotPx,
       liveMarkPrice: liveSpotPx,
       minQuantity: Number(hit.min_quantity ?? 0.0001) || 0.0001,
@@ -787,7 +802,6 @@ async function callCoinDcxPrivateGetWithBody<T>(
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   try {
     // Must use static literal specifier so Wrangler/esbuild & workerd bind `cloudflare:sockets` natively
-    // @ts-expect-error cloudflare:sockets is a Cloudflare Workers runtime built-in module
     const mod = (await import(/* @vite-ignore */ 'cloudflare:sockets')) as {
       connect?: (
         address: { hostname: string; port: number },
@@ -1006,9 +1020,29 @@ async function loadDecryptedCoinDcxCreds(
     }>();
 
   if (!row) return { creds: null, rowMeta: null };
-  const raw = await decryptBrokerCredentials(env, userId, row.encrypted_payload);
+  const { data: raw, needsReEncrypt } = await decryptBrokerCredentialsDetailed(
+    env,
+    userId,
+    row.encrypted_payload,
+    COINDCX_BROKER_ID,
+  );
   if (!raw || typeof raw.apiKey !== 'string' || typeof raw.apiSecret !== 'string') {
     return { creds: null, rowMeta: null };
+  }
+  // Tier 3 zero-downtime CAS lazy migration: upgrade v1/v2/rotated-VMK vault rows to current v3 HKDF VMK
+  if (needsReEncrypt) {
+    try {
+      const upgraded = await encryptBrokerCredentials(env, userId, raw, COINDCX_BROKER_ID);
+      await env.DB.prepare(
+        `UPDATE user_broker_connections
+         SET encrypted_payload = ?, updated_at_ms = ?
+         WHERE user_id = ? AND broker_id = ? AND encrypted_payload = ?`,
+      )
+        .bind(upgraded, Date.now(), userId, COINDCX_BROKER_ID, row.encrypted_payload)
+        .run();
+    } catch {
+      // Non-fatal CAS lazy migration
+    }
   }
   return {
     creds: {
@@ -1047,6 +1081,13 @@ export async function getCoinDcxLiveStatus(
       updatedAtMs: null,
     };
   }
+  let withdrawOffAttested = false;
+  try {
+    const riskCaps = await getUserTradingRiskCaps(env, userId);
+    withdrawOffAttested = riskCaps.withdrawOffAttested;
+  } catch {
+    // Non-fatal on read-only status display; order placement still fails closed
+  }
   return {
     connected: true,
     verified: rowMeta.verified === 1,
@@ -1057,6 +1098,7 @@ export async function getCoinDcxLiveStatus(
     defaultMarginMode: creds.defaultMarginMode,
     connectedAtMs: rowMeta.connectedAtMs || creds.savedAtMs,
     updatedAtMs: rowMeta.updatedAtMs || creds.savedAtMs,
+    withdrawOffAttested,
   };
 }
 
@@ -1069,6 +1111,7 @@ export async function connectCoinDcxLiveAccount(
     defaultMarginCurrency?: string;
     defaultLeverage?: number;
     defaultMarginMode?: string;
+    withdrawDisabledConfirmed?: boolean;
   },
   fetchFn: BrokerFetchLike = (u, init) => fetch(u, init),
 ): Promise<{
@@ -1086,6 +1129,15 @@ export async function connectCoinDcxLiveAccount(
     return {
       status: 400,
       body: { ok: false, error: 'Valid CoinDCX API Key and API Secret are required.' },
+    };
+  }
+  if (input?.withdrawDisabledConfirmed !== true) {
+    return {
+      status: 400,
+      body: {
+        ok: false,
+        error: 'Safety attestation required: confirm that Withdrawal permission is DISABLED on this CoinDCX API key.',
+      },
     };
   }
 
@@ -1145,6 +1197,7 @@ export async function connectCoinDcxLiveAccount(
     env,
     userId,
     payload as unknown as Record<string, unknown>,
+    COINDCX_BROKER_ID,
   );
 
   await env.DB.prepare(
@@ -1160,6 +1213,8 @@ export async function connectCoinDcxLiveAccount(
   )
     .bind(userId, COINDCX_BROKER_ID, verified ? 1 : 0, safeLabel, encrypted, nowMs, nowMs)
     .run();
+
+  await recordWithdrawOffAttestation(env, userId, Boolean(input?.withdrawDisabledConfirmed), nowMs);
 
   const statusView = await getCoinDcxLiveStatus(env, userId);
   return {
@@ -1197,6 +1252,7 @@ export async function updateCoinDcxLivePreferences(
     env,
     userId,
     updated as unknown as Record<string, unknown>,
+    COINDCX_BROKER_ID,
   );
   await env.DB.prepare(
     `UPDATE user_broker_connections
@@ -1217,6 +1273,7 @@ export async function disconnectCoinDcxLiveAccount(
   await env.DB.prepare('DELETE FROM user_broker_connections WHERE user_id = ? AND broker_id = ?')
     .bind(userId, COINDCX_BROKER_ID)
     .run();
+  await recordWithdrawOffAttestation(env, userId, false);
   return {
     status: 200,
     body: { ok: true, message: 'CoinDCX Live API keys permanently deleted from vault.' },
@@ -1587,11 +1644,57 @@ function mapCoinDcxFailureStatus(status: number): number {
   return 400;
 }
 
+async function resolveOrderNotionalInrForRiskCaps(
+  spec: CoinDcxInstrumentSpec,
+  notionalQuote: number,
+  fetchFn: BrokerFetchLike,
+): Promise<number> {
+  if (!Number.isFinite(notionalQuote) || notionalQuote <= 0) return Number.NaN;
+  const quoteCcy = String(spec.quoteCurrency || '').trim().toUpperCase();
+  if (quoteCcy === 'INR') return notionalQuote;
+
+  const resolveUsdtInr = async (): Promise<number | null> => {
+    if (
+      typeof spec.usdtInrConversionRate === 'number' &&
+      Number.isFinite(spec.usdtInrConversionRate) &&
+      spec.usdtInrConversionRate > 10
+    ) {
+      return spec.usdtInrConversionRate;
+    }
+    const liveRate = await fetchCoinDcxUsdtInrRate(fetchFn);
+    if (liveRate && Number.isFinite(liveRate) && liveRate > 10) return liveRate;
+    const tickers = await fetchCoinDcxSpotTickerMap(fetchFn);
+    if (tickers.USDTINR && Number.isFinite(tickers.USDTINR) && tickers.USDTINR > 10) {
+      return tickers.USDTINR;
+    }
+    return null;
+  };
+
+  if (quoteCcy === 'USDT' || quoteCcy === 'USD' || quoteCcy === 'USDC') {
+    const usdtInr = await resolveUsdtInr();
+    return usdtInr !== null ? notionalQuote * usdtInr : Number.NaN;
+  }
+
+  // Crypto-quoted Spot pairs (e.g. ETHBTC, SOLBNB): price quote currency in INR (or USDT * USDTINR)
+  const tickers = await fetchCoinDcxSpotTickerMap(fetchFn);
+  const directInr = tickers[`${quoteCcy}INR`];
+  if (typeof directInr === 'number' && Number.isFinite(directInr) && directInr > 0) {
+    return notionalQuote * directInr;
+  }
+  const viaUsdt = tickers[`${quoteCcy}USDT`];
+  if (typeof viaUsdt === 'number' && Number.isFinite(viaUsdt) && viaUsdt > 0) {
+    const usdtInr = await resolveUsdtInr();
+    if (usdtInr !== null) return notionalQuote * viaUsdt * usdtInr;
+  }
+  return Number.NaN;
+}
+
 export async function placeCoinDcxLiveOrder(
   env: WorkerEnv,
   userId: string,
   input: CoinDcxPlaceOrderInput,
   fetchFn: BrokerFetchLike = (u, init) => fetch(u, init),
+  auditContext?: { ipHash?: string | null; deviceId?: string | null },
 ): Promise<{
   status: number;
   body: {
@@ -1652,10 +1755,17 @@ export async function placeCoinDcxLiveOrder(
     };
   }
 
-  const refPrice =
-    orderType === 'LIMIT'
-      ? Number(input.price ?? 0)
-      : Number(spec.liveMarkPrice || spec.livePrice || input.price || 0);
+  const liveMarketPrice = Number(spec.liveMarkPrice || spec.livePrice || 0);
+  if (orderType === 'MARKET' && (!Number.isFinite(liveMarketPrice) || liveMarketPrice <= 0)) {
+    return {
+      status: 503,
+      body: {
+        ok: false,
+        error: `Live CoinDCX market price unavailable for ${spec.pair || input.symbol}. Retry in a few seconds.`,
+      },
+    };
+  }
+  const refPrice = orderType === 'LIMIT' ? Number(input.price ?? 0) : liveMarketPrice;
 
   const audit = computeCoinDcxOrderAudit({
     spec,
@@ -1677,9 +1787,36 @@ export async function placeCoinDcxLiveOrder(
     };
   }
 
+  // Tier 3 Server-Side Risk Caps, Kill Switch & Atomic Daily Quota Reservation BEFORE hitting CoinDCX!
+  // For LIMIT orders, conservatively bound notional with max(limitPrice, livePrice) so marketable
+  // LIMIT SELL orders priced below market cannot understate INR exposure.
+  const conservativeRiskPrice =
+    orderType === 'LIMIT' && Number.isFinite(liveMarketPrice) && liveMarketPrice > 0
+      ? Math.max(audit.quantizedPrice, liveMarketPrice)
+      : audit.quantizedPrice;
+  const conservativeNotionalQuote = audit.quantizedQty * conservativeRiskPrice;
+  const orderNotionalInr = await resolveOrderNotionalInrForRiskCaps(spec, conservativeNotionalQuote, fetchFn);
+
+  const riskCheck = await reservePreTradeRiskQuota(env, userId, {
+    symbol: spec.pair || input.symbol,
+    marketType,
+    side,
+    orderNotionalInr,
+    leverage: marketType === 'FUTURES' ? audit.effectiveLeverage : null,
+    ipHash: auditContext?.ipHash ?? null,
+    deviceId: auditContext?.deviceId ?? null,
+  });
+  if (!riskCheck.allowed) {
+    return {
+      status: riskCheck.status || 400,
+      body: { ok: false, error: riskCheck.error || 'Order blocked by your configured trading risk caps.' },
+    };
+  }
+
   // Server-side D1 idempotency guard (especially critical for Futures where CoinDCX ignores client_order_id)
   const claim = await claimOrderIdempotencyKey(env, userId, clientOrderId);
   if (claim.duplicate) {
+    await refundPreTradeRiskQuota(env, riskCheck.reservation);
     return {
       status: 409,
       body: {
@@ -1715,9 +1852,10 @@ export async function placeCoinDcxLiveOrder(
       fetchFn,
     );
     if (!res.ok) {
-      // Only release idempotency key on definitive 4xx exchange rejection (keep locked on 5xx/timeout to prevent dupes)
+      // Only release idempotency key & refund daily quota on definitive 4xx exchange rejection (keep locked on 5xx/timeout)
       if (res.status >= 400 && res.status < 500) {
         await finalizeOrderIdempotencyKey(env, userId, clientOrderId, null);
+        await refundPreTradeRiskQuota(env, riskCheck.reservation);
       }
       return {
         status: mapCoinDcxFailureStatus(res.status),
@@ -1736,6 +1874,27 @@ export async function placeCoinDcxLiveOrder(
       };
     }
     await finalizeOrderIdempotencyKey(env, userId, clientOrderId, exchangeOrderId);
+    await appendSecurityAuditEvent(env, {
+      userId,
+      eventType: 'COINDCX_ORDER_PLACED',
+      severity: 'info',
+      summary: `FUTURES ${side} ${orderType} ${audit.quantizedQty} ${spec.pair} (${audit.effectiveLeverage}x ${marginCurrency})`,
+      metadata: {
+        orderId: exchangeOrderId,
+        marketType: 'FUTURES',
+        pair: spec.pair,
+        side,
+        orderType,
+        quantity: audit.quantizedQty,
+        price: orderType === 'LIMIT' ? audit.quantizedPrice : refPrice,
+        leverage: audit.effectiveLeverage,
+        marginCurrency,
+        marginMode,
+        notionalInr: Number.isFinite(orderNotionalInr) ? Math.round(orderNotionalInr * 100) / 100 : null,
+      },
+      ipHash: auditContext?.ipHash ?? null,
+      deviceId: auditContext?.deviceId ?? null,
+    });
 
     // For Futures MARKET entries with requested SL/TP, attach position TP/SL via official `/positions/create_tpsl`
     let tpSlAttached: boolean | undefined;
@@ -1834,6 +1993,7 @@ export async function placeCoinDcxLiveOrder(
   if (!spotRes.ok) {
     if (spotRes.status >= 400 && spotRes.status < 500) {
       await finalizeOrderIdempotencyKey(env, userId, clientOrderId, null);
+      await refundPreTradeRiskQuota(env, riskCheck.reservation);
     }
     return {
       status: mapCoinDcxFailureStatus(spotRes.status),
@@ -1852,6 +2012,24 @@ export async function placeCoinDcxLiveOrder(
     };
   }
   await finalizeOrderIdempotencyKey(env, userId, clientOrderId, exchangeSpotOrderId);
+  await appendSecurityAuditEvent(env, {
+    userId,
+    eventType: 'COINDCX_ORDER_PLACED',
+    severity: 'info',
+    summary: `SPOT ${side} ${orderType} ${audit.quantizedQty} ${market}`,
+    metadata: {
+      orderId: exchangeSpotOrderId,
+      marketType: 'SPOT',
+      pair: market,
+      side,
+      orderType,
+      quantity: audit.quantizedQty,
+      price: orderType === 'LIMIT' ? audit.quantizedPrice : refPrice,
+      notionalInr: Number.isFinite(orderNotionalInr) ? Math.round(orderNotionalInr * 100) / 100 : null,
+    },
+    ipHash: auditContext?.ipHash ?? null,
+    deviceId: auditContext?.deviceId ?? null,
+  });
 
   return {
     status: 200,

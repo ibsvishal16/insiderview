@@ -46,6 +46,9 @@ interface CapacitorWindow extends Window {
         downloadAndInstallUpdate?: (opts: {
           url: string;
           version?: string;
+          expectedSha256?: string | null;
+          sha256Url?: string | null;
+          apkFileName?: string | null;
         }) => Promise<{
           ok: boolean;
           stage: 'downloading' | 'verifying' | 'permission_required' | 'installing' | 'error';
@@ -54,6 +57,9 @@ interface CapacitorWindow extends Window {
         }>;
         installCachedUpdate?: (opts: {
           version?: string;
+          expectedSha256?: string | null;
+          sha256Url?: string | null;
+          apkFileName?: string | null;
         }) => Promise<{
           ok: boolean;
           stage: 'not_cached' | 'permission_required' | 'installing' | 'error';
@@ -77,6 +83,69 @@ interface CapacitorWindow extends Window {
           allowSelfUpdate?: boolean;
           displayRefreshRateHz?: number;
           maxSupportedRefreshRateHz?: number;
+          hardwareKeystoreAvailable?: boolean;
+        }>;
+        setSecureSecret?: (opts: { key: string; value: string | null }) => Promise<{
+          ok: boolean;
+          backedByKeystore?: boolean;
+          error?: string;
+        }>;
+        getSecureSecret?: (opts: { key: string }) => Promise<{
+          ok: boolean;
+          value: string | null;
+          backedByKeystore?: boolean;
+          error?: string;
+        }>;
+        deleteSecureSecret?: (opts: { key: string }) => Promise<{ ok: boolean }>;
+        clearSecureSecrets?: () => Promise<{ ok: boolean }>;
+        setScreenPrivacy?: (opts: { enabled: boolean; recentsBlocked?: boolean }) => Promise<{
+          ok: boolean;
+          enabled?: boolean;
+          recentsBlocked?: boolean;
+        }>;
+        getBiometricStatus?: () => Promise<{
+          available: boolean;
+          enrolled: boolean;
+          deviceCredentialAvailable: boolean;
+          biometryType?: 'biometric' | 'device_credential' | 'none';
+          reason?: string;
+        }>;
+        authenticateBiometric?: (opts?: {
+          title?: string;
+          subtitle?: string;
+          description?: string;
+          allowDeviceCredential?: boolean;
+        }) => Promise<{
+          authenticated: boolean;
+          errorCode?: string;
+          errorMessage?: string;
+        }>;
+        getDeviceIntegrityStatus?: () => Promise<{
+          ok: boolean;
+          compromised: boolean;
+          liveTradingBlocked: boolean;
+          riskLevel: 'clean' | 'warn' | 'blocked';
+          reasons?: string[];
+          isRooted?: boolean;
+          isHookDetected?: boolean;
+          isDebuggerAttached?: boolean;
+          isRepackaged?: boolean;
+          isDebuggable?: boolean;
+          isEmulator?: boolean;
+          packageName?: string;
+          signingCertSha256?: string;
+          distributionChannel?: string;
+          playIntegrityAvailable?: boolean;
+        }>;
+        requestPlayIntegrityToken?: (opts: {
+          nonce: string;
+          cloudProjectNumber?: string;
+        }) => Promise<{
+          ok: boolean;
+          available?: boolean;
+          token?: string;
+          errorCode?: string;
+          errorMessage?: string;
         }>;
       };
       PushNotifications?: {
@@ -264,6 +333,8 @@ export function registerNativeUpdateProgressListener(
 export async function downloadAndInstallNativeApk(
   url: string,
   version?: string,
+  expectedSha256?: string | null,
+  opts?: { sha256Url?: string | null; apkFileName?: string | null },
 ): Promise<{
   ok: boolean;
   stage: 'downloading' | 'verifying' | 'permission_required' | 'installing' | 'error' | 'unsupported';
@@ -275,7 +346,13 @@ export async function downloadAndInstallNativeApk(
     return { ok: false, stage: 'unsupported', error: 'Native in-app updater unavailable.' };
   }
   try {
-    return await nativePlugin.downloadAndInstallUpdate({ url, version });
+    return await nativePlugin.downloadAndInstallUpdate({
+      url,
+      version,
+      expectedSha256: expectedSha256 || undefined,
+      sha256Url: opts?.sha256Url || undefined,
+      apkFileName: opts?.apkFileName || undefined,
+    });
   } catch (err) {
     return {
       ok: false,
@@ -285,7 +362,11 @@ export async function downloadAndInstallNativeApk(
   }
 }
 
-export async function installCachedNativeApk(version?: string): Promise<{
+export async function installCachedNativeApk(
+  version?: string,
+  expectedSha256?: string | null,
+  opts?: { sha256Url?: string | null; apkFileName?: string | null },
+): Promise<{
   ok: boolean;
   stage: 'not_cached' | 'permission_required' | 'installing' | 'error' | 'unsupported';
   error?: string;
@@ -295,7 +376,12 @@ export async function installCachedNativeApk(version?: string): Promise<{
     return { ok: false, stage: 'unsupported' };
   }
   try {
-    return await nativePlugin.installCachedUpdate({ version });
+    return await nativePlugin.installCachedUpdate({
+      version,
+      expectedSha256: expectedSha256 || undefined,
+      sha256Url: opts?.sha256Url || undefined,
+      apkFileName: opts?.apkFileName || undefined,
+    });
   } catch (err) {
     return {
       ok: false,
@@ -566,10 +652,14 @@ export interface MobileOAuthClientLike {
   ) => Promise<{ state: string; authUrl: string; expiresAtMs: number }>;
   pollGoogleOAuth: (state: string) => Promise<
     | { status: 'pending' }
-    | { status: 'completed'; token: string; user: { id: string; email: string; displayName: string } }
+    | { status: 'completed'; token: string; refreshToken?: string | null; user: { id: string; email: string; displayName: string } }
     | { status: 'error' | 'expired'; error: string }
   >;
-  adoptSession: (token: string, user: { id: string; email: string; displayName: string }) => void;
+  adoptSession: (
+    token: string,
+    user: { id: string; email: string; displayName: string },
+    refreshToken?: string | null,
+  ) => void;
 }
 
 export async function runMobileGoogleOAuthFlow(opts: {
@@ -674,6 +764,7 @@ export async function runMobileGoogleOAuthFlow(opts: {
         type?: string;
         ok?: boolean;
         token?: string;
+        refreshToken?: string | null;
         user?: { id: string; email: string; displayName: string };
         error?: string;
       };
@@ -682,7 +773,7 @@ export async function runMobileGoogleOAuthFlow(opts: {
       removeMsg?.();
       removeMsg = null;
       if (d.ok && d.token && d.user) {
-        cloudClient.adoptSession(d.token, d.user);
+        cloudClient.adoptSession(d.token, d.user, d.refreshToken ?? null);
         onAuthenticated();
       } else {
         onError?.(d.error || 'Google Sign-In was cancelled.');
@@ -1011,4 +1102,454 @@ export function registerNativePushTokenListener(
       }
     }
   };
+}
+
+// =============================================================================
+// Tier 1 Security: Hardware-Backed Android Keystore Vault & BiometricPrompt
+// =============================================================================
+
+export function isNativeSecureVaultAvailable(): boolean {
+  try {
+    const cap = getCap();
+    return Boolean(
+      cap?.isNativePlatform?.() &&
+        typeof cap?.Plugins?.InsiderviewNative?.setSecureSecret === 'function' &&
+        typeof cap?.Plugins?.InsiderviewNative?.getSecureSecret === 'function',
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function storeNativeSecureSecret(key: string, value: string | null): Promise<boolean> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.setSecureSecret) return false;
+    const res = await plugin.setSecureSecret({ key, value });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function readNativeSecureSecret(key: string): Promise<string | null> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.getSecureSecret) return null;
+    const res = await plugin.getSecureSecret({ key });
+    if (!res?.ok || typeof res.value !== 'string' || !res.value.trim()) return null;
+    return res.value;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteNativeSecureSecret(key: string): Promise<boolean> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.deleteSecureSecret) return false;
+    const res = await plugin.deleteSecureSecret({ key });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function clearNativeSecureSecrets(): Promise<boolean> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.clearSecureSecrets) return false;
+    const res = await plugin.clearSecureSecrets();
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function setNativeScreenPrivacy(
+  enabled: boolean,
+  recentsBlocked?: boolean,
+): Promise<boolean> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.setScreenPrivacy) return false;
+    const res = await plugin.setScreenPrivacy({
+      enabled,
+      recentsBlocked: recentsBlocked ?? enabled,
+    });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export interface NativeBiometricStatus {
+  available: boolean;
+  enrolled: boolean;
+  deviceCredentialAvailable: boolean;
+  biometryType: 'biometric' | 'device_credential' | 'none';
+  reason: string;
+}
+
+export async function getNativeBiometricStatus(): Promise<NativeBiometricStatus> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.getBiometricStatus) {
+      return {
+        available: false,
+        enrolled: false,
+        deviceCredentialAvailable: false,
+        biometryType: 'none',
+        reason: 'web_or_unsupported',
+      };
+    }
+    const res = await plugin.getBiometricStatus();
+    return {
+      available: Boolean(res?.available),
+      enrolled: Boolean(res?.enrolled),
+      deviceCredentialAvailable: Boolean(res?.deviceCredentialAvailable),
+      biometryType: res?.biometryType || 'none',
+      reason: res?.reason || 'unknown',
+    };
+  } catch {
+    return {
+      available: false,
+      enrolled: false,
+      deviceCredentialAvailable: false,
+      biometryType: 'none',
+      reason: 'error',
+    };
+  }
+}
+
+export interface NativeBiometricAuthResult {
+  authenticated: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export async function authenticateNativeBiometric(opts?: {
+  title?: string;
+  subtitle?: string;
+  description?: string;
+  allowDeviceCredential?: boolean;
+}): Promise<NativeBiometricAuthResult> {
+  try {
+    const plugin = getCap()?.Plugins?.InsiderviewNative;
+    if (!getCap()?.isNativePlatform?.() || !plugin?.authenticateBiometric) {
+      return {
+        authenticated: false,
+        errorCode: 'unsupported',
+        errorMessage: 'Biometric prompt is only available in the native Android app.',
+      };
+    }
+    const res = await plugin.authenticateBiometric({
+      title: opts?.title || 'Verify Identity',
+      subtitle: opts?.subtitle || 'Confirm with biometrics or device PIN',
+      description: opts?.description || '',
+      allowDeviceCredential: opts?.allowDeviceCredential !== false,
+    });
+    return {
+      authenticated: Boolean(res?.authenticated),
+      errorCode: res?.errorCode,
+      errorMessage: res?.errorMessage,
+    };
+  } catch (err) {
+    return {
+      authenticated: false,
+      errorCode: 'exception',
+      errorMessage: err instanceof Error ? err.message : 'Biometric authentication failed.',
+    };
+  }
+}
+
+// =============================================================================
+// Tier 2 Security: Native Device Integrity, Anti-Tamper & Play Integrity Bridge
+// =============================================================================
+
+export interface NativeDeviceIntegrityStatus {
+  ok: boolean;
+  isNative: boolean;
+  compromised: boolean;
+  liveTradingBlocked: boolean;
+  riskLevel: 'clean' | 'warn' | 'blocked';
+  reasons: string[];
+  isRooted: boolean;
+  isHookDetected: boolean;
+  isDebuggerAttached: boolean;
+  isRepackaged: boolean;
+  isDebuggable: boolean;
+  isEmulator: boolean;
+  packageName: string;
+  signingCertSha256: string;
+  distributionChannel: string;
+  playIntegrityAvailable: boolean;
+}
+
+export function formatIntegrityReasonLabel(reason: string): string {
+  switch (reason) {
+    case 'root_detected':
+      return 'Rooted device / su binary detected';
+    case 'hooking_framework_detected':
+      return 'Runtime hooking framework (Frida / Xposed / Substrate) detected';
+    case 'debugger_attached':
+      return 'Active debugger attached';
+    case 'package_tampered':
+      return 'Repackaged app binary detected';
+    case 'signing_cert_tampered':
+      return 'Release signing certificate mismatch (re-signed APK)';
+    case 'manifest_debuggable_tampered':
+      return 'Tampered manifest debuggable flag detected';
+    case 'integrity_probe_error':
+    case 'integrity_context_unavailable':
+    case 'integrity_executor_unavailable':
+    case 'integrity_plugin_unavailable':
+      return 'Device integrity verification unavailable';
+    case 'debuggable_build':
+      return 'Debuggable build mode';
+    case 'emulator_environment':
+      return 'Android emulator environment';
+    default:
+      return reason.replace(/_/g, ' ');
+  }
+}
+
+export async function getNativeDeviceIntegrityStatus(): Promise<NativeDeviceIntegrityStatus> {
+  const cap = getCap();
+  const isNative = Boolean(cap?.isNativePlatform?.());
+  const isDevBuild = Boolean(import.meta.env?.DEV);
+  if (!isNative) {
+    return {
+      ok: true,
+      isNative: false,
+      compromised: false,
+      liveTradingBlocked: false,
+      riskLevel: 'clean',
+      reasons: [],
+      isRooted: false,
+      isHookDetected: false,
+      isDebuggerAttached: false,
+      isRepackaged: false,
+      isDebuggable: isDevBuild,
+      isEmulator: false,
+      packageName: 'web',
+      signingCertSha256: '',
+      distributionChannel: 'web',
+      playIntegrityAvailable: false,
+    };
+  }
+  if (!cap?.Plugins?.InsiderviewNative?.getDeviceIntegrityStatus) {
+    // Fail CLOSED on native non-dev builds if the integrity plugin was stripped or hooked out
+    const failClosed = !isDevBuild;
+    return {
+      ok: false,
+      isNative: true,
+      compromised: failClosed,
+      liveTradingBlocked: failClosed,
+      riskLevel: failClosed ? 'blocked' : 'warn',
+      reasons: ['integrity_plugin_unavailable'],
+      isRooted: false,
+      isHookDetected: false,
+      isDebuggerAttached: false,
+      isRepackaged: false,
+      isDebuggable: isDevBuild,
+      isEmulator: false,
+      packageName: 'com.insiderview.mobile',
+      signingCertSha256: '',
+      distributionChannel: 'direct',
+      playIntegrityAvailable: false,
+    };
+  }
+  try {
+    const res = await cap.Plugins.InsiderviewNative.getDeviceIntegrityStatus();
+    const reasons = Array.isArray(res?.reasons)
+      ? res.reasons.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : [];
+    const isRooted = Boolean(res?.isRooted);
+    const isHookDetected = Boolean(res?.isHookDetected);
+    const isDebuggerAttached = Boolean(res?.isDebuggerAttached);
+    const isRepackaged = Boolean(res?.isRepackaged);
+    const isDebuggable = Boolean(res?.isDebuggable);
+    const probeOk = Boolean(res?.ok);
+    const compromised = Boolean(
+      res?.compromised || isRooted || isHookDetected || isDebuggerAttached || isRepackaged || (!probeOk && !isDebuggable),
+    );
+    const liveTradingBlocked = Boolean(res?.liveTradingBlocked ?? (compromised && !isDebuggable));
+    const riskLevel: 'clean' | 'warn' | 'blocked' =
+      res?.riskLevel === 'blocked' || liveTradingBlocked
+        ? 'blocked'
+        : res?.riskLevel === 'warn' || compromised || !probeOk || isDebuggable || Boolean(res?.isEmulator)
+          ? 'warn'
+          : 'clean';
+    return {
+      ok: probeOk,
+      isNative: true,
+      compromised,
+      liveTradingBlocked,
+      riskLevel,
+      reasons,
+      isRooted,
+      isHookDetected,
+      isDebuggerAttached,
+      isRepackaged,
+      isDebuggable,
+      isEmulator: Boolean(res?.isEmulator),
+      packageName: String(res?.packageName || 'com.insiderview.mobile'),
+      signingCertSha256: String(res?.signingCertSha256 || ''),
+      distributionChannel: String(res?.distributionChannel || 'direct'),
+      playIntegrityAvailable: Boolean(res?.playIntegrityAvailable),
+    };
+  } catch {
+    const failClosed = !isDevBuild;
+    return {
+      ok: false,
+      isNative: true,
+      compromised: failClosed,
+      liveTradingBlocked: failClosed,
+      riskLevel: failClosed ? 'blocked' : 'warn',
+      reasons: ['integrity_probe_error'],
+      isRooted: false,
+      isHookDetected: false,
+      isDebuggerAttached: false,
+      isRepackaged: false,
+      isDebuggable: isDevBuild,
+      isEmulator: false,
+      packageName: 'com.insiderview.mobile',
+      signingCertSha256: '',
+      distributionChannel: 'direct',
+      playIntegrityAvailable: false,
+    };
+  }
+}
+
+export interface NativePlayIntegrityResult {
+  ok: boolean;
+  available: boolean;
+  token?: string;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export async function requestNativePlayIntegrityToken(
+  nonce: string,
+  cloudProjectNumber?: string | null,
+): Promise<NativePlayIntegrityResult> {
+  const cap = getCap();
+  const plugin = cap?.Plugins?.InsiderviewNative;
+  if (!cap?.isNativePlatform?.() || !plugin?.requestPlayIntegrityToken) {
+    return {
+      ok: false,
+      available: false,
+      errorCode: 'unsupported',
+      errorMessage: 'Play Integrity is only available on native Android builds.',
+    };
+  }
+  try {
+    const res = await plugin.requestPlayIntegrityToken({
+      nonce,
+      cloudProjectNumber: cloudProjectNumber || undefined,
+    });
+    return {
+      ok: Boolean(res?.ok && res?.token),
+      available: Boolean(res?.available),
+      token: res?.token,
+      errorCode: res?.errorCode,
+      errorMessage: res?.errorMessage,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      available: false,
+      errorCode: 'exception',
+      errorMessage: err instanceof Error ? err.message : 'Play Integrity request failed.',
+    };
+  }
+}
+
+let playIntegrityServerDisabledCache: { baseUrl: string; untilMs: number } | null = null;
+
+export function resetPlayIntegrityClientCacheForTest(): void {
+  playIntegrityServerDisabledCache = null;
+}
+
+/**
+ * End-to-end Tier 2 Play Integrity client attestation helper.
+ * - On non-native Web/Desktop: returns `{}` immediately (zero latency).
+ * - On native Android: identifies runtime channel (`android-play` / `android-direct`),
+ *   fetches a single-use purpose-bound challenge nonce from `POST /api/security/integrity/nonce`,
+ *   and when server Play Integrity enforcement is enabled, requests a Play Integrity token via
+ *   `requestNativePlayIntegrityToken()` and attaches `X-Integrity-Nonce` + `X-Integrity-Token`.
+ * - Caches server `playIntegrityEnabled === false` for 60s so orders pay zero extra round-trips
+ *   when Play Integrity server enforcement is off.
+ */
+export async function buildPlayIntegrityAttestationHeaders(
+  workerUrl: string,
+  authToken: string | null | undefined,
+  purpose: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Record<string, string>> {
+  const cap = getCap();
+  if (!cap?.isNativePlatform?.() || !workerUrl || !authToken) {
+    return {};
+  }
+  const baseUrl = workerUrl.trim().replace(/\/+$/, '');
+  const diag = await getNativeRuntimeDiagnostics().catch(() => null);
+  const channel =
+    diag?.distributionChannel === 'play'
+      ? 'android-play'
+      : diag?.distributionChannel === 'direct'
+        ? 'android-direct'
+        : 'android-play';
+  const headers: Record<string, string> = {
+    'X-Client-Platform': channel,
+  };
+
+  if (
+    playIntegrityServerDisabledCache &&
+    playIntegrityServerDisabledCache.baseUrl === baseUrl &&
+    playIntegrityServerDisabledCache.untilMs > Date.now()
+  ) {
+    return headers;
+  }
+
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 5_000) : null;
+    let res: Response;
+    try {
+      res = await fetchImpl(`${baseUrl}/api/security/integrity/nonce`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({ purpose }),
+        signal: controller?.signal,
+      });
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+    if (!res.ok) return headers;
+    const json = (await res.json()) as {
+      ok?: boolean;
+      nonce?: string;
+      playIntegrityEnabled?: boolean;
+      cloudProjectNumber?: string | null;
+    };
+    if (!json?.ok) return headers;
+    if (!json.playIntegrityEnabled) {
+      playIntegrityServerDisabledCache = { baseUrl, untilMs: Date.now() + 60_000 };
+      return headers;
+    }
+    if (!json.nonce) return headers;
+    const pi = await requestNativePlayIntegrityToken(json.nonce, json.cloudProjectNumber);
+    if (pi.ok && pi.token) {
+      headers['X-Integrity-Nonce'] = json.nonce;
+      headers['X-Integrity-Token'] = pi.token;
+    }
+  } catch {
+    // Non-fatal on transient network failure; Worker decides fail-closed policy when PLAY_INTEGRITY_ENABLED=true
+  }
+  return headers;
 }

@@ -12,6 +12,7 @@ import {
   CloudOff,
   Eye,
   EyeOff,
+  Fingerprint,
   Flame,
   GripVertical,
   History,
@@ -31,6 +32,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  ShieldCheck,
   SlidersHorizontal,
   Sun,
   Trash2,
@@ -232,10 +234,16 @@ import {
   type MobileThemeMode,
 } from './MobileScreens';
 import {
+  authenticateNativeBiometric,
+  buildPlayIntegrityAttestationHeaders,
   downloadAndInstallNativeApk,
+  formatIntegrityReasonLabel,
+  getNativeBiometricStatus,
+  getNativeDeviceIntegrityStatus,
   getNativeRuntimeDiagnostics,
   installCachedNativeApk,
   isNativeCapacitorApp,
+  isNativeSecureVaultAvailable,
   openNativeExternalBrowser,
   openNativeInstallPermissionSettings,
   registerAndroidHardwareBack,
@@ -245,14 +253,18 @@ import {
   requestMobileNotificationPermission,
   runMobileGoogleOAuthFlow,
   setMobileLandscapeFullscreen,
+  setNativeScreenPrivacy,
   showMobileAlertNotification,
   supportsNativeInAppApkUpdate,
   syncMobileStatusBarTheme,
   triggerMobileHaptic,
   type MobileApkUpdateProgress,
+  type NativeBiometricStatus,
+  type NativeDeviceIntegrityStatus,
 } from './mobileNativeBridge';
 import {
   checkForMobileAppUpdate,
+  resolveExpectedApkSha256,
   shouldReplaceDiscoveredUpdate,
   triggerWebAppReloadForUpdate,
   type MobileUpdateCheckResult,
@@ -1052,6 +1064,53 @@ export const MobileApp: React.FC = () => {
 
   // Cloud Sync state
   const [cloudState, setCloudState] = useState<CloudSyncState>(() => sharedCloudSyncClient.getState());
+  const [vaultReady, setVaultReady] = useState<boolean>(() => !isNativeSecureVaultAvailable());
+  const [biometricStatus, setBiometricStatus] = useState<NativeBiometricStatus>({
+    available: false,
+    enrolled: false,
+    deviceCredentialAvailable: false,
+    biometryType: 'none',
+    reason: 'initializing',
+  });
+  const [biometricAppLockEnabled, setBiometricAppLockEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('insiderview_mobile_bio_app_lock_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [biometricOrderLockEnabled, setBiometricOrderLockEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('insiderview_mobile_bio_order_lock_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [screenPrivacyEnabled, setScreenPrivacyEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('insiderview_mobile_screen_privacy_v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [menuSensitiveModalOpen, setMenuSensitiveModalOpen] = useState(false);
+  const [deviceIntegrity, setDeviceIntegrity] = useState<NativeDeviceIntegrityStatus | null>(null);
+  const latestUpdateSha256Ref = useRef<string | null>(null);
+  const [appBiometricLocked, setAppBiometricLocked] = useState(false);
+  const [biometricUnlockBusy, setBiometricUnlockBusy] = useState(false);
+  const [biometricUnlockError, setBiometricUnlockError] = useState<string | null>(null);
+  const [authGateNotice, setAuthGateNotice] = useState<string | null>(null);
+  const backgroundedAtMsRef = useRef<number | null>(null);
+  const biometricAppLockRef = useRef(biometricAppLockEnabled);
+  biometricAppLockRef.current = biometricAppLockEnabled;
+  const biometricAvailableRef = useRef(false);
+  biometricAvailableRef.current = biometricStatus.available;
+  const appBiometricLockedRef = useRef(appBiometricLocked);
+  appBiometricLockedRef.current = appBiometricLocked;
+  const biometricPromptInFlightRef = useRef(false);
+  const coinDcxConnectBusyRef = useRef(false);
   const [workerUrlInput, setWorkerUrlInput] = useState(cloudState.serverUrl);
   const [authMode, setAuthMode] = useState<'login' | 'register' | 'otp' | 'reset'>('login');
   const [email, setEmail] = useState('');
@@ -1265,7 +1324,12 @@ export const MobileApp: React.FC = () => {
       if (!active || !isActive || !allowSelfUpdateRef.current) return;
       // If user just returned from Android "Allow from this source" permission screen, finish install automatically!
       if (updateStageRef.current === 'permission_required' && isNativeCapacitorApp()) {
-        void installCachedNativeApk(latestUpdateVersionRef.current || undefined).then((res) => {
+        const curUpd = mobileAppUpdateRef.current;
+        void installCachedNativeApk(
+          latestUpdateVersionRef.current || curUpd?.latestVersion || undefined,
+          latestUpdateSha256Ref.current || curUpd?.apkSha256 || undefined,
+          { sha256Url: curUpd?.apkSha256Url, apkFileName: curUpd?.apkFileName },
+        ).then((res) => {
           if (!active) return;
           if (res.ok) {
             setUpdateDownloadState({
@@ -1273,6 +1337,14 @@ export const MobileApp: React.FC = () => {
               progress: 100,
               downloadedBytes: 0,
               totalBytes: 0,
+            });
+          } else if (res.stage === 'error' && res.error) {
+            setUpdateDownloadState({
+              stage: 'error',
+              progress: 0,
+              downloadedBytes: 0,
+              totalBytes: 0,
+              error: res.error,
             });
           }
         });
@@ -1294,19 +1366,22 @@ export const MobileApp: React.FC = () => {
   const showToastRef = useRef<(msg: string, durationMs?: number) => void>(() => {});
 
   useEffect(() => {
-    if (!cloudState.token || !cloudState.user) return;
-    const token = cloudState.token;
+    if (!vaultReady || (!cloudState.token && !cloudState.refreshToken) || !cloudState.user) return;
     const serverUrl = cloudState.serverUrl;
     const deviceId = cloudState.deviceId;
     return registerNativePushTokenListener(
       (pushToken, platform) => {
-        void registerPushDeviceTokenWithCloud({
-          serverUrl,
-          authToken: token,
-          deviceId,
-          pushToken,
-          platform,
-        });
+        void (async () => {
+          const freshToken = await sharedCloudSyncClient.ensureFreshAccessToken();
+          if (!freshToken) return;
+          await registerPushDeviceTokenWithCloud({
+            serverUrl,
+            authToken: freshToken,
+            deviceId,
+            pushToken,
+            platform,
+          });
+        })();
       },
       {
         onNotificationReceived: (payload) => {
@@ -1405,20 +1480,183 @@ export const MobileApp: React.FC = () => {
   const hasMountedSyncWatchRef = useRef(false);
   const backHandlerRef = useRef<() => boolean>(() => false);
 
-  // Auto-clear expired Cloud JWT immediately so unauthenticated mobile browsers always show Login Screen
-  const isAuthenticated = Boolean(
+  const handleUnlockAppWithBiometrics = useCallback(async () => {
+    if (biometricPromptInFlightRef.current) return;
+    biometricPromptInFlightRef.current = true;
+    setBiometricUnlockBusy(true);
+    setBiometricUnlockError(null);
+    try {
+      const res = await authenticateNativeBiometric({
+        title: 'Unlock Insiderview',
+        subtitle: 'Verify with Fingerprint, Face, or Device PIN',
+        allowDeviceCredential: true,
+      });
+      if (res.authenticated) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        setAppBiometricLocked(false);
+        setBiometricUnlockError(null);
+      } else {
+        setBiometricUnlockError(res.errorMessage || 'Authentication cancelled.');
+      }
+    } finally {
+      biometricPromptInFlightRef.current = false;
+      setBiometricUnlockBusy(false);
+    }
+  }, [hapticsEnabled]);
+
+  const handleUnlockAppRef = useRef(handleUnlockAppWithBiometrics);
+  handleUnlockAppRef.current = handleUnlockAppWithBiometrics;
+
+  // Hydrate encrypted auth tokens from Android Keystore on native boot + enforce cold-start Biometric Lock
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      if (isNativeSecureVaultAvailable()) {
+        await sharedCloudSyncClient.hydrateFromNativeSecureVault();
+        const st = sharedCloudSyncClient.getState();
+        if (st.refreshToken && (!st.token || isMobileJwtExpired(st.token))) {
+          await sharedCloudSyncClient.refreshSession();
+        }
+      }
+      const [bio, integrity] = await Promise.all([
+        getNativeBiometricStatus(),
+        getNativeDeviceIntegrityStatus(),
+      ]);
+      if (!active) return;
+      setBiometricStatus(bio);
+      setDeviceIntegrity(integrity);
+      const latestSt = sharedCloudSyncClient.getState();
+      const hasActiveSession = Boolean(latestSt.user && (latestSt.token || latestSt.refreshToken));
+      const shouldLockColdStart = Boolean(biometricAppLockRef.current && bio.available && hasActiveSession);
+      if (shouldLockColdStart) {
+        setAppBiometricLocked(true);
+      }
+      setVaultReady(true);
+      if (shouldLockColdStart) {
+        // Slight delay ensures FragmentActivity window has finished first layout before BiometricPrompt opens
+        window.setTimeout(() => {
+          if (active && appBiometricLockedRef.current) {
+            void handleUnlockAppRef.current();
+          }
+        }, 120);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Auto-clear expired Cloud JWT (or silently rotate via 30-day refresh token when available!)
+  const hasValidSessionToken = Boolean(
     cloudState.token && cloudState.user && !isMobileJwtExpired(cloudState.token),
   );
+  const isAuthenticated = Boolean(
+    hasValidSessionToken || (cloudState.user && cloudState.refreshToken),
+  );
+
+  // Tier 2 Screen-Capture Privacy (Android FLAG_SECURE + API 33+ Recents blocking):
+  // - Kept ON during cold-start `!vaultReady` to eliminate boot-time flicker.
+  // - Enforced whenever Biometric App Lock is active OR Screen Privacy is enabled on any
+  //   sensitive screen (Login/Auth, Cloud Auth Modal, API Key Modals, Live Order Confirm,
+  //   Delete Account, Live Trade tab).
+  const sensitiveScreenActive = Boolean(
+    !vaultReady ||
+      !isAuthenticated ||
+      appBiometricLocked ||
+      cloudModalOpen ||
+      coinDcxConnectModalOpen ||
+      pendingCoinDcxConfirm ||
+      menuSensitiveModalOpen ||
+      (mobilePrimaryTab === 'trade' && coinDcxLiveTabVisible && Boolean(coinDcxLiveStatus?.connected)),
+  );
+  const biometricLockPrivacyForced = Boolean(biometricAppLockEnabled && biometricStatus.available);
+  const shouldEnforceScreenPrivacy = Boolean(
+    !vaultReady ||
+      biometricLockPrivacyForced ||
+      appBiometricLocked ||
+      (screenPrivacyEnabled && sensitiveScreenActive),
+  );
+  const shouldBlockRecentsThumbnails = Boolean(
+    !vaultReady || biometricLockPrivacyForced || appBiometricLocked || screenPrivacyEnabled,
+  );
+  useEffect(() => {
+    void setNativeScreenPrivacy(shouldEnforceScreenPrivacy, shouldBlockRecentsThumbnails);
+  }, [shouldEnforceScreenPrivacy, shouldBlockRecentsThumbnails]);
 
   useEffect(() => {
-    if (cloudState.token && isMobileJwtExpired(cloudState.token)) {
-      if (mobileFullscreenRef.current) {
-        setMobileFullscreen(false);
-        void setMobileLandscapeFullscreen(false);
-      }
-      sharedCloudSyncClient.logout();
+    if (!vaultReady || !cloudState.token || !isMobileJwtExpired(cloudState.token)) return;
+    if (cloudState.refreshToken) {
+      void sharedCloudSyncClient.refreshSession();
+      return;
     }
-  }, [cloudState.token]);
+    if (mobileFullscreenRef.current) {
+      setMobileFullscreen(false);
+      void setMobileLandscapeFullscreen(false);
+    }
+    sharedCloudSyncClient.logout({ skipRemoteRevoke: true });
+  }, [vaultReady, cloudState.token, cloudState.refreshToken]);
+
+  // Proactive 20-minute short-lived JWT refresh + immediate refresh on network reconnect
+  useEffect(() => {
+    if (!cloudState.refreshToken || !cloudState.user) return;
+    const id = window.setInterval(() => {
+      void sharedCloudSyncClient.ensureFreshAccessToken();
+    }, 20 * 60 * 1000);
+    const onOnline = () => {
+      void sharedCloudSyncClient.ensureFreshAccessToken();
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [cloudState.refreshToken, cloudState.user]);
+
+  // Lock app on resume after >= 30s in background (single deduplicated registerMobileAppStateChange listener!)
+  useEffect(() => {
+    const LOCK_GRACE_MS = 30_000;
+    const stopNative = registerMobileAppStateChange((isActive) => {
+      if (!isActive) {
+        if (backgroundedAtMsRef.current === null) {
+          backgroundedAtMsRef.current = Date.now();
+        }
+        return;
+      }
+      const bgAt = backgroundedAtMsRef.current;
+      backgroundedAtMsRef.current = null;
+      const st = sharedCloudSyncClient.getState();
+      if (st.refreshToken && st.user) {
+        void sharedCloudSyncClient.ensureFreshAccessToken();
+      }
+      void getNativeDeviceIntegrityStatus().then((freshIntegrity) => {
+        setDeviceIntegrity(freshIntegrity);
+      });
+      void getNativeBiometricStatus().then((freshBio) => {
+        setBiometricStatus(freshBio);
+        biometricAvailableRef.current = freshBio.available;
+        const latestSt = sharedCloudSyncClient.getState();
+        const hasSession = Boolean(latestSt.user && (latestSt.token || latestSt.refreshToken));
+        if (
+          bgAt !== null &&
+          Date.now() - bgAt >= LOCK_GRACE_MS &&
+          biometricAppLockRef.current &&
+          freshBio.available &&
+          hasSession &&
+          !appBiometricLockedRef.current
+        ) {
+          setAppBiometricLocked(true);
+          window.setTimeout(() => {
+            if (appBiometricLockedRef.current) {
+              void handleUnlockAppRef.current();
+            }
+          }, 80);
+        }
+      });
+    });
+    return () => {
+      stopNative();
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1756,7 +1994,12 @@ export const MobileApp: React.FC = () => {
           downloadedBytes: 0,
           totalBytes: activeUpdate?.apkSizeBytes || 0,
         });
-        const res = await downloadAndInstallNativeApk(targetUrl, targetVer);
+        const expectedSha256 = await resolveExpectedApkSha256(activeUpdate);
+        latestUpdateSha256Ref.current = expectedSha256;
+        const res = await downloadAndInstallNativeApk(targetUrl, targetVer, expectedSha256, {
+          sha256Url: activeUpdate?.apkSha256Url,
+          apkFileName: activeUpdate?.apkFileName,
+        });
         if (res.stage === 'permission_required') {
           setUpdateDownloadState({
             stage: 'permission_required',
@@ -1877,6 +2120,9 @@ export const MobileApp: React.FC = () => {
 
   // Handle Android hardware Back button cleanly via ref-backed single listener
   backHandlerRef.current = () => {
+    if (appBiometricLockedRef.current) {
+      return true;
+    }
     if (closeNestedCoinDcxPickerRef.current?.()) {
       return true;
     }
@@ -1889,7 +2135,7 @@ export const MobileApp: React.FC = () => {
       return true;
     }
     if (coinDcxConnectModalOpen) {
-      setCoinDcxConnectModalOpen(false);
+      if (!coinDcxConnectBusyRef.current) setCoinDcxConnectModalOpen(false);
       return true;
     }
     if (updateModalOpen) {
@@ -2011,16 +2257,19 @@ export const MobileApp: React.FC = () => {
     };
   }, [isDesktopWeb, mobilePrimaryTab, mobileFullscreen]);
 
-  // Always keep TradingView-style silent automatic 3-platform Cloud Sync enabled
+  // Always keep TradingView-style silent automatic 3-platform Cloud Sync enabled (deferred until Keystore hydrated!)
   useEffect(() => {
-    if (!sharedCloudSyncClient.getState().autoSyncEnabled) {
-      sharedCloudSyncClient.setAutoSyncEnabled(true);
-    }
     return sharedCloudSyncClient.subscribe((next) => {
       setCloudState(next);
       setWorkerUrlInput(next.serverUrl);
     });
   }, []);
+
+  useEffect(() => {
+    if (vaultReady && !sharedCloudSyncClient.getState().autoSyncEnabled) {
+      sharedCloudSyncClient.setAutoSyncEnabled(true);
+    }
+  }, [vaultReady]);
 
   // Pre-fill email when opened from Desktop Mobile QR Code (`?email=...`)
   useEffect(() => {
@@ -2032,7 +2281,7 @@ export const MobileApp: React.FC = () => {
         const currentCloudEmail = sharedCloudSyncClient.getState().user?.email?.trim().toLowerCase();
         if (currentCloudEmail !== qrEmail) {
           setEmail(qrEmail);
-          if (window.innerWidth >= DESKTOP_BREAKPOINT_PX) {
+          if (!isNativeCapacitorApp() && window.innerWidth >= DESKTOP_BREAKPOINT_PX) {
             setCloudModalOpen(true);
           }
         }
@@ -3313,20 +3562,17 @@ export const MobileApp: React.FC = () => {
     runCloudSync,
   ]);
 
-  const handleSignOut = useCallback(() => {
-    const cs = sharedCloudSyncClient.getState();
-    if (cs.token && cs.deviceId && cs.serverUrl) {
-      void unregisterPushDeviceTokenWithCloud({
-        serverUrl: cs.serverUrl,
-        authToken: cs.token,
-        deviceId: cs.deviceId,
-      });
-    }
+  const resetLocalWorkspaceAfterSignOut = useCallback(() => {
     if (mobileFullscreenRef.current) {
       setMobileFullscreen(false);
       void setMobileLandscapeFullscreen(false);
     }
-    sharedCloudSyncClient.logout({ preserveTombstones: false });
+    // Cancel in-flight CoinDCX fetches & settlement timers so Account A balances can never resurrect after sign-out
+    coinDcxRefreshSeqRef.current += 1;
+    if (coinDcxFollowUpTimerRef.current !== null) {
+      clearTimeout(coinDcxFollowUpTimerRef.current);
+      coinDcxFollowUpTimerRef.current = null;
+    }
     hasLocalDirtyRef.current = false;
     pendingResyncRef.current = false;
     favoritesUpdatedAtRef.current = 0;
@@ -3336,6 +3582,7 @@ export const MobileApp: React.FC = () => {
     prevQuotePricesRef.current = {};
     try {
       localStorage.removeItem(LOCAL_MOBILE_STATE_KEY);
+      localStorage.removeItem('insiderview_coindcx_script_lev_v1');
     } catch {
       // Non-fatal
     }
@@ -3344,13 +3591,152 @@ export const MobileApp: React.FC = () => {
     setAlerts([]);
     setPaperPositions([]);
     setClosedTrades([]);
+    setPendingOrders([]);
+    setDraftOrderPlan(null);
     setPaperWallets(createDefaultPaperWallets(DEFAULT_GLOBAL_USD_BALANCE, DEFAULT_NSE_INR_BALANCE, 1));
     setActivePaperAccountId('exness_usd');
     setCustomOptionSymbols([]);
     setFavorites([...DEFAULT_MOBILE_FAVORITES]);
+    setCoinDcxLiveStatus(null);
+    setCoinDcxLiveAccount(null);
+    setCoinDcxExecutionMode('PAPER');
+    setCoinDcxConnectModalOpen(false);
+    setPendingCoinDcxConfirm(null);
     setCloudModalOpen(false);
     setActiveSheet('none');
+    setAppBiometricLocked(false);
   }, []);
+
+  const unregisterPushBeforeLogout = useCallback(async () => {
+    const cs = sharedCloudSyncClient.getState();
+    if (!cs.deviceId || !cs.serverUrl || (!cs.token && !cs.refreshToken)) return;
+    const freshToken = await sharedCloudSyncClient.ensureFreshAccessToken();
+    if (!freshToken) return;
+    await Promise.race([
+      unregisterPushDeviceTokenWithCloud({
+        serverUrl: cs.serverUrl,
+        authToken: freshToken,
+        deviceId: cs.deviceId,
+      }).catch(() => {}),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 2_000)),
+    ]);
+  }, []);
+
+  const handleSignOut = useCallback(() => {
+    setAuthGateNotice(null);
+    const cs = sharedCloudSyncClient.getState();
+    const captured = {
+      serverUrl: cs.serverUrl,
+      token: cs.token,
+      refreshToken: cs.refreshToken ?? null,
+      deviceId: cs.deviceId,
+    };
+    // Clear local session, Keystore, and workspace synchronously so Sign Out is instant even offline
+    sharedCloudSyncClient.logout({ preserveTombstones: false, skipRemoteRevoke: true });
+    resetLocalWorkspaceAfterSignOut();
+    // Unregister FCM push device first while captured JWT is still valid, then revoke JWT + refresh token
+    if (captured.serverUrl && (captured.token || captured.refreshToken)) {
+      void (async () => {
+        if (captured.deviceId && captured.token) {
+          await Promise.race([
+            unregisterPushDeviceTokenWithCloud({
+              serverUrl: captured.serverUrl,
+              authToken: captured.token,
+              deviceId: captured.deviceId,
+            }).catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 2_000)),
+          ]);
+        }
+        await sharedCloudSyncClient.revokeRemoteSession(captured);
+      })();
+    }
+  }, [resetLocalWorkspaceAfterSignOut]);
+
+  const handleToggleBiometricAppLock = useCallback(async () => {
+    if (!biometricStatus.available) {
+      showToast('Set up Fingerprint, Face, or Screen Lock in Android Settings first.', 3_500);
+      return;
+    }
+    const next = !biometricAppLockEnabled;
+    const auth = await authenticateNativeBiometric({
+      title: next ? 'Enable Biometric App Lock' : 'Disable Biometric App Lock',
+      subtitle: 'Verify your identity to update security settings',
+      allowDeviceCredential: true,
+    });
+    if (!auth.authenticated) {
+      showToast(auth.errorMessage || 'Biometric verification cancelled.', 2_800);
+      return;
+    }
+    setBiometricAppLockEnabled(next);
+    try {
+      localStorage.setItem('insiderview_mobile_bio_app_lock_v1', next ? '1' : '0');
+    } catch {
+      // non-fatal
+    }
+    triggerMobileHaptic('success', hapticsEnabled);
+    showToast(next ? 'Biometric App Lock enabled.' : 'Biometric App Lock disabled.', 2_800);
+  }, [biometricStatus.available, biometricAppLockEnabled, hapticsEnabled, showToast]);
+
+  const handleToggleBiometricOrderLock = useCallback(async () => {
+    if (!biometricStatus.available) {
+      showToast('Biometric live-order gate requires Android screen lock.', 3_200);
+      return;
+    }
+    const next = !biometricOrderLockEnabled;
+    const auth = await authenticateNativeBiometric({
+      title: next ? 'Enable Live Order Biometric Gate' : 'Disable Live Order Biometric Gate',
+      subtitle: 'Verify your identity to update live trading protection',
+      allowDeviceCredential: true,
+    });
+    if (!auth.authenticated) {
+      showToast(auth.errorMessage || 'Biometric verification cancelled.', 2_800);
+      return;
+    }
+    setBiometricOrderLockEnabled(next);
+    try {
+      localStorage.setItem('insiderview_mobile_bio_order_lock_v1', next ? '1' : '0');
+    } catch {
+      // non-fatal
+    }
+    triggerMobileHaptic('success', hapticsEnabled);
+    showToast(
+      next ? 'Live orders now require Biometric / PIN confirmation.' : 'Live order biometric gate disabled.',
+      3_000,
+    );
+  }, [biometricStatus.available, biometricOrderLockEnabled, hapticsEnabled, showToast]);
+
+  const handleToggleScreenPrivacy = useCallback(async () => {
+    const next = !screenPrivacyEnabled;
+    // When Biometric App Lock is active, FLAG_SECURE stays enforced app-wide for Recents safety
+    if (!next && biometricAppLockEnabled && biometricStatus.available) {
+      showToast('Screen Privacy stays enforced while Biometric App Lock is ON. Disable App Lock first.', 3_600);
+      return;
+    }
+    setScreenPrivacyEnabled(next);
+    try {
+      localStorage.setItem('insiderview_mobile_screen_privacy_v1', next ? '1' : '0');
+    } catch {
+      // non-fatal
+    }
+    triggerMobileHaptic('success', hapticsEnabled);
+    showToast(
+      next
+        ? 'Screen Capture Privacy enabled for login, API keys, Recents & live trades.'
+        : 'Screen Capture Privacy disabled for sensitive screens.',
+      3_000,
+    );
+  }, [screenPrivacyEnabled, biometricAppLockEnabled, biometricStatus.available, hapticsEnabled, showToast]);
+
+  const handleSignOutAllDevices = useCallback(async () => {
+    await unregisterPushBeforeLogout();
+    const res = await sharedCloudSyncClient.logoutAllDevices();
+    resetLocalWorkspaceAfterSignOut();
+    setAuthGateNotice(
+      res.ok
+        ? 'Signed out and revoked active sessions on all devices.'
+        : `Signed out on this device, but remote revocation failed (${res.error || 'network error'}). Check connection and retry if needed.`,
+    );
+  }, [unregisterPushBeforeLogout, resetLocalWorkspaceAfterSignOut]);
 
   const handleAddDrawing = (d: ChartDrawingObject) => {
     const stamped: ChartDrawingObject = {
@@ -4127,7 +4513,7 @@ export const MobileApp: React.FC = () => {
   };
 
   const refreshCoinDcxLiveAccount = useCallback(async () => {
-    const token = cloudState.token;
+    const token = await sharedCloudSyncClient.ensureFreshAccessToken();
     const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
     if (!allowCoinDcxRealTrading || !token) return;
     const seq = ++coinDcxRefreshSeqRef.current;
@@ -4148,10 +4534,10 @@ export const MobileApp: React.FC = () => {
         setCoinDcxLiveLoading(false);
       }
     }
-  }, [allowCoinDcxRealTrading, cloudState.token, cloudState.serverUrl]);
+  }, [allowCoinDcxRealTrading, cloudState.serverUrl]);
 
   useEffect(() => {
-    if (!allowCoinDcxRealTrading || !cloudState.token) {
+    if (!vaultReady || !allowCoinDcxRealTrading || (!cloudState.token && !cloudState.refreshToken)) {
       setCoinDcxLiveStatus(null);
       setCoinDcxLiveAccount(null);
       setCoinDcxExecutionMode('PAPER');
@@ -4159,17 +4545,20 @@ export const MobileApp: React.FC = () => {
     }
     let active = true;
     const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
-    void fetchCoinDcxLiveStatus(workerUrl, cloudState.token).then((st) => {
+    void (async () => {
+      const freshToken = await sharedCloudSyncClient.ensureFreshAccessToken();
+      if (!active || !freshToken) return;
+      const st = await fetchCoinDcxLiveStatus(workerUrl, freshToken);
       if (!active) return;
       setCoinDcxLiveStatus(st);
       if (!st?.connected) {
         setCoinDcxExecutionMode('PAPER');
       }
-    });
+    })();
     return () => {
       active = false;
     };
-  }, [allowCoinDcxRealTrading, cloudState.token, cloudState.serverUrl]);
+  }, [vaultReady, allowCoinDcxRealTrading, cloudState.token, cloudState.refreshToken, cloudState.serverUrl]);
 
   // Cleanup settlement follow-up refresh timer on unmount
   useEffect(() => {
@@ -4383,8 +4772,68 @@ export const MobileApp: React.FC = () => {
 
   const activeCoinDcxMaxLeverage = activeCoinDcxScriptPref.maxLeverage;
 
+  /**
+   * Shared Tier 1 + Tier 2 fail-closed live-trading guard for ALL CoinDCX live mutations
+   * (orders, TP/SL edits, order cancels, and emergency exits).
+   */
+  const assertLiveTradingSecurityGate = useCallback(
+    async (opts: {
+      title: string;
+      subtitle: string;
+      allowEmergencyBiometricOverride?: boolean;
+    }): Promise<boolean> => {
+      let compromisedOnNative = false;
+      if (isNativeCapacitorApp()) {
+        const liveIntegrity = await getNativeDeviceIntegrityStatus();
+        setDeviceIntegrity(liveIntegrity);
+        if (!liveIntegrity.ok || liveIntegrity.liveTradingBlocked) {
+          compromisedOnNative = true;
+          if (!opts.allowEmergencyBiometricOverride) {
+            triggerMobileHaptic('medium', hapticsEnabled);
+            showToast(
+              `Blocked for security: ${liveIntegrity.reasons.map(formatIntegrityReasonLabel).join(', ') || 'device integrity verification failed'}.`,
+              5_000,
+            );
+            return false;
+          }
+        }
+      }
+      const needBiometric =
+        (biometricOrderLockEnabled && biometricStatus.available) || compromisedOnNative;
+      if (needBiometric) {
+        if (!biometricStatus.available) {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast('Blocked: biometric/PIN verification is required on flagged devices.', 4_500);
+          return false;
+        }
+        const bioAuth = await authenticateNativeBiometric({
+          title: compromisedOnNative ? `Security Override: ${opts.title}` : opts.title,
+          subtitle: compromisedOnNative
+            ? 'Device integrity flagged — confirm with biometrics/PIN to close position'
+            : opts.subtitle,
+          allowDeviceCredential: true,
+        });
+        if (!bioAuth.authenticated) {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(bioAuth.errorMessage || 'Action cancelled — biometric verification required.', 3_400);
+          return false;
+        }
+      }
+      return true;
+    },
+    [biometricOrderLockEnabled, biometricStatus.available, hapticsEnabled, showToast],
+  );
+
   const requestCoinDcxLiveOrderConfirmation = useCallback(
     (req: MobileCoinDcxOrderConfirmRequest) => {
+      if (deviceIntegrity && (!deviceIntegrity.ok || deviceIntegrity.liveTradingBlocked)) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          `Live trading blocked for security: ${deviceIntegrity.reasons.map(formatIntegrityReasonLabel).join(', ') || 'compromised device detected'}.`,
+          5_000,
+        );
+        return;
+      }
       if (!allowCoinDcxRealTrading || !cloudState.token || !coinDcxLiveStatus?.connected) {
         showToast('Connect your CoinDCX API key in Menu first to place real orders.', 3_200);
         return;
@@ -4397,7 +4846,15 @@ export const MobileApp: React.FC = () => {
       setPendingCoinDcxConfirm(req);
       void refreshCoinDcxLiveAccount();
     },
-    [allowCoinDcxRealTrading, cloudState.token, coinDcxLiveStatus?.connected, hapticsEnabled, showToast, refreshCoinDcxLiveAccount],
+    [
+      deviceIntegrity,
+      allowCoinDcxRealTrading,
+      cloudState.token,
+      coinDcxLiveStatus?.connected,
+      hapticsEnabled,
+      showToast,
+      refreshCoinDcxLiveAccount,
+    ],
   );
 
   const handleExecuteConfirmedCoinDcxOrder = useCallback(
@@ -4409,28 +4866,52 @@ export const MobileApp: React.FC = () => {
       clientOrderId: string;
     }) => {
       const req = pendingCoinDcxConfirm;
-      const token = cloudState.token;
-      if (!req || !token || coinDcxSubmittingRef.current) return;
+      if (!req || (!cloudState.token && !cloudState.refreshToken) || coinDcxSubmittingRef.current) return;
       coinDcxSubmittingRef.current = true;
       setCoinDcxSubmittingOrder(true);
       const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
       try {
-        const res = await submitCoinDcxLiveOrder(workerUrl, token, {
-          marketType: req.marketType,
-          symbol: req.symbol,
-          pair: req.pair,
-          side: req.side,
-          orderType: req.orderType,
-          quantity: opts.quantity,
-          // Always pass reference price for server-side min_notional/SL-TP validation; Worker omits price on MARKET payload
-          price: req.price,
-          leverage: req.marketType === 'FUTURES' ? opts.leverage : undefined,
-          marginCurrency: req.marketType === 'FUTURES' ? opts.marginCurrency : undefined,
-          marginMode: req.marketType === 'FUTURES' ? opts.marginMode : undefined,
-          slPrice: req.slPrice ?? null,
-          tpPrice: req.tpPrice ?? null,
-          clientOrderId: opts.clientOrderId,
+        const allowed = await assertLiveTradingSecurityGate({
+          title: `Authorize Live ${req.side} Order`,
+          subtitle: `${opts.quantity} ${req.symbol} · ${req.orderType}${req.marketType === 'FUTURES' ? ` · ${opts.leverage}x` : ''}`,
         });
+        if (!allowed) {
+          if (isNativeCapacitorApp() && deviceIntegrity?.liveTradingBlocked) {
+            setPendingCoinDcxConfirm(null);
+          }
+          return;
+        }
+        const token = await sharedCloudSyncClient.ensureFreshAccessToken();
+        if (!token) {
+          showToast('Cloud session expired. Please sign in again.', 3_800);
+          return;
+        }
+        const integrityHeaders = await buildPlayIntegrityAttestationHeaders(
+          workerUrl,
+          token,
+          '/api/coindcx/order',
+        );
+        const res = await submitCoinDcxLiveOrder(
+          workerUrl,
+          token,
+          {
+            marketType: req.marketType,
+            symbol: req.symbol,
+            pair: req.pair,
+            side: req.side,
+            orderType: req.orderType,
+            quantity: opts.quantity,
+            // Always pass reference price for server-side min_notional/SL-TP validation; Worker omits price on MARKET payload
+            price: req.price,
+            leverage: req.marketType === 'FUTURES' ? opts.leverage : undefined,
+            marginCurrency: req.marketType === 'FUTURES' ? opts.marginCurrency : undefined,
+            marginMode: req.marketType === 'FUTURES' ? opts.marginMode : undefined,
+            slPrice: req.slPrice ?? null,
+            tpPrice: req.tpPrice ?? null,
+            clientOrderId: opts.clientOrderId,
+          },
+          integrityHeaders,
+        );
         if (res.ok) {
           triggerMobileHaptic('success', hapticsEnabled);
           setPendingCoinDcxConfirm(null);
@@ -4461,7 +4942,10 @@ export const MobileApp: React.FC = () => {
     [
       pendingCoinDcxConfirm,
       cloudState.token,
+      cloudState.refreshToken,
       cloudState.serverUrl,
+      assertLiveTradingSecurityGate,
+      deviceIntegrity?.liveTradingBlocked,
       hapticsEnabled,
       showToast,
       refreshCoinDcxLiveAccount,
@@ -4471,12 +4955,23 @@ export const MobileApp: React.FC = () => {
 
   const handleExitCoinDcxPosition = useCallback(
     async (positionId: string) => {
-      const token = cloudState.token;
-      if (!token || inFlightCoinDcxExitIdsRef.current.has(positionId)) return;
+      if ((!cloudState.token && !cloudState.refreshToken) || inFlightCoinDcxExitIdsRef.current.has(positionId)) return;
       inFlightCoinDcxExitIdsRef.current.add(positionId);
       setExitingCoinDcxPositionIds(new Set(inFlightCoinDcxExitIdsRef.current));
       const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
       try {
+        // Emergency risk-reducing exit: requires biometric confirmation even if integrity is flagged
+        const allowed = await assertLiveTradingSecurityGate({
+          title: 'Authorize Live Position Exit',
+          subtitle: 'Confirm market close of active CoinDCX position',
+          allowEmergencyBiometricOverride: true,
+        });
+        if (!allowed) return;
+        const token = await sharedCloudSyncClient.ensureFreshAccessToken();
+        if (!token) {
+          showToast('Cloud session expired. Please sign in again.', 3_800);
+          return;
+        }
         const res = await exitCoinDcxLivePosition(workerUrl, token, positionId);
         if (res.ok) {
           triggerMobileHaptic('success', hapticsEnabled);
@@ -4493,7 +4988,16 @@ export const MobileApp: React.FC = () => {
         setExitingCoinDcxPositionIds(new Set(inFlightCoinDcxExitIdsRef.current));
       }
     },
-    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount, scheduleCoinDcxFollowUpRefresh],
+    [
+      cloudState.token,
+      cloudState.refreshToken,
+      cloudState.serverUrl,
+      assertLiveTradingSecurityGate,
+      hapticsEnabled,
+      showToast,
+      refreshCoinDcxLiveAccount,
+      scheduleCoinDcxFollowUpRefresh,
+    ],
   );
 
   const handleUpdateCoinDcxPositionTpSl = useCallback(
@@ -4503,8 +5007,7 @@ export const MobileApp: React.FC = () => {
       slPrice: number | null;
       tpPrice: number | null;
     }): Promise<boolean> => {
-      const token = cloudState.token;
-      if (!token || inFlightCoinDcxTpSlIdsRef.current.has(params.positionId)) return false;
+      if ((!cloudState.token && !cloudState.refreshToken) || inFlightCoinDcxTpSlIdsRef.current.has(params.positionId)) return false;
       if (params.slPrice === null && params.tpPrice === null) {
         showToast('Enter at least Stop Loss or Take Profit price.', 3_000);
         return false;
@@ -4513,7 +5016,22 @@ export const MobileApp: React.FC = () => {
       setUpdatingCoinDcxTpSlIds(new Set(inFlightCoinDcxTpSlIdsRef.current));
       const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
       try {
-        const res = await updateCoinDcxLivePositionTpSl(workerUrl, token, params);
+        const allowed = await assertLiveTradingSecurityGate({
+          title: 'Authorize Live TP/SL Update',
+          subtitle: `Update Stop Loss / Take Profit for ${params.pair}`,
+        });
+        if (!allowed) return false;
+        const token = await sharedCloudSyncClient.ensureFreshAccessToken();
+        if (!token) {
+          showToast('Cloud session expired. Please sign in again.', 3_800);
+          return false;
+        }
+        const integrityHeaders = await buildPlayIntegrityAttestationHeaders(
+          workerUrl,
+          token,
+          '/api/coindcx/position/tpsl',
+        );
+        const res = await updateCoinDcxLivePositionTpSl(workerUrl, token, params, integrityHeaders);
         if (res.ok) {
           triggerMobileHaptic('success', hapticsEnabled);
           showToast(res.message || 'CoinDCX position TP/SL updated.', 3_200);
@@ -4531,18 +5049,46 @@ export const MobileApp: React.FC = () => {
         setUpdatingCoinDcxTpSlIds(new Set(inFlightCoinDcxTpSlIdsRef.current));
       }
     },
-    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount, scheduleCoinDcxFollowUpRefresh],
+    [
+      cloudState.token,
+      cloudState.refreshToken,
+      cloudState.serverUrl,
+      assertLiveTradingSecurityGate,
+      hapticsEnabled,
+      showToast,
+      refreshCoinDcxLiveAccount,
+      scheduleCoinDcxFollowUpRefresh,
+    ],
   );
 
   const handleCancelCoinDcxOrder = useCallback(
     async (orderId: string, marketType: CoinDcxMarketType) => {
-      const token = cloudState.token;
-      if (!token || inFlightCoinDcxCancelIdsRef.current.has(orderId)) return;
+      if ((!cloudState.token && !cloudState.refreshToken) || inFlightCoinDcxCancelIdsRef.current.has(orderId)) return;
       inFlightCoinDcxCancelIdsRef.current.add(orderId);
       setCancellingCoinDcxOrderIds(new Set(inFlightCoinDcxCancelIdsRef.current));
       const workerUrl = (cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
       try {
-        const res = await cancelCoinDcxLiveOrderRequest(workerUrl, token, { orderId, marketType });
+        const allowed = await assertLiveTradingSecurityGate({
+          title: 'Authorize Order Cancellation',
+          subtitle: `Cancel active CoinDCX ${marketType} order`,
+        });
+        if (!allowed) return;
+        const token = await sharedCloudSyncClient.ensureFreshAccessToken();
+        if (!token) {
+          showToast('Cloud session expired. Please sign in again.', 3_800);
+          return;
+        }
+        const integrityHeaders = await buildPlayIntegrityAttestationHeaders(
+          workerUrl,
+          token,
+          '/api/coindcx/order/cancel',
+        );
+        const res = await cancelCoinDcxLiveOrderRequest(
+          workerUrl,
+          token,
+          { orderId, marketType },
+          integrityHeaders,
+        );
         if (res.ok) {
           triggerMobileHaptic('light', hapticsEnabled);
           showToast(res.message || 'CoinDCX order cancelled.', 2_800);
@@ -4558,7 +5104,16 @@ export const MobileApp: React.FC = () => {
         setCancellingCoinDcxOrderIds(new Set(inFlightCoinDcxCancelIdsRef.current));
       }
     },
-    [cloudState.token, cloudState.serverUrl, hapticsEnabled, showToast, refreshCoinDcxLiveAccount, scheduleCoinDcxFollowUpRefresh],
+    [
+      cloudState.token,
+      cloudState.refreshToken,
+      cloudState.serverUrl,
+      assertLiveTradingSecurityGate,
+      hapticsEnabled,
+      showToast,
+      refreshCoinDcxLiveAccount,
+      scheduleCoinDcxFollowUpRefresh,
+    ],
   );
 
   const handleOpenCoinDcxLeveragePicker = useCallback(() => {
@@ -6618,9 +7173,168 @@ export const MobileApp: React.FC = () => {
     </div>
   );
 
+  // Wait briefly for Android Keystore vault hydration on native startup before deciding auth screen
+  if (!vaultReady) {
+    return (
+      <div
+        data-testid="mobile-vault-hydrating"
+        style={{
+          width: '100%',
+          height: '100%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          backgroundColor: P.bg,
+          color: P.muted,
+          fontSize: 12,
+          fontWeight: 700,
+        }}
+      >
+        Unlocking secure session…
+      </div>
+    );
+  }
+
   // Require authentication before opening Mobile/Web charts (matches Insiderview Desktop AuthScreen!)
   if (!isAuthenticated) {
-    return <MobileAuthGate onAuthenticated={() => void runCloudSync().catch(() => {})} />;
+    return (
+      <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+        {authGateNotice && (
+          <div
+            data-testid="mobile-auth-gate-notice"
+            style={{
+              position: 'fixed',
+              top: 'calc(12px + env(safe-area-inset-top, 0px))',
+              left: 14,
+              right: 14,
+              zIndex: 100,
+              padding: '10px 12px',
+              borderRadius: 12,
+              backgroundColor: 'rgba(15, 23, 42, 0.96)',
+              border: '1px solid rgba(245, 158, 11, 0.5)',
+              color: '#fde68a',
+              fontSize: 12,
+              fontWeight: 700,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+            }}
+          >
+            <span>{authGateNotice}</span>
+            <button
+              type="button"
+              onClick={() => setAuthGateNotice(null)}
+              style={{ background: 'transparent', border: 'none', color: '#fde68a', cursor: 'pointer', fontWeight: 800 }}
+            >
+              ✕
+            </button>
+          </div>
+        )}
+        <MobileAuthGate
+          onAuthenticated={() => {
+            setAuthGateNotice(null);
+            void runCloudSync().catch(() => {});
+          }}
+        />
+      </div>
+    );
+  }
+
+  // Tier 1 Security: early-return full-screen Biometric Lock so ZERO trading screens, balances, or zIndex:10010 modals exist in DOM while locked!
+  if (appBiometricLocked) {
+    return (
+      <div
+        data-testid="mobile-biometric-lock-overlay"
+        style={{
+          position: 'fixed',
+          inset: 0,
+          zIndex: 10050,
+          backgroundColor: P.bg,
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: 24,
+          gap: 16,
+          textAlign: 'center',
+        }}
+      >
+        <div
+          style={{
+            width: 64,
+            height: 64,
+            borderRadius: 20,
+            backgroundColor: 'rgba(59, 130, 246, 0.14)',
+            border: '1px solid rgba(59, 130, 246, 0.4)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <Fingerprint size={34} color={P.accentText} />
+        </div>
+        <div>
+          <div style={{ fontSize: 18, fontWeight: 800, color: P.textStrong }}>Insiderview Locked</div>
+          <div style={{ fontSize: 12.5, color: P.muted, marginTop: 4 }}>
+            Verify with Fingerprint, Face, or Device PIN to resume trading.
+          </div>
+        </div>
+        {biometricUnlockError && (
+          <div
+            style={{
+              fontSize: 11.5,
+              color: '#f87171',
+              backgroundColor: 'rgba(239, 68, 68, 0.12)',
+              border: '1px solid rgba(239, 68, 68, 0.3)',
+              borderRadius: 10,
+              padding: '8px 12px',
+              maxWidth: 300,
+            }}
+          >
+            {biometricUnlockError}
+          </div>
+        )}
+        <button
+          type="button"
+          data-testid="mobile-biometric-unlock-btn"
+          disabled={biometricUnlockBusy}
+          onClick={() => void handleUnlockAppWithBiometrics()}
+          style={{
+            padding: '12px 24px',
+            borderRadius: 12,
+            border: 'none',
+            backgroundColor: P.accent,
+            color: '#ffffff',
+            fontSize: 13.5,
+            fontWeight: 800,
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            cursor: biometricUnlockBusy ? 'wait' : 'pointer',
+            opacity: biometricUnlockBusy ? 0.65 : 1,
+          }}
+        >
+          <ShieldCheck size={16} />
+          {biometricUnlockBusy ? 'Verifying…' : 'Unlock with Biometrics / PIN'}
+        </button>
+        <button
+          type="button"
+          onClick={handleSignOut}
+          style={{
+            background: 'transparent',
+            border: 'none',
+            color: P.muted,
+            fontSize: 12,
+            fontWeight: 700,
+            cursor: 'pointer',
+            marginTop: 6,
+          }}
+        >
+          Sign Out instead
+        </button>
+      </div>
+    );
   }
 
   return (
@@ -7419,6 +8133,8 @@ export const MobileApp: React.FC = () => {
             exitingCoinDcxPositionIds={exitingCoinDcxPositionIds}
             cancellingCoinDcxOrderIds={cancellingCoinDcxOrderIds}
             updatingCoinDcxTpSlIds={updatingCoinDcxTpSlIds}
+            deviceIntegrityBlocked={Boolean(deviceIntegrity && (!deviceIntegrity.ok || deviceIntegrity.liveTradingBlocked))}
+            deviceIntegrityReasons={deviceIntegrity?.reasons}
             onRefreshCoinDcxLive={handleRefreshCoinDcxLiveVoid}
             onOpenCoinDcxConnect={handleOpenCoinDcxConnect}
             onExitCoinDcxPosition={handleExitCoinDcxPosition}
@@ -7461,12 +8177,14 @@ export const MobileApp: React.FC = () => {
                   body: `Alert channel active on ${activeSymbol.symbol} (${timeframe}) · Sound: ${getAlertSoundLabel(alertSoundType)}.`,
                   symbol: activeSymbol.symbol,
                 }),
-                cloudState.token
-                  ? sendCloudTestPush({
-                      serverUrl: cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL,
-                      authToken: cloudState.token,
-                    })
-                  : Promise.resolve(null),
+                (async () => {
+                  const freshTok = await sharedCloudSyncClient.ensureFreshAccessToken();
+                  if (!freshTok) return null;
+                  return sendCloudTestPush({
+                    serverUrl: cloudState.serverUrl || DEFAULT_CLOUD_SYNC_URL,
+                    authToken: freshTok,
+                  });
+                })(),
               ]).then(([localOk, cloudRes]) => {
                 if (cloudRes && cloudRes.ok && cloudRes.sent > 0) {
                   showToast(`Test tray alert + ${cloudRes.sent} FCM background push sent!`, 3_500);
@@ -7517,9 +8235,20 @@ export const MobileApp: React.FC = () => {
             alertsCount={alerts.length}
             favoritesCount={favorites.length}
             onSignOut={handleSignOut}
+            onSignOutAllDevices={handleSignOutAllDevices}
             allowCoinDcxRealTrading={allowCoinDcxRealTrading}
             coinDcxLiveStatus={coinDcxLiveStatus}
             onOpenCoinDcxConnect={() => setCoinDcxConnectModalOpen(true)}
+            biometricAvailable={biometricStatus.available}
+            biometricAppLockEnabled={biometricAppLockEnabled}
+            onToggleBiometricAppLock={() => void handleToggleBiometricAppLock()}
+            biometricOrderLockEnabled={biometricOrderLockEnabled}
+            onToggleBiometricOrderLock={() => void handleToggleBiometricOrderLock()}
+            hardwareKeystoreActive={isNativeSecureVaultAvailable()}
+            screenPrivacyEnabled={screenPrivacyEnabled}
+            onToggleScreenPrivacy={() => void handleToggleScreenPrivacy()}
+            deviceIntegrity={deviceIntegrity}
+            onSensitiveModalChange={setMenuSensitiveModalOpen}
             onAccountDeleted={() => {
               try {
                 localStorage.removeItem(LOCAL_MOBILE_STATE_KEY);
@@ -11485,7 +12214,14 @@ export const MobileApp: React.FC = () => {
                     data-testid="mobile-update-install-cached-btn"
                     onClick={() => {
                       triggerMobileHaptic('success', hapticsEnabled);
-                      void installCachedNativeApk(mobileAppUpdate.latestVersion || undefined).then((res) => {
+                      void installCachedNativeApk(
+                        mobileAppUpdate.latestVersion || undefined,
+                        latestUpdateSha256Ref.current || mobileAppUpdate.apkSha256 || undefined,
+                        {
+                          sha256Url: mobileAppUpdate.apkSha256Url,
+                          apkFileName: mobileAppUpdate.apkFileName,
+                        },
+                      ).then((res) => {
                         if (res.ok) {
                           setUpdateDownloadState({
                             stage: 'installing',
@@ -11495,6 +12231,14 @@ export const MobileApp: React.FC = () => {
                           });
                         } else if (res.stage === 'not_cached') {
                           handleDirectInAppUpdate();
+                        } else if (res.stage === 'error' && res.error) {
+                          setUpdateDownloadState({
+                            stage: 'error',
+                            progress: 0,
+                            downloadedBytes: 0,
+                            totalBytes: 0,
+                            error: res.error,
+                          });
                         }
                       });
                     }}
@@ -11689,6 +12433,11 @@ export const MobileApp: React.FC = () => {
               authToken={cloudState.token}
               status={coinDcxLiveStatus}
               hapticsEnabled={hapticsEnabled}
+              deviceIntegrityBlocked={Boolean(deviceIntegrity && (!deviceIntegrity.ok || deviceIntegrity.liveTradingBlocked))}
+              deviceIntegrityReasons={deviceIntegrity?.reasons}
+              onBusyChange={(b) => {
+                coinDcxConnectBusyRef.current = b;
+              }}
               onUpdated={handleCoinDcxStatusUpdated}
               onClose={handleCloseCoinDcxConnect}
             />

@@ -266,7 +266,7 @@ describe('Unified 3-Platform Release & Auto-Update System (Web + Desktop + Andro
         );
       },
     });
-    expect(seenUrl).toBe('https://edge.test/api/app/latest-release?refresh=true');
+    expect(seenUrl).toBe('https://edge.test/api/app/latest-release?platform=android&refresh=true');
     expect(seenCache).toBe('no-store');
     expect(res.status).toBe('update-available');
     expect(res.latestVersion).toBe('0.2.0-beta.18');

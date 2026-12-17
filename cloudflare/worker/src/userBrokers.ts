@@ -267,47 +267,217 @@ async function sha256Hex(input: string): Promise<string> {
   return hex;
 }
 
-async function deriveUserVaultKey(env: WorkerEnv, userId: string): Promise<CryptoKey> {
-  const secret = String(env.JWT_SECRET || '').trim();
-  if (secret.length < 16) {
-    throw new Error('Server JWT_SECRET is not configured.');
-  }
+export function getVaultEncryptionMode(env: WorkerEnv): 'dedicated_vmk' | 'legacy_jwt_fallback' {
+  return String(env.VAULT_MASTER_KEY || '').trim().length >= 16
+    ? 'dedicated_vmk'
+    : 'legacy_jwt_fallback';
+}
+
+async function computeVaultKeyFingerprint(secret: string): Promise<string> {
+  const hex = await sha256Hex(`iv-vault-kid-v3:${secret}`);
+  return hex.slice(0, 8);
+}
+
+async function deriveVaultAesKeyHkdf(
+  secret: string,
+  saltLabel: string,
+  infoLabel: string,
+): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HKDF' }, false, ['deriveKey']);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: encoder.encode(saltLabel),
+      info: encoder.encode(infoLabel),
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+async function deriveLegacyVaultAesKeyFromSecret(
+  secret: string,
+  domain: string,
+  userId: string,
+): Promise<CryptoKey> {
   const material = await crypto.subtle.digest(
     'SHA-256',
-    encoder.encode(`${secret}::user-broker-vault-v1::${userId}`),
+    encoder.encode(`${secret}::${domain}::${userId}`),
   );
   return crypto.subtle.importKey('raw', material, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
+function normalizeVaultBrokerScope(brokerId?: string): string {
+  const clean = String(brokerId || 'default').trim().toLowerCase();
+  return clean || 'default';
+}
+
+/**
+ * Encrypts per-user broker/exchange credentials using AES-256-GCM.
+ * - Tier 3 Audited (v3): uses WebCrypto HKDF-SHA256 with dedicated `VAULT_MASTER_KEY`,
+ *   embeds a non-secret 8-hex key-ID (`v3:<kid8>:...`) for zero-downtime rotation detection,
+ *   and binds AAD to both `userId` and `brokerId` (blocking cross-row / cross-broker swap attacks).
+ * - Fails loudly if `VAULT_MASTER_KEY` is explicitly provided but dangerously short (< 16 chars).
+ * - Falls back to `v1:` (`JWT_SECRET`) only when `VAULT_MASTER_KEY` is unset.
+ */
 export async function encryptBrokerCredentials(
   env: WorkerEnv,
   userId: string,
   payload: Record<string, unknown>,
+  brokerId?: string,
 ): Promise<string> {
-  const key = await deriveUserVaultKey(env, userId);
+  const vmk = String(env.VAULT_MASTER_KEY || '').trim();
+  if (vmk.length > 0 && vmk.length < 16) {
+    throw new Error('Server VAULT_MASTER_KEY is too short (minimum 16 characters required).');
+  }
   const iv = new Uint8Array(new ArrayBuffer(12));
   crypto.getRandomValues(iv);
   const plain = encoder.encode(JSON.stringify(payload));
+  const brokerScope = normalizeVaultBrokerScope(brokerId);
+
+  if (vmk.length >= 16) {
+    const kid = await computeVaultKeyFingerprint(vmk);
+    const key = await deriveVaultAesKeyHkdf(
+      vmk,
+      'insiderview-broker-vault-hkdf-salt-v3',
+      `user-broker-vault-v3|${userId}|${brokerScope}`,
+    );
+    const aad = encoder.encode(`iv-broker-vault-v3:${userId}:${brokerScope}`);
+    const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, plain);
+    return `v3:${kid}:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(cipherBuf))}`;
+  }
+
+  const jwtSecret = String(env.JWT_SECRET || '').trim();
+  if (jwtSecret.length < 16) {
+    throw new Error('Server VAULT_MASTER_KEY or JWT_SECRET is not configured.');
+  }
+  const key = await deriveLegacyVaultAesKeyFromSecret(jwtSecret, 'user-broker-vault-v1', userId);
   const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain);
   return `v1:${bytesToBase64(iv)}:${bytesToBase64(new Uint8Array(cipherBuf))}`;
 }
 
+export function needsVaultReEncryption(env: WorkerEnv, encoded: string): boolean {
+  const vmk = String(env.VAULT_MASTER_KEY || '').trim();
+  if (vmk.length < 16) return false;
+  return !String(encoded || '').startsWith('v3:');
+}
+
+export interface DecryptedBrokerCredentialsResult {
+  data: Record<string, unknown> | null;
+  needsReEncrypt: boolean;
+}
+
+/**
+ * Decrypts per-user broker/exchange credentials with zero-downtime key rotation and
+ * signals `needsReEncrypt` whenever an older format (`v1:`, `v2:vmk:`) OR previous rotation
+ * key (`VAULT_MASTER_KEY_PREV`) was used so callers can lazily upgrade via Compare-And-Swap.
+ */
+export async function decryptBrokerCredentialsDetailed(
+  env: WorkerEnv,
+  userId: string,
+  encoded: string,
+  brokerId?: string,
+): Promise<DecryptedBrokerCredentialsResult> {
+  const raw = String(encoded || '');
+  const parts = raw.split(':');
+  const vmk = String(env.VAULT_MASTER_KEY || '').trim();
+  const vmkPrev = String(env.VAULT_MASTER_KEY_PREV || '').trim();
+  const jwtSecret = String(env.JWT_SECRET || '').trim();
+  const brokerScope = normalizeVaultBrokerScope(brokerId);
+
+  if (parts.length === 4 && parts[0] === 'v3') {
+    let iv: Uint8Array<ArrayBuffer>;
+    let cipher: Uint8Array<ArrayBuffer>;
+    try {
+      iv = base64ToBytes(parts[2]);
+      cipher = base64ToBytes(parts[3]);
+    } catch {
+      return { data: null, needsReEncrypt: false };
+    }
+    const aad = encoder.encode(`iv-broker-vault-v3:${userId}:${brokerScope}`);
+    const attempts: Array<{ secret: string; isPrev: boolean }> = [];
+    if (vmk.length >= 16) attempts.push({ secret: vmk, isPrev: false });
+    if (vmkPrev.length >= 16 && vmkPrev !== vmk) attempts.push({ secret: vmkPrev, isPrev: true });
+
+    for (const { secret, isPrev } of attempts) {
+      try {
+        const key = await deriveVaultAesKeyHkdf(
+          secret,
+          'insiderview-broker-vault-hkdf-salt-v3',
+          `user-broker-vault-v3|${userId}|${brokerScope}`,
+        );
+        const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, cipher);
+        const parsed = JSON.parse(decoder.decode(plainBuf)) as Record<string, unknown>;
+        return { data: parsed, needsReEncrypt: isPrev && vmk.length >= 16 };
+      } catch {
+        // Try next candidate rotation key
+      }
+    }
+    return { data: null, needsReEncrypt: false };
+  }
+
+  if (parts.length === 4 && parts[0] === 'v2' && parts[1] === 'vmk') {
+    let iv: Uint8Array<ArrayBuffer>;
+    let cipher: Uint8Array<ArrayBuffer>;
+    try {
+      iv = base64ToBytes(parts[2]);
+      cipher = base64ToBytes(parts[3]);
+    } catch {
+      return { data: null, needsReEncrypt: false };
+    }
+    const aad = encoder.encode(`iv-broker-vault-v2:${userId}`);
+    const candidates = [vmk, vmkPrev].filter((s) => s.length >= 16);
+    for (const secret of candidates) {
+      try {
+        const key = await deriveLegacyVaultAesKeyFromSecret(secret, 'user-broker-vault-v2-vmk', userId);
+        const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, cipher);
+        const parsed = JSON.parse(decoder.decode(plainBuf)) as Record<string, unknown>;
+        return { data: parsed, needsReEncrypt: vmk.length >= 16 };
+      } catch {
+        // Try next candidate rotation key
+      }
+    }
+    return { data: null, needsReEncrypt: false };
+  }
+
+  if (parts.length === 3 && parts[0] === 'v1') {
+    let iv: Uint8Array<ArrayBuffer>;
+    let cipher: Uint8Array<ArrayBuffer>;
+    try {
+      iv = base64ToBytes(parts[1]);
+      cipher = base64ToBytes(parts[2]);
+    } catch {
+      return { data: null, needsReEncrypt: false };
+    }
+    const candidates = [jwtSecret, vmk, vmkPrev].filter((s) => s.length >= 16);
+    for (const secret of candidates) {
+      try {
+        const key = await deriveLegacyVaultAesKeyFromSecret(secret, 'user-broker-vault-v1', userId);
+        const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+        const parsed = JSON.parse(decoder.decode(plainBuf)) as Record<string, unknown>;
+        return { data: parsed, needsReEncrypt: vmk.length >= 16 };
+      } catch {
+        // Try next candidate key
+      }
+    }
+  }
+  return { data: null, needsReEncrypt: false };
+}
+
+/**
+ * Backwards-compatible wrapper returning decrypted credentials or `null`.
+ */
 export async function decryptBrokerCredentials(
   env: WorkerEnv,
   userId: string,
   encoded: string,
+  brokerId?: string,
 ): Promise<Record<string, unknown> | null> {
-  try {
-    const parts = String(encoded || '').split(':');
-    if (parts.length !== 3 || parts[0] !== 'v1') return null;
-    const iv = base64ToBytes(parts[1]);
-    const cipher = base64ToBytes(parts[2]);
-    const key = await deriveUserVaultKey(env, userId);
-    const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
-    return JSON.parse(decoder.decode(plainBuf)) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  const { data } = await decryptBrokerCredentialsDetailed(env, userId, encoded, brokerId);
+  return data;
 }
 
 export function maskBrokerLabel(raw: string): string {
@@ -789,7 +959,7 @@ export async function connectUserBroker(
     .first<{ broker_id: string }>();
   const shouldBePrimary = !existingPrimary || existingPrimary.broker_id === brokerId ? 1 : 0;
 
-  const encryptedPayload = await encryptBrokerCredentials(env, userId, storableCreds);
+  const encryptedPayload = await encryptBrokerCredentials(env, userId, { ...storableCreds, brokerId }, brokerId);
   await env.DB.prepare(
     `INSERT INTO user_broker_connections
        (user_id, broker_id, status, verified, is_primary, connect_mode, client_label, encrypted_payload, connected_at_ms, updated_at_ms)
@@ -949,7 +1119,30 @@ async function getPrimaryConnectedBrokerSession(
     .bind(userId)
     .first<{ broker_id: string; encrypted_payload: string }>();
   if (!row || !isValidIndianBrokerId(row.broker_id)) return null;
-  const creds = await decryptBrokerCredentials(env, userId, row.encrypted_payload);
+  const { data: creds, needsReEncrypt } = await decryptBrokerCredentialsDetailed(
+    env,
+    userId,
+    row.encrypted_payload,
+    row.broker_id,
+  );
+  if (!creds) return null;
+  if (typeof creds.brokerId === 'string' && creds.brokerId.trim() && creds.brokerId.trim() !== row.broker_id) {
+    return null;
+  }
+  if (needsReEncrypt) {
+    try {
+      const upgraded = await encryptBrokerCredentials(env, userId, { ...creds, brokerId: row.broker_id }, row.broker_id);
+      await env.DB.prepare(
+        `UPDATE user_broker_connections
+         SET encrypted_payload = ?, updated_at_ms = ?
+         WHERE user_id = ? AND broker_id = ? AND encrypted_payload = ?`,
+      )
+        .bind(upgraded, Date.now(), userId, row.broker_id, row.encrypted_payload)
+        .run();
+    } catch {
+      // Best-effort CAS lazy migration to current VAULT_MASTER_KEY
+    }
+  }
   const accessToken = typeof creds?.accessToken === 'string' ? creds.accessToken.trim() : '';
   if (!accessToken) return null;
   return {
