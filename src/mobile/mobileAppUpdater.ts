@@ -109,9 +109,17 @@ export function parseApkSha256FromSums(
 }
 
 function isTrustedSha256Url(rawUrl?: string | null): boolean {
-  if (!rawUrl || !rawUrl.startsWith('https://') || rawUrl.length > 2048) return false;
-  const lowerRaw = rawUrl.toLowerCase();
-  if (rawUrl.includes('\\') || lowerRaw.includes('%2e') || lowerRaw.includes('%2f') || lowerRaw.includes('%5c')) {
+  if (!rawUrl || !rawUrl.startsWith('https://') || rawUrl.length > 4096) return false;
+  if (rawUrl.includes('#') || /[\u0000-\u001F\u007F]/.test(rawUrl)) return false;
+  const qIdx = rawUrl.indexOf('?');
+  const rawOriginAndPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const lowerOriginAndPath = rawOriginAndPath.toLowerCase();
+  if (
+    rawOriginAndPath.includes('\\') ||
+    lowerOriginAndPath.includes('%2e') ||
+    lowerOriginAndPath.includes('%2f') ||
+    lowerOriginAndPath.includes('%5c')
+  ) {
     return false;
   }
   try {
@@ -119,11 +127,19 @@ function isTrustedSha256Url(rawUrl?: string | null): boolean {
     if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443')) {
       return false;
     }
+    const lowerPath = u.pathname.toLowerCase();
+    if (
+      u.pathname.includes('\\') ||
+      lowerPath.includes('%2e') ||
+      lowerPath.includes('%2f') ||
+      lowerPath.includes('%5c') ||
+      u.pathname.split('/').some((seg) => seg === '.' || seg === '..')
+    ) {
+      return false;
+    }
     const host = u.hostname.toLowerCase();
     if (host === 'github.com' || host === 'www.github.com') {
-      return u.pathname
-        .toLowerCase()
-        .startsWith(`/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/download/`.toLowerCase());
+      return lowerPath.startsWith(`/${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}/releases/download/`.toLowerCase());
     }
     return host === 'insiderview-cloud-sync.insiderview-app.workers.dev';
   } catch {

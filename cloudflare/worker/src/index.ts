@@ -46,7 +46,7 @@ import {
   updateUserTradingRiskCaps,
   type UpdateRiskCapsInput,
 } from './tier3Security';
-import { resolveLatestReleasePayload } from './latestRelease';
+import { fetchTrustedGithubAssetResponse, resolveLatestReleasePayload } from './latestRelease';
 import {
   getAuthProvidersInfo,
   handleEmailOtpRequest,
@@ -2581,10 +2581,41 @@ export async function handleWorkerRequest(
       repo: 'insiderview',
       platform,
     });
-    const androidMeta = resolved.status === 200 && resolved.payload.ok ? resolved.payload.android : null;
+    let responsePayload = resolved.payload;
+    if (
+      resolved.status === 200 &&
+      resolved.payload.ok &&
+      (platform || '').trim().toLowerCase() === 'android' &&
+      url.hostname.toLowerCase() === 'insiderview-cloud-sync.insiderview-app.workers.dev' &&
+      resolved.payload.android?.downloadUrl?.startsWith('https://github.com/ibsvishal16/insiderview/releases/download/')
+    ) {
+      const tag = resolved.payload.tagName;
+      const version = tag.replace(/^v/i, '').trim();
+      const expectedApkName = `Insiderview-Mobile-${version}.apk`;
+      if (
+        /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/i.test(tag) &&
+        tag.length <= 64 &&
+        resolved.payload.android.fileName === expectedApkName
+      ) {
+        // Serve zero-redirect same-origin Worker download URLs on production Workers host so older APKs
+        // (beta.40/beta.41) whose native allowlist tripped on signed CDN `%2F` query strings can
+        // still self-update 1-tap cleanly, while still enforcing SHA-256 + signing-cert pins.
+        responsePayload = {
+          ...resolved.payload,
+          android: {
+            ...resolved.payload.android,
+            downloadUrl: `${url.origin}/api/app/android-apk?tag=${tag}&file=${expectedApkName}`,
+            sha256Url: resolved.payload.android.sha256Url
+              ? `${url.origin}/api/app/android-sha256?tag=${tag}&asset=SHA256SUMS.txt`
+              : null,
+          },
+        };
+      }
+    }
+    const androidMeta = responsePayload.ok ? responsePayload.android : null;
     const missingSha = Boolean(androidMeta?.sha256Url && !androidMeta?.sha256);
     return jsonResponse(
-      resolved.payload,
+      responsePayload,
       resolved.status,
       cors,
       {
@@ -2596,6 +2627,95 @@ export async function handleWorkerRequest(
             : 'no-store',
       },
     );
+  }
+
+  // 10b. Zero-redirect signed Android release APK & checksum manifest relay (official tag-locked release files only)
+  if ((pathname === '/api/app/android-apk' || pathname === '/api/app/android-sha256') && request.method === 'GET') {
+    const tag = (url.searchParams.get('tag') || '').trim();
+    if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/i.test(tag) || tag.length > 64) {
+      return jsonResponse({ ok: false, error: 'Invalid release tag.' }, 400, cors, { 'Cache-Control': 'no-store' });
+    }
+    const version = tag.replace(/^v/i, '').trim();
+    const expectedApkName = `Insiderview-Mobile-${version}.apk`;
+    if (pathname === '/api/app/android-apk') {
+      const requestedFile = (url.searchParams.get('file') || expectedApkName).trim();
+      if (requestedFile !== expectedApkName) {
+        return jsonResponse({ ok: false, error: 'Invalid APK filename.' }, 400, cors, { 'Cache-Control': 'no-store' });
+      }
+    }
+    const ipHash = await getHashedClientIp(request);
+    const dlRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `release:asset:${ipHash}`,
+      maxAttempts: 40,
+      windowMs: 10 * 60 * 1000,
+      blockMs: 10 * 60 * 1000,
+    });
+    if (!dlRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many download requests. Please retry shortly.' }, 429, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    const assetName = pathname === '/api/app/android-apk' ? expectedApkName : 'SHA256SUMS.txt';
+    const upstreamUrl = `https://github.com/ibsvishal16/insiderview/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(assetName)}`;
+    const upstreamRes = await fetchTrustedGithubAssetResponse(fetchFn, upstreamUrl, 'ibsvishal16', 'insiderview', {
+      accept: pathname === '/api/app/android-apk' ? 'application/vnd.android.package-archive, */*' : 'text/plain, */*',
+      timeoutMs: 15_000,
+    });
+    if (!upstreamRes || !upstreamRes.ok) {
+      return jsonResponse(
+        { ok: false, error: 'Release asset unavailable.' },
+        upstreamRes?.status === 404 ? 404 : 502,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    if (pathname === '/api/app/android-sha256') {
+      const cl = Number(upstreamRes.headers.get('content-length') || 0);
+      if (Number.isFinite(cl) && cl > 64 * 1024) {
+        return jsonResponse({ ok: false, error: 'Checksum manifest exceeds size limit.' }, 502, cors, {
+          'Cache-Control': 'no-store',
+        });
+      }
+      const text = await upstreamRes.text();
+      if (text.length > 64 * 1024) {
+        return jsonResponse({ ok: false, error: 'Checksum manifest exceeds size limit.' }, 502, cors, {
+          'Cache-Control': 'no-store',
+        });
+      }
+      return new Response(text, {
+        status: 200,
+        headers: {
+          ...cors,
+          ...SECURITY_RESPONSE_HEADERS,
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=300, s-maxage=300',
+        },
+      });
+    }
+
+    const clRaw = upstreamRes.headers.get('content-length');
+    const clNum = clRaw ? Number(clRaw) : 0;
+    if (clNum > 80 * 1024 * 1024) {
+      return jsonResponse({ ok: false, error: 'APK exceeds maximum allowed size.' }, 502, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    const headers: Record<string, string> = {
+      ...cors,
+      ...SECURITY_RESPONSE_HEADERS,
+      'Content-Type': 'application/vnd.android.package-archive',
+      'Content-Disposition': `attachment; filename="${expectedApkName}"`,
+      'Cache-Control': 'public, max-age=300, s-maxage=300',
+    };
+    if (clRaw && Number.isFinite(clNum) && clNum > 0) {
+      headers['Content-Length'] = clRaw;
+    }
+    return new Response(upstreamRes.body, {
+      status: 200,
+      headers,
+    });
   }
 
   return jsonResponse({ ok: false, error: `Route not found: ${pathname}` }, 404, cors);

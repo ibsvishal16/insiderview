@@ -12346,6 +12346,33 @@ export const MobileApp: React.FC = () => {
                           ? 'Retry Update'
                           : 'Update Now'}
                   </button>
+                  {updateDownloadState?.stage === 'error' &&
+                    (mobileAppUpdate.releaseUrl || mobileAppUpdate.apkDownloadUrl) && (
+                      <button
+                        type="button"
+                        data-testid="mobile-update-browser-btn"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          const fallbackUrl = mobileAppUpdate.releaseUrl || mobileAppUpdate.apkDownloadUrl;
+                          if (fallbackUrl) {
+                            void openNativeExternalBrowser(fallbackUrl);
+                          }
+                        }}
+                        style={{
+                          height: 40,
+                          padding: '0 12px',
+                          borderRadius: 10,
+                          border: `1px solid ${P.borderStrong}`,
+                          backgroundColor: P.surfaceAlt,
+                          color: P.textStrong,
+                          fontSize: 12,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        Browser
+                      </button>
+                    )}
                 </>
               )}
             </div>

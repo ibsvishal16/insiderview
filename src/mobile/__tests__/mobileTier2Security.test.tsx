@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import workerEntry, { handleWorkerRequest } from '../../../cloudflare/worker/src/index';
-import { parseSha256FromSumsText } from '../../../cloudflare/worker/src/latestRelease';
+import { isTrustedGithubAssetUrl, parseSha256FromSumsText } from '../../../cloudflare/worker/src/latestRelease';
 import {
   consumeAndVerifyIntegrityNonce,
   issueIntegrityChallengeNonce,
@@ -338,6 +338,11 @@ describe('Tier 2 Anti-Tamper & Banking-Grade Mobile Security (Audited)', () => {
       'utf-8',
     );
     expect(javaSource).not.toContain('lower.endsWith(".githubusercontent.com")');
+    expect(javaSource).not.toContain('lowerRaw.contains("%2f")');
+    expect(javaSource).toContain('lowerOriginAndPath.contains("%2f")');
+    expect(javaSource).toContain('"release-assets.githubusercontent.com"');
+    expect(javaSource).toContain('"objects.githubusercontent.com"');
+    expect(javaSource).toContain('"github-releases.githubusercontent.com"');
     expect(javaSource).toContain('GET_SIGNING_CERTIFICATES | (long) PackageManager.GET_SIGNATURES');
     expect(javaSource).toContain('parseTrustedUpdateUri');
     expect(javaSource).toContain('MAX_VALID_APK_BYTES');
@@ -388,6 +393,150 @@ describe('Tier 2 Anti-Tamper & Banking-Grade Mobile Security (Audited)', () => {
     for (const pin of pins) {
       expect(Buffer.from(pin, 'base64').length).toBe(32);
     }
+  });
+
+  it('allows signed GitHub CDN %2F query redirects, heals SHA-256 across 302 redirects, and proxies zero-redirect APK/SHA-256 safely', async () => {
+    const signedCdnShaRedirect =
+      'https://release-assets.githubusercontent.com/github-production-release-asset/1476573444/188cd095-976d-4403-b425-00743bbda6c1?sp=r&sv=2018-11-09&sig=eJD9uIxBormXictWcMp%2F8wVJVE79uYW2X6mNSFdq6Pc%3D&response-content-disposition=attachment%3B%20filename%3DSHA256SUMS.txt&response-content-type=application%2Foctet-stream';
+    const signedCdnApkRedirect =
+      'https://release-assets.githubusercontent.com/github-production-release-asset/1476573444/0d542e5a-e7dd-4c1a-a69e-3411cc443d68?sp=r&sig=ANhJ1ggzHFkCNGIxLZlDs4GkLvevMuUgRvxzPNzmqio%3D&response-content-type=application%2Fvnd.android.package-archive';
+
+    // Redirect hop MUST allow %2F in signed SAS query params while blocking hop-0 CDN & encoded path traversal
+    expect(isTrustedGithubAssetUrl(signedCdnShaRedirect, 'ibsvishal16', 'insiderview', true)).toBe(true);
+    expect(isTrustedGithubAssetUrl(signedCdnApkRedirect, 'ibsvishal16', 'insiderview', true)).toBe(true);
+    expect(isTrustedGithubAssetUrl(signedCdnApkRedirect, 'ibsvishal16', 'insiderview', false)).toBe(false);
+    expect(
+      isTrustedGithubAssetUrl(
+        'https://release-assets.githubusercontent.com/path%2Ftraversal/file.apk?ok=1',
+        'ibsvishal16',
+        'insiderview',
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      isTrustedGithubAssetUrl(
+        'https://github.com/ibsvishal16/insiderview/releases/download/v1/%2e%2e/evil.apk',
+        'ibsvishal16',
+        'insiderview',
+        false,
+      ),
+    ).toBe(false);
+
+    // Client resolveExpectedApkSha256 permits %2F in query string but rejects %2F in path
+    expect(
+      await resolveExpectedApkSha256(
+        {
+          status: 'update-available',
+          currentVersion: '0.2.0-beta.41',
+          latestVersion: '0.2.0-beta.42',
+          tagName: 'v0.2.0-beta.42',
+          apkDownloadUrl: 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.42/Insiderview-Mobile-0.2.0-beta.42.apk',
+          apkFileName: 'Insiderview-Mobile-0.2.0-beta.42.apk',
+          apkSizeBytes: 1_680_000,
+          apkSha256: null,
+          apkSha256Url:
+            'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.42/SHA256SUMS.txt?sig=a%2Fb',
+          releaseUrl: null,
+          releaseNotes: null,
+          publishedAt: null,
+          checkedAtIso: new Date().toISOString(),
+          error: null,
+        },
+        (async () =>
+          new Response(`${VALID_APK_SHA}  Insiderview-Mobile-0.2.0-beta.42.apk\n`, {
+            status: 200,
+          })) as unknown as typeof fetch,
+      ),
+    ).toBe(VALID_APK_SHA);
+
+    const { db } = createRealSqliteD1();
+    const env = { DB: db, JWT_SECRET: TEST_SECRET } as WorkerEnv;
+    const ghReleases = [
+      {
+        tag_name: 'v0.2.0-beta.42',
+        name: 'Insiderview v0.2.0-beta.42',
+        draft: false,
+        prerelease: true,
+        assets: [
+          {
+            name: 'Insiderview-Mobile-0.2.0-beta.42.apk',
+            size: 1_680_000,
+            browser_download_url:
+              'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.42/Insiderview-Mobile-0.2.0-beta.42.apk',
+          },
+          {
+            name: 'SHA256SUMS.txt',
+            size: 210,
+            browser_download_url:
+              'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.42/SHA256SUMS.txt',
+          },
+        ],
+      },
+    ];
+    const mockFetch = async (input: string) => {
+      if (input === 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.42/SHA256SUMS.txt') {
+        return new Response(null, { status: 302, headers: { Location: signedCdnShaRedirect } });
+      }
+      if (input === signedCdnShaRedirect) {
+        return new Response(`${VALID_APK_SHA}  Insiderview-Mobile-0.2.0-beta.42.apk\n`, { status: 200 });
+      }
+      if (input === 'https://github.com/ibsvishal16/insiderview/releases/download/v0.2.0-beta.42/Insiderview-Mobile-0.2.0-beta.42.apk') {
+        return new Response(null, { status: 302, headers: { Location: signedCdnApkRedirect } });
+      }
+      if (input === signedCdnApkRedirect) {
+        return new Response(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
+          status: 200,
+          headers: { 'Content-Length': '4', 'Content-Type': 'application/vnd.android.package-archive' },
+        });
+      }
+      return new Response(JSON.stringify(ghReleases), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+
+    // Production Workers origin exposes zero-redirect URLs + embedded SHA-256 hydrated through 302 CDN redirect
+    const latestRes = await handleWorkerRequest(
+      new Request(`${WORKER_ORIGIN}/api/app/latest-release?platform=android`),
+      env,
+      mockFetch,
+    );
+    expect(latestRes.status).toBe(200);
+    const latestJson = (await latestRes.json()) as {
+      android: { downloadUrl: string; sha256?: string | null; sha256Url?: string | null };
+    };
+    expect(latestJson.android.sha256).toBe(VALID_APK_SHA);
+    expect(latestJson.android.downloadUrl).toBe(
+      `${WORKER_ORIGIN}/api/app/android-apk?tag=v0.2.0-beta.42&file=Insiderview-Mobile-0.2.0-beta.42.apk`,
+    );
+    expect(latestJson.android.sha256Url).toBe(
+      `${WORKER_ORIGIN}/api/app/android-sha256?tag=v0.2.0-beta.42&asset=SHA256SUMS.txt`,
+    );
+
+    const apkRes = await handleWorkerRequest(new Request(latestJson.android.downloadUrl), env, mockFetch);
+    expect(apkRes.status).toBe(200);
+    expect(apkRes.headers.get('Content-Type')).toBe('application/vnd.android.package-archive');
+    expect(apkRes.headers.get('Content-Length')).toBe('4');
+    const apkBytes = new Uint8Array(await apkRes.arrayBuffer());
+    expect(Array.from(apkBytes)).toEqual([0x50, 0x4b, 0x03, 0x04]);
+
+    const shaRes = await handleWorkerRequest(new Request(latestJson.android.sha256Url!), env, mockFetch);
+    expect(shaRes.status).toBe(200);
+    expect(await shaRes.text()).toContain(VALID_APK_SHA);
+
+    // Tampered tag or APK filename must be rejected cleanly with 400
+    const badTag = await handleWorkerRequest(
+      new Request(`${WORKER_ORIGIN}/api/app/android-apk?tag=v1/../../evil&file=evil.apk`),
+      env,
+      mockFetch,
+    );
+    expect(badTag.status).toBe(400);
+    const badFile = await handleWorkerRequest(
+      new Request(`${WORKER_ORIGIN}/api/app/android-apk?tag=v0.2.0-beta.42&file=evil.apk`),
+      env,
+      mockFetch,
+    );
+    expect(badFile.status).toBe(400);
+
+    const mobileAppSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/mobile/MobileApp.tsx'), 'utf-8');
+    expect(mobileAppSrc).toContain('mobile-update-browser-btn');
   });
 
   it('enforces full Play Integrity verification matrix (real RS256 OAuth, cert pinning, licensing, purpose binding, 401 retry, and fail-closed nonces)', async () => {

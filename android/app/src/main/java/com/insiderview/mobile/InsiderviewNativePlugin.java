@@ -276,27 +276,32 @@ public class InsiderviewNativePlugin extends Plugin {
 
     /**
      * Hop-aware, strict java.net.URI allowlist for APK & checksum downloads.
-     * - Rejects backslashes, dot-segments (`..`/`.`), encoded `%2e`/`%2f`/`%5c`, control chars,
-     *   embedded userinfo, and non-443 ports.
+     * - Rejects backslashes, dot-segments (`..`/`.`), encoded `%2e`/`%2f`/`%5c` in origin/path,
+     *   control chars, fragments, embedded userinfo, and non-443 ports.
+     * - Signed GitHub CDN redirect query parameters (e.g. `sig=...%2F...`,
+     *   `response-content-type=application%2Fvnd.android.package-archive`) are permitted on the query string.
      * - Hop 0 (initial URL) ONLY allows official `github.com/ibsvishal16/insiderview/releases/download/...`
      *   or the pinned Insiderview Worker host (blocking arbitrary public GitHub CDN links on hop 0!).
      * - Redirect hops (`isRedirectHop = true`) additionally permit exact GitHub release CDN hosts
-     *   (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`).
+     *   (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`).
      */
     private URI parseTrustedUpdateUri(String rawUrl, boolean isRedirectHop) {
-        if (rawUrl == null || rawUrl.length() > 2048 || !rawUrl.startsWith("https://")) return null;
-        String lowerRaw = rawUrl.toLowerCase(Locale.US);
-        if (
-            rawUrl.indexOf('\\') >= 0 ||
-            lowerRaw.contains("%2e") ||
-            lowerRaw.contains("%2f") ||
-            lowerRaw.contains("%5c")
-        ) {
-            return null;
-        }
+        if (rawUrl == null || rawUrl.length() > 4096 || !rawUrl.startsWith("https://")) return null;
+        if (rawUrl.indexOf('#') >= 0) return null;
         for (int i = 0; i < rawUrl.length(); i++) {
             char c = rawUrl.charAt(i);
             if (c <= 0x1F || c == 0x7F) return null;
+        }
+        int qIdx = rawUrl.indexOf('?');
+        String rawOriginAndPath = qIdx >= 0 ? rawUrl.substring(0, qIdx) : rawUrl;
+        String lowerOriginAndPath = rawOriginAndPath.toLowerCase(Locale.US);
+        if (
+            rawOriginAndPath.indexOf('\\') >= 0 ||
+            lowerOriginAndPath.contains("%2e") ||
+            lowerOriginAndPath.contains("%2f") ||
+            lowerOriginAndPath.contains("%5c")
+        ) {
+            return null;
         }
         try {
             URI uri = new URI(rawUrl);
@@ -307,7 +312,7 @@ public class InsiderviewNativePlugin extends Plugin {
             if (scheme == null || !scheme.equalsIgnoreCase("https") || host == null || rawAuthority == null) {
                 return null;
             }
-            if (uri.getRawUserInfo() != null) return null;
+            if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) return null;
             int port = uri.getPort();
             if (port != -1 && port != 443) return null;
             String lowerHost = host.toLowerCase(Locale.US);
@@ -316,6 +321,15 @@ public class InsiderviewNativePlugin extends Plugin {
                 return null;
             }
             if (rawPath == null || rawPath.isEmpty()) return null;
+            String lowerPath = rawPath.toLowerCase(Locale.US);
+            if (
+                rawPath.indexOf('\\') >= 0 ||
+                lowerPath.contains("%2e") ||
+                lowerPath.contains("%2f") ||
+                lowerPath.contains("%5c")
+            ) {
+                return null;
+            }
             // Reject any path containing `.` or `..` segments before or after normalization
             String[] segments = rawPath.split("/");
             for (String seg : segments) {
@@ -333,7 +347,8 @@ public class InsiderviewNativePlugin extends Plugin {
             if (
                 isRedirectHop &&
                 (lowerHost.equals("objects.githubusercontent.com") ||
-                    lowerHost.equals("release-assets.githubusercontent.com"))
+                    lowerHost.equals("release-assets.githubusercontent.com") ||
+                    lowerHost.equals("github-releases.githubusercontent.com"))
             ) {
                 return uri;
             }

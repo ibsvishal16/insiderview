@@ -293,15 +293,23 @@ async function fetchReleaseWithTimeout(
   }
 }
 
-function isTrustedGithubAssetUrl(
+export function isTrustedGithubAssetUrl(
   rawUrl: string,
   owner: string,
   repo: string,
   isRedirectHop: boolean,
 ): boolean {
-  if (!rawUrl || !rawUrl.startsWith('https://') || rawUrl.length > 2048) return false;
-  const lowerRaw = rawUrl.toLowerCase();
-  if (rawUrl.includes('\\') || lowerRaw.includes('%2e') || lowerRaw.includes('%2f') || lowerRaw.includes('%5c')) {
+  if (!rawUrl || !rawUrl.startsWith('https://') || rawUrl.length > 4096) return false;
+  if (rawUrl.includes('#') || /[\u0000-\u001F\u007F]/.test(rawUrl)) return false;
+  const qIdx = rawUrl.indexOf('?');
+  const rawOriginAndPath = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const lowerOriginAndPath = rawOriginAndPath.toLowerCase();
+  if (
+    rawOriginAndPath.includes('\\') ||
+    lowerOriginAndPath.includes('%2e') ||
+    lowerOriginAndPath.includes('%2f') ||
+    lowerOriginAndPath.includes('%5c')
+  ) {
     return false;
   }
   try {
@@ -309,14 +317,26 @@ function isTrustedGithubAssetUrl(
     if (u.protocol !== 'https:' || u.username || u.password || (u.port && u.port !== '443')) {
       return false;
     }
+    const lowerPath = u.pathname.toLowerCase();
+    if (
+      u.pathname.includes('\\') ||
+      lowerPath.includes('%2e') ||
+      lowerPath.includes('%2f') ||
+      lowerPath.includes('%5c') ||
+      u.pathname.split('/').some((seg) => seg === '.' || seg === '..')
+    ) {
+      return false;
+    }
     const host = u.hostname.toLowerCase();
     const expectedPrefix = `/${owner}/${repo}/releases/download/`.toLowerCase();
     if (host === 'github.com' || host === 'www.github.com') {
-      return u.pathname.toLowerCase().startsWith(expectedPrefix);
+      return lowerPath.startsWith(expectedPrefix);
     }
     if (
       isRedirectHop &&
-      (host === 'objects.githubusercontent.com' || host === 'release-assets.githubusercontent.com')
+      (host === 'objects.githubusercontent.com' ||
+        host === 'release-assets.githubusercontent.com' ||
+        host === 'github-releases.githubusercontent.com')
     ) {
       return true;
     }
@@ -324,6 +344,53 @@ function isTrustedGithubAssetUrl(
   } catch {
     return false;
   }
+}
+
+export async function fetchTrustedGithubAssetResponse(
+  fetchFn: ReleaseFetchLike,
+  initialUrl: string,
+  owner: string,
+  repo: string,
+  opts?: { accept?: string; timeoutMs?: number },
+): Promise<Response | null> {
+  if (!isTrustedGithubAssetUrl(initialUrl, owner, repo, false)) {
+    return null;
+  }
+  let currentUrl = initialUrl;
+  const accept = opts?.accept || '*/*';
+  const timeoutMs = opts?.timeoutMs ?? 8_000;
+  for (let hop = 0; hop < 6; hop += 1) {
+    const res = await fetchReleaseWithTimeout(
+      fetchFn,
+      currentUrl,
+      {
+        redirect: 'manual',
+        headers: {
+          Accept: accept,
+          'User-Agent': 'Insiderview-Cloud-Worker/1.0',
+        },
+      },
+      timeoutMs,
+    );
+    if (
+      res.status === 301 ||
+      res.status === 302 ||
+      res.status === 303 ||
+      res.status === 307 ||
+      res.status === 308
+    ) {
+      const location = res.headers?.get?.('location') || res.headers?.get?.('Location') || '';
+      if (!location) return null;
+      const resolved = new URL(location, currentUrl).toString();
+      if (!isTrustedGithubAssetUrl(resolved, owner, repo, true)) {
+        return null;
+      }
+      currentUrl = resolved;
+      continue;
+    }
+    return res;
+  }
+  return null;
 }
 
 async function probeHeadAsset(
@@ -651,38 +718,11 @@ async function enrichAndroidApkSha256(
     return payload;
   }
   const initialUrl = payload.android.sha256Url;
-  if (!isTrustedGithubAssetUrl(initialUrl, owner, repo, false)) {
-    return payload;
-  }
   try {
-    let currentUrl = initialUrl;
-    let res: Response | null = null;
-    for (let hop = 0; hop < 4; hop += 1) {
-      res = await fetchReleaseWithTimeout(
-        fetchFn,
-        currentUrl,
-        {
-          redirect: 'manual',
-          headers: {
-            Accept: 'text/plain, */*',
-            'User-Agent': 'Insiderview-Cloud-Worker/1.0',
-          },
-        },
-        4_000,
-      );
-      if (res.status === 301 || res.status === 302 || res.status === 303 || res.status === 307 || res.status === 308) {
-        const location = res.headers?.get?.('location') || res.headers?.get?.('Location') || '';
-        if (!location) return payload;
-        const resolved = new URL(location, currentUrl).toString();
-        if (!isTrustedGithubAssetUrl(resolved, owner, repo, true)) {
-          return payload;
-        }
-        currentUrl = resolved;
-        res = null;
-        continue;
-      }
-      break;
-    }
+    const res = await fetchTrustedGithubAssetResponse(fetchFn, initialUrl, owner, repo, {
+      accept: 'text/plain, */*',
+      timeoutMs: 4_000,
+    });
     if (res && res.ok) {
       const text = await readBoundedUtf8Text(res, MAX_SHA256_MANIFEST_BYTES);
       if (text) {
