@@ -114,7 +114,7 @@ jobs:
         run: npx electron-builder --win --x64 --publish never
 
       - name: Upload Windows Release Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-release
           path: |
@@ -236,14 +236,14 @@ jobs:
           fi
 
       - name: Upload Android APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-release
           path: android-dist/*.apk
           if-no-files-found: error
 
       - name: Upload Google Play AAB Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: android-play-aab
           path: android-play-dist/*.aab
