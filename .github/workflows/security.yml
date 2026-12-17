@@ -49,7 +49,7 @@ jobs:
         run: |
           npm run typecheck
           npx tsc -p cloudflare/worker/tsconfig.json --noEmit
-          npm --prefix cloudflare/worker exec -- wrangler deploy --dry-run
+          (cd cloudflare/worker && ./node_modules/.bin/wrangler deploy --dry-run)
 
       - name: Run Tier 1, Tier 2 & Tier 3 Security Regression Suites
         run: |

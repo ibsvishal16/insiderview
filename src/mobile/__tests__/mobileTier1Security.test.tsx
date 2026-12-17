@@ -1,12 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleWorkerRequest } from '../../../cloudflare/worker/src/index';
 import { ACCESS_TOKEN_TTL_SEC, verifyJwt } from '../../../cloudflare/worker/src/auth';
 import { isOriginAllowed } from '../../../cloudflare/worker/src/sessionSecurity';
 import type { D1DatabaseLike, D1PreparedStatementLike, WorkerEnv } from '../../../cloudflare/worker/src/types';
-import { CloudSyncClient, decodeJwtExpiryMs } from '../../services/cloudSyncClient';
+import { CloudSyncClient, decodeJwtExpiryMs, sharedCloudSyncClient } from '../../services/cloudSyncClient';
+import { MobileApp } from '../MobileApp';
 import { authenticateNativeBiometric, getNativeBiometricStatus } from '../mobileNativeBridge';
 
 function createRealSqliteD1(): { db: D1DatabaseLike; raw: DatabaseSync } {
@@ -55,9 +57,10 @@ const TEST_SECRET = 'tier1-security-test-secret-0123456789abcdef';
 describe('Tier 1 Mobile & Edge Worker Security Hardening', () => {
   afterEach(() => {
     delete (window as unknown as { Capacitor?: unknown }).Capacitor;
+    sharedCloudSyncClient.logout({ skipRemoteRevoke: true });
     try {
-      localStorage.clear();
-      sessionStorage.clear();
+      window.localStorage?.clear?.();
+      window.sessionStorage?.clear?.();
     } catch {
       // ignore
     }
@@ -561,5 +564,123 @@ describe('Tier 1 Mobile & Edge Worker Security Hardening', () => {
     expect(wranglerToml).not.toMatch(/ALLOWED_ORIGINS\s*=\s*"\*"/);
     expect(wranglerToml).toContain('https://localhost');
     expect(wranglerToml).toContain('https://insiderview-web.pages.dev');
+  });
+
+  it('mounts CandlestickChartController (no black chart) after native Keystore vault hydration AND after Biometric unlock when already authenticated', async () => {
+    const lsMap = new Map<string, string>();
+    const ssMap = new Map<string, string>();
+    const makeStorage = (m: Map<string, string>): Storage => ({
+      get length() {
+        return m.size;
+      },
+      clear: () => m.clear(),
+      getItem: (k: string) => m.get(k) ?? null,
+      key: (idx: number) => Array.from(m.keys())[idx] ?? null,
+      removeItem: (k: string) => {
+        m.delete(k);
+      },
+      setItem: (k: string, v: string) => {
+        m.set(k, String(v));
+      },
+    });
+    vi.stubGlobal('localStorage', makeStorage(lsMap));
+    vi.stubGlobal('sessionStorage', makeStorage(ssMap));
+
+    class MockResizeObserver {
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('ResizeObserver', MockResizeObserver);
+
+    const nowAligned = Math.floor(Date.now() / 900_000) * 900_000;
+    const mockCandles = [
+      { openTimeMs: nowAligned - 1_800_000, open: 90000, high: 90500, low: 89800, close: 90150, volume: 110 },
+      { openTimeMs: nowAligned - 900_000, open: 90150, high: 90600, low: 90050, close: 90250, volume: 140 },
+    ];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: string) => {
+        if (String(input).includes('/api/market/candles')) {
+          return new Response(JSON.stringify({ ok: true, candles: mockCandles }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, candles: [], quotes: {} }), { status: 200 });
+      }),
+    );
+
+    const validPayload = btoa(JSON.stringify({ sub: 'u_upgrade', exp: Math.floor(Date.now() / 1000) + 3600 }));
+    const validJwt = `eyJhbGciOiJIUzI1NiJ9.${validPayload}.sig`;
+
+    let bioShouldSucceed = false;
+    (window as unknown as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        InsiderviewNative: {
+          setSecureSecret: vi.fn().mockResolvedValue({ ok: true }),
+          getSecureSecret: vi.fn().mockImplementation(async ({ key }: { key: string }) => ({
+            ok: true,
+            value: key === 'cloud_access_token' ? validJwt : null,
+          })),
+          deleteSecureSecret: vi.fn().mockResolvedValue({ ok: true }),
+          getBiometricStatus: vi.fn().mockResolvedValue({
+            available: true,
+            enrolled: true,
+            deviceCredentialAvailable: true,
+            biometryType: 'biometric_or_credential',
+            reason: 'ok',
+          }),
+          authenticateBiometric: vi.fn().mockImplementation(async () => ({
+            authenticated: bioShouldSucceed,
+            errorMessage: bioShouldSucceed ? undefined : 'Pending user unlock',
+          })),
+          getDeviceIntegrityStatus: vi.fn().mockResolvedValue({
+            ok: true,
+            verdict: 'clean',
+            liveTradingBlocked: false,
+            reasons: [],
+            isRooted: false,
+            isHookDetected: false,
+            isDebuggerAttached: false,
+            isRepackaged: false,
+            isDebuggable: false,
+            isEmulator: false,
+            packageName: 'com.insiderview.mobile',
+            signingCertSha256: '82e8b3fbc02cff7081e4df8694b3f8e95273ec0d04a2894e074117a18a6a0a38',
+            distributionChannel: 'direct',
+            playIntegrityAvailable: false,
+          }),
+          setScreenPrivacy: vi.fn().mockResolvedValue({ ok: true }),
+        },
+      },
+    };
+
+    // Case A: User upgrades with existing session already in localStorage (`isAuthenticated === true` while `vaultReady === false`)
+    Object.defineProperty(window, 'innerWidth', { value: 390, writable: true, configurable: true });
+    sharedCloudSyncClient.adoptSession(validJwt, {
+      id: 'u_upgrade',
+      email: 'upgrade@insiderview.in',
+      displayName: 'Upgrade User',
+    });
+
+    const { unmount } = render(<MobileApp />);
+    await waitFor(() => {
+      const host = screen.getByTestId('mobile-chart-host');
+      expect(host.childElementCount).toBeGreaterThan(0);
+    });
+    unmount();
+
+    // Case B: Cold start with Biometric App Lock ON (`appBiometricLocked: true -> false`)
+    lsMap.set('insiderview_mobile_bio_app_lock_v1', '1');
+    render(<MobileApp />);
+    await waitFor(() => {
+      expect(screen.getByTestId('mobile-biometric-lock-overlay')).toBeTruthy();
+    });
+    bioShouldSucceed = true;
+    fireEvent.click(screen.getByTestId('mobile-biometric-unlock-btn'));
+    await waitFor(() => {
+      const host = screen.getByTestId('mobile-chart-host');
+      expect(host.childElementCount).toBeGreaterThan(0);
+    });
+    sharedCloudSyncClient.logout({ skipRemoteRevoke: true });
   });
 });

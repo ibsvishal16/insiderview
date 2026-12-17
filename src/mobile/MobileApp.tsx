@@ -2255,7 +2255,7 @@ export const MobileApp: React.FC = () => {
         document.removeEventListener('visibilitychange', onVis);
       }
     };
-  }, [isDesktopWeb, mobilePrimaryTab, mobileFullscreen]);
+  }, [isDesktopWeb, mobilePrimaryTab, mobileFullscreen, isAuthenticated, vaultReady, appBiometricLocked]);
 
   // Always keep TradingView-style silent automatic 3-platform Cloud Sync enabled (deferred until Keystore hydrated!)
   useEffect(() => {
@@ -2518,9 +2518,10 @@ export const MobileApp: React.FC = () => {
   const loadOlderHistoryRef = useRef(loadOlderHistory);
   loadOlderHistoryRef.current = loadOlderHistory;
 
-  // Mount production CandlestickChartController ONCE per authenticated session (never recreated on precision changes!)
+  // Mount production CandlestickChartController whenever the chart host is actually rendered
+  // (after native Keystore vault hydration AND when Biometric App Lock is unlocked!)
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || !vaultReady || appBiometricLocked) return;
     const el = chartHostRef.current;
     if (!el) return;
     const sym = activeSymbolRef.current;
@@ -2537,6 +2538,29 @@ export const MobileApp: React.FC = () => {
     });
     controllerRef.current = ctrl;
     setChartController(ctrl);
+
+    const initW = Math.floor(el.clientWidth);
+    const initH = Math.floor(el.clientHeight);
+    if (initW > 20 && initH > 20) {
+      ctrl.resize(initW, initH);
+    }
+    ctrl.setIndicators(indicatorsRef.current, sym.provider);
+    if (candlesRef.current.length > 0) {
+      const bars = candlesRef.current;
+      const visibleCount = Math.min(Math.max(bars.length, 24), 58);
+      const rightPad = Math.max(4, Math.min(8, Math.round(visibleCount * 0.1)));
+      ctrl.setCandles(bars, {
+        pricePrecision: sym.pricePrecision,
+        pipSize: sym.pipSize,
+        chartType: chartTypeRef.current,
+        initialLogicalRange: {
+          from: Math.max(0, bars.length - visibleCount),
+          to: bars.length - 1 + rightPad,
+        },
+        forceInitialLogicalRange: true,
+      });
+      ctrl.resetPriceScale();
+    }
 
     // Trigger infinite left-scroll historical backfill ONLY after initial chart view settles and user pans near bar 0
     const unsubRange = ctrl.subscribeVisibleRangeChange((range) => {
@@ -2568,7 +2592,7 @@ export const MobileApp: React.FC = () => {
       controllerRef.current = null;
       setChartController(null);
     };
-  }, [isAuthenticated]);
+  }, [isAuthenticated, vaultReady, appBiometricLocked]);
 
   // Sync theme, chartType & indicators to controller
   useEffect(() => {
@@ -2769,7 +2793,7 @@ export const MobileApp: React.FC = () => {
   // Hydrate IndexedDB cache -> fetch fresh 500 bars -> open live WS/Edge stream
   const activeOptionFyersContract = activeSymbol.optionMeta?.fyersContractSymbol ?? '';
   useEffect(() => {
-    if (!isAuthenticated) return;
+    if (!isAuthenticated || !vaultReady) return;
     let cancelled = false;
     let hydrateUnlockTimer: number | null = null;
     const seriesKey = `${activeSymbol.id}::${timeframe}`;
@@ -3259,7 +3283,7 @@ export const MobileApp: React.FC = () => {
       }
       stopLive();
     };
-  }, [isAuthenticated, activeSymbol.id, activeOptionFyersContract, timeframe, effectiveWorkerUrl, onlineReconnectTick]);
+  }, [isAuthenticated, vaultReady, activeSymbol.id, activeOptionFyersContract, timeframe, effectiveWorkerUrl, onlineReconnectTick]);
 
   // Build live snapshot dynamically at push time & run delta Two-Way Cloud Sync across Desktop, Web & Mobile
   const buildCloudSnapshot = useCallback((): CloudSyncLocalSnapshot => {
@@ -3504,7 +3528,7 @@ export const MobileApp: React.FC = () => {
 
   // Always-on automatic background cloud sync (startup + focus/visibility/online + appState + 15s poll)
   useEffect(() => {
-    if (!isAuthenticated || !cloudState.token) return;
+    if (!vaultReady || !isAuthenticated || !cloudState.token) return;
     const initTimer = window.setTimeout(() => {
       void runCloudSync().catch(() => {});
     }, 800);
@@ -3531,7 +3555,7 @@ export const MobileApp: React.FC = () => {
       stopAppState();
       window.clearInterval(id);
     };
-  }, [isAuthenticated, cloudState.token, runCloudSync]);
+  }, [vaultReady, isAuthenticated, cloudState.token, runCloudSync]);
 
   // Debounced auto-push whenever user locally edits drawings, indicators, alerts, favorites or paper accounts
   useEffect(() => {
