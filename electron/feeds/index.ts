@@ -6,6 +6,7 @@ export * from './dukascopy-bi5-ticks';
 export * from './coindcx-rest-adapter';
 export * from './exness-rest-adapter';
 export * from './fyers-rest-adapter';
+export * from './fyers-tbt-depth-adapter';
 export * from './live-event-batcher';
 export * from './market-feed-manager';
 export * from './option-chain-service';

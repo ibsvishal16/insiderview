@@ -33,38 +33,41 @@ function makeLevel(
 describe('Footprint Pro Pack (Unfinished Business, Absorption, Exhaustion, LVN & Expanded Bar Stats)', () => {
   it('sanitizes Pro Pack settings with clean defaults and valid hex colors', () => {
     const def = sanitizeFootprintSettings();
-    expect(def.showUnfinishedBusiness).toBe(true);
+    expect(def.showUnfinishedBusiness).toBe(false);
     expect(def.unfinishedBusinessColor).toBe('#A855F7');
-    expect(def.showAbsorptionZones).toBe(true);
+    expect(def.showAbsorptionZones).toBe(false);
     expect(def.absorptionColor).toBe('#F97316');
-    expect(def.showExhaustionPrints).toBe(true);
+    expect(def.showExhaustionPrints).toBe(false);
     expect(def.exhaustionColor).toBe('#06B6D4');
-    expect(def.showSinglePrintNodes).toBe(true);
-    expect(def.showBarMaxMinDelta).toBe(true);
-    expect(def.showBarBuySellPct).toBe(true);
-    expect(def.showBarDeltaPct).toBe(true);
+    expect(def.showSinglePrintNodes).toBe(false);
+    expect(def.showBarMaxMinDelta).toBe(false);
+    expect(def.showBarBuySellPct).toBe(false);
+    expect(def.showBarDeltaPct).toBe(false);
     expect(def.showBarTradeCount).toBe(false);
 
     const custom = sanitizeFootprintSettings({
-      showUnfinishedBusiness: false,
+      showNakedPoc: true,
+      showUnfinishedBusiness: true,
       unfinishedBusinessColor: '#c084fc',
-      showAbsorptionZones: false,
-      showExhaustionPrints: false,
-      showSinglePrintNodes: false,
-      showBarMaxMinDelta: false,
-      showBarBuySellPct: false,
+      showAbsorptionZones: true,
+      showExhaustionPrints: true,
+      showSinglePrintNodes: true,
+      showBarMaxMinDelta: true,
+      showBarBuySellPct: true,
       showBarTradeCount: true,
-      showBarDeltaPct: false,
+      showBarDeltaPct: true,
     });
+    // Exhaustion, nPOC, and Auction/UB overlays are permanently disabled even for legacy saved profiles
+    expect(custom.showNakedPoc).toBe(false);
     expect(custom.showUnfinishedBusiness).toBe(false);
     expect(custom.unfinishedBusinessColor).toBe('#C084FC');
     expect(custom.showAbsorptionZones).toBe(false);
     expect(custom.showExhaustionPrints).toBe(false);
     expect(custom.showSinglePrintNodes).toBe(false);
-    expect(custom.showBarMaxMinDelta).toBe(false);
-    expect(custom.showBarBuySellPct).toBe(false);
+    expect(custom.showBarMaxMinDelta).toBe(true);
+    expect(custom.showBarBuySellPct).toBe(true);
     expect(custom.showBarTradeCount).toBe(true);
-    expect(custom.showBarDeltaPct).toBe(false);
+    expect(custom.showBarDeltaPct).toBe(true);
   });
 
   it('detects Unfinished Business extremes and mitigates them only when future bars sweep beyond the extreme', () => {
@@ -272,7 +275,17 @@ describe('Footprint Pro Pack (Unfinished Business, Absorption, Exhaustion, LVN &
         instrument={null}
         selectedSymbol="BTCUSDT"
         timeframe="1m"
-        settings={{ ...DEFAULT_FOOTPRINT_SETTINGS, showBarTradeCount: true }}
+        settings={{
+          ...DEFAULT_FOOTPRINT_SETTINGS,
+          showBarTradeCount: true,
+          showBarMaxMinDelta: true,
+          showBarBuySellPct: true,
+          showBarDeltaPct: true,
+          showAbsorptionZones: true,
+          showExhaustionPrints: true,
+          showSinglePrintNodes: true,
+          showUnfinishedBusiness: true,
+        }}
         appTheme="dark"
         availabilityState={{
           kind: 'READY',
@@ -297,29 +310,37 @@ describe('Footprint Pro Pack (Unfinished Business, Absorption, Exhaustion, LVN &
     expect(drawnTexts.some((t) => t.startsWith('B/S:'))).toBe(true);
     expect(drawnTexts.some((t) => t.startsWith('Δ%:'))).toBe(true);
     expect(drawnTexts.some((t) => t.startsWith('T:'))).toBe(true);
-    expect(drawnTexts.some((t) => t === 'ABS')).toBe(true);
-    expect(drawnTexts.some((t) => t === 'EXH')).toBe(true);
-    expect(drawnTexts.some((t) => t === 'LVN')).toBe(true);
-    expect(drawnTexts.some((t) => t.startsWith('UB HIGH'))).toBe(true);
+    // Exhaustion, nPOC, and Unfinished Auction overlays must NOT draw on the Footprint chart
+    expect(drawnTexts.some((t) => t === 'ABS')).toBe(false);
+    expect(drawnTexts.some((t) => t === 'EXH')).toBe(false);
+    expect(drawnTexts.some((t) => t === 'LVN')).toBe(false);
+    expect(drawnTexts.some((t) => t.startsWith('nPOC'))).toBe(false);
+    expect(drawnTexts.some((t) => t.startsWith('UB '))).toBe(false);
 
-    // Open HUD settings and verify new Pro controls
+    // Open HUD settings and verify compact dropdowns + streamlined core controls
     fireEvent.click(screen.getByTestId('footprint-controls-btn'));
     expect(screen.getByTestId('footprint-auction-signals-card')).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('footprint-toggle-unfinished-business'));
-    expect(onUpdateSettings).toHaveBeenCalledWith({ showUnfinishedBusiness: false });
+    // Quick Preset & Footprint Mode are compact dropdowns
+    const presetSelect = screen.getByTestId('footprint-preset-select') as HTMLSelectElement;
+    expect(presetSelect.tagName).toBe('SELECT');
+    fireEvent.change(presetSelect, { target: { value: 'volume-delta-pro' } });
+    expect(onUpdateSettings).toHaveBeenCalledWith(expect.objectContaining({ styleMode: 'volume-delta' }));
 
-    fireEvent.click(screen.getByTestId('footprint-toggle-absorption'));
-    expect(onUpdateSettings).toHaveBeenCalledWith({ showAbsorptionZones: false });
-
-    fireEvent.click(screen.getByTestId('footprint-toggle-exhaustion'));
-    expect(onUpdateSettings).toHaveBeenCalledWith({ showExhaustionPrints: false });
-
-    fireEvent.click(screen.getByTestId('footprint-toggle-single-print'));
-    expect(onUpdateSettings).toHaveBeenCalledWith({ showSinglePrintNodes: false });
+    const modeSelect = screen.getByTestId('footprint-style-mode-select') as HTMLSelectElement;
+    expect(modeSelect.tagName).toBe('SELECT');
+    fireEvent.change(modeSelect, { target: { value: 'profile-bid-ask' } });
+    expect(onUpdateSettings).toHaveBeenCalledWith({ styleMode: 'profile-bid-ask' });
 
     fireEvent.click(screen.getByTestId('footprint-toggle-bar-maxmin-delta'));
     expect(onUpdateSettings).toHaveBeenCalledWith({ showBarMaxMinDelta: false });
+
+    // Removed toggles (Exhaustion / Absorption / Single-Print / nPOC / Unfinished Auction) must stay absent
+    expect(screen.queryByTestId('footprint-toggle-absorption')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('footprint-toggle-exhaustion')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('footprint-toggle-single-print')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('footprint-toggle-naked-poc')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('footprint-toggle-unfinished-business')).not.toBeInTheDocument();
 
     getContextSpy.mockRestore();
   });

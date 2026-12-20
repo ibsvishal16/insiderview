@@ -44,7 +44,6 @@ const AiAssistantModal = lazy(() => import('./components/ai/AiAssistantModal').t
 const OptionChainModal = lazy(() => import('./components/options/OptionChainModal').then((module) => ({ default: module.OptionChainModal })));
 const ScannerWorkspace = lazy(() => import('./components/scanner/ScannerWorkspace').then((module) => ({ default: module.ScannerWorkspace })));
 const CommandPaletteModal = lazy(() => import('./components/layout/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })));
-const PopoutPanelShell = lazy(() => import('./components/layout/PopoutPanelShell').then((module) => ({ default: module.PopoutPanelShell })));
 const HotkeyManagerModal = lazy(() => import('./components/settings/HotkeyManagerModal').then((module) => ({ default: module.HotkeyManagerModal })));
 
 interface GlobalErrorBoundaryState {
@@ -384,11 +383,6 @@ const AppContent: React.FC = () => {
   const isPopoutWindow =
     typeof window !== 'undefined' &&
     new URLSearchParams(window.location.search).get('popout') === '1';
-  const popoutPanelMode = (() => {
-    if (!isPopoutWindow || typeof window === 'undefined') return null;
-    const p = new URLSearchParams(window.location.search).get('panel');
-    return p === 'dom' || p === 'tape' ? p : null;
-  })();
   const [splashFinished, setSplashFinished] = useState(isPopoutWindow);
   const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
   const [webAuthRequired, setWebAuthRequired] = useState<boolean>(false);
@@ -1047,7 +1041,6 @@ const AppContent: React.FC = () => {
         state.volumeProfileSettings !== prev.volumeProfileSettings ||
         state.frvpSettings !== prev.frvpSettings ||
         state.svpSettings !== prev.svpSettings ||
-        state.pvpSettings !== prev.pvpSettings ||
         state.avpSettings !== prev.avpSettings ||
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
@@ -1058,8 +1051,6 @@ const AppContent: React.FC = () => {
         state.bottomTradingMode !== prev.bottomTradingMode ||
         state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||
         state.paperDefaultQty !== prev.paperDefaultQty ||
-        state.isOrderBookEnabled !== prev.isOrderBookEnabled ||
-        state.isTimeSalesEnabled !== prev.isTimeSalesEnabled ||
         state.optionChainUnderlying !== prev.optionChainUnderlying ||
         state.optionChainExpiry !== prev.optionChainExpiry ||
         state.optionChainProvider !== prev.optionChainProvider ||
@@ -1122,7 +1113,6 @@ const AppContent: React.FC = () => {
         state.volumeProfileSettings !== prev.volumeProfileSettings ||
         state.frvpSettings !== prev.frvpSettings ||
         state.svpSettings !== prev.svpSettings ||
-        state.pvpSettings !== prev.pvpSettings ||
         state.avpSettings !== prev.avpSettings ||
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
@@ -1130,8 +1120,6 @@ const AppContent: React.FC = () => {
         state.bottomTradingMode !== prev.bottomTradingMode ||
         state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||
         state.paperDefaultQty !== prev.paperDefaultQty ||
-        state.isOrderBookEnabled !== prev.isOrderBookEnabled ||
-        state.isTimeSalesEnabled !== prev.isTimeSalesEnabled ||
         state.optionChainUnderlying !== prev.optionChainUnderlying ||
         state.optionChainExpiry !== prev.optionChainExpiry ||
         state.optionChainProvider !== prev.optionChainProvider ||
@@ -1326,21 +1314,6 @@ const AppContent: React.FC = () => {
         st.toggleFootprintMode();
         return;
       }
-      if (action === 'chart.toggleClusterSearch') {
-        st.toggleOrderflowMarkerLayer('clusterSearch');
-        return;
-      }
-      if (action === 'chart.toggleDynamicLevels') {
-        st.toggleOrderflowMarkerLayer('dynamicLevels');
-        return;
-      }
-      if (action === 'chart.toggleIcebergAbsorption') {
-        st.updateOrderflowMarkersSettings({
-          absorptionMarkersEnabled: !st.orderflowMarkersSettings.absorptionMarkersEnabled,
-          icebergMarkersEnabled: false,
-        });
-        return;
-      }
       if (action === 'chart.toggleVolumeProfile') {
         st.toggleVolumeProfile();
         return;
@@ -1470,21 +1443,6 @@ const AppContent: React.FC = () => {
     if (authState === 'UNAUTHENTICATED') {
       return <AuthScreen initialMode={authInitialMode} />;
     }
-  }
-
-  if (popoutPanelMode) {
-    return (
-      <Suspense
-        fallback={(
-          <div role="status" aria-live="polite" style={{ width: '100vw', height: '100vh', display: 'grid', placeItems: 'center', background: '#0B0E14', color: '#E2E8F0' }}>
-            Loading detached {popoutPanelMode === 'dom' ? 'Smart DOM' : 'Smart Tape'}…
-          </div>
-        )}
-      >
-        <PopoutPanelShell panel={popoutPanelMode} />
-        <HotkeyManagerModal />
-      </Suspense>
-    );
   }
 
   return (
@@ -1650,6 +1608,26 @@ const AppContent: React.FC = () => {
                 <BottomTradingPanel />
               </PanelErrorBoundary>
             </div>
+            {isPythonStudioOpen && (
+              <PanelErrorBoundary
+                panelName="Custom Script"
+                onDismiss={() => useAppStore.getState().setPythonStudioOpen(false)}
+              >
+                <Suspense fallback={null}>
+                  <PythonStudioModal dockSide="right" />
+                </Suspense>
+              </PanelErrorBoundary>
+            )}
+            {isAiAssistantOpen && (
+              <PanelErrorBoundary
+                panelName="Gemini AI"
+                onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}
+              >
+                <Suspense fallback={null}>
+                  <AiAssistantModal dockSide="right" />
+                </Suspense>
+              </PanelErrorBoundary>
+            )}
             <PanelErrorBoundary panelName="Market Dock">
               <RightMarketDock />
             </PanelErrorBoundary>
@@ -1697,20 +1675,6 @@ const AppContent: React.FC = () => {
           <PanelErrorBoundary panelName="About Insiderview" variant="modal" onDismiss={() => useAppStore.getState().setAboutModalOpen(false)}>
             <Suspense fallback={null}>
               <AboutModal />
-            </Suspense>
-          </PanelErrorBoundary>
-        )}
-        {isPythonStudioOpen && (
-          <PanelErrorBoundary panelName="Python Studio" variant="modal" onDismiss={() => useAppStore.getState().setPythonStudioOpen(false)}>
-            <Suspense fallback={null}>
-              <PythonStudioModal />
-            </Suspense>
-          </PanelErrorBoundary>
-        )}
-        {isAiAssistantOpen && (
-          <PanelErrorBoundary panelName="Gemini AI Assistant" variant="modal" onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}>
-            <Suspense fallback={null}>
-              <AiAssistantModal />
             </Suspense>
           </PanelErrorBoundary>
         )}

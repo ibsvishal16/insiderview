@@ -468,7 +468,7 @@ export const TradingBrokerLoginModal: React.FC = () => {
             >
               <div style={{ fontSize: 12, fontWeight: 700, color: '#38BDF8', display: 'flex', alignItems: 'center', gap: 6 }}>
                 <ExternalLink size={14} />
-                <span>TradingView-Style Direct FYERS ID Browser Login</span>
+                <span>Direct FYERS ID Browser Login</span>
               </div>
               <div style={{ fontSize: 11, color: palette.subText, lineHeight: 1.45 }}>
                 Click below to open the official FYERS login page and sign in directly with your <strong>FYERS Client ID + PIN/OTP</strong>. Insiderview catches the OAuth callback automatically via local loopback (<code>127.0.0.1:41937</code>) or <code>insiderview://broker-auth</code>.

@@ -14,15 +14,6 @@ export interface CompareOverlaySeriesResult {
   latestOutperformancePct: number;
 }
 
-export interface MansfieldRsSeriesResult {
-  rsLine: Array<{ time: UTCTimestamp; value: number }>;
-  rsHistogram: Array<{ time: UTCTimestamp; value: number; color: string }>;
-  signalLine: Array<{ time: UTCTimestamp; value: number }>;
-  zeroLine: Array<{ time: UTCTimestamp; value: number }>;
-  latestRsValue: number;
-  effectiveMaPeriod: number;
-}
-
 /**
  * Causally aligns benchmark closes to primary chart candle timestamps.
  * Never looks ahead: for each primary bar at time T, uses the latest benchmark bar <= T.
@@ -106,85 +97,5 @@ export function computeCompareOverlaySeries(
     latestPrimaryReturnPct,
     latestBenchmarkReturnPct,
     latestOutperformancePct: latestPrimaryReturnPct - latestBenchmarkReturnPct,
-  };
-}
-
-/**
- * Institutional Mansfield Relative Strength (Stan Weinstein):
- *   RP(t) = PrimaryClose(t) / BenchmarkClose(t)
- *   MansfieldRS(t) = ((RP(t) / SMA(RP, N)) - 1) * 100
- * Positive (> 0) = outperforming benchmark (market leader).
- * Negative (< 0) = underperforming benchmark (laggard).
- */
-export function computeMansfieldRsSeries(
-  primaryCandles: readonly CanonicalCandle[],
-  benchmarkCandles: readonly CanonicalCandle[],
-  maPeriod = 52,
-  signalPeriod = 10,
-): MansfieldRsSeriesResult | null {
-  const aligned = alignBenchmarkCloses(primaryCandles, benchmarkCandles);
-  if (aligned.length < 5) return null;
-
-  const clampedReq = Math.max(5, Math.min(250, Math.round(maPeriod || 52)));
-  const effectiveMaPeriod =
-    aligned.length >= clampedReq
-      ? clampedReq
-      : Math.max(3, Math.floor(aligned.length / 2));
-  const effectiveSignal = Math.max(2, Math.min(50, Math.round(signalPeriod || 10)));
-
-  const ratios: number[] = aligned.map((pt) => pt.primaryClose / pt.benchmarkClose);
-  const rsLine: Array<{ time: UTCTimestamp; value: number }> = [];
-  const rsHistogram: Array<{ time: UTCTimestamp; value: number; color: string }> = [];
-  const zeroLine: Array<{ time: UTCTimestamp; value: number }> = [];
-
-  let rollingSum = 0;
-  for (let i = 0; i < ratios.length; i += 1) {
-    rollingSum += ratios[i];
-    if (i >= effectiveMaPeriod) {
-      rollingSum -= ratios[i - effectiveMaPeriod];
-    }
-    if (i >= effectiveMaPeriod - 1) {
-      const sma = rollingSum / effectiveMaPeriod;
-      if (sma > 0 && Number.isFinite(sma)) {
-        const rsVal = (ratios[i] / sma - 1) * 100;
-        if (Number.isFinite(rsVal)) {
-          const time = aligned[i].timeSec;
-          rsLine.push({ time, value: rsVal });
-          rsHistogram.push({
-            time,
-            value: rsVal,
-            color: rsVal >= 0 ? 'rgba(16, 185, 129, 0.35)' : 'rgba(244, 63, 94, 0.35)',
-          });
-          zeroLine.push({ time, value: 0 });
-        }
-      }
-    }
-  }
-
-  if (rsLine.length === 0) return null;
-
-  // Signal SMA over RS Line
-  const signalLine: Array<{ time: UTCTimestamp; value: number }> = [];
-  let sigSum = 0;
-  for (let i = 0; i < rsLine.length; i += 1) {
-    sigSum += rsLine[i].value;
-    if (i >= effectiveSignal) {
-      sigSum -= rsLine[i - effectiveSignal].value;
-    }
-    if (i >= effectiveSignal - 1) {
-      signalLine.push({
-        time: rsLine[i].time,
-        value: sigSum / effectiveSignal,
-      });
-    }
-  }
-
-  return {
-    rsLine,
-    rsHistogram,
-    signalLine,
-    zeroLine,
-    latestRsValue: rsLine[rsLine.length - 1].value,
-    effectiveMaPeriod,
   };
 }

@@ -184,15 +184,6 @@ export function formatInstrumentFeedMeta(
       isLiveSupported: true,
     };
   }
-  if (inst.dataProvider === 'DERIBIT' && inst.productType === 'FUTURES') {
-    return {
-      provider: 'Deribit',
-      product: 'Futures',
-      badgeText: 'Deribit Futures',
-      chipClass: 'futures',
-      isLiveSupported: true,
-    };
-  }
   if (inst.productType === 'FUTURES') {
     const provLabel = inst.dataProvider || 'Binance';
     return {
@@ -200,7 +191,7 @@ export function formatInstrumentFeedMeta(
       product: 'Futures',
       badgeText: `${provLabel} Futures`,
       chipClass: 'futures',
-      isLiveSupported: inst.dataProvider === 'BINANCE' || inst.dataProvider === 'DERIBIT',
+      isLiveSupported: inst.dataProvider === 'BINANCE' || inst.dataProvider === 'COINDCX',
     };
   }
   const provLabel = inst.dataProvider || 'Binance';

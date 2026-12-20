@@ -404,7 +404,7 @@ describe('Institutional ATAS-Grade Market Profile (TPO)', () => {
       render(<MarketProfileSettingsModal />);
 
       expect(screen.getByTestId('market-profile-settings-modal')).toBeInTheDocument();
-      expect(screen.getByText(/ATAS Market Profile/i)).toBeInTheDocument();
+      expect(screen.getByText(/Market Profile & TPO Settings/i)).toBeInTheDocument();
 
       // Tab navigation
       const styleTab = screen.getByTestId('mp-tab-style');

@@ -2,8 +2,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
-import { OrderBookPanel } from '../components/layout/OrderBookPanel';
 import { BinanceRestAdapter } from '../../electron/feeds/binance-rest-adapter';
 import { CoinDcxRestAdapter } from '../../electron/feeds/coindcx-rest-adapter';
 import { LiveEventBatcher } from '../../electron/feeds/live-event-batcher';
@@ -665,91 +663,6 @@ describe('Permanent Disconnect & ISP Timeout Resilience', () => {
       await storage.stop();
       vi.useRealTimers();
       fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it('rejects small out-of-order OrderBook jitter but accepts mirror-failover epoch sequence resets cleanly', () => {
-    vi.useFakeTimers();
-    let streamCallback: ((event: any) => void) | null = null;
-    (window as any).insiderview = {
-      stream: {
-        onEvent: vi.fn((cb) => {
-          streamCallback = cb;
-          return () => {
-            streamCallback = null;
-          };
-        }),
-      },
-    };
-
-    try {
-      act(() => {
-        useAppStore.setState({
-          selectedInstrumentId: 'BINANCE:FUTURES:BTCUSDT',
-          isOrderBookEnabled: true,
-        });
-      });
-
-      const { unmount } = render(<OrderBookPanel isCollapsed={false} />);
-
-      const makeBook = (sequence: number, bestBid: number, bestAsk: number) => ({
-        instrumentId: 'BINANCE:FUTURES:BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE_FUTURES',
-        productType: 'FUTURES',
-        tickSize: 0.1,
-        status: 'SYNCHRONIZED',
-        statusReason: null,
-        sequence,
-        exchangeTimestampMs: Date.now(),
-        updatedAtMs: Date.now(),
-        requestedDepth: 50,
-        supportedMaxDepth: 500,
-        aggregationStep: 0.1,
-        rawBidCount: 1,
-        rawAskCount: 1,
-        bestBid,
-        bestAsk,
-        spread: bestAsk - bestBid,
-        spreadPct: 0.01,
-        midpoint: (bestBid + bestAsk) / 2,
-        totalBidQty: 2,
-        totalAskQty: 2,
-        bids: [{ price: bestBid, quantity: 2, total: 2 }],
-        asks: [{ price: bestAsk, quantity: 2, total: 2 }],
-        metrics: { snapshotCount: 1, updateCount: 1, gapResyncCount: 0, staleEventsCount: 0 },
-      });
-
-      // 1. Primary fapi snapshot with huge sequence
-      act(() => {
-        streamCallback?.({ type: 'live_orderbook_update', payload: makeBook(5_800_000_000_000, 60000, 60001) });
-      });
-      act(() => {
-        vi.advanceTimersByTime(150);
-      });
-      expect(screen.getByTestId('orderbook-bid-row-0')).toHaveTextContent('60000.00');
-
-      // 2. Small backward jitter within same epoch -> must be rejected
-      act(() => {
-        streamCallback?.({ type: 'live_orderbook_update', payload: makeBook(5_799_999_999_990, 59900, 59901) });
-      });
-      act(() => {
-        vi.advanceTimersByTime(150);
-      });
-      expect(screen.getByTestId('orderbook-bid-row-0')).toHaveTextContent('60000.00');
-
-      // 3. Mirror failover epoch reset (e.g. CoinDCX mirror vs = 888, drop >= 1M) -> accepted cleanly!
-      act(() => {
-        streamCallback?.({ type: 'live_orderbook_update', payload: makeBook(888, 60100, 60101) });
-      });
-      act(() => {
-        vi.advanceTimersByTime(150);
-      });
-      expect(screen.getByTestId('orderbook-bid-row-0')).toHaveTextContent('60100.00');
-
-      unmount();
-    } finally {
-      vi.useRealTimers();
     }
   });
 

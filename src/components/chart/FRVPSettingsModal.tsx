@@ -5,7 +5,6 @@ import {
   DEFAULT_FRVP_SETTINGS,
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   DEFAULT_SVP_SETTINGS,
-  DEFAULT_PVP_SETTINGS,
   DEFAULT_AVP_SETTINGS,
   DEFAULT_VOLUME_PROFILE_VISIBILITY,
   type VolumeProfileRowsLayout,
@@ -22,12 +21,10 @@ export const FRVPSettingsModal: React.FC = () => {
   const vrvpSettings = useAppStore((s) => s.volumeProfileSettings);
   const frvpSettings = useAppStore((s) => s.frvpSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
-  const pvpSettings = useAppStore((s) => s.pvpSettings);
   const avpSettings = useAppStore((s) => s.avpSettings);
   const updateVolumeProfileSettings = useAppStore((s) => s.updateVolumeProfileSettings);
   const updateFRVPSettings = useAppStore((s) => s.updateFRVPSettings);
   const updateSVPSettings = useAppStore((s) => s.updateSVPSettings);
-  const updatePVPSettings = useAppStore((s) => s.updatePVPSettings);
   const updateAVPSettings = useAppStore((s) => s.updateAVPSettings);
   const closeFRVPSettingsModal = useAppStore((s) => s.closeFRVPSettingsModal);
   const selectedDrawingId = useAppStore((s) => s.selectedDrawingId);
@@ -46,11 +43,9 @@ export const FRVPSettingsModal: React.FC = () => {
       ? vrvpSettings
       : target === 'svp'
         ? svpSettings
-        : target === 'pvp'
-          ? pvpSettings
-          : target === 'avp'
-            ? avpSettings
-            : frvpSettings;
+        : target === 'avp'
+          ? avpSettings
+          : frvpSettings;
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
 
@@ -150,11 +145,9 @@ export const FRVPSettingsModal: React.FC = () => {
           ? DEFAULT_VOLUME_PROFILE_SETTINGS
           : target === 'svp'
             ? DEFAULT_SVP_SETTINGS
-            : target === 'pvp'
-              ? DEFAULT_PVP_SETTINGS
-              : target === 'avp'
-                ? DEFAULT_AVP_SETTINGS
-                : DEFAULT_FRVP_SETTINGS;
+            : target === 'avp'
+              ? DEFAULT_AVP_SETTINGS
+              : DEFAULT_FRVP_SETTINGS;
       setDraft({
         ...defaultSet,
         ...activeSettings,
@@ -188,8 +181,6 @@ export const FRVPSettingsModal: React.FC = () => {
       updateVolumeProfileSettings(draft);
     } else if (target === 'svp') {
       updateSVPSettings(draft);
-    } else if (target === 'pvp') {
-      updatePVPSettings(draft);
     } else if (target === 'avp') {
       updateAVPSettings(draft);
       if (selectedAvp && selectedAvp.points.length >= 1 && candles.length > 0) {
@@ -220,11 +211,9 @@ export const FRVPSettingsModal: React.FC = () => {
         ? DEFAULT_VOLUME_PROFILE_SETTINGS
         : target === 'svp'
           ? DEFAULT_SVP_SETTINGS
-          : target === 'pvp'
-            ? DEFAULT_PVP_SETTINGS
-            : target === 'avp'
-              ? DEFAULT_AVP_SETTINGS
-              : DEFAULT_FRVP_SETTINGS;
+          : target === 'avp'
+            ? DEFAULT_AVP_SETTINGS
+            : DEFAULT_FRVP_SETTINGS;
     setDraft({
       ...defaultSet,
       hidden: draft.hidden,
@@ -304,11 +293,9 @@ export const FRVPSettingsModal: React.FC = () => {
               ? 'Visible Range Volume Profile'
               : target === 'svp'
                 ? 'Session Volume Profile'
-                : target === 'pvp'
-                  ? 'Periodic Volume Profile'
-                  : target === 'avp'
-                    ? 'Anchored Volume Profile'
-                    : 'FRVP'}
+                : target === 'avp'
+                  ? 'Anchored Volume Profile'
+                  : 'FRVP'}
           </span>
           <button
             type="button"
@@ -384,33 +371,6 @@ export const FRVPSettingsModal: React.FC = () => {
           {/* TAB 1: INPUTS */}
           {activeTab === 'inputs' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              {/* Period / Timeframe (For Periodic Volume Profile) */}
-              {target === 'pvp' && (
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={{ fontSize: 13, color: themeColors.text }}>Period</span>
-                  <select
-                    data-testid="pvp-input-period"
-                    value={draft.period ?? '1W'}
-                    onChange={(e) => setDraft({ ...draft, period: e.target.value as any })}
-                    style={{
-                      background: themeColors.inputBg,
-                      border: `1px solid ${themeColors.inputBorder}`,
-                      borderRadius: 6,
-                      color: themeColors.inputText,
-                      padding: '6px 10px',
-                      fontSize: 13,
-                      minWidth: 140,
-                    }}
-                  >
-                    <option value="1h">1 Hour</option>
-                    <option value="4h">4 Hours</option>
-                    <option value="1D">1 Day</option>
-                    <option value="1W">1 Week</option>
-                    <option value="1M">1 Month</option>
-                  </select>
-                </div>
-              )}
-
               {/* Rows Layout */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ fontSize: 13, color: themeColors.text }}>Rows Layout</span>

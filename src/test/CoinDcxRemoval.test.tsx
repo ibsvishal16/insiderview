@@ -15,7 +15,7 @@ describe('Exchange Scope & CoinDCX Activation Verification', () => {
     vi.restoreAllMocks();
     useAppStore.setState({
       isOptionChainOpen: false,
-      optionChainProvider: 'DERIBIT',
+      optionChainProvider: 'COINDCX',
       optionChainUnderlying: 'BTC',
     });
   });
@@ -61,11 +61,11 @@ describe('Exchange Scope & CoinDCX Activation Verification', () => {
     expect(screen.getByTestId('exchange-pill-fyers')).toBeDefined();
   });
 
-  it('renders no CoinDCX or Delta Exchange provider buttons in OptionChainModal', async () => {
+  it('renders strictly ONLY CoinDCX and NSE provider buttons in OptionChainModal (no Deribit or Delta Exchange)', async () => {
     vi.spyOn(backendClient, 'fetchOptionChain').mockResolvedValue({
       underlying: 'BTC',
-      provider: 'DERIBIT',
-      exchange: 'DERIBIT',
+      provider: 'COINDCX',
+      exchange: 'COINDCX',
       spotPrice: 95000,
       spotChange24hPct: 0,
       status: 'LIVE',
@@ -86,7 +86,7 @@ describe('Exchange Scope & CoinDCX Activation Verification', () => {
       contractMultiplier: 1,
       isStale: false,
       updatedAtMs: Date.now(),
-      source: 'DERIBIT_PUBLIC',
+      source: 'COINDCX_OPTIONS_LIVE',
       dataProvenance: 'EXCHANGE_REAL',
       strikes: [],
     });
@@ -94,10 +94,10 @@ describe('Exchange Scope & CoinDCX Activation Verification', () => {
     useAppStore.setState({ isOptionChainOpen: true });
     render(<OptionChainModal />);
 
-    await screen.findByTestId('opt-provider-deribit');
+    await screen.findByTestId('opt-provider-coindcx');
     expect(screen.queryByRole('button', { name: /Delta Exchange/i })).toBeNull();
     expect(screen.queryByTestId('opt-provider-delta')).toBeNull();
-    expect(screen.getByTestId('opt-provider-deribit')).toBeDefined();
+    expect(screen.queryByTestId('opt-provider-deribit')).toBeNull();
     expect(screen.getByTestId('opt-provider-nse')).toBeDefined();
     expect(screen.getByTestId('opt-provider-coindcx')).toBeDefined();
   });

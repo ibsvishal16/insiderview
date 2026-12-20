@@ -28,6 +28,7 @@ import type {
 import { getPeriodDurationMinutes, getTimeframeDurationMinutes } from './MultiSessionVolumeProfileOverlay';
 import {
   alignForexMultiHourBucketOpenMs,
+  computeReplayCutoffTimestampMs,
   isForexNyInstrument,
   type CandleCountdownMarketContext,
 } from '../../utils/timeframe';
@@ -120,6 +121,11 @@ export const DeltaProfileCanvasOverlay = forwardRef<
   const loadedFpKeyRef = useRef<string>('');
 
   const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
+  const replayCutoffMs = useMemo(
+    () => computeReplayCutoffTimestampMs(candles, isReplayActive, timeframe),
+    [candles, isReplayActive, timeframe],
+  );
   const isEnabled = Boolean(settings.enabled);
   const isDark = appTheme !== 'light';
 
@@ -129,6 +135,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
   const lastHudResultRef = useRef<DeltaProfileResult | null>(null);
 
   // Automatically hydrate real Footprint trade clusters in the background when enabled on supported exchanges
+  // Strictly bounded by `replayCutoffMs` during Bar Replay so future volume clusters never leak!
   useEffect(() => {
     if (!isEnabled || !instrument) return;
     const prov = (instrument.dataProvider || '').toUpperCase();
@@ -138,7 +145,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       return;
     }
 
-    const fetchKey = `${instrument.id}::${timeframe}`;
+    const fetchKey = `${instrument.id}::${timeframe}::${isReplayActive ? `replay:${replayCutoffMs ?? 0}` : 'live'}`;
     if (loadedFpKeyRef.current === fetchKey) return;
     loadedFpKeyRef.current = fetchKey;
 
@@ -149,11 +156,13 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         symbol: instrument.symbol,
         timeframe: timeframe as any,
         limit: 400,
+        ...(replayCutoffMs !== null ? { endTimeMs: replayCutoffMs } : {}),
       })
       ?.then((resp) => {
         if (cancelled || !Array.isArray(resp?.candles) || resp.candles.length === 0) return;
         const map = new Map<number, FootprintCandle>();
         for (const fc of resp.candles) {
+          if (replayCutoffMs !== null && fc.candleOpenMs > replayCutoffMs) continue;
           map.set(fc.candleOpenMs, fc);
         }
         setFetchedFpMap(map);
@@ -165,7 +174,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     return () => {
       cancelled = true;
     };
-  }, [isEnabled, instrument, timeframe]);
+  }, [isEnabled, instrument, timeframe, isReplayActive, replayCutoffMs]);
 
   const scopeMode = settings.scopeMode ?? 'visible';
   const periodicInterval = settings.periodicInterval ?? '4h';
@@ -221,6 +230,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       const out: FootprintCandle[] = [];
       for (let i = 0; i < sliceCandles.length; i++) {
         const ms = sliceCandles[i].openTimeMs;
+        if (replayCutoffMs !== null && ms > replayCutoffMs) continue;
         const fc = liveMap.get(ms) ?? fetchedFpMap.get(ms);
         if (fc && fc.levels && fc.levels.length > 0) {
           out.push(fc);
@@ -228,7 +238,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       }
       return out;
     },
-    [footprintCandlesMapRef, fetchedFpMap],
+    [footprintCandlesMapRef, fetchedFpMap, replayCutoffMs],
   );
 
   const renderSingleProfile = useCallback(

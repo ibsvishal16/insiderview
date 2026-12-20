@@ -2,8 +2,6 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, act } from '@testing-library/react';
 import { useAppStore } from '../store/useAppStore';
 import { SecondaryChartSlot } from '../components/chart/SecondaryChartSlot';
-import { OrderBookPanel } from '../components/layout/OrderBookPanel';
-import { TimeSalesPanel } from '../components/layout/TimeSalesPanel';
 import { backendClient } from '../services/backend-client';
 import type { ChartTabItem, Instrument } from '../types/market';
 
@@ -125,8 +123,6 @@ describe('Wave 3 Phase B — Frontend Subscription Consumer Lifecycle (#22–#31
         },
       ],
       isReplayActive: false,
-      isOrderBookEnabled: true,
-      isTimeSalesEnabled: true,
     });
   });
 
@@ -165,24 +161,6 @@ describe('Wave 3 Phase B — Frontend Subscription Consumer Lifecycle (#22–#31
         expect.objectContaining({ ownerId: 'chart-slot:tab-2' }),
       ]),
     );
-  });
-
-  it('#28–#30: OrderBookPanel and TimeSalesPanel acquire and release isolated panel leases with zero update-depth cascades', async () => {
-    const obRender = render(<OrderBookPanel />);
-    const tsRender = render(<TimeSalesPanel />);
-
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    expect(subscribeCalls.some((c) => c.ownerId === 'panel:orderbook' && c.streamType === 'DEPTH')).toBe(true);
-    expect(subscribeCalls.some((c) => c.ownerId === 'panel:timesales' && c.streamType === 'TRADES')).toBe(true);
-
-    obRender.unmount();
-    tsRender.unmount();
-
-    expect(unsubscribeCalls.some((c) => c.ownerId === 'panel:orderbook')).toBe(true);
-    expect(unsubscribeCalls.some((c) => c.ownerId === 'panel:timesales')).toBe(true);
   });
 
   it('#31: Multi-chart 1x -> 2h -> 4x -> 1x symbol & timeframe switches release superseded slot leases deterministically', async () => {

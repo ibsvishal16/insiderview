@@ -3,10 +3,12 @@ import {
   ArrowLeft,
   BarChart3,
   CalendarDays,
+  Camera,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Download,
+  Image as ImageIcon,
   Import,
   ListChecks,
   Maximize2,
@@ -19,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { captureActiveChartDataUrl } from '../../utils/chart-screenshot';
 import type { JournalTradeEntry } from '../../types/market';
 
 const SETUP_TAGS = [
@@ -101,11 +104,49 @@ function formatPriceCompact(p: number): string {
   return p.toFixed(4);
 }
 
-function formatPnlShort(val: number): string {
+function resolveEntryCurrencyCode(entry?: { currency?: string; symbol?: string } | null): 'INR' | 'USD' {
+  const c = String(entry?.currency || '').trim().toUpperCase();
+  if (c === 'INR' || c === '₹') return 'INR';
+  if (c === 'USD' || c === 'USDT' || c === '$') return 'USD';
+  const sym = String(entry?.symbol || '').trim().toUpperCase();
+  if (
+    sym.endsWith('INR') ||
+    sym.startsWith('NSE:') ||
+    sym.startsWith('BSE:') ||
+    sym.startsWith('MCX:') ||
+    sym.includes('NIFTY') ||
+    sym.includes('SENSEX')
+  ) {
+    return 'INR';
+  }
+  return 'USD';
+}
+
+function currencySymbolOf(code: string | undefined | null): '₹' | '$' {
+  return String(code || '').toUpperCase() === 'INR' || code === '₹' ? '₹' : '$';
+}
+
+function formatSignedMoney(val: number, sym: '₹' | '$', digits = 2): string {
+  const safe = Number.isFinite(val) ? val : 0;
+  const sign = safe > 0 ? '+' : safe < 0 ? '-' : '+';
+  return `${sign}${sym}${Math.abs(safe).toFixed(digits)}`;
+}
+
+function formatPlainMoney(val: number, sym: '₹' | '$', digits = 0): string {
+  const safe = Number.isFinite(val) ? val : 0;
+  return safe >= 0 ? `${sym}${safe.toFixed(digits)}` : `-${sym}${Math.abs(safe).toFixed(digits)}`;
+}
+
+function formatPnlShort(val: number, sym: '₹' | '$' = '$'): string {
   const abs = Math.abs(val);
   const sign = val >= 0 ? '+' : '-';
-  if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(1)}K`;
-  return `${sign}$${abs.toFixed(0)}`;
+  if (abs >= 1000) return `${sign}${sym}${(abs / 1000).toFixed(1)}K`;
+  return `${sign}${sym}${abs.toFixed(0)}`;
+}
+
+function formatRMultiple(r: number | null | undefined): string {
+  if (typeof r !== 'number' || !Number.isFinite(r)) return '—';
+  return `${r >= 0 ? '+' : ''}${r.toFixed(2)}R`;
 }
 
 function getMondayKey(date: Date): { key: string; label: string } {
@@ -118,10 +159,11 @@ function getMondayKey(date: Date): { key: string; label: string } {
   return { key, label };
 }
 
-const EquityCurveGraph: React.FC<{ entries: JournalTradeEntry[]; palette: JournalPalette }> = ({
-  entries,
-  palette,
-}) => {
+const EquityCurveGraph: React.FC<{
+  entries: JournalTradeEntry[];
+  palette: JournalPalette;
+  currencySym: '₹' | '$';
+}> = ({ entries, palette, currencySym }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const series = useMemo(() => {
@@ -220,7 +262,7 @@ const EquityCurveGraph: React.FC<{ entries: JournalTradeEntry[]; palette: Journa
             <g key={frac}>
               <line x1={padL} y1={y} x2={W - padR} y2={y} stroke={palette.gridLine} strokeWidth={1} />
               <text x={8} y={y + 3} fill={palette.textMuted} fontSize={9.5} fontFamily="monospace">
-                {val >= 0 ? `$${val.toFixed(0)}` : `-$${Math.abs(val).toFixed(0)}`}
+                {formatPlainMoney(val, currencySym, 0)}
               </text>
             </g>
           );
@@ -280,10 +322,10 @@ const EquityCurveGraph: React.FC<{ entries: JournalTradeEntry[]; palette: Journa
             #{hovered.idx} {hovered.trade.symbol}
           </span>
           <span style={{ color: hovered.trade.netPnl >= 0 ? palette.green : palette.red }}>
-            Trade: {hovered.trade.netPnl >= 0 ? '+' : ''}${hovered.trade.netPnl.toFixed(2)}
+            Trade: {formatSignedMoney(hovered.trade.netPnl, currencySymbolOf(resolveEntryCurrencyCode(hovered.trade)), 2)}
           </span>
           <span style={{ fontWeight: 700 }}>
-            Equity: {hovered.cum >= 0 ? '+' : ''}${hovered.cum.toFixed(2)}
+            Equity: {formatSignedMoney(hovered.cum, currencySym, 2)}
           </span>
         </div>
       )}
@@ -295,7 +337,8 @@ const PeriodBarGraph: React.FC<{
   entries: JournalTradeEntry[];
   granularity: BarGranularity;
   palette: JournalPalette;
-}> = ({ entries, granularity, palette }) => {
+  currencySym: '₹' | '$';
+}> = ({ entries, granularity, palette, currencySym }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const buckets = useMemo(() => {
@@ -383,7 +426,7 @@ const PeriodBarGraph: React.FC<{
         <line x1={padL} y1={zeroY} x2={W - padR} y2={zeroY} stroke="#475569" strokeWidth={1} />
         {[minY, (minY + maxY) / 2, maxY].map((tick, idx) => (
           <text key={idx} x={6} y={yFor(tick) + 3} fill={palette.textMuted} fontSize={9} fontFamily="monospace">
-            {tick >= 0 ? `$${tick.toFixed(0)}` : `-$${Math.abs(tick).toFixed(0)}`}
+            {formatPlainMoney(tick, currencySym, 0)}
           </text>
         ))}
 
@@ -436,7 +479,7 @@ const PeriodBarGraph: React.FC<{
         >
           <span style={{ color: palette.textSub }}>{hov.label}</span>
           <span style={{ color: hov.pnl >= 0 ? palette.green : palette.red, fontWeight: 700 }}>
-            {hov.pnl >= 0 ? '+' : ''}${hov.pnl.toFixed(2)}
+            {formatSignedMoney(hov.pnl, currencySym, 2)}
           </span>
           <span style={{ color: palette.textSub }}>
             {hov.count}T · {((hov.wins / hov.count) * 100).toFixed(0)}% Win
@@ -451,7 +494,8 @@ const MonthlyCalendarView: React.FC<{
   entries: JournalTradeEntry[];
   onSelectDayTrades: (dayKey: string) => void;
   palette: JournalPalette;
-}> = ({ entries, onSelectDayTrades, palette }) => {
+  currencySym: '₹' | '$';
+}> = ({ entries, onSelectDayTrades, palette, currencySym }) => {
   const [cursor, setCursor] = useState(() => {
     const now = new Date();
     return new Date(now.getFullYear(), now.getMonth(), 1);
@@ -602,7 +646,7 @@ const MonthlyCalendarView: React.FC<{
           <span>
             <span style={{ color: palette.textMuted, fontFamily: 'inherit', marginRight: 6 }}>Month P&amp;L:</span>
             <strong style={{ color: monthSummary.pnl >= 0 ? palette.green : palette.red }}>
-              {monthSummary.pnl >= 0 ? '+' : ''}${monthSummary.pnl.toFixed(2)}
+              {formatSignedMoney(monthSummary.pnl, currencySym, 2)}
             </strong>
           </span>
           <span style={{ color: palette.textSub }}>
@@ -709,7 +753,7 @@ const MonthlyCalendarView: React.FC<{
                           color: win ? '#34D399' : '#FB7185',
                         }}
                       >
-                        {formatPnlShort(c.stats!.pnl)}
+                        {formatPnlShort(c.stats!.pnl, currencySym)}
                       </div>
                       <div style={{ fontSize: 9.5, fontFamily: 'monospace', color: palette.textSub }}>
                         {((c.stats!.wins / c.stats!.count) * 100).toFixed(0)}% Win
@@ -758,7 +802,7 @@ const MonthlyCalendarView: React.FC<{
                       color: wk.weekPnl >= 0 ? '#34D399' : '#FB7185',
                     }}
                   >
-                    {wk.weekPnl >= 0 ? '+' : ''}${wk.weekPnl.toFixed(0)}
+                    {formatSignedMoney(wk.weekPnl, currencySym, 0)}
                   </div>
                   <div style={{ fontSize: 10, fontFamily: 'monospace', color: palette.textSub }}>
                     {wk.weekTrades} trades
@@ -778,9 +822,12 @@ const MonthlyCalendarView: React.FC<{
 export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const appTheme = useAppStore((s) => s.appTheme);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const paperTradeHistory = useAppStore((s) => s.paperTradeHistory);
   const liveOrders = useAppStore((s) => s.liveOrders);
   const journalEntries = useAppStore((s) => s.journalEntries);
+  const journalAutoLog = useAppStore((s) => s.journalAutoLog);
+  const setJournalAutoLog = useAppStore((s) => s.setJournalAutoLog);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
   const addJournalEntry = useAppStore((s) => s.addJournalEntry);
@@ -797,6 +844,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
 
   const [subTab, setSubTab] = useState<JournalSubTab>('overview');
   const [period, setPeriod] = useState<PeriodScope>('all');
+  const [currencyFilter, setCurrencyFilter] = useState<'ALL' | 'USD' | 'INR'>('ALL');
   const [barGranularity, setBarGranularity] = useState<BarGranularity>('weekly');
 
   const [selectedId, setSelectedId] = useState<string | null>(() => journalEntries[0]?.id ?? null);
@@ -807,15 +855,20 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const [dayFilter, setDayFilter] = useState<string>('');
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [capturingSnapshot, setCapturingSnapshot] = useState(false);
+  const [lightboxImageUrl, setLightboxImageUrl] = useState<string | null>(null);
 
   // Manual trade modal state
   const [showAddForm, setShowAddForm] = useState(false);
   const [formSymbol, setFormSymbol] = useState(selectedSymbol || 'BTCUSDT');
   const [formSide, setFormSide] = useState<'LONG' | 'SHORT'>('LONG');
+  const [formCurrency, setFormCurrency] = useState<'AUTO' | 'USD' | 'INR'>('AUTO');
   const [formQty, setFormQty] = useState('0.1');
   const [formEntryPx, setFormEntryPx] = useState(() => (latestClose > 0 ? String(latestClose) : ''));
   const [formExitPx, setFormExitPx] = useState(() => (latestClose > 0 ? String(latestClose) : ''));
+  const [formStopLossPx, setFormStopLossPx] = useState('');
   const [formFees, setFormFees] = useState('0');
+  const [formSnapshotUrl, setFormSnapshotUrl] = useState<string | null>(null);
   const [formEntryTime, setFormEntryTime] = useState(() =>
     toDatetimeLocalValue(Math.floor(Date.now() / 1000) - 3600),
   );
@@ -857,7 +910,11 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   }, [paperTradeHistory, liveOrders, journalEntries]);
 
   const periodEntries = useMemo(() => {
-    if (period === 'all') return journalEntries;
+    const byCurrency =
+      currencyFilter === 'ALL'
+        ? journalEntries
+        : journalEntries.filter((e) => resolveEntryCurrencyCode(e) === currencyFilter);
+    if (period === 'all') return byCurrency;
     const now = new Date();
     let cutoffSec = 0;
     if (period === 'today') {
@@ -872,8 +929,16 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     } else if (period === 'year') {
       cutoffSec = Math.floor(new Date(now.getFullYear(), 0, 1).getTime() / 1000);
     }
-    return journalEntries.filter((e) => e.exitTime >= cutoffSec);
-  }, [journalEntries, period]);
+    return byCurrency.filter((e) => e.exitTime >= cutoffSec);
+  }, [journalEntries, period, currencyFilter]);
+
+  const summaryCurrencySym: '₹' | '$' = useMemo(() => {
+    if (currencyFilter === 'INR') return '₹';
+    if (currencyFilter === 'USD') return '$';
+    if (periodEntries.length === 0) return '$';
+    const allInr = periodEntries.every((e) => resolveEntryCurrencyCode(e) === 'INR');
+    return allInr ? '₹' : '$';
+  }, [currencyFilter, periodEntries]);
 
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -914,10 +979,16 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     let curWinStreak = 0;
     let maxWinStreak = 0;
     let ratingSum = 0;
+    let totalR = 0;
+    let rCount = 0;
 
     for (const e of chrono) {
       totalPnl += e.netPnl;
       ratingSum += e.rating;
+      if (typeof e.rMultiple === 'number' && Number.isFinite(e.rMultiple)) {
+        totalR += e.rMultiple;
+        rCount += 1;
+      }
       if (e.netPnl > bestTrade) bestTrade = e.netPnl;
       if (e.netPnl < worstTrade) worstTrade = e.netPnl;
       if (e.netPnl > 0) {
@@ -943,6 +1014,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     const avgWin = wins > 0 ? grossWin / wins : 0;
     const avgLoss = losses > 0 ? grossLoss / losses : 0;
     const avgRating = total > 0 ? ratingSum / total : 0;
+    const avgR = rCount > 0 ? totalR / rCount : null;
 
     return {
       totalPnl,
@@ -962,6 +1034,9 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       maxWinStreak,
       curWinStreak,
       avgRating,
+      avgR,
+      totalR,
+      rCount,
     };
   }, [periodEntries]);
 
@@ -1010,13 +1085,20 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     const qty = Number(formQty) || 0;
     const en = Number(formEntryPx) || 0;
     const ex = Number(formExitPx) || 0;
+    const sl = Number(formStopLossPx) || 0;
     const fee = Math.max(0, Number(formFees) || 0);
     const gross = formSide === 'LONG' ? (ex - en) * qty : (en - ex) * qty;
     const net = gross - fee;
     const notional = en * qty;
     const pct = notional > 0 ? (net / notional) * 100 : 0;
-    return { net, pct, valid: qty > 0 && en > 0 && ex > 0 };
-  }, [formSide, formQty, formEntryPx, formExitPx, formFees]);
+    const plannedRisk = sl > 0 && en > 0 && Math.abs(en - sl) > 1e-9 ? Math.abs(en - sl) * qty : null;
+    const rMultiple = plannedRisk && plannedRisk > 0 ? Number((net / plannedRisk).toFixed(2)) : null;
+    const resolvedCurrency: 'INR' | 'USD' =
+      formCurrency === 'AUTO'
+        ? resolveEntryCurrencyCode({ symbol: formSymbol || selectedSymbol || 'BTCUSDT' })
+        : formCurrency;
+    return { net, pct, plannedRisk, rMultiple, resolvedCurrency, valid: qty > 0 && en > 0 && ex > 0 };
+  }, [formSide, formQty, formEntryPx, formExitPx, formStopLossPx, formFees, formCurrency, formSymbol, selectedSymbol]);
 
   const showToast = (msg: string) => {
     setNotice(msg);
@@ -1046,8 +1128,53 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     const nowSec = Math.floor(Date.now() / 1000);
     setFormEntryTime(toDatetimeLocalValue(nowSec - 1800));
     setFormExitTime(toDatetimeLocalValue(nowSec));
+    setFormStopLossPx('');
+    setFormCurrency('AUTO');
+    setFormSnapshotUrl(null);
     setFormNotes('');
     setShowAddForm(true);
+  };
+
+  const handleCaptureSnapshotForSelected = async () => {
+    if (!selectedEntry || capturingSnapshot) return;
+    setCapturingSnapshot(true);
+    try {
+      const snap = await captureActiveChartDataUrl({
+        symbol: selectedEntry.symbol,
+        timeframe: activeTimeframe,
+        maxWidth: 960,
+        quality: 0.76,
+      });
+      if (snap?.dataUrl) {
+        updateJournalEntry(selectedEntry.id, { screenshotDataUrl: snap.dataUrl });
+        showToast('Chart snapshot attached to trade!');
+      } else {
+        showToast('Chart canvas capture unavailable right now.');
+      }
+    } finally {
+      setCapturingSnapshot(false);
+    }
+  };
+
+  const handleCaptureSnapshotForForm = async () => {
+    if (capturingSnapshot) return;
+    setCapturingSnapshot(true);
+    try {
+      const snap = await captureActiveChartDataUrl({
+        symbol: (formSymbol.trim() || selectedSymbol || 'BTCUSDT').toUpperCase(),
+        timeframe: activeTimeframe,
+        maxWidth: 960,
+        quality: 0.76,
+      });
+      if (snap?.dataUrl) {
+        setFormSnapshotUrl(snap.dataUrl);
+        showToast('Chart snapshot attached to manual trade.');
+      } else {
+        showToast('Chart canvas capture unavailable right now.');
+      }
+    } finally {
+      setCapturingSnapshot(false);
+    }
   };
 
   const handleSaveManualTrade = (e: React.FormEvent) => {
@@ -1060,6 +1187,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       Math.floor(new Date(formEntryTime).getTime() / 1000) || Math.floor(Date.now() / 1000);
     const exitSec =
       Math.floor(new Date(formExitTime).getTime() / 1000) || Math.floor(Date.now() / 1000);
+    const slNum = Number(formStopLossPx);
     const newId = addJournalEntry({
       source: 'manual',
       symbol: (formSymbol.trim() || selectedSymbol || 'BTCUSDT').toUpperCase(),
@@ -1072,6 +1200,11 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       fees: Math.max(0, Number(formFees) || 0),
       netPnl: previewNumbers.net,
       pnlPct: previewNumbers.pct,
+      currency: previewNumbers.resolvedCurrency,
+      stopLossPrice: Number.isFinite(slNum) && slNum > 0 ? slNum : null,
+      plannedRisk: previewNumbers.plannedRisk,
+      rMultiple: previewNumbers.rMultiple,
+      screenshotDataUrl: formSnapshotUrl,
       setup: formSetup,
       emotion: formEmotion,
       rating: formRating,
@@ -1088,6 +1221,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       'ID',
       'Source',
       'Symbol',
+      'Currency',
       'Side',
       'Qty',
       'EntryPrice',
@@ -1097,6 +1231,8 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       'Fees',
       'NetPnl',
       'PnlPct',
+      'PlannedRisk',
+      'RMultiple',
       'Setup',
       'Emotion',
       'Rating',
@@ -1108,6 +1244,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
         e.id,
         e.source,
         e.symbol,
+        resolveEntryCurrencyCode(e),
         e.side,
         e.qty,
         e.entryPrice,
@@ -1117,6 +1254,8 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
         e.fees,
         e.netPnl.toFixed(2),
         e.pnlPct.toFixed(2),
+        typeof e.plannedRisk === 'number' ? e.plannedRisk.toFixed(2) : '',
+        typeof e.rMultiple === 'number' ? e.rMultiple.toFixed(2) : '',
         e.setup,
         e.emotion,
         e.rating,
@@ -1274,6 +1413,43 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               </button>
             ))}
           </div>
+          <div
+            style={{
+              display: 'inline-flex',
+              gap: 2,
+              backgroundColor: palette.bg,
+              padding: 3,
+              borderRadius: 8,
+              border: `1px solid ${palette.border}`,
+            }}
+          >
+            {(
+              [
+                { id: 'ALL', label: 'All' },
+                { id: 'USD', label: '$ USD' },
+                { id: 'INR', label: '₹ INR' },
+              ] as const
+            ).map((cur) => (
+              <button
+                key={cur.id}
+                type="button"
+                data-testid={`journal-currency-filter-${cur.id.toLowerCase()}`}
+                onClick={() => setCurrencyFilter(cur.id)}
+                style={{
+                  padding: '4px 8px',
+                  borderRadius: 6,
+                  border: 'none',
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  backgroundColor: currencyFilter === cur.id ? '#0284C7' : 'transparent',
+                  color: currencyFilter === cur.id ? '#FFFFFF' : palette.textSub,
+                }}
+              >
+                {cur.label}
+              </button>
+            ))}
+          </div>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1297,6 +1473,32 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               {notice}
             </span>
           )}
+
+          <button
+            type="button"
+            data-testid="journal-autolog-toggle-btn"
+            title="Automatically log closed Paper and Live trades into Trading Journal"
+            onClick={() => {
+              const nextVal = !journalAutoLog;
+              setJournalAutoLog(nextVal);
+              showToast(nextVal ? 'Auto-Log enabled for closed trades.' : 'Auto-Log paused.');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '5px 9px',
+              borderRadius: 6,
+              backgroundColor: journalAutoLog ? 'rgba(16, 185, 129, 0.14)' : palette.bg,
+              border: `1px solid ${journalAutoLog ? 'rgba(16, 185, 129, 0.45)' : palette.border}`,
+              color: journalAutoLog ? '#34D399' : palette.textSub,
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <span>Auto-Log: {journalAutoLog ? 'ON' : 'OFF'}</span>
+          </button>
 
           <button
             type="button"
@@ -1596,10 +1798,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                     color: stats.totalPnl >= 0 ? palette.green : palette.red,
                   }}
                 >
-                  {stats.totalPnl >= 0 ? '+' : ''}${stats.totalPnl.toFixed(2)}
+                  {formatSignedMoney(stats.totalPnl, summaryCurrencySym, 2)}
                 </div>
                 <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
-                  W: +${stats.grossWin.toFixed(0)} · L: -${stats.grossLoss.toFixed(0)}
+                  W: +{summaryCurrencySym}{stats.grossWin.toFixed(0)} · L: -{summaryCurrencySym}{stats.grossLoss.toFixed(0)}
                 </div>
               </div>
 
@@ -1620,13 +1822,18 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
 
               <div style={{ padding: 12, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
-                  Profit Factor &amp; Exp
+                  Profit Factor &amp; R
                 </div>
                 <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: '#38BDF8' }}>
                   {stats.pf.toFixed(2)}
                 </div>
-                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
-                  Exp: {stats.expectancy >= 0 ? '+' : ''}${stats.expectancy.toFixed(2)}/trade
+                <div
+                  data-testid="journal-kpi-avg-r"
+                  style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}
+                >
+                  {stats.rCount > 0
+                    ? `Avg R: ${formatRMultiple(stats.avgR)} · Net ${formatRMultiple(stats.totalR)}`
+                    : `Exp: ${formatSignedMoney(stats.expectancy, summaryCurrencySym, 2)}/trade`}
                 </div>
               </div>
 
@@ -1635,10 +1842,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                   Max Drawdown
                 </div>
                 <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: '#FB7185' }}>
-                  -${stats.maxDd.toFixed(2)}
+                  -{summaryCurrencySym}{stats.maxDd.toFixed(2)}
                 </div>
                 <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
-                  Avg W: +${stats.avgWin.toFixed(0)} / L: -${stats.avgLoss.toFixed(0)}
+                  Avg W: +{summaryCurrencySym}{stats.avgWin.toFixed(0)} / L: -{summaryCurrencySym}{stats.avgLoss.toFixed(0)}
                 </div>
               </div>
 
@@ -1647,10 +1854,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                   Best / Worst Trade
                 </div>
                 <div style={{ fontSize: 14, fontFamily: 'monospace', fontWeight: 700, marginTop: 5, color: palette.green }}>
-                  +${stats.bestTrade.toFixed(2)}
+                  +{summaryCurrencySym}{stats.bestTrade.toFixed(2)}
                 </div>
                 <div style={{ fontSize: 14, fontFamily: 'monospace', fontWeight: 700, marginTop: 2, color: palette.red }}>
-                  -${Math.abs(stats.worstTrade).toFixed(2)}
+                  -{summaryCurrencySym}{Math.abs(stats.worstTrade).toFixed(2)}
                 </div>
               </div>
 
@@ -1679,7 +1886,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                     Realized growth across {stats.total} chronological trades
                   </div>
                 </div>
-                <EquityCurveGraph entries={periodEntries} palette={palette} />
+                <EquityCurveGraph entries={periodEntries} palette={palette} currencySym={summaryCurrencySym} />
               </div>
 
               <div style={{ padding: 14, borderRadius: 10, backgroundColor: palette.card, border: `1px solid ${palette.border}` }}>
@@ -1725,7 +1932,12 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                     ))}
                   </div>
                 </div>
-                <PeriodBarGraph entries={periodEntries} granularity={barGranularity} palette={palette} />
+                <PeriodBarGraph
+                  entries={periodEntries}
+                  granularity={barGranularity}
+                  palette={palette}
+                  currencySym={summaryCurrencySym}
+                />
               </div>
             </div>
 
@@ -1766,7 +1978,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                             color: w.count === 0 ? palette.textMuted : w.pnl >= 0 ? '#34D399' : '#FB7185',
                           }}
                         >
-                          {w.count > 0 ? `${w.pnl >= 0 ? '+' : ''}$${w.pnl.toFixed(0)} (${w.count}T)` : '—'}
+                          {w.count > 0 ? `${formatSignedMoney(w.pnl, summaryCurrencySym, 0)} (${w.count}T)` : '—'}
                         </span>
                       </div>
                     );
@@ -1803,7 +2015,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                           </span>
                         </div>
                         <span style={{ fontFamily: 'monospace', fontWeight: 700, color: s.pnl >= 0 ? palette.green : palette.red }}>
-                          {s.pnl >= 0 ? '+' : ''}${s.pnl.toFixed(2)}
+                          {formatSignedMoney(s.pnl, summaryCurrencySym, 2)}
                         </span>
                       </div>
                     ))}
@@ -1840,7 +2052,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                           </span>
                         </div>
                         <span style={{ fontFamily: 'monospace', fontWeight: 700, color: em.pnl >= 0 ? palette.green : palette.red }}>
-                          {em.pnl >= 0 ? '+' : ''}${em.pnl.toFixed(2)}
+                          {formatSignedMoney(em.pnl, summaryCurrencySym, 2)}
                         </span>
                       </div>
                     ))}
@@ -1853,8 +2065,9 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
 
         {subTab === 'calendar' && (
           <MonthlyCalendarView
-            entries={journalEntries}
+            entries={periodEntries}
             palette={palette}
+            currencySym={summaryCurrencySym}
             onSelectDayTrades={(dayKey) => {
               setDayFilter(dayKey);
               setSubTab('trades');
@@ -2090,10 +2303,25 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                                 color: win ? palette.green : palette.red,
                               }}
                             >
-                              {win ? '+' : ''}${entry.netPnl.toFixed(2)}{' '}
+                              {formatSignedMoney(entry.netPnl, currencySymbolOf(resolveEntryCurrencyCode(entry)), 2)}{' '}
                               <span style={{ fontSize: 10, opacity: 0.8 }}>
                                 ({win ? '+' : ''}{entry.pnlPct.toFixed(1)}%)
                               </span>
+                              {typeof entry.rMultiple === 'number' && Number.isFinite(entry.rMultiple) && (
+                                <span
+                                  style={{
+                                    marginLeft: 5,
+                                    padding: '1px 4px',
+                                    borderRadius: 4,
+                                    fontSize: 9.5,
+                                    backgroundColor:
+                                      entry.rMultiple >= 0 ? 'rgba(16,185,129,0.16)' : 'rgba(244,63,94,0.16)',
+                                    color: entry.rMultiple >= 0 ? '#34D399' : '#FB7185',
+                                  }}
+                                >
+                                  {formatRMultiple(entry.rMultiple)}
+                                </span>
+                              )}
                             </td>
                             <td style={{ padding: '8px 8px', fontFamily: 'inherit' }}>{entry.setup}</td>
                             <td style={{ padding: '8px 8px', fontFamily: 'inherit', color: palette.textSub }}>
@@ -2157,22 +2385,161 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                           {selectedEntry.symbol} · {selectedEntry.side}
                         </div>
                         <div style={{ fontSize: 11, color: palette.textMuted, marginTop: 2 }}>
-                          {selectedEntry.source.toUpperCase()} · Fees: ${selectedEntry.fees.toFixed(2)}
+                          {selectedEntry.source.toUpperCase()} · Fees:{' '}
+                          {currencySymbolOf(resolveEntryCurrencyCode(selectedEntry))}
+                          {selectedEntry.fees.toFixed(2)}
                         </div>
                       </div>
-                      <div
-                        style={{
-                          fontSize: 14,
-                          fontFamily: 'monospace',
-                          fontWeight: 700,
-                          color: selectedEntry.netPnl >= 0 ? palette.green : palette.red,
-                        }}
-                      >
-                        {selectedEntry.netPnl >= 0 ? '+' : ''}${selectedEntry.netPnl.toFixed(2)}
+                      <div style={{ textAlign: 'right' }}>
+                        <div
+                          style={{
+                            fontSize: 14,
+                            fontFamily: 'monospace',
+                            fontWeight: 700,
+                            color: selectedEntry.netPnl >= 0 ? palette.green : palette.red,
+                          }}
+                        >
+                          {formatSignedMoney(
+                            selectedEntry.netPnl,
+                            currencySymbolOf(resolveEntryCurrencyCode(selectedEntry)),
+                            2,
+                          )}
+                        </div>
+                        {typeof selectedEntry.rMultiple === 'number' && Number.isFinite(selectedEntry.rMultiple) && (
+                          <div
+                            data-testid="journal-inspector-r-badge"
+                            style={{
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              fontWeight: 700,
+                              color: selectedEntry.rMultiple >= 0 ? '#34D399' : '#FB7185',
+                            }}
+                          >
+                            {formatRMultiple(selectedEntry.rMultiple)}
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                      <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                        <span style={{ color: palette.textMuted, fontWeight: 600 }}>
+                          Planned Risk ({currencySymbolOf(resolveEntryCurrencyCode(selectedEntry))}) → R-Multiple
+                        </span>
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          data-testid="journal-inspector-planned-risk"
+                          placeholder="e.g. 200"
+                          value={
+                            typeof selectedEntry.plannedRisk === 'number' && selectedEntry.plannedRisk > 0
+                              ? String(selectedEntry.plannedRisk)
+                              : ''
+                          }
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            updateJournalEntry(selectedEntry.id, {
+                              plannedRisk: Number.isFinite(val) && val > 0 ? val : null,
+                            });
+                          }}
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            backgroundColor: palette.bg,
+                            border: `1px solid ${palette.border}`,
+                            color: palette.text,
+                            fontSize: 12,
+                          }}
+                        />
+                      </label>
+
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <span style={{ color: palette.textMuted, fontWeight: 600 }}>Chart Snapshot</span>
+                          <button
+                            type="button"
+                            data-testid="journal-capture-snapshot-btn"
+                            disabled={capturingSnapshot}
+                            onClick={handleCaptureSnapshotForSelected}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 8px',
+                              borderRadius: 5,
+                              backgroundColor: 'rgba(2, 132, 199, 0.16)',
+                              border: '1px solid rgba(56, 189, 248, 0.45)',
+                              color: '#38BDF8',
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              cursor: capturingSnapshot ? 'wait' : 'pointer',
+                            }}
+                          >
+                            <Camera size={12} />
+                            <span>{capturingSnapshot ? 'Capturing...' : 'Capture Chart'}</span>
+                          </button>
+                        </div>
+                        {selectedEntry.screenshotDataUrl ? (
+                          <div style={{ position: 'relative' }}>
+                            <img
+                              data-testid="journal-snapshot-thumb"
+                              src={selectedEntry.screenshotDataUrl}
+                              alt={`${selectedEntry.symbol} chart snapshot`}
+                              onClick={() => setLightboxImageUrl(selectedEntry.screenshotDataUrl || null)}
+                              style={{
+                                width: '100%',
+                                height: 118,
+                                objectFit: 'cover',
+                                borderRadius: 7,
+                                border: `1px solid ${palette.borderStrong}`,
+                                cursor: 'zoom-in',
+                                display: 'block',
+                              }}
+                            />
+                            <button
+                              type="button"
+                              title="Remove snapshot"
+                              onClick={() => updateJournalEntry(selectedEntry.id, { screenshotDataUrl: null })}
+                              style={{
+                                position: 'absolute',
+                                top: 6,
+                                right: 6,
+                                width: 22,
+                                height: 22,
+                                borderRadius: 99,
+                                border: 'none',
+                                backgroundColor: 'rgba(2, 6, 15, 0.78)',
+                                color: '#E2E8F0',
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <div
+                            style={{
+                              padding: '10px 8px',
+                              borderRadius: 6,
+                              border: `1px dashed ${palette.border}`,
+                              color: palette.textMuted,
+                              fontSize: 10.5,
+                              textAlign: 'center',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              gap: 6,
+                            }}
+                          >
+                            <ImageIcon size={13} />
+                            <span>Click &quot;Capture Chart&quot; to save setup image</span>
+                          </div>
+                        )}
+                      </div>
                       <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
                         <span style={{ color: palette.textMuted, fontWeight: 600 }}>Setup Tag</span>
                         <select
@@ -2357,7 +2724,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               </label>
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 8 }}>
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
                 <span style={{ color: palette.textMuted }}>Entry Price</span>
                 <input
@@ -2383,14 +2750,39 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               </label>
 
               <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
-                <span style={{ color: palette.textMuted }}>Fees ($)</span>
+                <span style={{ color: palette.textMuted }}>Stop Loss (for R)</span>
                 <input
                   type="number"
                   step="any"
-                  value={formFees}
-                  onChange={(e) => setFormFees(e.target.value)}
+                  data-testid="journal-form-sl"
+                  placeholder="Optional"
+                  value={formStopLossPx}
+                  onChange={(e) => setFormStopLossPx(e.target.value)}
                   style={{ padding: '6px 8px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
                 />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11 }}>
+                <span style={{ color: palette.textMuted }}>Currency / Fees</span>
+                <div style={{ display: 'flex', gap: 4 }}>
+                  <select
+                    data-testid="journal-form-currency"
+                    value={formCurrency}
+                    onChange={(e) => setFormCurrency(e.target.value as 'AUTO' | 'USD' | 'INR')}
+                    style={{ width: 64, padding: '6px 4px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text, fontSize: 11 }}
+                  >
+                    <option value="AUTO">Auto</option>
+                    <option value="USD">$ USD</option>
+                    <option value="INR">₹ INR</option>
+                  </select>
+                  <input
+                    type="number"
+                    step="any"
+                    value={formFees}
+                    onChange={(e) => setFormFees(e.target.value)}
+                    style={{ flex: 1, minWidth: 0, padding: '6px 6px', borderRadius: 6, backgroundColor: palette.bg, border: `1px solid ${palette.border}`, color: palette.text }}
+                  />
+                </div>
               </label>
             </div>
 
@@ -2482,7 +2874,41 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               />
             </label>
 
-            {/* Live P&L Preview */}
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <button
+                type="button"
+                data-testid="journal-form-capture-btn"
+                disabled={capturingSnapshot}
+                onClick={handleCaptureSnapshotForForm}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '5px 10px',
+                  borderRadius: 6,
+                  backgroundColor: 'rgba(2, 132, 199, 0.14)',
+                  border: '1px solid rgba(56, 189, 248, 0.4)',
+                  color: '#38BDF8',
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: capturingSnapshot ? 'wait' : 'pointer',
+                }}
+              >
+                <Camera size={13} />
+                <span>{formSnapshotUrl ? 'Chart Snapshot Attached ✓' : 'Attach Current Chart Snapshot'}</span>
+              </button>
+              {formSnapshotUrl && (
+                <button
+                  type="button"
+                  onClick={() => setFormSnapshotUrl(null)}
+                  style={{ background: 'transparent', border: 'none', color: palette.textMuted, fontSize: 11, cursor: 'pointer' }}
+                >
+                  Remove
+                </button>
+              )}
+            </div>
+
+            {/* Live P&L & R-Multiple Preview */}
             <div
               style={{
                 padding: '8px 12px',
@@ -2498,8 +2924,9 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
             >
               <span style={{ color: palette.textMuted, fontFamily: 'inherit' }}>Estimated Net P&amp;L</span>
               <strong style={{ color: previewNumbers.net >= 0 ? palette.green : palette.red }}>
-                {previewNumbers.net >= 0 ? '+' : ''}${previewNumbers.net.toFixed(2)} (
+                {formatSignedMoney(previewNumbers.net, currencySymbolOf(previewNumbers.resolvedCurrency), 2)} (
                 {previewNumbers.pct >= 0 ? '+' : ''}{previewNumbers.pct.toFixed(2)}%)
+                {previewNumbers.rMultiple !== null ? ` · ${formatRMultiple(previewNumbers.rMultiple)}` : ''}
               </strong>
             </div>
 
@@ -2537,6 +2964,36 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
               </button>
             </div>
           </form>
+        </div>
+      )}
+      {/* Snapshot Lightbox Preview */}
+      {lightboxImageUrl && (
+        <div
+          data-testid="journal-snapshot-lightbox"
+          onClick={() => setLightboxImageUrl(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1450,
+            backgroundColor: 'rgba(2, 6, 15, 0.86)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+            cursor: 'zoom-out',
+          }}
+        >
+          <img
+            src={lightboxImageUrl}
+            alt="Trade chart snapshot"
+            style={{
+              maxWidth: '92vw',
+              maxHeight: '88vh',
+              borderRadius: 10,
+              border: `1px solid ${palette.borderStrong}`,
+              boxShadow: '0 24px 72px rgba(0,0,0,0.65)',
+            }}
+          />
         </div>
       )}
     </div>

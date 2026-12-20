@@ -38,6 +38,8 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [frameTick, setFrameTick] = useState(0);
   const [profileResult, setProfileResult] = useState<VolumeProfileResult | null>(null);
+  const cachedFrvpKeyRef = useRef<string>('');
+  const cachedFrvpResultRef = useRef<VolumeProfileResult | null>(null);
 
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
   const isEnabled = settings.enabled;
@@ -51,12 +53,13 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
     initialBar2: number;
   } | null>(null);
 
-  // Synchronize when chart visible range or price scale updates with rAF throttling
+  // Synchronize when chart visible range OR vertical price scale (Log/%/Auto/axis drag) updates
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller || !isEnabled) return;
     let rafId = 0;
-    const unsub = controller.subscribeVisibleRangeChange(() => {
+    let lastViewportSig = '';
+    const schedule = () => {
       if (rafId !== 0) return;
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         rafId = window.requestAnimationFrame(() => {
@@ -66,9 +69,24 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
       } else {
         setFrameTick((t) => (t + 1) % 1000000);
       }
+    };
+    const unsubRange = controller.subscribeVisibleRangeChange(() => {
+      lastViewportSig = controller.getViewportSyncSignature?.() ?? '';
+      schedule();
     });
+    const unsubPaint =
+      typeof controller.subscribeAfterPaint === 'function'
+        ? controller.subscribeAfterPaint(() => {
+            const sig = controller.getViewportSyncSignature?.() ?? '';
+            if (sig && sig !== lastViewportSig) {
+              lastViewportSig = sig;
+              schedule();
+            }
+          })
+        : () => {};
     return () => {
-      unsub();
+      unsubRange();
+      unsubPaint();
       if (rafId !== 0 && typeof window !== 'undefined') {
         window.cancelAnimationFrame(rafId);
       }
@@ -127,18 +145,24 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
       return;
     }
 
-    const res = computeVolumeProfile(sampleCandles, {
-      provider: instrument?.dataProvider,
-      productType: instrument?.productType,
-      pipSize: instrument?.pipSize,
-      pricePrecision: instrument?.pricePrecision,
-      rowsLayout: settings.rowsLayout,
-      rowSize: settings.rowSize,
-      volumeMode: settings.volumeMode,
-      valueAreaPercent: settings.valueAreaPercent,
-    });
-
-    setProfileResult(res);
+    const lastBar = sampleCandles[sampleCandles.length - 1];
+    const cacheKey = `${fromIdx}:${toIdx}:${sampleCandles[0]?.openTimeMs ?? 0}:${lastBar?.openTimeMs ?? 0}:${lastBar?.close ?? 0}:${lastBar?.volume ?? 0}:${settings.rowsLayout ?? ''}:${settings.rowSize}:${settings.volumeMode ?? ''}:${settings.valueAreaPercent}:${instrument?.id ?? ''}`;
+    let res = cachedFrvpResultRef.current;
+    if (!res || cachedFrvpKeyRef.current !== cacheKey) {
+      res = computeVolumeProfile(sampleCandles, {
+        provider: instrument?.dataProvider,
+        productType: instrument?.productType,
+        pipSize: instrument?.pipSize,
+        pricePrecision: instrument?.pricePrecision,
+        rowsLayout: settings.rowsLayout,
+        rowSize: settings.rowSize,
+        volumeMode: settings.volumeMode,
+        valueAreaPercent: settings.valueAreaPercent,
+      });
+      cachedFrvpKeyRef.current = cacheKey;
+      cachedFrvpResultRef.current = res;
+      setProfileResult(res);
+    }
     if (!res || res.rows.length === 0 || res.maxRowVolume <= 0) {
       return;
     }

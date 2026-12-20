@@ -98,6 +98,7 @@ function isIndianEquityOrIndexSymbol(bareSym: string): boolean {
 function isCryptoOptionSymbol(symUpper: string, idUpper: string): boolean {
   return (
     idUpper.startsWith('DERIBIT:') ||
+    idUpper.startsWith('COINDCX:OPTIONS:') ||
     idUpper.startsWith('COINDCX_OPT:') ||
     /^(?:BTC|ETH|SOL|XRP|DOGE)-\d/.test(symUpper) ||
     /^[CP]-(?:BTC|ETH|SOL|XRP|DOGE)-/.test(symUpper)

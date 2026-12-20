@@ -9,11 +9,9 @@ import {
   CheckCircle2,
   SlidersHorizontal,
   Coins,
-  Code2,
   NotebookPen,
   PlugZap,
   Radio,
-  Sparkles,
   Unplug,
   X,
 } from 'lucide-react';
@@ -22,8 +20,6 @@ import { BrokerConnectPanel } from './BrokerConnectPanel';
 import { TradingBrokerLoginModal } from './TradingBrokerLoginModal';
 import { PanelErrorBoundary } from './PanelErrorBoundary';
 import { TradingJournalPanel } from '../journal/TradingJournalPanel';
-import { AiAssistantModal } from '../ai/AiAssistantModal';
-import { PythonStudioModal } from '../scripts/PythonStudioModal';
 import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
 import { backendClient } from '../../services/backend-client';
 import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
@@ -246,7 +242,7 @@ export const BottomTradingPanel: React.FC = () => {
           item.currency === 'INR' ||
           (item.exchange || '').toUpperCase().includes('INDIAN') ||
           isIndianOptionUnderlying(und);
-        const prov = isInd ? 'NSE' : (item.exchange || '').toUpperCase().includes('BINANCE') ? 'BINANCE' : 'DERIBIT';
+        const prov = isInd ? 'NSE' : 'COINDCX';
         keys.add(`${prov}:${und}`);
       }
     };
@@ -461,6 +457,7 @@ export const BottomTradingPanel: React.FC = () => {
     target?: {
       symbol: string;
       instrumentId?: string;
+      exchange?: string;
       currency?: string;
       optionDetails?: any;
       referenceLtp?: number;
@@ -820,100 +817,6 @@ export const BottomTradingPanel: React.FC = () => {
             <ChevronUp size={13} color={colors.textMuted} />
           )}
         </button>
-
-        <button
-          type="button"
-          className="bottom-panel-toggle-pill"
-          data-testid="open-ai-assistant-bottom-btn"
-          title={
-            isPaperBottomPanelOpen && bottomTradingMode === 'ai'
-              ? 'Minimize Gemini AI Assistant'
-              : 'Open Gemini AI Assistant in Bottom Panel'
-          }
-          onClick={() => openBottomTradingMode('ai')}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '5px',
-            height: '100%',
-            padding: '0 10px',
-            background:
-              isPaperBottomPanelOpen && bottomTradingMode === 'ai'
-                ? 'var(--bg-hover)'
-                : colors.pillBg,
-            border: 'none',
-            borderTop: `2px solid ${
-              isPaperBottomPanelOpen && bottomTradingMode === 'ai'
-                ? 'var(--accent-primary)'
-                : 'transparent'
-            }`,
-            borderRadius: 0,
-            color:
-              isPaperBottomPanelOpen && bottomTradingMode === 'ai'
-                ? 'var(--text-bright)'
-                : colors.pillText,
-            cursor: 'pointer',
-            fontWeight: isPaperBottomPanelOpen && bottomTradingMode === 'ai' ? 600 : 500,
-            fontSize: '12px',
-            transition: 'background-color 0.14s ease, color 0.14s ease',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <Sparkles size={13} color="var(--text-secondary)" />
-          <span>Gemini AI</span>
-          {isPaperBottomPanelOpen && bottomTradingMode === 'ai' ? (
-            <ChevronDown size={13} color="var(--text-bright)" />
-          ) : (
-            <ChevronUp size={13} color={colors.textMuted} />
-          )}
-        </button>
-
-        <button
-          type="button"
-          className="bottom-panel-toggle-pill"
-          data-testid="open-python-studio-bottom-btn"
-          title={
-            isPaperBottomPanelOpen && bottomTradingMode === 'python'
-              ? 'Minimize Python Strategy Tester'
-              : 'Open Python Strategy Tester in Bottom Panel'
-          }
-          onClick={() => openBottomTradingMode('python')}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '5px',
-            height: '100%',
-            padding: '0 10px',
-            background:
-              isPaperBottomPanelOpen && bottomTradingMode === 'python'
-                ? 'var(--bg-hover)'
-                : colors.pillBg,
-            border: 'none',
-            borderTop: `2px solid ${
-              isPaperBottomPanelOpen && bottomTradingMode === 'python'
-                ? 'var(--accent-primary)'
-                : 'transparent'
-            }`,
-            borderRadius: 0,
-            color:
-              isPaperBottomPanelOpen && bottomTradingMode === 'python'
-                ? 'var(--text-bright)'
-                : colors.pillText,
-            cursor: 'pointer',
-            fontWeight: isPaperBottomPanelOpen && bottomTradingMode === 'python' ? 600 : 500,
-            fontSize: '12px',
-            transition: 'background-color 0.14s ease, color 0.14s ease',
-            whiteSpace: 'nowrap',
-          }}
-        >
-          <Code2 size={13} color="var(--text-secondary)" />
-          <span>Python Strategy Tester</span>
-          {isPaperBottomPanelOpen && bottomTradingMode === 'python' ? (
-            <ChevronDown size={13} color="var(--text-bright)" />
-          ) : (
-            <ChevronUp size={13} color={colors.textMuted} />
-          )}
-        </button>
       </div>
 
       {/* Right Side: Connected Account Quick Switcher + Equity Teaser */}
@@ -1008,7 +911,8 @@ export const BottomTradingPanel: React.FC = () => {
           className="bottom-trading-panel expanded"
           data-testid="bottom-trading-panel"
           style={{
-            height: `${paperBottomPanelHeight}px`,
+            height: bottomTradingMode === 'connect' ? 'auto' : `${paperBottomPanelHeight}px`,
+            maxHeight: bottomTradingMode === 'connect' ? 'min(48vh, 420px)' : undefined,
             width: '100%',
             minWidth: 0,
             boxSizing: 'border-box',
@@ -1025,19 +929,24 @@ export const BottomTradingPanel: React.FC = () => {
             flexShrink: 0,
           }}
         >
-          {/* A. Top Resizer Handle */}
+          {/* A. Top Resizer Handle (disabled in auto-fit Connect Broker mode) */}
           <div
             className="bottom-panel-resizer"
             data-testid="bottom-panel-resizer"
-            title="Drag up/down to resize trading panel"
-            onMouseDown={handleMouseDown}
+            title={
+              bottomTradingMode === 'connect'
+                ? undefined
+                : 'Drag up/down to resize trading panel'
+            }
+            onMouseDown={bottomTradingMode === 'connect' ? undefined : handleMouseDown}
             style={{
               position: 'absolute',
               top: 0,
               left: 0,
               right: 0,
               height: '5px',
-              cursor: 'ns-resize',
+              cursor: bottomTradingMode === 'connect' ? 'default' : 'ns-resize',
+              pointerEvents: bottomTradingMode === 'connect' ? 'none' : 'auto',
               zIndex: 30,
               background: 'transparent',
             }}
@@ -1567,14 +1476,6 @@ export const BottomTradingPanel: React.FC = () => {
         <PanelErrorBoundary panelName="Trading Journal" resetKey="journal">
           <TradingJournalPanel embedded />
         </PanelErrorBoundary>
-      ) : bottomTradingMode === 'ai' ? (
-        <PanelErrorBoundary panelName="Gemini AI Assistant" resetKey="ai">
-          <AiAssistantModal embedded />
-        </PanelErrorBoundary>
-      ) : bottomTradingMode === 'python' ? (
-        <PanelErrorBoundary panelName="Python Strategy Tester" resetKey="python">
-          <PythonStudioModal embedded />
-        </PanelErrorBoundary>
       ) : (
       <>
       {/* C. Subtabs Bar */}
@@ -1788,6 +1689,7 @@ export const BottomTradingPanel: React.FC = () => {
                         {renderOptionStrikeCell(optMeta, currSym, {
                           symbol: pos.symbol,
                           instrumentId: pos.instrumentId,
+                          exchange: pos.exchange,
                           currency: pos.currency,
                           optionDetails: pos.optionDetails,
                           referenceLtp: pos.currentPrice,
@@ -1966,6 +1868,7 @@ export const BottomTradingPanel: React.FC = () => {
                       {renderOptionStrikeCell(optMeta, ordCurrSym, {
                         symbol: ord.symbol,
                         instrumentId: ord.instrumentId,
+                        exchange: ord.exchange,
                         currency: ord.currency,
                         optionDetails: ord.optionDetails,
                         referenceLtp: ord.price,
@@ -2127,6 +2030,7 @@ export const BottomTradingPanel: React.FC = () => {
                       {renderOptionStrikeCell(optMeta, trCurrSym, {
                         symbol: tr.symbol,
                         instrumentId: tr.instrumentId,
+                        exchange: tr.exchange,
                         currency: tr.currency,
                         optionDetails: tr.optionDetails,
                         referenceLtp: tr.exitPrice,

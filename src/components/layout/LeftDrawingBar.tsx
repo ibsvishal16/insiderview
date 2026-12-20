@@ -88,13 +88,18 @@ export const LeftDrawingBar: React.FC = () => {
   const indicators = useAppStore((s) => s.indicators);
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
-  const pvpSettings = useAppStore((s) => s.pvpSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
-  const keyLevelsEnabled = useAppStore((s) => s.keyLevelsSettings.enabled);
-  const smcEnabled = useAppStore((s) => s.smcSettings.enabled);
+  const compareEnabled = useAppStore((s) => s.compareOverlayConfig.enabled);
+  const hasPythonOverlaysOrMarkers = useAppStore(
+    (s) => s.activePythonOverlays.length > 0 || s.activePythonMarkers.length > 0,
+  );
   const showLargeOrderBubbles = useAppStore((s) => Boolean(s.chartSettings.showLargeOrderBubbles));
+  const showOiLevels = useAppStore((s) => Boolean(s.chartSettings.showOiLevels));
+  const showGexLevels = useAppStore((s) => Boolean(s.chartSettings.showGexLevels));
+  const showVolume = useAppStore((s) => Boolean(s.chartSettings.showVolume));
+  const showBarFootprintOverlay = useAppStore((s) => Boolean(s.chartSettings.orderflowBarFootprintOverlay));
 
   const currentInstrumentKey = selectedInstrumentId || (selectedSymbol ? `SYM:${selectedSymbol}` : undefined);
 
@@ -119,16 +124,18 @@ export const LeftDrawingBar: React.FC = () => {
   const hasAnyOrderflowOrProfileIndicator =
     volumeProfileSettings.enabled ||
     svpSettings.enabled ||
-    pvpSettings.enabled ||
     vdpSettings.enabled ||
     isMarketProfileActive ||
     showLargeOrderBubbles ||
-    orderflowMarkersSettings.clusterSearchEnabled ||
-    orderflowMarkersSettings.dynamicLevelsEnabled ||
-    orderflowMarkersSettings.absorptionMarkersEnabled ||
+    showOiLevels ||
+    showGexLevels ||
+    showVolume ||
+    showBarFootprintOverlay ||
+    compareEnabled ||
+    hasPythonOverlaysOrMarkers ||
+    orderflowMarkersSettings.sweepMarkersEnabled ||
     orderflowMarkersSettings.divergenceMarkersEnabled ||
-    keyLevelsEnabled ||
-    smcEnabled;
+    orderflowMarkersSettings.speedBurstEnabled;
 
   const hasDeletableItems =
     activeChartDrawings.length > 0 ||
@@ -148,9 +155,6 @@ export const LeftDrawingBar: React.FC = () => {
   const removeDrawing = useAppStore((s) => s.removeDrawing);
   const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
   const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
-  const updateVolumeProfileSettings = useAppStore((s) => s.updateVolumeProfileSettings);
-  const updateSVPSettings = useAppStore((s) => s.updateSVPSettings);
-  const updatePVPSettings = useAppStore((s) => s.updatePVPSettings);
 
   const closeAllMenus = () => {
     setCrosshairMenuOpen(false);
@@ -821,9 +825,6 @@ export const LeftDrawingBar: React.FC = () => {
                   setSelectedDrawingId(null);
                   clearAllIndicators();
                   setSelectedIndicatorId(null);
-                  updateVolumeProfileSettings({ enabled: false });
-                  updateSVPSettings({ enabled: false });
-                  updatePVPSettings({ enabled: false });
                   setDeleteMenuOpen(false);
                 }}
               >

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   Code2,
+  Download,
   Eraser,
   Eye,
   EyeOff,
@@ -10,8 +10,6 @@ import {
   Plus,
   Save,
   Sparkles,
-  Trash2,
-  TrendingUp,
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
@@ -22,83 +20,22 @@ import type {
   PythonScriptRunResponse,
 } from '../../types/market';
 
-const FALLBACK_INDICATOR_TEMPLATE: PythonScriptDefinition = {
-  id: 'tpl_supertrend_vwap',
-  name: 'Supertrend + VWAP Custom Indicator',
-  mode: 'indicator',
-  overlay: true,
-  builtin: true,
-  description: 'Plots Supertrend(10, 3.0) and VWAP directly on the chart canvas.',
-  code: `# Custom Overlay Indicator: Supertrend + VWAP
-st_line, st_dir = ta.supertrend(high, low, close, period=10, multiplier=3.0)
-vwap_line = ta.vwap(high, low, close, volume)
+const BLANK_INDICATOR_STUB = `# Custom Indicator
+plot(close, name="Close", color="#2962FF", width=2, overlay=True)
+`;
 
-plot(st_line, name="Supertrend (10,3)", color="#089981", width=2, overlay=True)
-plot(vwap_line, name="VWAP", color="#38BDF8", width=2, style="dashed", overlay=True)
-
-bull_flip = ta.crossover(close, st_line) & (close > vwap_line)
-bear_flip = ta.crossunder(close, st_line) & (close < vwap_line)
-signal(bull_flip, label="ST Buy", side="BUY", color="#089981")
-signal(bear_flip, label="ST Sell", side="SELL", color="#F23645")
-print("Evaluated bars:", len(close))
-`,
-};
-
-const FALLBACK_BACKTEST_TEMPLATE: PythonScriptDefinition = {
-  id: 'tpl_ema_cross_strategy',
-  name: 'EMA 9 / 21 Crossover Strategy',
-  mode: 'backtest',
-  overlay: true,
-  builtin: true,
-  description: 'EMA 9/21 crossover backtest with Stop Loss & Take Profit.',
-  code: `# EMA 9 / 21 Crossover Strategy + Overlay Plots
+const BLANK_STRATEGY_STUB = `# Custom Strategy
 fast = ta.ema(close, 9)
 slow = ta.ema(close, 21)
-
 plot(fast, name="EMA 9", color="#22D3EE", width=2, overlay=True)
 plot(slow, name="EMA 21", color="#F59E0B", width=2, overlay=True)
-
-long_entry = ta.crossover(fast, slow)
-long_exit = ta.crossunder(fast, slow)
-short_entry = ta.crossunder(fast, slow)
-short_exit = ta.crossover(fast, slow)
-
 backtest(
-    long_entry=long_entry,
-    long_exit=long_exit,
-    short_entry=short_entry,
-    short_exit=short_exit,
-    stop_loss_pct=2.0,
-    take_profit_pct=4.5,
+    long_entry=ta.crossover(fast, slow),
+    long_exit=ta.crossunder(fast, slow),
+    short_entry=ta.crossunder(fast, slow),
+    short_exit=ta.crossover(fast, slow),
 )
-print("EMA Crossover bars evaluated:", len(close))
-`,
-};
-
-const FALLBACK_DELTA_TEMPLATE: PythonScriptDefinition = {
-  id: 'tpl_delta_histogram',
-  name: 'Delta Bars (Histogram)',
-  mode: 'indicator',
-  overlay: false,
-  builtin: true,
-  description: 'Plots per-bar Orderflow Delta as green/red histogram bars in a lower pane with a 14-bar EMA.',
-  code: `# Delta Bars Indicator (Green/Red Histogram + EMA Signal Line)
-bar_delta = delta
-delta_ema = ta.ema(bar_delta, 14)
-
-plot(
-    bar_delta,
-    name="Delta Bars",
-    plot_type="bar",
-    up_color="#089981",
-    down_color="#F23645",
-    overlay=False,
-)
-plot(delta_ema, name="Delta EMA 14", color="#FACC15", width=2, overlay=False)
-
-print("Latest Bar Delta:", round(float(bar_delta[-1]), 2) if len(bar_delta) else 0.0)
-`,
-};
+`;
 
 type ResultTab = 'summary' | 'trades' | 'logs';
 type BacktestRangePreset =
@@ -121,13 +58,21 @@ function formatShortDateUtc(sec: number | null | undefined): string {
   });
 }
 
-export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
+export const PythonStudioModal: React.FC<{
+  embedded?: boolean;
+  dockSide?: 'right' | 'modal';
+}> = ({ embedded = false, dockSide = 'modal' }) => {
   const isOpen = useAppStore((s) => s.isPythonStudioOpen);
   const initialMode = useAppStore((s) => s.pythonStudioInitialMode);
   const setIsOpen = useAppStore((s) => s.setPythonStudioOpen);
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
-  const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
+  const customScriptPanelWidth = useAppStore((s) => s.customScriptPanelWidth);
+  const setCustomScriptPanelWidth = useAppStore((s) => s.setCustomScriptPanelWidth);
+  const upsertCustomScript = useAppStore((s) => s.upsertCustomScript);
+
+  const isRightDocked = dockSide === 'right';
   const isVisible = embedded || isOpen;
+
   const handleClose = useCallback(() => {
     if (embedded) {
       setPaperBottomPanelOpen(false);
@@ -135,6 +80,7 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
       setIsOpen(false);
     }
   }, [embedded, setIsOpen, setPaperBottomPanelOpen]);
+
   const pythonStudioDraft = useAppStore((s) => s.pythonStudioDraft);
   const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const appTheme = useAppStore((s) => s.appTheme);
@@ -151,16 +97,13 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
   const safeCandles = Array.isArray(candles) ? candles : [];
   const safeOverlays = Array.isArray(activePythonOverlays) ? activePythonOverlays : [];
 
-  const [templates, setTemplates] = useState<PythonScriptDefinition[]>([
-    FALLBACK_BACKTEST_TEMPLATE,
-    FALLBACK_DELTA_TEMPLATE,
-    FALLBACK_INDICATOR_TEMPLATE,
-  ]);
-  const [savedScripts, setSavedScripts] = useState<PythonScriptDefinition[]>([]);
-  const [selectedId, setSelectedId] = useState<string>('tpl_ema_cross_strategy');
-  const [scriptName, setScriptName] = useState<string>(FALLBACK_BACKTEST_TEMPLATE.name);
-  const [mode, setMode] = useState<'indicator' | 'backtest'>('backtest');
-  const [code, setCode] = useState<string>(FALLBACK_BACKTEST_TEMPLATE.code);
+  const [selectedId, setSelectedId] = useState<string>(() => `draft_${Date.now()}`);
+  const [scriptName, setScriptName] = useState<string>('Untitled script');
+  const [mode, setMode] = useState<'indicator' | 'backtest'>(initialMode);
+  const [code, setCode] = useState<string>(
+    initialMode === 'backtest' ? BLANK_STRATEGY_STUB : BLANK_INDICATOR_STUB,
+  );
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
   const [initialCapital, setInitialCapital] = useState<string>('100000');
   const [feeBps, setFeeBps] = useState<string>('4');
   const [slippageBps, setSlippageBps] = useState<string>('2');
@@ -171,43 +114,54 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
     const d = new Date(Date.now() - 30 * 86_400_000);
     return d.toISOString().slice(0, 10);
   });
-  const [customEndDate, setCustomEndDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [customEndDate, setCustomEndDate] = useState<string>(() =>
+    new Date().toISOString().slice(0, 10),
+  );
   const [showDocs, setShowDocs] = useState<boolean>(false);
   const [resultTab, setResultTab] = useState<ResultTab>('summary');
   const [isRunning, setIsRunning] = useState<boolean>(false);
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [runResult, setRunResult] = useState<PythonScriptRunResponse | null>(null);
+  const [isResizing, setIsResizing] = useState<boolean>(false);
 
-  const loadScripts = useCallback(async () => {
-    const res = await backendClient.fetchPythonScripts();
-    if (Array.isArray(res.templates) && res.templates.length > 0) {
-      setTemplates(res.templates);
-    }
-    if (Array.isArray(res.scripts)) {
-      setSavedScripts(res.scripts);
-    }
-  }, []);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+  const resizeDragRef = useRef<{ startX: number; startW: number } | null>(null);
 
+  // Sync any existing SQLite saved scripts into useAppStore.customScripts on open (never loads builtin templates!)
   useEffect(() => {
     if (!isVisible) return;
-    void loadScripts();
-  }, [isVisible, loadScripts]);
+    let cancelled = false;
+    void backendClient
+      .fetchPythonScripts()
+      .then((res) => {
+        if (cancelled || !Array.isArray(res?.scripts) || res.scripts.length === 0) return;
+        const existing = useAppStore.getState().customScripts;
+        const existingIds = new Set(existing.map((s) => s.id));
+        for (const sc of res.scripts) {
+          if (!sc.builtin && !existingIds.has(sc.id)) {
+            upsertCustomScript(sc);
+          }
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, upsertCustomScript]);
 
   useEffect(() => {
     if (!isVisible) return;
     setMode(initialMode);
-    if (initialMode === 'indicator' && selectedId === 'tpl_ema_cross_strategy') {
-      const indTpl = templates.find((t) => t.mode === 'indicator') ?? FALLBACK_INDICATOR_TEMPLATE;
-      setSelectedId(indTpl.id);
-      setScriptName(indTpl.name);
-      setCode(indTpl.code);
-    } else if (initialMode === 'backtest' && selectedId === 'tpl_supertrend_vwap') {
-      const btTpl = templates.find((t) => t.mode === 'backtest') ?? FALLBACK_BACKTEST_TEMPLATE;
-      setSelectedId(btTpl.id);
-      setScriptName(btTpl.name);
-      setCode(btTpl.code);
-    }
+    setCode((prev) => {
+      if (prev === BLANK_INDICATOR_STUB && initialMode === 'backtest') {
+        return BLANK_STRATEGY_STUB;
+      }
+      if (prev === BLANK_STRATEGY_STUB && initialMode === 'indicator') {
+        return BLANK_INDICATOR_STUB;
+      }
+      return prev;
+    });
   }, [isVisible, initialMode]);
 
   const appliedDraftNonceRef = useRef<number | null>(null);
@@ -216,86 +170,108 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
     if (appliedDraftNonceRef.current === pythonStudioDraft.nonce) return;
     appliedDraftNonceRef.current = pythonStudioDraft.nonce;
     setMode(pythonStudioDraft.mode);
-    setSelectedId(`draft_${pythonStudioDraft.nonce}`);
+    setSelectedId(pythonStudioDraft.id || `draft_${pythonStudioDraft.nonce}`);
     setScriptName(
       pythonStudioDraft.name ||
-        (pythonStudioDraft.mode === 'backtest' ? 'AI Custom Strategy' : 'AI Custom Indicator'),
+        (pythonStudioDraft.mode === 'backtest' ? 'My Custom Strategy' : 'My Custom Indicator'),
     );
     setCode(pythonStudioDraft.code);
     setRunResult(null);
-    setStatusMsg('Loaded AI draft code into Python Studio. Click Compile / Run to execute.');
+    setStatusMsg('Loaded script into Custom Script editor. Click Add to chart to compile.');
   }, [isVisible, pythonStudioDraft]);
 
   useEffect(() => {
-    if (embedded || !isOpen) return;
+    if (embedded || isRightDocked || !isOpen) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setIsOpen(false);
     };
     window.addEventListener('keydown', onEsc);
     return () => window.removeEventListener('keydown', onEsc);
-  }, [embedded, isOpen, setIsOpen]);
+  }, [embedded, isRightDocked, isOpen, setIsOpen]);
 
-  const selectScript = (item: PythonScriptDefinition) => {
-    setSelectedId(item.id);
-    setScriptName(item.name);
-    setMode(item.mode);
-    setCode(item.code);
-    setStatusMsg(null);
-  };
+  // Right-side split resize drag handler (matching screenshot divider pill)
+  useEffect(() => {
+    if (!isResizing) return;
+    const onMove = (e: MouseEvent) => {
+      const drag = resizeDragRef.current;
+      if (!drag) return;
+      const delta = drag.startX - e.clientX;
+      setCustomScriptPanelWidth(drag.startW + delta);
+    };
+    const onUp = () => {
+      resizeDragRef.current = null;
+      setIsResizing(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isResizing, setCustomScriptPanelWidth]);
 
   const handleNewScript = (nextMode: 'indicator' | 'backtest') => {
-    const template =
-      nextMode === 'backtest'
-        ? templates.find((t) => t.mode === 'backtest') ?? FALLBACK_BACKTEST_TEMPLATE
-        : templates.find((t) => t.mode === 'indicator') ?? FALLBACK_INDICATOR_TEMPLATE;
     setSelectedId(`draft_${Date.now()}`);
-    setScriptName(nextMode === 'backtest' ? 'My Python Strategy' : 'My Custom Indicator');
+    setScriptName('Untitled script');
     setMode(nextMode);
-    setCode(template.code);
+    setCode(nextMode === 'backtest' ? BLANK_STRATEGY_STUB : BLANK_INDICATOR_STUB);
     setRunResult(null);
     setStatusMsg(null);
   };
 
-  const handleSaveScript = async () => {
-    if (!scriptName.trim() || !code.trim()) return;
-    setIsSaving(true);
-    setStatusMsg(null);
-    try {
-      const payloadId = selectedId.startsWith('tpl_') || selectedId.startsWith('draft_') ? undefined : selectedId;
-      const res = await backendClient.savePythonScript({
-        id: payloadId,
-        name: scriptName.trim(),
+  const persistCompiledOrSavedScript = useCallback(
+    async (callBackendSave: boolean): Promise<PythonScriptDefinition> => {
+      const cleanName = scriptName.trim() || 'Untitled script';
+      let savedLocal = upsertCustomScript({
+        id: selectedId,
+        name: cleanName,
         mode,
         overlay: true,
         code,
       });
-      if (res.ok) {
-        if (Array.isArray(res.scripts)) {
-          setSavedScripts(res.scripts);
+
+      if (callBackendSave) {
+        try {
+          const payloadId =
+            savedLocal.id.startsWith('draft_') || savedLocal.id.startsWith('tpl_')
+              ? undefined
+              : savedLocal.id;
+          const res = await backendClient.savePythonScript({
+            id: payloadId,
+            name: cleanName,
+            mode,
+            overlay: true,
+            code,
+          });
+          if (res?.ok && res.script) {
+            savedLocal = upsertCustomScript({
+              ...res.script,
+              name: res.script.name || cleanName,
+              mode: res.script.mode || mode,
+              code: res.script.code || code,
+            });
+          }
+        } catch {
+          // Local store persistence already succeeded
         }
-        if (res.script) setSelectedId(res.script.id);
-        setStatusMsg('Saved script to local SQLite workspace.');
-      } else {
-        setStatusMsg('Unable to save script right now.');
       }
+
+      setSelectedId(savedLocal.id);
+      return savedLocal;
+    },
+    [code, mode, scriptName, selectedId, upsertCustomScript],
+  );
+
+  const handleSaveScript = async () => {
+    if (!code.trim()) return;
+    setIsSaving(true);
+    setStatusMsg(null);
+    try {
+      const saved = await persistCompiledOrSavedScript(true);
+      const sectionLabel = saved.mode === 'backtest' ? 'My Strategy' : 'My Indicator';
+      setStatusMsg(`Saved "${saved.name}" to ${sectionLabel}.`);
     } finally {
       setIsSaving(false);
-    }
-  };
-
-  const handleDeleteScript = async (id: string) => {
-    const res = await backendClient.deletePythonScript(id);
-    if (res.ok) {
-      if (Array.isArray(res.scripts)) {
-        setSavedScripts(res.scripts);
-      } else {
-        setSavedScripts((prev) => prev.filter((s) => s.id !== id));
-      }
-      removeActivePythonOverlay(id);
-      if (selectedId === id) {
-        const fallback = templates[0] ?? FALLBACK_BACKTEST_TEMPLATE;
-        selectScript(fallback);
-      }
     }
   };
 
@@ -368,7 +344,7 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
           elapsedMs: v2Res.metrics.execution_time_ms,
           plots: [],
           markers: mappedMarkers,
-          logs: [`platform_v2 sandbox backtest completed (${v2Res.candles_count} bars)`],
+          logs: [`Sandbox backtest completed (${v2Res.candles_count} bars)`],
           backtest: {
             metrics: {
               initialCapital: v2Res.metrics.initial_capital,
@@ -415,7 +391,9 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
               pnl: tr.pnl,
               pnlPct:
                 tr.entry_price > 0
-                  ? ((tr.exit_price - tr.entry_price) / tr.entry_price) * 100 * (tr.side === 'BUY' ? 1 : -1)
+                  ? ((tr.exit_price - tr.entry_price) / tr.entry_price) *
+                    100 *
+                    (tr.side === 'BUY' ? 1 : -1)
                   : 0,
               exitReason: tr.reason,
               barsHeld: 1,
@@ -424,9 +402,11 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
           },
         };
         setRunResult(mappedRes);
+        const saved = await persistCompiledOrSavedScript(false);
         if (plotOnChart) {
-          setActivePythonOverlay(selectedId, scriptName || 'Python Strategy', [], mappedRes.markers);
+          setActivePythonOverlay(saved.id, saved.name, [], mappedRes.markers);
         }
+        setStatusMsg(`Compiled & added to My Strategy`);
         setResultTab('summary');
         return;
       }
@@ -441,6 +421,8 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
               low: c.low,
               close: c.close,
               volume: c.volume,
+              ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+              ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
             }))
           : [],
         symbol: selectedSymbol,
@@ -467,19 +449,14 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
       };
       setRunResult(normalizedRes);
       if (normalizedRes.ok) {
+        // Automatically save compiled script into My Indicator / My Strategy inside Indicators modal
+        const saved = await persistCompiledOrSavedScript(false);
+        const targetSection = saved.mode === 'backtest' ? 'My Strategy' : 'My Indicator';
+        setStatusMsg(`Compiled & added to ${targetSection}`);
         if (plotOnChart) {
-          setActivePythonOverlay(
-            selectedId,
-            scriptName || 'Python Script',
-            normalizedRes.plots,
-            normalizedRes.markers,
-          );
+          setActivePythonOverlay(saved.id, saved.name, normalizedRes.plots, normalizedRes.markers);
         }
-        if (normalizedRes.backtest) {
-          setResultTab('summary');
-        } else {
-          setResultTab('logs');
-        }
+        setResultTab(normalizedRes.backtest ? 'summary' : 'logs');
       } else {
         setResultTab('logs');
       }
@@ -488,14 +465,21 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
     }
   };
 
-  const safeSavedScripts = Array.isArray(savedScripts) ? savedScripts : [];
   const isPlottedOnChart = safeOverlays.some((o) => o.scriptId === selectedId);
+  const lineCount = useMemo(() => Math.max(12, code.split('\n').length), [code]);
+
+  const updateCursorFromElement = (el: HTMLTextAreaElement) => {
+    const pos = el.selectionStart || 0;
+    const before = el.value.slice(0, pos);
+    const lines = before.split('\n');
+    setCursorPos({ line: lines.length, col: lines[lines.length - 1].length + 1 });
+  };
 
   const equitySvgData = useMemo(() => {
     const curve = runResult?.backtest?.equityCurve ?? [];
     if (curve.length < 2) return null;
-    const width = 580;
-    const height = 140;
+    const width = 540;
+    const height = 128;
     let minEq = Infinity;
     let maxEq = -Infinity;
     for (const pt of curve) {
@@ -509,22 +493,87 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
     const initCap = runResult?.backtest?.metrics.initialCapital ?? curve[0].equity;
-    const baseY = height - 12 - ((Math.max(minEq, Math.min(maxEq, initCap)) - minEq) / span) * (height - 24);
+    const baseY =
+      height - 12 - ((Math.max(minEq, Math.min(maxEq, initCap)) - minEq) / span) * (height - 24);
     const isProfit = (runResult?.backtest?.metrics.netProfit ?? 0) >= 0;
-    return { width, height, points: coords.join(' '), baseY, isProfit };
+    const ddHeight = 76;
+    let maxDdPct = 1;
+    for (const pt of curve) {
+      if (pt.drawdownPct > maxDdPct) maxDdPct = pt.drawdownPct;
+    }
+    const ddCoords = curve.map((pt, idx) => {
+      const x = (idx / Math.max(1, curve.length - 1)) * (width - 16) + 8;
+      const y = 8 + (pt.drawdownPct / maxDdPct) * (ddHeight - 16);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    });
+    const ddAreaPath = `M 8,8 L ${ddCoords.join(' L ')} L ${(width - 8).toFixed(1)},8 Z`;
+    return {
+      width,
+      height,
+      points: coords.join(' '),
+      baseY,
+      isProfit,
+      ddHeight,
+      ddPoints: ddCoords.join(' '),
+      ddAreaPath,
+      maxDdPct,
+    };
   }, [runResult]);
+
+  const handleExportBacktestCsv = useCallback(() => {
+    const trades = runResult?.backtest?.trades ?? [];
+    if (trades.length === 0) return;
+    const headers = [
+      'ID',
+      'Side',
+      'EntryTime',
+      'ExitTime',
+      'EntryPrice',
+      'ExitPrice',
+      'Qty',
+      'PnL',
+      'PnLPct',
+      'Reason',
+      'BarsHeld',
+    ];
+    const rows = trades.map((t) =>
+      [
+        t.id,
+        t.side,
+        new Date(t.entryTimeSec * 1000).toISOString(),
+        new Date(t.exitTimeSec * 1000).toISOString(),
+        t.entryPrice,
+        t.exitPrice,
+        t.qty,
+        t.pnl,
+        t.pnlPct,
+        t.exitReason,
+        t.barsHeld,
+      ].join(','),
+    );
+    const blob = new Blob([[headers.join(','), ...rows].join('\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `insiderview-backtest-${(selectedSymbol || 'strategy').toLowerCase()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [runResult, selectedSymbol]);
 
   if (!isVisible) return null;
 
   const palette = {
     overlay: isLight ? 'rgba(15, 23, 42, 0.45)' : 'rgba(2, 6, 23, 0.76)',
-    bg: isLight ? '#FFFFFF' : '#0F1629',
-    panel: isLight ? '#F8FAFC' : '#0B1020',
-    card: isLight ? '#F1F5F9' : '#161F36',
-    editorBg: isLight ? '#F8FAFC' : '#080C16',
+    bg: isLight ? '#FFFFFF' : '#111520',
+    panel: isLight ? '#F8FAFC' : '#0D111A',
+    card: isLight ? '#F1F5F9' : '#161B28',
+    editorBg: isLight ? '#FFFFFF' : '#0B0E16',
+    gutterBg: isLight ? '#F8FAFC' : '#0E121C',
     border: isLight ? '#E2E8F0' : 'rgba(148, 163, 184, 0.16)',
-    text: isLight ? '#0F172A' : '#F1F5F9',
-    subText: isLight ? '#475569' : '#94A3B8',
+    text: isLight ? '#0F172A' : '#E2E8F0',
+    subText: isLight ? '#64748B' : '#94A3B8',
     accent: '#2962FF',
   };
 
@@ -535,10 +584,27 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
   const safeBtTrades = Array.isArray(bt?.trades) ? bt.trades : [];
 
   const studioBody = (
-      <div
-        data-testid="python-studio-modal"
-        style={
-          embedded
+    <div
+      data-testid="python-studio-modal"
+      data-dock-side={isRightDocked ? 'right' : embedded ? 'embedded' : 'modal'}
+      style={
+        isRightDocked
+          ? {
+              position: 'relative',
+              width: customScriptPanelWidth,
+              minWidth: 340,
+              maxWidth: '62vw',
+              height: '100%',
+              flexShrink: 0,
+              background: palette.bg,
+              borderLeft: `1px solid ${palette.border}`,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              color: palette.text,
+              zIndex: 18,
+            }
+          : embedded
             ? {
                 width: '100%',
                 height: '100%',
@@ -551,8 +617,8 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
                 color: palette.text,
               }
             : {
-                width: 'min(1160px, 96vw)',
-                height: 'min(800px, 92vh)',
+                width: 'min(920px, 95vw)',
+                height: 'min(760px, 92vh)',
                 background: palette.bg,
                 border: `1px solid ${palette.border}`,
                 borderRadius: 12,
@@ -562,909 +628,1092 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
                 overflow: 'hidden',
                 color: palette.text,
               }
-        }
+      }
+    >
+      {/* Left vertical resize handle with pill indicator (matching reference right split layout) */}
+      {isRightDocked && (
+        <div
+          data-testid="custom-script-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Custom Script panel"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            resizeDragRef.current = { startX: e.clientX, startW: customScriptPanelWidth };
+            setIsResizing(true);
+          }}
+          style={{
+            position: 'absolute',
+            left: -4,
+            top: 0,
+            bottom: 0,
+            width: 8,
+            cursor: 'col-resize',
+            zIndex: 30,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+        >
+          <div
+            style={{
+              width: 3,
+              height: 44,
+              borderRadius: 999,
+              backgroundColor: isResizing ? palette.accent : isLight ? '#94A3B8' : '#475569',
+              opacity: isResizing ? 1 : 0.75,
+            }}
+          />
+        </div>
+      )}
+
+      {/* Row 1: Minimal Header ("Custom Script" + Docs / AI / Close) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '8px 12px',
+          borderBottom: `1px solid ${palette.border}`,
+          background: palette.panel,
+          gap: 8,
+          flexShrink: 0,
+        }}
       >
-        {/* Top Studio Bar */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+          <Code2 size={16} color={palette.accent} />
+          <span style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap' }}>Custom Script</span>
+          <span
+            style={{
+              fontSize: 10.5,
+              color: palette.subText,
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            · {selectedSymbol} ({activeTimeframe})
+          </span>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+          <button
+            type="button"
+            data-testid="py-open-ai-btn"
+            onClick={() => {
+              setIsOpen(false);
+              setAiAssistantOpen(true);
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '4px 8px',
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              backgroundColor: isLight ? '#F0F9FF' : 'rgba(56, 189, 248, 0.1)',
+              color: '#38BDF8',
+              fontSize: 11,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <Sparkles size={12} />
+            <span>AI</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="py-docs-toggle-btn"
+            onClick={() => setShowDocs((v) => !v)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '4px 8px',
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              background: showDocs ? 'rgba(56, 189, 248, 0.16)' : 'transparent',
+              color: palette.subText,
+              fontSize: 11,
+              cursor: 'pointer',
+            }}
+          >
+            <HelpCircle size={12} color="#38BDF8" />
+            <span>Docs</span>
+          </button>
+
+          {safeOverlays.length > 0 && (
+            <button
+              type="button"
+              data-testid="py-clear-chart-btn"
+              onClick={() => clearActivePythonOverlays()}
+              title="Remove all custom script plots from chart"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '4px 7px',
+                borderRadius: 6,
+                border: `1px solid ${palette.border}`,
+                background: 'transparent',
+                color: '#F23645',
+                fontSize: 11,
+                cursor: 'pointer',
+              }}
+            >
+              <EyeOff size={12} />
+              <span>({safeOverlays.length})</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="python-studio-close-btn"
+            aria-label="Close Custom Script"
+            onClick={handleClose}
+            style={{
+              border: 'none',
+              background: 'transparent',
+              color: palette.subText,
+              width: 26,
+              height: 26,
+              borderRadius: 6,
+              cursor: 'pointer',
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Clean Script Toolbar (Untitled script | Indicator/Strategy | Add to chart | Save) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '8px 12px',
+          borderBottom: `1px solid ${palette.border}`,
+          gap: 6,
+          flexWrap: 'wrap',
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: '1 1 180px' }}>
+          <input
+            type="text"
+            data-testid="py-script-name-input"
+            value={scriptName}
+            onChange={(e) => setScriptName(e.target.value)}
+            placeholder="Untitled script"
+            style={{
+              padding: '4px 8px',
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              background: palette.panel,
+              color: palette.text,
+              fontSize: 12.5,
+              fontWeight: 700,
+              minWidth: 110,
+              flex: '1 1 130px',
+              maxWidth: 210,
+            }}
+          />
+
+          <div
+            style={{
+              display: 'inline-flex',
+              borderRadius: 6,
+              overflow: 'hidden',
+              border: `1px solid ${palette.border}`,
+              flexShrink: 0,
+            }}
+          >
+            {(['indicator', 'backtest'] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                data-testid={`py-mode-${m}`}
+                onClick={() => {
+                  if (m !== mode) {
+                    setMode(m);
+                    if (!selectedId.startsWith('draft_')) {
+                      setSelectedId(`draft_${Date.now()}`);
+                    }
+                  }
+                }}
+                style={{
+                  border: 'none',
+                  padding: '4px 8px',
+                  fontSize: 11,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  background: mode === m ? palette.accent : palette.panel,
+                  color: mode === m ? '#FFFFFF' : palette.subText,
+                }}
+              >
+                {m === 'indicator' ? 'Indicator' : 'Strategy'}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            data-testid="py-new-indicator-btn"
+            title="New blank script"
+            onClick={() => handleNewScript(mode)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 26,
+              height: 26,
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              background: palette.panel,
+              color: palette.subText,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            <Plus size={13} />
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            data-testid="py-run-script-btn"
+            disabled={isRunning}
+            onClick={() => void handleRun(true)}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '5px 11px',
+              borderRadius: 6,
+              border: 'none',
+              background: palette.accent,
+              color: '#FFFFFF',
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: isRunning ? 'wait' : 'pointer',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <Play size={12} />
+            <span>{isRunning ? 'Compiling...' : 'Add to chart'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="py-save-script-btn"
+            disabled={isSaving}
+            onClick={() => void handleSaveScript()}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '5px 9px',
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              background: palette.card,
+              color: palette.text,
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <Save size={12} />
+            <span>{isSaving ? 'Saving...' : 'Save'}</span>
+          </button>
+
+          {isPlottedOnChart && (
+            <button
+              type="button"
+              data-testid="py-remove-overlay-btn"
+              onClick={() => removeActivePythonOverlay(selectedId)}
+              title="Remove this script from chart"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '5px 8px',
+                borderRadius: 6,
+                border: '1px solid rgba(16, 185, 129, 0.4)',
+                background: 'rgba(16, 185, 129, 0.14)',
+                color: '#10B981',
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Eye size={12} />
+              <span>Plotted</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="py-clear-code-btn"
+            title="Clear code editor"
+            onClick={() => {
+              setCode('');
+              setRunResult(null);
+              setStatusMsg('Code editor cleared.');
+            }}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 26,
+              height: 26,
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              background: 'transparent',
+              color: palette.subText,
+              cursor: 'pointer',
+            }}
+          >
+            <Eraser size={12} />
+          </button>
+        </div>
+      </div>
+
+      {/* Strategy Backtest Parameters Strip (only when Strategy mode is selected) */}
+      {mode === 'backtest' && (
         <div
           style={{
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '10px 16px',
+            gap: 6,
+            padding: '6px 12px',
             borderBottom: `1px solid ${palette.border}`,
             background: palette.panel,
-            gap: 10,
+            fontSize: 10.5,
+            color: palette.subText,
             flexWrap: 'wrap',
+            flexShrink: 0,
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Code2 size={18} color="#38BDF8" />
-            <div>
-              <div style={{ fontSize: 14, fontWeight: 600 }}>Python Script Studio &amp; Strategy Backtester</div>
-              <div style={{ fontSize: 11, color: palette.subText }}>
-                Target: <strong>{selectedSymbol}</strong> ({activeTimeframe}) · {safeCandles.length} candles loaded
-              </div>
-            </div>
-          </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              data-testid="py-open-ai-btn"
-              onClick={() => {
-                if (embedded) {
-                  openBottomTradingMode('ai');
-                } else {
-                  setIsOpen(false);
-                  setAiAssistantOpen(true);
-                }
-              }}
+          <label>
+            Range:
+            <select
+              data-testid="py-range-select"
+              value={rangePreset}
+              onChange={(e) => setRangePreset(e.target.value as BacktestRangePreset)}
               style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '6px 10px',
-                borderRadius: 6,
-                border: `1px solid ${isLight ? '#CBD5E1' : '#1E293B'}`,
-                backgroundColor: isLight ? '#F0F9FF' : '#0F1B33',
-                color: '#38BDF8',
-                fontSize: 12,
-                fontWeight: 500,
-                cursor: 'pointer',
-              }}
-            >
-              <Sparkles size={13} />
-              <span>Ask Gemini AI</span>
-            </button>
-            <button
-              type="button"
-              data-testid="py-docs-toggle-btn"
-              onClick={() => setShowDocs((v) => !v)}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '5px 10px',
-                borderRadius: 6,
-                border: `1px solid ${palette.border}`,
-                background: showDocs ? 'rgba(56, 189, 248, 0.16)' : palette.bg,
-                color: palette.text,
-                fontSize: 12,
-                cursor: 'pointer',
-              }}
-            >
-              <HelpCircle size={13} color="#38BDF8" />
-              <span>ta.* Docs</span>
-            </button>
-
-            {safeOverlays.length > 0 && (
-              <button
-                type="button"
-                data-testid="py-clear-chart-btn"
-                onClick={() => clearActivePythonOverlays()}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 5,
-                  padding: '5px 10px',
-                  borderRadius: 6,
-                  border: `1px solid ${palette.border}`,
-                  background: palette.bg,
-                  color: '#F23645',
-                  fontSize: 12,
-                  cursor: 'pointer',
-                }}
-              >
-                <EyeOff size={13} />
-                <span>Clear Chart ({safeOverlays.length})</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              data-testid="python-studio-close-btn"
-              aria-label="Close Python Studio"
-              onClick={handleClose}
-              style={{
+                marginLeft: 4,
+                padding: '2px 5px',
+                borderRadius: 4,
                 border: `1px solid ${palette.border}`,
                 background: palette.bg,
-                color: palette.subText,
-                width: 30,
-                height: 30,
-                borderRadius: 6,
-                cursor: 'pointer',
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
+                color: palette.text,
+                fontSize: 10.5,
               }}
             >
-              <X size={16} />
-            </button>
-          </div>
-        </div>
-
-        {/* Body */}
-        <div style={{ flex: 1, display: 'flex', minHeight: 0, overflow: 'hidden' }}>
-          {/* Left Scripts & Templates Sidebar */}
-          <aside
-            style={{
-              width: 245,
-              flexShrink: 0,
-              borderRight: `1px solid ${palette.border}`,
-              background: palette.panel,
-              display: 'flex',
-              flexDirection: 'column',
-              overflowY: 'auto',
-              padding: 10,
-              gap: 10,
-            }}
-          >
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                data-testid="py-new-indicator-btn"
-                onClick={() => handleNewScript('indicator')}
+              <option value="chart">Chart ({safeCandles.length})</option>
+              <option value="7d">7D</option>
+              <option value="30d">30D</option>
+              <option value="3m">3M</option>
+              <option value="6m">6M</option>
+              <option value="1y">1Y</option>
+              <option value="2y">2Y</option>
+              <option value="custom_len">Custom</option>
+              <option value="custom_dates">Dates</option>
+            </select>
+          </label>
+          {rangePreset === 'custom_len' && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <input
+                type="number"
+                min={1}
+                data-testid="py-custom-len-input"
+                value={customLenValue}
+                onChange={(e) => setCustomLenValue(e.target.value)}
                 style={{
-                  flex: 1,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                  padding: '6px 8px',
-                  borderRadius: 6,
+                  width: 44,
+                  padding: '2px 4px',
+                  borderRadius: 4,
                   border: `1px solid ${palette.border}`,
-                  background: palette.card,
+                  background: palette.bg,
                   color: palette.text,
-                  fontSize: 11.5,
-                  cursor: 'pointer',
+                  fontSize: 10.5,
                 }}
-              >
-                <Plus size={12} />
-                <span>Indicator</span>
-              </button>
-              <button
-                type="button"
-                data-testid="py-new-strategy-btn"
-                onClick={() => handleNewScript('backtest')}
+              />
+              <select
+                data-testid="py-custom-unit-select"
+                value={customLenUnit}
+                onChange={(e) => setCustomLenUnit(e.target.value as 'days' | 'months' | 'years')}
                 style={{
-                  flex: 1,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: 4,
-                  padding: '6px 8px',
-                  borderRadius: 6,
+                  padding: '2px 4px',
+                  borderRadius: 4,
                   border: `1px solid ${palette.border}`,
-                  background: palette.card,
+                  background: palette.bg,
                   color: palette.text,
-                  fontSize: 11.5,
-                  cursor: 'pointer',
+                  fontSize: 10.5,
                 }}
               >
-                <Plus size={12} />
-                <span>Strategy</span>
-              </button>
+                <option value="days">Days</option>
+                <option value="months">Months</option>
+                <option value="years">Years</option>
+              </select>
             </div>
-
-            {safeSavedScripts.length > 0 && (
-              <div>
-                <div style={{ fontSize: 10.5, fontWeight: 600, color: palette.subText, marginBottom: 5 }}>
-                  MY SAVED SCRIPTS ({safeSavedScripts.length})
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
-                  {safeSavedScripts.map((sc) => {
-                    const active = selectedId === sc.id;
-                    return (
-                      <div
-                        key={sc.id}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          borderRadius: 6,
-                          border: `1px solid ${active ? palette.accent : 'transparent'}`,
-                          background: active ? 'rgba(41, 98, 255, 0.16)' : 'transparent',
-                        }}
-                      >
-                        <button
-                          type="button"
-                          data-testid={`py-script-item-${sc.id}`}
-                          onClick={() => selectScript(sc)}
-                          style={{
-                            flex: 1,
-                            border: 'none',
-                            background: 'transparent',
-                            color: palette.text,
-                            padding: '7px 8px',
-                            textAlign: 'left',
-                            fontSize: 12,
-                            cursor: 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            minWidth: 0,
-                          }}
-                        >
-                          {sc.mode === 'backtest' ? (
-                            <TrendingUp size={13} color="#10B981" />
-                          ) : (
-                            <Activity size={13} color="#38BDF8" />
-                          )}
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {sc.name}
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          aria-label={`Delete ${sc.name}`}
-                          onClick={() => void handleDeleteScript(sc.id)}
-                          style={{
-                            border: 'none',
-                            background: 'transparent',
-                            color: palette.subText,
-                            padding: '6px 7px',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <div>
-              <div style={{ fontSize: 10.5, fontWeight: 600, color: palette.subText, marginBottom: 5 }}>
-                STARTER TEMPLATES
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                {templates.map((tpl) => {
-                  const active = selectedId === tpl.id;
-                  return (
-                    <button
-                      key={tpl.id}
-                      type="button"
-                      data-testid={`py-template-${tpl.id}`}
-                      onClick={() => selectScript(tpl)}
-                      style={{
-                        border: `1px solid ${active ? palette.accent : palette.border}`,
-                        background: active ? 'rgba(41, 98, 255, 0.16)' : palette.card,
-                        color: palette.text,
-                        padding: '8px 9px',
-                        borderRadius: 6,
-                        textAlign: 'left',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600 }}>
-                        {tpl.mode === 'backtest' ? (
-                          <TrendingUp size={13} color="#10B981" />
-                        ) : (
-                          <Activity size={13} color="#38BDF8" />
-                        )}
-                        <span>{tpl.name}</span>
-                      </div>
-                      {tpl.description && (
-                        <div style={{ fontSize: 10.5, color: palette.subText, marginTop: 3, lineHeight: 1.35 }}>
-                          {tpl.description}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          </aside>
-
-          {/* Right Workspace: Editor + Results */}
-          <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-            {/* Editor Action Strip */}
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                padding: '8px 14px',
-                borderBottom: `1px solid ${palette.border}`,
-                gap: 8,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                <input
-                  type="text"
-                  data-testid="py-script-name-input"
-                  value={scriptName}
-                  onChange={(e) => setScriptName(e.target.value)}
-                  placeholder="Script Name"
-                  style={{
-                    padding: '5px 9px',
-                    borderRadius: 6,
-                    border: `1px solid ${palette.border}`,
-                    background: palette.panel,
-                    color: palette.text,
-                    fontSize: 12.5,
-                    fontWeight: 600,
-                    width: 210,
-                  }}
-                />
-                <div style={{ display: 'inline-flex', borderRadius: 6, overflow: 'hidden', border: `1px solid ${palette.border}` }}>
-                  {(['indicator', 'backtest'] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      data-testid={`py-mode-${m}`}
-                      onClick={() => setMode(m)}
-                      style={{
-                        border: 'none',
-                        padding: '5px 10px',
-                        fontSize: 11.5,
-                        cursor: 'pointer',
-                        background: mode === m ? palette.accent : palette.panel,
-                        color: mode === m ? '#FFFFFF' : palette.subText,
-                      }}
-                    >
-                      {m === 'indicator' ? 'Indicator' : 'Backtester'}
-                    </button>
-                  ))}
-                </div>
-                {mode === 'backtest' && (
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, color: palette.subText, flexWrap: 'wrap' }}>
-                    <label>
-                      Range:
-                      <select
-                        data-testid="py-range-select"
-                        value={rangePreset}
-                        onChange={(e) => setRangePreset(e.target.value as BacktestRangePreset)}
-                        style={{
-                          marginLeft: 4,
-                          padding: '3px 6px',
-                          borderRadius: 4,
-                          border: `1px solid ${palette.border}`,
-                          background: palette.panel,
-                          color: palette.text,
-                          fontSize: 11,
-                        }}
-                      >
-                        <option value="chart">Chart Bars ({safeCandles.length})</option>
-                        <option value="7d">7 Days</option>
-                        <option value="30d">30 Days</option>
-                        <option value="3m">3 Months</option>
-                        <option value="6m">6 Months</option>
-                        <option value="1y">1 Year</option>
-                        <option value="2y">2 Years</option>
-                        <option value="custom_len">Custom (Days/Mo/Yr)</option>
-                        <option value="custom_dates">Date Range</option>
-                      </select>
-                    </label>
-                    {rangePreset === 'custom_len' && (
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <input
-                          type="number"
-                          min={1}
-                          data-testid="py-custom-len-input"
-                          value={customLenValue}
-                          onChange={(e) => setCustomLenValue(e.target.value)}
-                          style={{
-                            width: 52,
-                            padding: '3px 5px',
-                            borderRadius: 4,
-                            border: `1px solid ${palette.border}`,
-                            background: palette.panel,
-                            color: palette.text,
-                            fontSize: 11,
-                          }}
-                        />
-                        <select
-                          data-testid="py-custom-unit-select"
-                          value={customLenUnit}
-                          onChange={(e) => setCustomLenUnit(e.target.value as 'days' | 'months' | 'years')}
-                          style={{
-                            padding: '3px 5px',
-                            borderRadius: 4,
-                            border: `1px solid ${palette.border}`,
-                            background: palette.panel,
-                            color: palette.text,
-                            fontSize: 11,
-                          }}
-                        >
-                          <option value="days">Days</option>
-                          <option value="months">Months</option>
-                          <option value="years">Years</option>
-                        </select>
-                      </div>
-                    )}
-                    {rangePreset === 'custom_dates' && (
-                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                        <input
-                          type="date"
-                          data-testid="py-start-date-input"
-                          value={customStartDate}
-                          onChange={(e) => setCustomStartDate(e.target.value)}
-                          style={{
-                            padding: '2px 5px',
-                            borderRadius: 4,
-                            border: `1px solid ${palette.border}`,
-                            background: palette.panel,
-                            color: palette.text,
-                            fontSize: 11,
-                          }}
-                        />
-                        <span>→</span>
-                        <input
-                          type="date"
-                          data-testid="py-end-date-input"
-                          value={customEndDate}
-                          onChange={(e) => setCustomEndDate(e.target.value)}
-                          style={{
-                            padding: '2px 5px',
-                            borderRadius: 4,
-                            border: `1px solid ${palette.border}`,
-                            background: palette.panel,
-                            color: palette.text,
-                            fontSize: 11,
-                          }}
-                        />
-                      </div>
-                    )}
-                    <label>
-                      Cap:
-                      <input
-                        type="number"
-                        data-testid="py-capital-input"
-                        value={initialCapital}
-                        onChange={(e) => setInitialCapital(e.target.value)}
-                        style={{
-                          width: 72,
-                          marginLeft: 4,
-                          padding: '3px 5px',
-                          borderRadius: 4,
-                          border: `1px solid ${palette.border}`,
-                          background: palette.panel,
-                          color: palette.text,
-                          fontSize: 11,
-                        }}
-                      />
-                    </label>
-                    <label>
-                      Fee bps:
-                      <input
-                        type="number"
-                        value={feeBps}
-                        onChange={(e) => setFeeBps(e.target.value)}
-                        style={{
-                          width: 44,
-                          marginLeft: 4,
-                          padding: '3px 5px',
-                          borderRadius: 4,
-                          border: `1px solid ${palette.border}`,
-                          background: palette.panel,
-                          color: palette.text,
-                          fontSize: 11,
-                        }}
-                      />
-                    </label>
-                    <label>
-                      Slip bps:
-                      <input
-                        type="number"
-                        value={slippageBps}
-                        onChange={(e) => setSlippageBps(e.target.value)}
-                        style={{
-                          width: 44,
-                          marginLeft: 4,
-                          padding: '3px 5px',
-                          borderRadius: 4,
-                          border: `1px solid ${palette.border}`,
-                          background: palette.panel,
-                          color: palette.text,
-                          fontSize: 11,
-                        }}
-                      />
-                    </label>
-                  </div>
-                )}
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                <button
-                  type="button"
-                  data-testid="py-clear-code-btn"
-                  title="Clear Python code editor"
-                  onClick={() => {
-                    setCode('');
-                    setRunResult(null);
-                    setStatusMsg('Code editor cleared.');
-                  }}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '6px 11px',
-                    borderRadius: 6,
-                    border: `1px solid ${palette.border}`,
-                    background: palette.card,
-                    color: palette.subText,
-                    fontSize: 12,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <Eraser size={13} />
-                  <span>Clear</span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="py-save-script-btn"
-                  disabled={isSaving}
-                  onClick={() => void handleSaveScript()}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '6px 11px',
-                    borderRadius: 6,
-                    border: `1px solid ${palette.border}`,
-                    background: palette.card,
-                    color: palette.text,
-                    fontSize: 12,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <Save size={13} />
-                  <span>{isSaving ? 'Saving...' : 'Save'}</span>
-                </button>
-
-                {isPlottedOnChart && (
-                  <button
-                    type="button"
-                    data-testid="py-remove-overlay-btn"
-                    onClick={() => removeActivePythonOverlay(selectedId)}
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      padding: '6px 11px',
-                      borderRadius: 6,
-                      border: '1px solid rgba(16, 185, 129, 0.4)',
-                      background: 'rgba(16, 185, 129, 0.14)',
-                      color: '#10B981',
-                      fontSize: 12,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <Eye size={13} />
-                    <span>Plotted</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  data-testid="py-run-script-btn"
-                  disabled={isRunning}
-                  onClick={() => void handleRun(true)}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                    padding: '6px 14px',
-                    borderRadius: 6,
-                    border: 'none',
-                    background: palette.accent,
-                    color: '#FFFFFF',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    cursor: isRunning ? 'wait' : 'pointer',
-                  }}
-                >
-                  <Play size={13} />
-                  <span>{isRunning ? 'Running...' : mode === 'backtest' ? 'Run & Backtest' : 'Run & Plot'}</span>
-                </button>
-              </div>
-            </div>
-
-            {showDocs && (
-              <div
-                data-testid="py-docs-panel"
+          )}
+          {rangePreset === 'custom_dates' && (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+              <input
+                type="date"
+                data-testid="py-start-date-input"
+                value={customStartDate}
+                onChange={(e) => setCustomStartDate(e.target.value)}
                 style={{
-                  padding: '8px 14px',
-                  borderBottom: `1px solid ${palette.border}`,
-                  background: 'rgba(56, 189, 248, 0.08)',
-                  fontSize: 11.5,
-                  lineHeight: 1.5,
+                  padding: '1px 4px',
+                  borderRadius: 4,
+                  border: `1px solid ${palette.border}`,
+                  background: palette.bg,
                   color: palette.text,
+                  fontSize: 10.5,
                 }}
-              >
-                <strong>Inputs:</strong> <code>open, high, low, close, volume, delta, time</code> (NumPy arrays) ·{' '}
-                <strong>TA:</strong>{' '}
-                <code>ta.sma, ta.ema, ta.wma, ta.rsi, ta.macd, ta.bb, ta.atr, ta.vwap, ta.supertrend, ta.delta, ta.cvd, ta.crossover, ta.crossunder, ta.highest, ta.lowest, ta.stdev, ta.zscore</code>
-                <br />
-                <strong>Outputs:</strong>{' '}
-                <code>plot(arr, name, color, width, style, overlay=True, plot_type="line"|"bar", up_color, down_color)</code> ·{' '}
-                <code>signal(cond, label, side="BUY"|"SELL")</code> ·{' '}
-                <code>backtest(long_entry, long_exit, short_entry, short_exit, stop_loss_pct, take_profit_pct)</code>
-              </div>
-            )}
-
-            {/* Code Editor */}
-            <div style={{ height: '42%', minHeight: 170, display: 'flex', flexDirection: 'column', borderBottom: `1px solid ${palette.border}` }}>
-              <textarea
-                data-testid="py-code-editor"
-                value={code}
-                spellCheck={false}
-                onChange={(e) => setCode(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Tab') {
-                    e.preventDefault();
-                    const el = e.currentTarget;
-                    const start = el.selectionStart;
-                    const end = el.selectionEnd;
-                    const nextVal = code.slice(0, start) + '    ' + code.slice(end);
-                    setCode(nextVal);
-                    window.requestAnimationFrame(() => {
-                      el.selectionStart = el.selectionEnd = start + 4;
-                    });
-                  } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleRun(true);
-                  }
-                }}
+              />
+              <span>→</span>
+              <input
+                type="date"
+                data-testid="py-end-date-input"
+                value={customEndDate}
+                onChange={(e) => setCustomEndDate(e.target.value)}
                 style={{
-                  flex: 1,
-                  width: '100%',
-                  resize: 'none',
-                  border: 'none',
-                  outline: 'none',
-                  padding: '12px 14px',
-                  background: palette.editorBg,
+                  padding: '1px 4px',
+                  borderRadius: 4,
+                  border: `1px solid ${palette.border}`,
+                  background: palette.bg,
                   color: palette.text,
-                  fontFamily: 'ui-monospace, "JetBrains Mono", Consolas, monospace',
-                  fontSize: 12.5,
-                  lineHeight: 1.55,
-                  boxSizing: 'border-box',
+                  fontSize: 10.5,
                 }}
               />
             </div>
+          )}
+          <label>
+            Cap:
+            <input
+              type="number"
+              data-testid="py-capital-input"
+              value={initialCapital}
+              onChange={(e) => setInitialCapital(e.target.value)}
+              style={{
+                width: 64,
+                marginLeft: 3,
+                padding: '2px 4px',
+                borderRadius: 4,
+                border: `1px solid ${palette.border}`,
+                background: palette.bg,
+                color: palette.text,
+                fontSize: 10.5,
+              }}
+            />
+          </label>
+          <label>
+            Fee:
+            <input
+              type="number"
+              value={feeBps}
+              onChange={(e) => setFeeBps(e.target.value)}
+              style={{
+                width: 36,
+                marginLeft: 3,
+                padding: '2px 4px',
+                borderRadius: 4,
+                border: `1px solid ${palette.border}`,
+                background: palette.bg,
+                color: palette.text,
+                fontSize: 10.5,
+              }}
+            />
+          </label>
+          <label>
+            Slip:
+            <input
+              type="number"
+              value={slippageBps}
+              onChange={(e) => setSlippageBps(e.target.value)}
+              style={{
+                width: 36,
+                marginLeft: 3,
+                padding: '2px 4px',
+                borderRadius: 4,
+                border: `1px solid ${palette.border}`,
+                background: palette.bg,
+                color: palette.text,
+                fontSize: 10.5,
+              }}
+            />
+          </label>
+          <select
+            data-testid="py-cost-preset-select"
+            title="Brokerage & Slippage Preset"
+            defaultValue="custom"
+            onChange={(e) => {
+              const v = e.target.value;
+              if (v === 'binance') {
+                setFeeBps('4');
+                setSlippageBps('2');
+              } else if (v === 'coindcx') {
+                setFeeBps('5');
+                setSlippageBps('2');
+              } else if (v === 'nse' || v === 'nse_fno') {
+                setFeeBps('3');
+                setSlippageBps('1');
+              } else if (v === 'zero') {
+                setFeeBps('0');
+                setSlippageBps('0');
+              }
+            }}
+            style={{
+              padding: '2px 5px',
+              borderRadius: 4,
+              border: `1px solid ${palette.border}`,
+              background: palette.bg,
+              color: palette.text,
+              fontSize: 10.5,
+            }}
+          >
+            <option value="custom">Cost Preset...</option>
+            <option value="binance">Binance (4/2)</option>
+            <option value="coindcx">CoinDCX (5/2)</option>
+            <option value="nse_fno">NSE F&amp;O (3/1)</option>
+            <option value="zero">Zero (0/0)</option>
+          </select>
+        </div>
+      )}
 
-            {/* Bottom Results Pane */}
-            <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+      {showDocs && (
+        <div
+          data-testid="py-docs-panel"
+          style={{
+            padding: '8px 12px',
+            borderBottom: `1px solid ${palette.border}`,
+            background: 'rgba(56, 189, 248, 0.08)',
+            fontSize: 11,
+            lineHeight: 1.5,
+            color: palette.text,
+            flexShrink: 0,
+          }}
+        >
+          <strong>Inputs:</strong> <code>open, high, low, close, volume, delta, time</code> ·{' '}
+          <strong>TA:</strong>{' '}
+          <code>ta.sma, ta.ema, ta.rsi, ta.macd, ta.bb, ta.atr, ta.vwap, ta.supertrend, ta.crossover, ta.crossunder</code>
+          <br />
+          <strong>Outputs:</strong> <code>plot(arr, name, color, width, overlay=True)</code> ·{' '}
+          <code>signal(cond, label, side="BUY"|"SELL")</code> ·{' '}
+          <code>backtest(long_entry, long_exit, short_entry, short_exit, stop_loss_pct, take_profit_pct)</code>
+        </div>
+      )}
+
+      {/* Full-Width Code Editor with Line-Number Gutter (Zero Templates Sidebar!) */}
+      <div
+        style={{
+          flex: runResult ? '0 0 46%' : '1 1 auto',
+          minHeight: 180,
+          display: 'flex',
+          flexDirection: 'row',
+          overflow: 'hidden',
+          borderBottom: `1px solid ${palette.border}`,
+          background: palette.editorBg,
+        }}
+      >
+        <div
+          ref={gutterRef}
+          aria-hidden="true"
+          style={{
+            width: 38,
+            flexShrink: 0,
+            background: palette.gutterBg,
+            borderRight: `1px solid ${palette.border}`,
+            padding: '12px 6px 12px 0',
+            textAlign: 'right',
+            fontFamily: 'ui-monospace, "JetBrains Mono", Consolas, monospace',
+            fontSize: 12,
+            lineHeight: '20px',
+            color: palette.subText,
+            opacity: 0.65,
+            userSelect: 'none',
+            overflow: 'hidden',
+          }}
+        >
+          {Array.from({ length: lineCount }, (_, idx) => (
+            <div key={idx}>{idx + 1}</div>
+          ))}
+        </div>
+        <textarea
+          data-testid="py-code-editor"
+          value={code}
+          spellCheck={false}
+          onChange={(e) => {
+            setCode(e.target.value);
+            updateCursorFromElement(e.target);
+          }}
+          onScroll={(e) => {
+            if (gutterRef.current) {
+              gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+            }
+          }}
+          onClick={(e) => updateCursorFromElement(e.currentTarget)}
+          onKeyUp={(e) => updateCursorFromElement(e.currentTarget)}
+          onKeyDown={(e) => {
+            if (e.key === 'Tab') {
+              e.preventDefault();
+              const el = e.currentTarget;
+              const start = el.selectionStart;
+              const end = el.selectionEnd;
+              const nextVal = code.slice(0, start) + '    ' + code.slice(end);
+              setCode(nextVal);
+              window.requestAnimationFrame(() => {
+                el.selectionStart = el.selectionEnd = start + 4;
+                updateCursorFromElement(el);
+              });
+            } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+              e.preventDefault();
+              void handleRun(true);
+            }
+          }}
+          style={{
+            flex: 1,
+            width: '100%',
+            resize: 'none',
+            border: 'none',
+            outline: 'none',
+            padding: '12px 12px',
+            background: palette.editorBg,
+            color: palette.text,
+            fontFamily: 'ui-monospace, "JetBrains Mono", Consolas, monospace',
+            fontSize: 12.5,
+            lineHeight: '20px',
+            boxSizing: 'border-box',
+          }}
+        />
+      </div>
+
+      {/* Results & Backtest Output Drawer (Expands cleanly after compile/run) */}
+      {runResult && (
+        <div
+          style={{
+            flex: '1 1 54%',
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '5px 10px',
+              borderBottom: `1px solid ${palette.border}`,
+              background: palette.panel,
+              gap: 6,
+            }}
+          >
+            <div style={{ display: 'flex', gap: 4 }}>
+              {(
+                [
+                  { id: 'summary', label: 'Summary & Equity' },
+                  { id: 'trades', label: `Trades (${safeBtTrades.length})` },
+                  { id: 'logs', label: `Console (${safePlots.length})` },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  data-testid={`py-result-tab-${t.id}`}
+                  onClick={() => setResultTab(t.id)}
+                  style={{
+                    border: 'none',
+                    padding: '3px 8px',
+                    borderRadius: 5,
+                    fontSize: 11,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    background: resultTab === t.id ? palette.accent : 'transparent',
+                    color: resultTab === t.id ? '#FFFFFF' : palette.subText,
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => setRunResult(null)}
+              title="Collapse results"
+              style={{
+                border: 'none',
+                background: 'transparent',
+                color: palette.subText,
+                cursor: 'pointer',
+                padding: 2,
+              }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+
+          <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '10px 12px' }}>
+            {!runResult.ok && (
               <div
+                data-testid="py-error-box"
                 style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  padding: '6px 14px',
-                  borderBottom: `1px solid ${palette.border}`,
-                  background: palette.panel,
+                  padding: '8px 10px',
+                  borderRadius: 6,
+                  background: 'rgba(242, 54, 69, 0.14)',
+                  border: '1px solid rgba(242, 54, 69, 0.4)',
+                  color: '#FB7185',
+                  fontSize: 11.5,
+                  fontFamily: 'ui-monospace, Consolas, monospace',
+                  marginBottom: 8,
                 }}
               >
-                <div style={{ display: 'flex', gap: 6 }}>
-                  {(
-                    [
-                      { id: 'summary', label: 'Backtest Summary & Equity' },
-                      { id: 'trades', label: `Trades (${safeBtTrades.length})` },
-                      { id: 'logs', label: `Console & Plots (${safePlots.length})` },
-                    ] as const
-                  ).map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      data-testid={`py-result-tab-${t.id}`}
-                      onClick={() => setResultTab(t.id)}
-                      style={{
-                        border: 'none',
-                        padding: '4px 10px',
-                        borderRadius: 5,
-                        fontSize: 11.5,
-                        cursor: 'pointer',
-                        background: resultTab === t.id ? palette.accent : 'transparent',
-                        color: resultTab === t.id ? '#FFFFFF' : palette.subText,
-                      }}
-                    >
-                      {t.label}
-                    </button>
-                  ))}
-                </div>
-                <div style={{ fontSize: 11, color: palette.subText }}>
-                  {statusMsg ??
-                    (runResult?.ok
-                      ? `Executed in ${runResult.elapsedMs ?? 0}ms · ${runResult.candleCount} bars${
-                          runResult.startTimeSec && runResult.endTimeSec
-                            ? ` (${formatShortDateUtc(runResult.startTimeSec)} → ${formatShortDateUtc(runResult.endTimeSec)})`
-                            : ''
-                        }`
-                      : '')}
-                </div>
+                {runResult.error || 'Script execution failed.'}
               </div>
+            )}
 
-              <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '12px 14px' }}>
-                {runResult && !runResult.ok && (
+            {resultTab === 'summary' ? (
+              bt ? (
+                <div
+                  data-testid="py-backtest-summary"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+                >
                   <div
-                    data-testid="py-error-box"
                     style={{
-                      padding: '10px 12px',
-                      borderRadius: 6,
-                      background: 'rgba(242, 54, 69, 0.14)',
-                      border: '1px solid rgba(242, 54, 69, 0.4)',
-                      color: '#FB7185',
-                      fontSize: 12,
-                      fontFamily: 'ui-monospace, Consolas, monospace',
-                      marginBottom: 10,
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(auto-fit, minmax(125px, 1fr))',
+                      gap: 6,
                     }}
                   >
-                    {runResult.error || 'Script execution failed.'}
-                  </div>
-                )}
-
-                {!runResult ? (
-                  <div style={{ padding: 24, textAlign: 'center', color: palette.subText, fontSize: 12.5 }}>
-                    Click <strong>{mode === 'backtest' ? 'Run & Backtest' : 'Run & Plot'}</strong> (or press{' '}
-                    <code>Ctrl + Enter</code>) to evaluate your Python script on <strong>{selectedSymbol}</strong>.
-                  </div>
-                ) : resultTab === 'summary' ? (
-                  bt ? (
-                    <div data-testid="py-backtest-summary" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(110px, 1fr))', gap: 8 }}>
-                        {[
-                          {
-                            label: 'Net Profit',
-                            val: `${bt.metrics.netProfit >= 0 ? '+' : ''}$${bt.metrics.netProfit.toLocaleString()} (${bt.metrics.netProfitPct}%)`,
-                            color: bt.metrics.netProfit >= 0 ? '#10B981' : '#F23645',
-                          },
-                          {
-                            label: 'Win Rate',
-                            val: `${bt.metrics.winRatePct}% (${bt.metrics.winningTrades}W/${bt.metrics.losingTrades}L)`,
-                            color: bt.metrics.winRatePct >= 50 ? '#10B981' : palette.text,
-                          },
-                          {
-                            label: 'Profit Factor',
-                            val: String(bt.metrics.profitFactor),
-                            color: bt.metrics.profitFactor >= 1.3 ? '#10B981' : palette.text,
-                          },
-                          {
-                            label: 'Max Drawdown',
-                            val: `-$${bt.metrics.maxDrawdown.toLocaleString()} (${bt.metrics.maxDrawdownPct}%)`,
-                            color: '#F23645',
-                          },
-                          {
-                            label: 'Sharpe Ratio',
-                            val: String(bt.metrics.sharpeRatio),
-                            color: bt.metrics.sharpeRatio >= 1 ? '#38BDF8' : palette.text,
-                          },
-                          {
-                            label: 'Avg Hold / Expectancy',
-                            val: `${bt.metrics.avgHoldBars} bars · $${bt.metrics.expectancy}`,
-                            color: palette.text,
-                          },
-                        ].map((k) => (
-                          <div
-                            key={k.label}
-                            style={{
-                              padding: '8px 10px',
-                              borderRadius: 7,
-                              border: `1px solid ${palette.border}`,
-                              background: palette.card,
-                            }}
-                          >
-                            <div style={{ fontSize: 10.5, color: palette.subText }}>{k.label}</div>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: k.color, marginTop: 3 }}>{k.val}</div>
-                          </div>
-                        ))}
-                      </div>
-
-                      {equitySvgData && (
-                        <div
-                          style={{
-                            borderRadius: 8,
-                            border: `1px solid ${palette.border}`,
-                            background: palette.editorBg,
-                            padding: 10,
-                          }}
-                        >
-                          <div style={{ fontSize: 11, color: palette.subText, marginBottom: 4 }}>
-                            Simulated Equity Curve (${bt.metrics.initialCapital.toLocaleString()} → ${bt.metrics.finalEquity.toLocaleString()})
-                          </div>
-                          <svg
-                            viewBox={`0 0 ${equitySvgData.width} ${equitySvgData.height}`}
-                            style={{ width: '100%', height: 130, display: 'block' }}
-                          >
-                            <line
-                              x1="8"
-                              y1={equitySvgData.baseY}
-                              x2={equitySvgData.width - 8}
-                              y2={equitySvgData.baseY}
-                              stroke="rgba(148,163,184,0.28)"
-                              strokeDasharray="4 4"
-                            />
-                            <polyline
-                              fill="none"
-                              stroke={equitySvgData.isProfit ? '#10B981' : '#F23645'}
-                              strokeWidth="2"
-                              points={equitySvgData.points}
-                            />
-                          </svg>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div style={{ fontSize: 12.5, color: palette.subText }}>
-                      Indicator executed cleanly ({safePlots.length} plot series, {safeMarkers.length} signal markers).
-                      Switch mode to <strong>Backtester</strong> and call <code>backtest(...)</code> to see P&amp;L and equity curve metrics.
-                    </div>
-                  )
-                ) : resultTab === 'trades' ? (
-                  bt && safeBtTrades.length > 0 ? (
-                    <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 12 }}>
-                      <thead>
-                        <tr style={{ textAlign: 'left', color: palette.subText, borderBottom: `1px solid ${palette.border}` }}>
-                          <th style={{ padding: '6px 8px' }}>#</th>
-                          <th style={{ padding: '6px 8px' }}>Side</th>
-                          <th style={{ padding: '6px 8px' }}>Entry Price</th>
-                          <th style={{ padding: '6px 8px' }}>Exit Price</th>
-                          <th style={{ padding: '6px 8px' }}>P&amp;L</th>
-                          <th style={{ padding: '6px 8px' }}>Return %</th>
-                          <th style={{ padding: '6px 8px' }}>Reason</th>
-                          <th style={{ padding: '6px 8px' }}>Bars</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {safeBtTrades.map((tr) => (
-                          <tr key={tr.id} style={{ borderBottom: `1px solid ${palette.border}` }}>
-                            <td style={{ padding: '6px 8px' }}>{tr.id}</td>
-                            <td style={{ padding: '6px 8px', color: tr.side === 'LONG' ? '#10B981' : '#F23645', fontWeight: 600 }}>
-                              {tr.side}
-                            </td>
-                            <td style={{ padding: '6px 8px' }}>{tr.entryPrice}</td>
-                            <td style={{ padding: '6px 8px' }}>{tr.exitPrice}</td>
-                            <td style={{ padding: '6px 8px', color: tr.pnl >= 0 ? '#10B981' : '#F23645', fontWeight: 600 }}>
-                              {tr.pnl >= 0 ? '+' : ''}{tr.pnl}
-                            </td>
-                            <td style={{ padding: '6px 8px', color: tr.pnlPct >= 0 ? '#10B981' : '#F23645' }}>
-                              {tr.pnlPct >= 0 ? '+' : ''}{tr.pnlPct}%
-                            </td>
-                            <td style={{ padding: '6px 8px', color: palette.subText }}>{tr.exitReason}</td>
-                            <td style={{ padding: '6px 8px' }}>{tr.barsHeld}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  ) : (
-                    <div style={{ color: palette.subText, fontSize: 12 }}>No closed trades in this backtest run.</div>
-                  )
-                ) : (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
-                    <div style={{ color: palette.subText }}>
-                      Plotted Series: {safePlots.map((p) => `${p.name} (${Array.isArray(p.data) ? p.data.length : 0} pts)`).join(', ') || 'None'}
-                    </div>
-                    {safeLogs.length > 0 ? (
-                      <pre
+                    {[
+                      {
+                        label: 'Net Profit',
+                        val: `${bt.metrics.netProfit >= 0 ? '+' : ''}$${bt.metrics.netProfit.toLocaleString()} (${bt.metrics.netProfitPct}%)`,
+                        color: bt.metrics.netProfit >= 0 ? '#10B981' : '#F23645',
+                      },
+                      {
+                        label: 'Win Rate',
+                        val: `${bt.metrics.winRatePct}% (${bt.metrics.winningTrades}W/${bt.metrics.losingTrades}L)`,
+                        color: bt.metrics.winRatePct >= 50 ? '#10B981' : palette.text,
+                      },
+                      {
+                        label: 'Profit Factor',
+                        val: String(bt.metrics.profitFactor),
+                        color: bt.metrics.profitFactor >= 1.3 ? '#10B981' : palette.text,
+                      },
+                      {
+                        label: 'Max Drawdown',
+                        val: `-$${bt.metrics.maxDrawdown.toLocaleString()} (${bt.metrics.maxDrawdownPct}%)`,
+                        color: '#F23645',
+                      },
+                      {
+                        label: 'Sharpe Ratio',
+                        val: String(bt.metrics.sharpeRatio),
+                        color: bt.metrics.sharpeRatio >= 1 ? '#38BDF8' : palette.text,
+                      },
+                      {
+                        label: 'Expectancy',
+                        val: `$${bt.metrics.expectancy} · ${bt.metrics.avgHoldBars}b`,
+                        color: palette.text,
+                      },
+                    ].map((k) => (
+                      <div
+                        key={k.label}
                         style={{
-                          margin: 0,
-                          padding: 10,
+                          padding: '6px 8px',
                           borderRadius: 6,
-                          background: palette.editorBg,
                           border: `1px solid ${palette.border}`,
-                          color: '#38BDF8',
-                          fontFamily: 'ui-monospace, Consolas, monospace',
-                          fontSize: 11.5,
+                          background: palette.card,
                         }}
                       >
-                        {safeLogs.join('\n')}
-                      </pre>
-                    ) : (
-                      <div style={{ color: palette.subText }}>No print() logs emitted.</div>
+                        <div style={{ fontSize: 10, color: palette.subText }}>{k.label}</div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: k.color,
+                            marginTop: 2,
+                          }}
+                        >
+                          {k.val}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div
+                    data-testid="py-pro-metrics-bar"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      padding: '6px 8px',
+                      borderRadius: 6,
+                      border: `1px solid ${palette.border}`,
+                      background: palette.card,
+                      fontSize: 10.5,
+                      fontFamily: 'monospace',
+                    }}
+                  >
+                    <span>
+                      Sortino: <strong>{bt.metrics.sortinoRatio ?? '--'}</strong>
+                    </span>
+                    <span>
+                      Calmar: <strong>{bt.metrics.calmarRatio ?? '--'}</strong>
+                    </span>
+                    <span>
+                      Streaks:{' '}
+                      <strong>
+                        {bt.metrics.maxConsecutiveWins ?? 0}W / {bt.metrics.maxConsecutiveLosses ?? 0}L
+                      </strong>
+                    </span>
+                    <span>
+                      Fees: <strong>${(bt.metrics.totalFeesPaid ?? 0).toLocaleString()}</strong>
+                    </span>
+                    {safeBtTrades.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="py-export-csv-btn"
+                        onClick={handleExportBacktestCsv}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          padding: '2px 7px',
+                          borderRadius: 5,
+                          border: `1px solid ${palette.border}`,
+                          background: palette.panel,
+                          color: palette.text,
+                          fontSize: 10,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <Download size={10} />
+                        <span>CSV</span>
+                      </button>
                     )}
                   </div>
+
+                  {equitySvgData && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      <div
+                        style={{
+                          borderRadius: 7,
+                          border: `1px solid ${palette.border}`,
+                          background: palette.editorBg,
+                          padding: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 10.5, color: palette.subText, marginBottom: 4 }}>
+                          Equity Curve (${bt.metrics.initialCapital.toLocaleString()} → $
+                          {bt.metrics.finalEquity.toLocaleString()})
+                        </div>
+                        <svg
+                          data-testid="py-equity-svg"
+                          viewBox={`0 0 ${equitySvgData.width} ${equitySvgData.height}`}
+                          style={{ width: '100%', height: 104, display: 'block' }}
+                        >
+                          <line
+                            x1="8"
+                            y1={equitySvgData.baseY}
+                            x2={equitySvgData.width - 8}
+                            y2={equitySvgData.baseY}
+                            stroke="rgba(148,163,184,0.28)"
+                            strokeDasharray="4 4"
+                          />
+                          <polyline
+                            fill="none"
+                            stroke={equitySvgData.isProfit ? '#10B981' : '#F23645'}
+                            strokeWidth="2"
+                            points={equitySvgData.points}
+                          />
+                        </svg>
+                      </div>
+
+                      <div
+                        style={{
+                          borderRadius: 7,
+                          border: `1px solid ${palette.border}`,
+                          background: palette.editorBg,
+                          padding: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 10.5, color: palette.subText, marginBottom: 4 }}>
+                          Underwater Drawdown (Max -{bt.metrics.maxDrawdownPct}%)
+                        </div>
+                        <svg
+                          data-testid="py-drawdown-svg"
+                          viewBox={`0 0 ${equitySvgData.width} ${equitySvgData.ddHeight}`}
+                          style={{ width: '100%', height: 72, display: 'block' }}
+                        >
+                          <line
+                            x1="8"
+                            y1="8"
+                            x2={equitySvgData.width - 8}
+                            y2="8"
+                            stroke="rgba(148,163,184,0.25)"
+                            strokeDasharray="3 3"
+                          />
+                          <path d={equitySvgData.ddAreaPath} fill="rgba(242, 54, 69, 0.22)" />
+                          <polyline
+                            fill="none"
+                            stroke="#F23645"
+                            strokeWidth="1.8"
+                            points={equitySvgData.ddPoints}
+                          />
+                        </svg>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div style={{ fontSize: 12, color: palette.subText }}>
+                  Indicator compiled cleanly ({safePlots.length} plot series, {safeMarkers.length}{' '}
+                  markers) and saved to <strong>My Indicator</strong>.
+                </div>
+              )
+            ) : resultTab === 'trades' ? (
+              bt && safeBtTrades.length > 0 ? (
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5 }}>
+                  <thead>
+                    <tr
+                      style={{
+                        textAlign: 'left',
+                        color: palette.subText,
+                        borderBottom: `1px solid ${palette.border}`,
+                      }}
+                    >
+                      <th style={{ padding: '5px 6px' }}>#</th>
+                      <th style={{ padding: '5px 6px' }}>Side</th>
+                      <th style={{ padding: '5px 6px' }}>Entry</th>
+                      <th style={{ padding: '5px 6px' }}>Exit</th>
+                      <th style={{ padding: '5px 6px' }}>P&amp;L</th>
+                      <th style={{ padding: '5px 6px' }}>Reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {safeBtTrades.map((tr) => (
+                      <tr key={tr.id} style={{ borderBottom: `1px solid ${palette.border}` }}>
+                        <td style={{ padding: '5px 6px' }}>{tr.id}</td>
+                        <td
+                          style={{
+                            padding: '5px 6px',
+                            color: tr.side === 'LONG' ? '#10B981' : '#F23645',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {tr.side}
+                        </td>
+                        <td style={{ padding: '5px 6px' }}>{tr.entryPrice}</td>
+                        <td style={{ padding: '5px 6px' }}>{tr.exitPrice}</td>
+                        <td
+                          style={{
+                            padding: '5px 6px',
+                            color: tr.pnl >= 0 ? '#10B981' : '#F23645',
+                            fontWeight: 600,
+                          }}
+                        >
+                          {tr.pnl >= 0 ? '+' : ''}
+                          {tr.pnl} ({tr.pnlPct >= 0 ? '+' : ''}
+                          {tr.pnlPct}%)
+                        </td>
+                        <td style={{ padding: '5px 6px', color: palette.subText }}>
+                          {tr.exitReason}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              ) : (
+                <div style={{ color: palette.subText, fontSize: 11.5 }}>
+                  No closed trades in this backtest run.
+                </div>
+              )
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 11.5 }}>
+                <div style={{ color: palette.subText }}>
+                  Plotted:{' '}
+                  {safePlots
+                    .map((p) => `${p.name} (${Array.isArray(p.data) ? p.data.length : 0} pts)`)
+                    .join(', ') || 'None'}
+                </div>
+                {safeLogs.length > 0 ? (
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: 8,
+                      borderRadius: 6,
+                      background: palette.editorBg,
+                      border: `1px solid ${palette.border}`,
+                      color: '#38BDF8',
+                      fontFamily: 'ui-monospace, Consolas, monospace',
+                      fontSize: 11,
+                    }}
+                  >
+                    {safeLogs.join('\n')}
+                  </pre>
+                ) : (
+                  <div style={{ color: palette.subText }}>No print() logs emitted.</div>
                 )}
               </div>
-            </div>
+            )}
           </div>
         </div>
+      )}
+
+      {/* Clean Footer Status Strip (matching screenshot bottom "Line X, Col Y · Custom Script") */}
+      <div
+        data-testid="custom-script-status-bar"
+        style={{
+          height: 24,
+          flexShrink: 0,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '0 12px',
+          borderTop: `1px solid ${palette.border}`,
+          background: palette.panel,
+          fontSize: 10.5,
+          color: palette.subText,
+        }}
+      >
+        <span
+          style={{
+            color: statusMsg?.startsWith('Compiled') || statusMsg?.startsWith('Saved') ? '#10B981' : palette.subText,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {statusMsg ??
+            (runResult?.ok
+              ? `Executed in ${runResult.elapsedMs ?? 0}ms · ${runResult.candleCount} bars${
+                  runResult.startTimeSec && runResult.endTimeSec
+                    ? ` (${formatShortDateUtc(runResult.startTimeSec)} → ${formatShortDateUtc(runResult.endTimeSec)})`
+                    : ''
+                }`
+              : 'Press Ctrl+Enter or Add to chart to compile')}
+        </span>
+        <span style={{ whiteSpace: 'nowrap', fontFamily: 'monospace' }}>
+          Line {cursorPos.line}, Col {cursorPos.col} · Custom Script
+        </span>
       </div>
+    </div>
   );
 
-  if (embedded) {
+  if (embedded || isRightDocked) {
     return studioBody;
   }
 
@@ -1473,7 +1722,7 @@ export const PythonStudioModal: React.FC<{ embedded?: boolean }> = ({ embedded =
       data-testid="python-studio-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="Python Custom Indicator & Strategy Backtester"
+      aria-label="Custom Script Editor"
       onClick={(e) => {
         if (e.target === e.currentTarget) setIsOpen(false);
       }}

@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
+  ArrowRight,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -16,6 +16,88 @@ import {
 import { DEFAULT_CLOUD_SYNC_URL, sharedCloudSyncClient } from '../services/cloudSyncClient';
 import { APP_VERSION } from '../utils/appVersion';
 import { runMobileGoogleOAuthFlow } from './mobileNativeBridge';
+
+const MOBILE_COSMIC_STARS = Array.from({ length: 24 }, (_, i) => ({
+  id: i,
+  left: Number((((i * 37.618 + 6.5) % 92) + 4).toFixed(2)),
+  top: Number((((i * 11.414 + 2.5) % 21) + 2).toFixed(2)),
+  size: i % 5 === 0 ? 1.8 : 1.2,
+  delay: Number(((i * 1.13) % 5).toFixed(2)),
+  duration: Number((3.6 + ((i * 0.87) % 3.6)).toFixed(2)),
+}));
+
+const MOBILE_AUTH_STYLES = `
+  @keyframes ivMobStarTwinkle {
+    0%, 100% { opacity: 0.14; }
+    50% { opacity: 0.62; }
+  }
+  @keyframes ivMobNeonTrace {
+    0% { stroke-dashoffset: 100; opacity: 0.95; }
+    38% { stroke-dashoffset: 0; opacity: 1; }
+    52% { stroke-dashoffset: 0; opacity: 0.25; }
+    88% { stroke-dashoffset: 0; opacity: 0.25; }
+    100% { stroke-dashoffset: 100; opacity: 0.95; }
+  }
+  @keyframes ivMobSolidPulse {
+    0%, 34% { opacity: 0; transform: scale(0.94); }
+    48%, 84% { opacity: 1; transform: scale(1); }
+    96%, 100% { opacity: 0; transform: scale(0.95); }
+  }
+  @keyframes ivMobHaloBreath {
+    0%, 100% { opacity: 0.55; transform: scale(0.94); }
+    55% { opacity: 0.95; transform: scale(1.1); }
+  }
+  .iv-mob-star {
+    position: absolute;
+    border-radius: 50%;
+    background: #e2e8f0;
+    animation: ivMobStarTwinkle 4s ease-in-out infinite;
+    pointer-events: none;
+  }
+  .iv-mob-logo-halo {
+    animation: ivMobHaloBreath 7.5s ease-in-out infinite;
+  }
+  .iv-mob-trace-path {
+    stroke-dasharray: 100;
+    stroke-dashoffset: 100;
+    animation: ivMobNeonTrace 7.5s cubic-bezier(0.25, 0.9, 0.3, 1) infinite;
+  }
+  .iv-mob-solid-emblem {
+    transform-origin: 60px 60px;
+    animation: ivMobSolidPulse 7.5s ease-in-out infinite;
+  }
+  .iv-mob-input {
+    width: 100%;
+    min-height: 44px;
+    box-sizing: border-box;
+    background-color: #101218;
+    border: 1px solid rgba(255, 255, 255, 0.13);
+    border-radius: 9px;
+    color: #ffffff;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+  }
+  .iv-mob-input::placeholder {
+    color: #5e6573;
+  }
+  .iv-mob-input:focus {
+    background-color: #13161e;
+    border-color: rgba(255, 255, 255, 0.48);
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.08);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .iv-mob-star,
+    .iv-mob-logo-halo,
+    .iv-mob-trace-path,
+    .iv-mob-solid-emblem {
+      animation: none !important;
+    }
+    .iv-mob-solid-emblem {
+      opacity: 1 !important;
+    }
+  }
+`;
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
@@ -296,80 +378,187 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
     <div
       data-testid="mobile-auth-screen"
       style={{
+        position: 'relative',
         minHeight: '100dvh',
         width: '100%',
         background:
-          'radial-gradient(circle at 20% 0%, rgba(41, 98, 255, 0.22) 0%, #070B14 48%, #050810 100%)',
-        color: '#E5E7EB',
+          'radial-gradient(ellipse 90% 42% at 50% 6%, rgba(56, 114, 255, 0.2) 0%, rgba(124, 58, 237, 0.06) 36%, #05060A 68%, #040508 100%)',
+        color: '#F4F5F8',
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
         justifyContent: 'center',
-        padding: 'calc(20px + env(safe-area-inset-top, 0px)) 16px calc(20px + env(safe-area-inset-bottom, 0px))',
+        padding:
+          'calc(22px + env(safe-area-inset-top, 0px)) 16px calc(22px + env(safe-area-inset-bottom, 0px))',
         boxSizing: 'border-box',
         fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        overflowX: 'hidden',
         overflowY: 'auto',
       }}
     >
+      <style>{MOBILE_AUTH_STYLES}</style>
+
+      {/* Subtle Deep-Space Starfield */}
+      <div
+        aria-hidden="true"
+        style={{ position: 'absolute', inset: 0, overflow: 'hidden', pointerEvents: 'none', zIndex: 0 }}
+      >
+        {MOBILE_COSMIC_STARS.map((s) => (
+          <span
+            key={s.id}
+            className="iv-mob-star"
+            style={{
+              left: `${s.left}%`,
+              top: `${s.top}%`,
+              width: s.size,
+              height: s.size,
+              animationDelay: `${s.delay}s`,
+              animationDuration: `${s.duration}s`,
+            }}
+          />
+        ))}
+      </div>
+
+      {/* Centered Hero Brand Lockup with Animated Neon-to-White Pulse Emblem */}
       <div
         style={{
-          width: '100%',
-          maxWidth: 420,
-          background: 'linear-gradient(180deg, rgba(18, 26, 44, 0.96) 0%, rgba(11, 17, 30, 0.98) 100%)',
-          border: '1px solid rgba(71, 85, 105, 0.65)',
-          borderRadius: 18,
-          padding: '24px 20px',
-          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.06)',
+          position: 'relative',
+          zIndex: 1,
           display: 'flex',
           flexDirection: 'column',
-          gap: 15,
+          alignItems: 'center',
+          textAlign: 'center',
+          marginBottom: 18,
+          gap: 10,
         }}
       >
-        {/* Brand Header */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div
-              style={{
-                width: 36,
-                height: 36,
-                borderRadius: 10,
-                background: 'linear-gradient(135deg, #2962FF 0%, #38BDF8 100%)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#FFFFFF',
-                boxShadow: '0 6px 18px rgba(41, 98, 255, 0.35)',
-              }}
-            >
-              <Activity size={20} strokeWidth={2.5} />
-            </div>
-            <div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                <span style={{ fontSize: 17, fontWeight: 800, color: '#FFFFFF', letterSpacing: '-0.02em' }}>
-                  Insiderview
-                </span>
-                <span
-                  style={{
-                    fontSize: 9.5,
-                    fontWeight: 700,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    backgroundColor: 'rgba(245, 158, 11, 0.16)',
-                    border: '1px solid rgba(245, 158, 11, 0.45)',
-                    color: '#FBBF24',
-                    letterSpacing: '0.05em',
-                  }}
-                >
-                  BETA VERSION
-                </span>
-              </div>
-              <div style={{ fontSize: 11.5, color: '#94A3B8', marginTop: 1 }}>
-                Institutional Charting · Synced Everywhere
-              </div>
-            </div>
-          </div>
+        <div
+          style={{
+            position: 'relative',
+            width: 66,
+            height: 66,
+            display: 'grid',
+            placeItems: 'center',
+          }}
+        >
+          <div
+            className="iv-mob-logo-halo"
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              inset: -14,
+              borderRadius: '50%',
+              background:
+                'radial-gradient(circle, rgba(56, 189, 248, 0.28) 0%, rgba(139, 92, 246, 0.14) 48%, transparent 72%)',
+              filter: 'blur(12px)',
+              pointerEvents: 'none',
+            }}
+          />
+          <svg width="58" height="58" viewBox="0 0 120 120" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="ivMobNeonGrad" x1="12%" y1="10%" x2="88%" y2="90%">
+                <stop offset="0%" stopColor="#38BDF8" />
+                <stop offset="50%" stopColor="#6366F1" />
+                <stop offset="100%" stopColor="#C084FC" />
+              </linearGradient>
+            </defs>
+            <rect
+              className="iv-mob-trace-path"
+              x="12"
+              y="12"
+              width="96"
+              height="96"
+              rx="24"
+              stroke="url(#ivMobNeonGrad)"
+              strokeWidth="2.6"
+              pathLength={100}
+            />
+            <path
+              className="iv-mob-trace-path"
+              d="M24 63h15l10-28 17 48 11-30 8 10h12"
+              stroke="url(#ivMobNeonGrad)"
+              strokeWidth="4.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              pathLength={100}
+            />
+            <g className="iv-mob-solid-emblem">
+              <rect x="12" y="12" width="96" height="96" rx="24" fill="#FFFFFF" />
+              <path
+                d="M24 63h15l10-28 17 48 11-30 8 10h12"
+                stroke="#05060A"
+                strokeWidth="8.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </g>
+          </svg>
         </div>
 
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span
+            style={{
+              fontSize: 18,
+              fontWeight: 700,
+              color: '#FFFFFF',
+              letterSpacing: '-0.03em',
+            }}
+          >
+            Insiderview
+          </span>
+          <span
+            style={{
+              fontSize: 9,
+              fontWeight: 700,
+              padding: '2px 7px',
+              borderRadius: 999,
+              backgroundColor: 'rgba(255, 255, 255, 0.06)',
+              border: '1px solid rgba(255, 255, 255, 0.14)',
+              color: '#A1A8B8',
+              letterSpacing: '0.08em',
+            }}
+          >
+            BETA
+          </span>
+        </div>
+
+        <div>
+          <h1
+            style={{
+              margin: 0,
+              fontSize: 22,
+              fontWeight: 700,
+              color: '#FFFFFF',
+              letterSpacing: '-0.03em',
+            }}
+          >
+            {tab === 'login' ? 'Sign in to your account' : 'Create your account'}
+          </h1>
+          <div style={{ fontSize: 12.5, color: '#8A909F', marginTop: 4 }}>
+            {tab === 'login'
+              ? 'Continue with Google or use your email address'
+              : 'Set up your encrypted Insiderview workspace'}
+          </div>
+        </div>
+      </div>
+
+      {/* Luxury Obsidian Auth Card */}
+      <div
+        style={{
+          position: 'relative',
+          zIndex: 1,
+          width: '100%',
+          maxWidth: 400,
+          background: '#0C0D11',
+          border: '1px solid rgba(255, 255, 255, 0.09)',
+          borderRadius: 16,
+          padding: '20px 18px 18px',
+          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.04)',
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 13,
+        }}
+      >
         {/* Sign In / Create Account Switcher */}
         <div
           style={{
@@ -377,9 +566,9 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             gridTemplateColumns: '1fr 1fr',
             gap: 4,
             padding: 3,
-            borderRadius: 10,
-            backgroundColor: '#0A0F1C',
-            border: '1px solid #1E293B',
+            borderRadius: 9,
+            backgroundColor: '#13151B',
+            border: '1px solid rgba(255, 255, 255, 0.08)',
           }}
         >
           <button
@@ -391,14 +580,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               setInfoMsg(null);
             }}
             style={{
-              minHeight: 40,
-              padding: '9px 0',
-              borderRadius: 8,
+              minHeight: 38,
+              padding: '8px 0',
+              borderRadius: 7,
               border: 'none',
-              backgroundColor: tab === 'login' ? '#2962FF' : 'transparent',
-              color: tab === 'login' ? '#FFFFFF' : '#94A3B8',
-              fontSize: 13,
-              fontWeight: 700,
+              backgroundColor: tab === 'login' ? 'rgba(255, 255, 255, 0.11)' : 'transparent',
+              color: tab === 'login' ? '#FFFFFF' : '#8A909F',
+              fontSize: 12.5,
+              fontWeight: 600,
               cursor: 'pointer',
             }}
           >
@@ -413,14 +602,14 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               setInfoMsg(null);
             }}
             style={{
-              minHeight: 40,
-              padding: '9px 0',
-              borderRadius: 8,
+              minHeight: 38,
+              padding: '8px 0',
+              borderRadius: 7,
               border: 'none',
-              backgroundColor: tab === 'register' ? '#2962FF' : 'transparent',
-              color: tab === 'register' ? '#FFFFFF' : '#94A3B8',
-              fontSize: 13,
-              fontWeight: 700,
+              backgroundColor: tab === 'register' ? 'rgba(255, 255, 255, 0.11)' : 'transparent',
+              color: tab === 'register' ? '#FFFFFF' : '#8A909F',
+              fontSize: 12.5,
+              fontWeight: 600,
               cursor: 'pointer',
             }}
           >
@@ -439,19 +628,34 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             justifyContent: 'center',
             gap: 10,
             width: '100%',
-            minHeight: 46,
-            padding: '12px 14px',
-            borderRadius: 11,
-            border: '1px solid #334155',
-            backgroundColor: '#131B2E',
-            color: '#F8FAFC',
-            fontSize: 14,
+            minHeight: 45,
+            padding: '11px 14px',
+            borderRadius: 9,
+            border: '1px solid rgba(255, 255, 255, 0.13)',
+            backgroundColor: '#14161C',
+            color: '#F4F5F8',
+            fontSize: 13.5,
             fontWeight: 600,
             cursor: 'pointer',
           }}
         >
-          <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-            <path fill="#EA4335" d="M12 10.2v3.9h5.5c-.2 1.3-1.5 3.9-5.5 3.9-3.3 0-6-2.7-6-6s2.7-6 6-6c1.9 0 3.1.8 3.9 1.5l2.7-2.6C16.9 3.3 14.7 2.4 12 2.4 6.7 2.4 2.4 6.7 2.4 12s4.3 9.6 9.6 9.6c5.5 0 9.2-3.9 9.2-9.4 0-.6-.1-1.1-.2-1.6H12z" />
+          <svg width="17" height="17" viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              fill="#4285F4"
+              d="M23.49 12.27c0-.79-.07-1.55-.2-2.27H12v4.3h6.45a5.52 5.52 0 0 1-2.39 3.62v3h3.87c2.26-2.08 3.56-5.15 3.56-8.65z"
+            />
+            <path
+              fill="#34A853"
+              d="M12 24c3.24 0 5.95-1.07 7.93-2.9l-3.87-3a7.17 7.17 0 0 1-10.67-3.77H1.39v3.09A12 12 0 0 0 12 24z"
+            />
+            <path
+              fill="#FBBC05"
+              d="M5.39 14.33A7.22 7.22 0 0 1 5.01 12c0-.81.14-1.6.38-2.33V6.58H1.39a12 12 0 0 0 0 10.84l4-3.09z"
+            />
+            <path
+              fill="#EA4335"
+              d="M12 4.75c1.76 0 3.34.61 4.58 1.8l3.44-3.44C17.95 1.19 15.24 0 12 0A12 12 0 0 0 1.39 6.58l4 3.09A7.17 7.17 0 0 1 12 4.75z"
+            />
           </svg>
           <span>
             {googlePending
@@ -462,10 +666,10 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
           </span>
         </button>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 11, color: '#64748B' }}>
-          <div style={{ flex: 1, height: 1, backgroundColor: '#1E293B' }} />
-          <span>or continue with email</span>
-          <div style={{ flex: 1, height: 1, backgroundColor: '#1E293B' }} />
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, fontSize: 11, color: '#5B6270' }}>
+          <div style={{ flex: 1, height: 1, backgroundColor: 'rgba(255, 255, 255, 0.08)' }} />
+          <span>or</span>
+          <div style={{ flex: 1, height: 1, backgroundColor: 'rgba(255, 255, 255, 0.08)' }} />
         </div>
 
         {/* Sign In Sub-method Selector (Password vs 6-Digit Email OTP) */}
@@ -488,11 +692,15 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                 }}
                 style={{
                   flex: 1,
+                  minHeight: 34,
                   padding: '6px 8px',
-                  borderRadius: 7,
-                  border: `1px solid ${loginMethod === opt.id ? '#3B82F6' : '#1E293B'}`,
-                  backgroundColor: loginMethod === opt.id ? 'rgba(59, 130, 246, 0.16)' : '#0B101D',
-                  color: loginMethod === opt.id ? '#93C5FD' : '#94A3B8',
+                  borderRadius: 8,
+                  border: `1px solid ${
+                    loginMethod === opt.id ? 'rgba(255, 255, 255, 0.26)' : 'rgba(255, 255, 255, 0.08)'
+                  }`,
+                  backgroundColor:
+                    loginMethod === opt.id ? 'rgba(255, 255, 255, 0.09)' : '#12141A',
+                  color: loginMethod === opt.id ? '#FFFFFF' : '#8A909F',
                   fontSize: 11.5,
                   fontWeight: 600,
                   cursor: 'pointer',
@@ -534,104 +742,81 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               gap: 8,
               padding: '9px 11px',
               borderRadius: 8,
-              backgroundColor: 'rgba(16, 185, 129, 0.12)',
-              border: '1px solid rgba(16, 185, 129, 0.38)',
-              color: '#6EE7B7',
+              backgroundColor: 'rgba(56, 189, 248, 0.1)',
+              border: '1px solid rgba(56, 189, 248, 0.3)',
+              color: '#DBEAFE',
               fontSize: 12,
               lineHeight: 1.45,
             }}
           >
-            <CheckCircle2 size={15} style={{ flexShrink: 0, marginTop: 1 }} />
+            <CheckCircle2 size={15} color="#38BDF8" style={{ flexShrink: 0, marginTop: 1 }} />
             <span>{infoMsg}</span>
           </div>
         )}
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 11 }}>
           {tab === 'register' && (
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1' }}>Full Name</span>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#C7CDD9' }}>Full Name</span>
               <div style={{ position: 'relative' }}>
                 <User
                   size={14}
-                  color="#64748B"
+                  color="#6B7280"
                   style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }}
                 />
                 <input
                   type="text"
                   required
+                  className="iv-mob-input"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Your Name"
-                  style={{
-                    width: '100%',
-                    minHeight: 44,
-                    boxSizing: 'border-box',
-                    backgroundColor: '#0A0F1C',
-                    border: '1px solid #334155',
-                    borderRadius: 10,
-                    padding: '11px 12px 11px 36px',
-                    color: '#F8FAFC',
-                    fontSize: 14,
-                  }}
+                  style={{ padding: '11px 12px 11px 36px' }}
                 />
               </div>
             </label>
           )}
 
-          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1' }}>Email Address</span>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: '#C7CDD9' }}>Email Address</span>
             <div style={{ position: 'relative' }}>
               <Mail
                 size={14}
-                color="#64748B"
+                color="#6B7280"
                 style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }}
               />
               <input
                 type="email"
                 required
+                className="iv-mob-input"
                 data-testid="mobile-auth-email-input"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="trader@domain.com"
                 autoComplete="email"
-                style={{
-                  width: '100%',
-                  minHeight: 44,
-                  boxSizing: 'border-box',
-                  backgroundColor: '#0A0F1C',
-                  border: '1px solid #334155',
-                  borderRadius: 10,
-                  padding: '11px 12px 11px 36px',
-                  color: '#F8FAFC',
-                  fontSize: 14,
-                }}
+                style={{ padding: '11px 12px 11px 36px' }}
               />
             </div>
           </label>
 
           {/* OTP Input when Login via OTP or Password Reset */}
           {tab === 'login' && (loginMethod === 'otp' || loginMethod === 'reset') && otpSent && (
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#C7CDD9' }}>
                 6-Digit Verification Code
               </span>
               <input
                 type="text"
                 inputMode="numeric"
                 maxLength={6}
+                className="iv-mob-input"
                 data-testid="mobile-auth-otp-input"
                 value={otpCode}
                 onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
                 placeholder="000000"
                 style={{
-                  width: '100%',
                   minHeight: 46,
-                  boxSizing: 'border-box',
-                  backgroundColor: '#0A0F1C',
-                  border: '1px solid #38BDF8',
-                  borderRadius: 10,
                   padding: '11px 12px',
-                  color: '#38BDF8',
                   fontSize: 18,
                   fontWeight: 800,
                   letterSpacing: 8,
@@ -645,9 +830,9 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
           {(tab === 'register' ||
             loginMethod === 'password' ||
             (loginMethod === 'reset' && otpSent)) && (
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1' }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: '#C7CDD9' }}>
                   {loginMethod === 'reset' && tab === 'login' ? 'New Password' : 'Password'}
                 </span>
                 {tab === 'login' && loginMethod === 'password' && (
@@ -664,7 +849,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                     style={{
                       background: 'none',
                       border: 'none',
-                      color: '#60A5FA',
+                      color: '#A5ADBD',
                       fontSize: 11.5,
                       fontWeight: 600,
                       cursor: 'pointer',
@@ -678,29 +863,20 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               <div style={{ position: 'relative' }}>
                 <Lock
                   size={14}
-                  color="#64748B"
+                  color="#6B7280"
                   style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }}
                 />
                 <input
                   type={showPassword ? 'text' : 'password'}
                   required
                   minLength={6}
+                  className="iv-mob-input"
                   data-testid="mobile-auth-password-input"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Min 8 characters"
+                  placeholder="Enter your password"
                   autoComplete={tab === 'register' ? 'new-password' : 'current-password'}
-                  style={{
-                    width: '100%',
-                    minHeight: 44,
-                    boxSizing: 'border-box',
-                    backgroundColor: '#0A0F1C',
-                    border: '1px solid #334155',
-                    borderRadius: 10,
-                    padding: '11px 42px 11px 36px',
-                    color: '#F8FAFC',
-                    fontSize: 14,
-                  }}
+                  style={{ padding: '11px 42px 11px 36px' }}
                 />
                 <button
                   type="button"
@@ -717,7 +893,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                     placeItems: 'center',
                     background: 'none',
                     border: 'none',
-                    color: '#94A3B8',
+                    color: '#6B7280',
                     cursor: 'pointer',
                     padding: 0,
                   }}
@@ -730,33 +906,24 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
 
           {tab === 'register' && (
             <>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1' }}>Confirm Password</span>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <span style={{ fontSize: 11.5, fontWeight: 600, color: '#C7CDD9' }}>Confirm Password</span>
                 <div style={{ position: 'relative' }}>
                   <KeyRound
                     size={14}
-                    color="#64748B"
+                    color="#6B7280"
                     style={{ position: 'absolute', left: 11, top: '50%', transform: 'translateY(-50%)' }}
                   />
                   <input
                     type={showPassword ? 'text' : 'password'}
                     required
                     minLength={8}
+                    className="iv-mob-input"
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="Re-enter password"
                     autoComplete="new-password"
-                    style={{
-                      width: '100%',
-                      minHeight: 44,
-                      boxSizing: 'border-box',
-                      backgroundColor: '#0A0F1C',
-                      border: '1px solid #334155',
-                      borderRadius: 10,
-                      padding: '11px 12px 11px 36px',
-                      color: '#F8FAFC',
-                      fontSize: 14,
-                    }}
+                    style={{ padding: '11px 12px 11px 36px' }}
                   />
                 </div>
               </label>
@@ -767,7 +934,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                   alignItems: 'center',
                   gap: 8,
                   fontSize: 12,
-                  color: '#CBD5E1',
+                  color: '#A5ADBD',
                   cursor: 'pointer',
                 }}
               >
@@ -796,7 +963,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                     style={{
                       background: 'none',
                       border: 'none',
-                      color: '#60A5FA',
+                      color: '#E5E7EB',
                       textDecoration: 'underline',
                       cursor: 'pointer',
                       padding: 0,
@@ -817,7 +984,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               alignItems: 'center',
               gap: 8,
               fontSize: 12,
-              color: '#94A3B8',
+              color: '#8A909F',
               cursor: 'pointer',
             }}
           >
@@ -829,42 +996,50 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             <span>Keep me signed in on this device</span>
           </label>
 
+          {/* Signature High-Contrast Pure-White Primary Button matching Desktop */}
           <button
             type="submit"
             disabled={busy || (cooldownSec > 0 && !otpSent && loginMethod !== 'password' && tab === 'login')}
             data-testid="mobile-auth-submit-btn"
             style={{
               width: '100%',
-              minHeight: 46,
-              padding: '13px 16px',
-              borderRadius: 11,
+              minHeight: 45,
+              padding: '12px 16px',
+              borderRadius: 9,
               border: 'none',
-              background: 'linear-gradient(135deg, #2962FF 0%, #4F46E5 100%)',
-              color: '#FFFFFF',
-              fontSize: 14.5,
+              background: '#F2F4F8',
+              color: '#090B10',
+              fontSize: 13.5,
               fontWeight: 700,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 8,
               cursor: busy ? 'wait' : 'pointer',
-              boxShadow: '0 8px 24px rgba(41, 98, 255, 0.38)',
-              opacity: busy ? 0.7 : 1,
+              boxShadow: '0 6px 20px rgba(0, 0, 0, 0.48)',
+              opacity: busy ? 0.65 : 1,
             }}
           >
-            {busy
-              ? 'Please wait...'
-              : tab === 'register'
-                ? 'Create Account & Sync →'
-                : loginMethod === 'reset'
-                  ? otpSent && otpCode.length === 6
-                    ? 'Reset Password & Sign In →'
-                    : cooldownSec > 0
-                      ? `Resend Code in ${cooldownSec}s`
-                      : 'Send 6-Digit Reset Code'
-                  : loginMethod === 'otp'
+            <span>
+              {busy
+                ? 'Please wait...'
+                : tab === 'register'
+                  ? 'Create Account & Sync'
+                  : loginMethod === 'reset'
                     ? otpSent && otpCode.length === 6
-                      ? 'Verify Code & Sign In →'
+                      ? 'Reset Password & Sign In'
                       : cooldownSec > 0
                         ? `Resend Code in ${cooldownSec}s`
-                        : 'Send 6-Digit Code'
-                    : 'Sign In to Workspace →'}
+                        : 'Send 6-Digit Reset Code'
+                    : loginMethod === 'otp'
+                      ? otpSent && otpCode.length === 6
+                        ? 'Verify Code & Sign In'
+                        : cooldownSec > 0
+                          ? `Resend Code in ${cooldownSec}s`
+                          : 'Send 6-Digit Code'
+                      : 'Continue with email'}
+            </span>
+            {!busy && <ArrowRight size={15} />}
           </button>
 
           {tab === 'login' && loginMethod === 'reset' && (
@@ -879,7 +1054,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               style={{
                 background: 'none',
                 border: 'none',
-                color: '#94A3B8',
+                color: '#8A909F',
                 fontSize: 12,
                 cursor: 'pointer',
               }}
@@ -895,27 +1070,27 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             flexDirection: 'column',
             alignItems: 'center',
             gap: 6,
-            paddingTop: 8,
-            borderTop: '1px solid #1E293B',
-            fontSize: 11,
-            color: '#64748B',
+            paddingTop: 10,
+            borderTop: '1px solid rgba(255, 255, 255, 0.07)',
+            fontSize: 10.5,
+            color: '#5B6270',
             textAlign: 'center',
           }}
         >
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <ShieldCheck size={13} color="#10B981" />
+            <ShieldCheck size={12} color="#10B981" />
             <span>Cloudflare Edge Sync · Desktop &amp; Mobile Unified</span>
           </div>
-          <div style={{ fontSize: 10, color: '#64748B', lineHeight: 1.4 }}>
+          <div style={{ fontSize: 10, color: '#5B6270', lineHeight: 1.4 }}>
             Simulated Paper Trading for analysis only · Not SEBI investment advice.
           </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 12, fontSize: 10.5 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: 10.5 }}>
             <a
               href={`${DEFAULT_CLOUD_SYNC_URL.replace(/\/+$/, '')}/privacy`}
               target="_blank"
               rel="noreferrer"
               data-testid="mobile-auth-privacy-link"
-              style={{ color: '#60A5FA', textDecoration: 'none', fontWeight: 600 }}
+              style={{ color: '#9CA3AF', textDecoration: 'underline', textUnderlineOffset: 2, fontWeight: 500 }}
             >
               Privacy Policy
             </a>
@@ -925,7 +1100,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               target="_blank"
               rel="noreferrer"
               data-testid="mobile-auth-terms-link"
-              style={{ color: '#60A5FA', textDecoration: 'none', fontWeight: 600 }}
+              style={{ color: '#9CA3AF', textDecoration: 'underline', textUnderlineOffset: 2, fontWeight: 500 }}
             >
               Terms &amp; Disclaimer
             </a>
@@ -933,15 +1108,15 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
         </div>
       </div>
 
-      {/* Scroll-to-Bottom Terms & Conditions Modal */}
+      {/* Scroll-to-Bottom Terms & Conditions Modal (Matching Deep Dark Obsidian) */}
       {termsModalOpen && (
         <div
           style={{
             position: 'fixed',
             inset: 0,
             zIndex: 100,
-            backgroundColor: 'rgba(2, 6, 15, 0.8)',
-            backdropFilter: 'blur(4px)',
+            backgroundColor: 'rgba(2, 4, 10, 0.82)',
+            backdropFilter: 'blur(6px)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
@@ -953,12 +1128,13 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
               width: '100%',
               maxWidth: 420,
               maxHeight: '82dvh',
-              backgroundColor: '#0F1523',
-              border: '1px solid #334155',
+              backgroundColor: '#101218',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
               borderRadius: 14,
               display: 'flex',
               flexDirection: 'column',
               overflow: 'hidden',
+              boxShadow: '0 24px 64px rgba(0, 0, 0, 0.78)',
             }}
           >
             <div
@@ -967,17 +1143,18 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 padding: '12px 16px',
-                borderBottom: '1px solid #1E293B',
+                backgroundColor: '#0B0D12',
+                borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 700, color: '#FFF' }}>
-                <FileText size={15} color="#38BDF8" />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13.5, fontWeight: 700, color: '#FFFFFF' }}>
+                <FileText size={15} color="#CBD5E1" />
                 <span>Terms &amp; Conditions ({termsScrollPct}%)</span>
               </div>
               <button
                 type="button"
                 onClick={() => setTermsModalOpen(false)}
-                style={{ background: 'none', border: 'none', color: '#94A3B8', cursor: 'pointer' }}
+                style={{ background: 'none', border: 'none', color: '#8A909F', cursor: 'pointer' }}
               >
                 <X size={16} />
               </button>
@@ -999,12 +1176,18 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
             >
               {MOBILE_TERMS_SECTIONS.map((s) => (
                 <div key={s.title}>
-                  <div style={{ fontWeight: 700, color: '#F8FAFC', marginBottom: 4 }}>{s.title}</div>
+                  <div style={{ fontWeight: 700, color: '#FFFFFF', marginBottom: 4 }}>{s.title}</div>
                   <div>{s.body}</div>
                 </div>
               ))}
             </div>
-            <div style={{ padding: '12px 16px', borderTop: '1px solid #1E293B' }}>
+            <div
+              style={{
+                padding: '12px 16px',
+                backgroundColor: '#0B0D12',
+                borderTop: '1px solid rgba(255, 255, 255, 0.08)',
+              }}
+            >
               <button
                 type="button"
                 disabled={!termsReachedBottom}
@@ -1015,11 +1198,12 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
                 }}
                 style={{
                   width: '100%',
+                  minHeight: 42,
                   padding: '10px 14px',
                   borderRadius: 9,
                   border: 'none',
-                  backgroundColor: termsReachedBottom ? '#2962FF' : '#334155',
-                  color: termsReachedBottom ? '#FFFFFF' : '#94A3B8',
+                  backgroundColor: termsReachedBottom ? '#F2F4F8' : '#222631',
+                  color: termsReachedBottom ? '#090B10' : '#6B7280',
                   fontSize: 13,
                   fontWeight: 700,
                   cursor: termsReachedBottom ? 'pointer' : 'not-allowed',

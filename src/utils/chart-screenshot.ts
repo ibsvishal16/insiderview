@@ -335,3 +335,100 @@ export async function triggerChartScreenshotAction(
     ? { message: 'Clipboard unavailable, downloaded image!', type: 'info' }
     : { message: 'Clipboard unavailable, downloading image...', type: 'info' };
 }
+
+export interface CapturedChartSnapshot {
+  dataUrl: string;
+  base64: string;
+  mimeType: 'image/jpeg' | 'image/png';
+  width: number;
+  height: number;
+}
+
+/**
+ * Captures the active desktop chart (base canvas + orderflow/bubble overlay canvases + drawings SVG)
+ * into a compact, downscaled JPEG/PNG data URL suitable for Trading Journal entries & Gemini Vision.
+ */
+export async function captureActiveChartDataUrl(params: {
+  symbol?: string;
+  timeframe?: string;
+  provider?: string;
+  maxWidth?: number;
+  quality?: number;
+  includeWatermark?: boolean;
+} = {}): Promise<CapturedChartSnapshot | null> {
+  if (typeof document === 'undefined') return null;
+  const controller = (
+    window as unknown as { __INSIDERVIEW_CHART_CTRL__?: CandlestickChartController | null }
+  ).__INSIDERVIEW_CHART_CTRL__;
+  const containerEl = document.querySelector('.chart-workspace') as HTMLElement | null;
+
+  const composite = await captureCompositeChartCanvas({
+    controller,
+    containerEl,
+    symbol: params.symbol || 'INSIDERVIEW',
+    timeframe: params.timeframe || '',
+    provider: params.provider || '',
+    includeWatermark: params.includeWatermark ?? false,
+  });
+  if (!composite) return null;
+
+  // Composite additional overlay canvases (Volume Bubbles, Footprint, Volume Profile) on top of base chart
+  if (containerEl) {
+    const compCtx = composite.getContext('2d');
+    if (compCtx && typeof compCtx.drawImage === 'function') {
+      const overlayCanvases = containerEl.querySelectorAll('canvas[data-testid="volume-bubbles-overlay"], canvas[data-testid="footprint-canvas"], canvas[data-testid="volume-profile-canvas"]');
+      overlayCanvases.forEach((el) => {
+        if (el instanceof HTMLCanvasElement && el.width > 0 && el.height > 0 && el !== composite) {
+          try {
+            compCtx.drawImage(el, 0, 0, composite.width, composite.height);
+          } catch {
+            // Skip tainted/unready overlay canvas
+          }
+        }
+      });
+    }
+  }
+
+  const maxWidth = Math.max(320, Math.round(params.maxWidth ?? 1024));
+  const quality = Math.max(0.4, Math.min(0.95, params.quality ?? 0.78));
+  let targetCanvas = composite;
+  if (composite.width > maxWidth) {
+    const scale = maxWidth / composite.width;
+    const resized = document.createElement('canvas');
+    resized.width = maxWidth;
+    resized.height = Math.max(180, Math.round(composite.height * scale));
+    const rCtx = resized.getContext('2d');
+    if (rCtx && typeof rCtx.drawImage === 'function') {
+      rCtx.drawImage(composite, 0, 0, resized.width, resized.height);
+      targetCanvas = resized;
+    }
+  }
+
+  let dataUrl = '';
+  let mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg';
+  try {
+    if (typeof targetCanvas.toDataURL === 'function') {
+      dataUrl = targetCanvas.toDataURL('image/jpeg', quality);
+      if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+        dataUrl = targetCanvas.toDataURL('image/png');
+        mimeType = 'image/png';
+      } else if (dataUrl.startsWith('data:image/png')) {
+        mimeType = 'image/png';
+      }
+    }
+  } catch {
+    return null;
+  }
+
+  if (!dataUrl || !dataUrl.includes(',')) return null;
+  const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+  if (!base64) return null;
+
+  return {
+    dataUrl,
+    base64,
+    mimeType,
+    width: targetCanvas.width,
+    height: targetCanvas.height,
+  };
+}

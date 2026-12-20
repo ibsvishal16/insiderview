@@ -1,10 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
-import {
-  computeBarDeltaSeries,
-  computeIndicatorSeries,
-} from '../chart-engine/indicators';
-import { detectLiquiditySpoofPulls } from '../components/chart/DepthHeatmapCanvasOverlay';
+import { IMPLEMENTED_INDICATORS_CATALOG } from '../chart-engine/indicators';
 import {
   computeChartDeltaDivergenceMarkers,
   computeChartSweepMarkers,
@@ -20,8 +16,6 @@ import { useAppStore } from '../store/useAppStore';
 import {
   DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
   type CanonicalCandle,
-  type FootprintCandle,
-  type OrderBookHistorySnapshot,
 } from '../types/market';
 
 function makeCandle(
@@ -61,158 +55,14 @@ describe('Orderflow Indicators 100% Parity Upgrades', () => {
     });
   });
 
-  describe('1. Per-Bar Delta Oscillator with Max/Min Delta Wicks (bar_delta)', () => {
-    it('anchors every bar at open=0 with close=delta and valid Max/Min Delta wicks', () => {
-      const candles: CanonicalCandle[] = [
-        makeCandle(0, 100, 108, 98, 105, 500, { buyVolume: 350, sellVolume: 150 }),
-        makeCandle(1, 105, 110, 96, 99, 600, { buyVolume: 180, sellVolume: 420 }),
-        makeCandle(2, 99, 104, 95, 101, 400),
-      ];
-      const fpMap = new Map<number, FootprintCandle>();
-      fpMap.set(candles[0].openTimeMs, {
-        instrumentId: 'BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE',
-        productType: 'SPOT',
-        timeframe: '1m',
-        candleOpenMs: candles[0].openTimeMs,
-        tickSize: 0.5,
-        captureStartMs: candles[0].openTimeMs,
-        lastTradeMs: candles[0].openTimeMs + 50_000,
-        totalBidVolume: 150,
-        totalAskVolume: 350,
-        totalUnclassifiedVolume: 0,
-        candleDelta: 200,
-        totalVolume: 500,
-        tradeCount: 25,
-        unclassifiedTradeCount: 0,
-        provenance: 'LIVE_TRADE',
-        aggressorClassification: 'EXPLICIT_SIDE',
-        completenessStatus: 'COMPLETE',
-        isComplete: true,
-        hasMissingData: false,
-        levels: [
-          {
-            priceLevel: 100,
-            bidVolume: 90,
-            askVolume: 45,
-            unclassifiedVolume: 0,
-            totalVolume: 135,
-            delta: -45,
-            tradeCount: 8,
-            unclassifiedTradeCount: 0,
-          },
-          {
-            priceLevel: 105,
-            bidVolume: 60,
-            askVolume: 305,
-            unclassifiedVolume: 0,
-            totalVolume: 365,
-            delta: 245,
-            tradeCount: 17,
-            unclassifiedTradeCount: 0,
-          },
-        ],
-        updatedAtMs: candles[0].openTimeMs + 59_000,
-      });
-
-      const res = computeBarDeltaSeries(candles, fpMap);
-      expect(res.candles).toHaveLength(3);
-      expect(res.zeroLine).toHaveLength(3);
-      expect(res.deltaProvenance).toBe('MIXED');
-
-      // Bar 0 uses exact Footprint level positive/negative delta envelope (+245 / -45)
-      expect(res.candles[0].open).toBe(0);
-      expect(res.candles[0].close).toBe(200);
-      expect(res.candles[0].high).toBe(245);
-      expect(res.candles[0].low).toBe(-45);
-
-      // Bar 1 uses canonical buyVolume - sellVolume = -240 with upper/lower wicks
-      expect(res.candles[1].open).toBe(0);
-      expect(res.candles[1].close).toBe(-240);
-      expect(res.candles[1].high).toBeGreaterThanOrEqual(0);
-      expect(res.candles[1].low).toBeLessThanOrEqual(-240);
-
-      // Every bar satisfies low <= min(0, close) <= max(0, close) <= high
-      for (const bar of res.candles) {
-        expect(bar.open).toBe(0);
-        expect(bar.low).toBeLessThanOrEqual(Math.min(0, bar.close));
-        expect(bar.high).toBeGreaterThanOrEqual(Math.max(0, bar.close));
-      }
-
-      // Integrated into computeIndicatorSeries as oscillator candle pane
-      const series = computeIndicatorSeries(candles, {
-        id: 'bar_delta_1',
-        typeId: 'bar_delta',
-        name: 'Per-Bar Delta',
-        enabled: true,
-        params: {},
-      });
-      expect(series).not.toBeNull();
-      expect(series?.pane).toBe('oscillator');
-      expect(series?.candles?.[0].data).toHaveLength(3);
-      expect(series?.lines[0].key).toBe('zero');
-    });
-  });
-
-  describe('2. DOM Levels Heatmap Spoof & Liquidity Pull Detection', () => {
-    it('flags pulled liquidity walls that vanish without price trading through, and ignores traded-through walls', () => {
-      const snap1: OrderBookHistorySnapshot = {
-        instrumentId: 'BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE',
-        productType: 'SPOT',
-        timestampMs: 1_700_000_000_000,
-        sequence: 1,
-        tickSize: 1,
-        bestBid: 100,
-        bestAsk: 101,
-        bids: [
-          { price: 100, quantity: 10 },
-          { price: 99, quantity: 12 },
-          { price: 95, quantity: 120 }, // Large resting BID wall far below best bid
-        ],
-        asks: [
-          { price: 101, quantity: 10 },
-          { price: 102, quantity: 11 },
-          { price: 105, quantity: 110 }, // Large resting ASK wall above best ask
-        ],
-      };
-      // Snapshot 2: BID wall at 95 vanished while bestBid stayed at 100 (SPOOF/PULL!).
-      // ASK wall at 105 vanished, BUT bestAsk moved up to 106 (traded through — NOT spoof!).
-      const snap2: OrderBookHistorySnapshot = {
-        instrumentId: 'BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE',
-        productType: 'SPOT',
-        timestampMs: 1_700_000_001_000,
-        sequence: 2,
-        tickSize: 1,
-        bestBid: 100,
-        bestAsk: 106,
-        bids: [
-          { price: 100, quantity: 12 },
-          { price: 99, quantity: 10 },
-          { price: 95, quantity: 5 },
-        ],
-        asks: [
-          { price: 106, quantity: 15 },
-          { price: 107, quantity: 12 },
-        ],
-      };
-
-      const pulls = detectLiquiditySpoofPulls([snap1, snap2], 2.5);
-      expect(pulls).toHaveLength(1);
-      expect(pulls[0].side).toBe('BID');
-      expect(pulls[0].price).toBe(95);
-      expect(pulls[0].vanishedQty).toBeCloseTo(115, 5);
-
-      // Disconnect gap (> 15s) between snapshots must NOT produce false spoof/pull alerts
-      const snapAfterGap: OrderBookHistorySnapshot = {
-        ...snap2,
-        timestampMs: snap1.timestampMs + 30_000,
-      };
-      expect(detectLiquiditySpoofPulls([snap1, snapAfterGap], 2.5)).toHaveLength(0);
+  describe('1. Removed Per-Bar Delta Oscillator Cleanup', () => {
+    it('completely removes bar_delta from IMPLEMENTED_INDICATORS_CATALOG and IndicatorsModal', () => {
+      expect(IMPLEMENTED_INDICATORS_CATALOG.some((item) => String(item.typeId) === 'bar_delta')).toBe(false);
+      useAppStore.setState({ isIndicatorsModalOpen: true });
+      render(<IndicatorsModal />);
+      fireEvent.click(screen.getByRole('button', { name: /Indicators/i }));
+      expect(screen.queryByTestId('script-row-bar_delta')).toBeNull();
+      expect(screen.queryByText(/Per-Bar Delta Oscillator/i)).toBeNull();
     });
   });
 
@@ -321,70 +171,68 @@ describe('Orderflow Indicators 100% Parity Upgrades', () => {
       expect(screen.queryByTestId('script-row-atas_speed_of_tape_overlay')).toBeNull();
       expect(screen.queryByTestId('script-row-pace_of_tape')).toBeNull();
 
-      // Toggle Intraday/Swing Delta Divergence, Passive Absorption, and Per-Bar Delta
+      // Toggle Intraday/Swing Delta Divergence; Passive Absorption, Per-Bar Delta & Mansfield RS are removed
       fireEvent.click(screen.getByTestId('script-row-atas_sweep_divergence'));
       expect(useAppStore.getState().orderflowMarkersSettings.divergenceMarkersEnabled).toBe(true);
       expect(useAppStore.getState().orderflowMarkersSettings.sweepMarkersEnabled).toBe(false);
 
-      fireEvent.click(screen.getByTestId('script-row-atas_iceberg_absorption'));
-      expect(useAppStore.getState().orderflowMarkersSettings.absorptionMarkersEnabled).toBe(true);
-      expect(useAppStore.getState().orderflowMarkersSettings.icebergMarkersEnabled).toBe(false);
+      expect(screen.queryByTestId('script-row-atas_iceberg_absorption')).toBeNull();
+      expect(screen.queryByTestId('script-row-atas_cluster_search')).toBeNull();
+      expect(screen.queryByTestId('script-row-key_structural_levels')).toBeNull();
+      expect(screen.queryByTestId('script-row-bar_delta')).toBeNull();
+      expect(screen.queryByTestId('script-row-mansfield_rs')).toBeNull();
 
-      fireEvent.click(screen.getByTestId('script-row-bar_delta'));
-      expect(useAppStore.getState().indicators.some((i) => i.typeId === 'bar_delta')).toBe(true);
-
-      // Click gear button on ATAS Cluster Search -> closes IndicatorsModal & opens OrderflowMarkersSettingsModal
-      fireEvent.click(screen.getByTestId('script-settings-btn-atas_cluster_search'));
+      // Click gear button on Delta Divergence -> closes IndicatorsModal & opens OrderflowMarkersSettingsModal
+      fireEvent.click(screen.getByTestId('script-settings-btn-atas_sweep_divergence'));
       expect(useAppStore.getState().isIndicatorsModalOpen).toBe(false);
       expect(useAppStore.getState().isOrderflowMarkersSettingsModalOpen).toBe(true);
       expect(screen.getByTestId('orderflow-markers-settings-modal')).toBeTruthy();
 
-      // Customize Intraday/Swing settings inside OrderflowMarkersSettingsModal
-      fireEvent.change(screen.getByTestId('ofm-cluster-metric'), { target: { value: 'delta-abs' } });
-      fireEvent.change(screen.getByTestId('ofm-cluster-shape'), { target: { value: 'diamond' } });
-      fireEvent.change(screen.getByTestId('ofm-dyn-va'), { target: { value: '75' } });
+      // Removed Dynamic Levels, Passive Absorption & Cluster Search sections must be absent from OrderflowMarkersSettingsModal
+      expect(screen.queryByTestId('ofm-dyn-enabled')).toBeNull();
+      expect(screen.queryByTestId('ofm-dyn-va')).toBeNull();
+      expect(screen.queryByTestId('ofm-abs-enabled')).toBeNull();
+      expect(screen.queryByTestId('ofm-abs-ratio')).toBeNull();
+      expect(screen.queryByTestId('ofm-cluster-enabled')).toBeNull();
+      expect(screen.queryByTestId('ofm-cluster-metric')).toBeNull();
+
+      // Customize Swing Delta Divergence settings inside OrderflowMarkersSettingsModal
       fireEvent.change(screen.getByTestId('ofm-div-lookback'), { target: { value: '8' } });
-      fireEvent.change(screen.getByTestId('ofm-abs-ratio'), { target: { value: '2.4' } });
 
       const st = useAppStore.getState().orderflowMarkersSettings;
-      expect(st.clusterSearchMetric).toBe('delta-abs');
-      expect(st.clusterSearchShape).toBe('diamond');
-      expect(st.dynamicLevelsValueAreaPct).toBe(75);
       expect(st.divergenceLookback).toBe(8);
-      expect(st.absorptionMinRatio).toBe(2.4);
 
       // Reset defaults works
       fireEvent.click(screen.getByTestId('ofm-reset-defaults-btn'));
-      expect(useAppStore.getState().orderflowMarkersSettings.clusterSearchMetric).toBe('volume');
-      expect(useAppStore.getState().orderflowMarkersSettings.absorptionMinRatio).toBe(1.8);
+      expect(useAppStore.getState().orderflowMarkersSettings.divergenceLookback).toBe(5);
 
       // Done button closes modal
       fireEvent.click(screen.getByTestId('ofm-settings-done-btn'));
       expect(useAppStore.getState().isOrderflowMarkersSettingsModalOpen).toBe(false);
     });
 
-    it('sanitizes corrupt OrderflowMarkersSettings and renders Up/Down color pickers for bar_delta in IndicatorSettingsModal', () => {
+    it('sanitizes corrupt OrderflowMarkersSettings and renders Up/Down color pickers for CVD candles in IndicatorSettingsModal', () => {
       const sanitized = sanitizeOrderflowMarkersSettings({
-        clusterSearchMetric: 'invalid-metric' as unknown as 'volume',
-        clusterSearchMin: 500,
-        clusterSearchMax: 100, // less than min -> clamped to min
+        dynamicLevelsEnabled: true, // removed feature -> always forced false
+        absorptionMarkersEnabled: true, // removed feature -> always forced false
         dynamicLevelsValueAreaPct: 0, // below 50 -> clamped to 50
         divergenceLookback: Number.NaN, // NaN -> default 5
         speedBurstMinRatio: -5, // below 1.3 -> clamped to 1.3
         absorptionMinRatio: 99, // above 5 -> clamped to 5
       });
-      expect(sanitized.clusterSearchMetric).toBe('volume');
-      expect(sanitized.clusterSearchMax).toBe(500);
+      expect(sanitized.dynamicLevelsEnabled).toBe(false);
+      expect(sanitized.absorptionMarkersEnabled).toBe(false);
       expect(sanitized.dynamicLevelsValueAreaPct).toBe(50);
       expect(sanitized.divergenceLookback).toBe(5);
       expect(sanitized.speedBurstMinRatio).toBe(1.3);
       expect(sanitized.absorptionMinRatio).toBe(5);
 
-      // bar_delta inside IndicatorSettingsModal shows Up/Down candle colors, NOT a Period input
-      useAppStore.getState().addIndicator('bar_delta');
-      const barDeltaInd = useAppStore.getState().indicators.find((i) => i.typeId === 'bar_delta');
-      expect(barDeltaInd).toBeTruthy();
-      useAppStore.getState().openIndicatorSettingsModal(barDeltaInd!.id);
+      // CVD in candles plot mode shows Up/Down candle colors, NOT a Period input
+      useAppStore.getState().addIndicator('cvd');
+      const cvdInd = useAppStore.getState().indicators.find((i) => i.typeId === 'cvd');
+      expect(cvdInd).toBeTruthy();
+      useAppStore.getState().updateIndicator(cvdInd!.id, { plotType: 'candles' });
+      useAppStore.getState().openIndicatorSettingsModal(cvdInd!.id);
 
       render(<IndicatorSettingsModal />);
       expect(screen.queryByTestId('indicator-param-period')).toBeNull();
@@ -399,7 +247,7 @@ describe('Orderflow Indicators 100% Parity Upgrades', () => {
         indicators: [],
         orderflowMarkersSettings: {
           ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
-          dynamicLevelsEnabled: true,
+          divergenceMarkersEnabled: true,
           sweepMarkersEnabled: true,
         },
         depthHeatmapEnabled: true,
@@ -413,6 +261,7 @@ describe('Orderflow Indicators 100% Parity Upgrades', () => {
       fireEvent.click(screen.getByTestId('drawing-delete-indicators-btn'));
 
       const state = useAppStore.getState();
+      expect(state.orderflowMarkersSettings.divergenceMarkersEnabled).toBe(false);
       expect(state.orderflowMarkersSettings.dynamicLevelsEnabled).toBe(false);
       expect(state.orderflowMarkersSettings.sweepMarkersEnabled).toBe(false);
       expect(state.depthHeatmapEnabled).toBe(false);

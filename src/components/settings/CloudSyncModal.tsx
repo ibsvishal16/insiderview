@@ -41,6 +41,11 @@ interface CloudSyncModalProps {
 
 let lastPreferenceChangeMs = 1;
 let lastPreferenceSignature = '';
+let applyingRemoteCloudSyncDepth = 0;
+
+export function isApplyingRemoteCloudSync(): boolean {
+  return applyingRemoteCloudSyncDepth > 0;
+}
 
 export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
   const st = useAppStore.getState();
@@ -154,11 +159,35 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
 
 export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSnapshot): boolean {
   let didMutate = false;
-  useAppStore.setState((prev) => {
+  applyingRemoteCloudSyncDepth += 1;
+  try {
+    useAppStore.setState((prev) => {
     const nextDrawings =
       merged.drawings.length > 0 || prev.drawings.length > 0 ? merged.drawings : prev.drawings;
+    const REMOVED_LEGACY_IND_TYPES = new Set([
+      'bar_delta',
+      'wma',
+      'hma',
+      'stoch',
+      'adx',
+      'ichimoku',
+      'obv',
+      'pivot',
+      'bar_statistics',
+    ]);
+    const filteredMergedIndicators = merged.indicators.filter((ind) => {
+      const t = String(ind.typeId || '').toLowerCase();
+      const idLower = String(ind.id || '').toLowerCase();
+      if (REMOVED_LEGACY_IND_TYPES.has(t)) return false;
+      for (const rem of REMOVED_LEGACY_IND_TYPES) {
+        if (idLower.startsWith(rem)) return false;
+      }
+      return true;
+    });
     const nextIndicators =
-      merged.indicators.length > 0 || prev.indicators.length > 0 ? merged.indicators : prev.indicators;
+      filteredMergedIndicators.length > 0 || prev.indicators.length > 0
+        ? filteredMergedIndicators
+        : prev.indicators;
     const nextAlerts = merged.alerts;
     const nextWatchlists = merged.watchlists.length > 0 ? merged.watchlists : prev.watchlists;
 
@@ -290,6 +319,9 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       ...paperPatch,
     };
   });
+  } finally {
+    applyingRemoteCloudSyncDepth = Math.max(0, applyingRemoteCloudSyncDepth - 1);
+  }
   return didMutate;
 }
 
@@ -375,7 +407,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({ open, onClose, o
       } else {
         await sharedCloudSyncClient.login(email, password);
       }
-      const res = await sharedCloudSyncClient.syncNow(buildDesktopSyncSnapshot());
+      const res = await sharedCloudSyncClient.syncNow(() => buildDesktopSyncSnapshot());
       applyMergedCloudSnapshotToDesktopStore(res.merged);
       const summary = `Synced ${res.pushedCount} local & ${res.pulledCount} cloud items.`;
       setFeedback({ kind: 'ok', text: summary });
@@ -392,7 +424,7 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({ open, onClose, o
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await sharedCloudSyncClient.syncNow(buildDesktopSyncSnapshot());
+      const res = await sharedCloudSyncClient.syncNow(() => buildDesktopSyncSnapshot());
       applyMergedCloudSnapshotToDesktopStore(res.merged);
 
       let archivedBars = 0;

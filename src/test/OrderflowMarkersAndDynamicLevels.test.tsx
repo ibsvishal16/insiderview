@@ -6,14 +6,12 @@ import {
 } from '../chart-engine/volume-profile';
 import {
   computeChartAbsorptionMarkers,
-  computeChartClusterSearchMarkers,
   findContainingCandleOpenSec,
   upsertChartIcebergMarker,
 } from '../utils/orderflowChartMarkers';
 import {
   DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
   type CanonicalCandle,
-  type FootprintCandle,
 } from '../types/market';
 import { useAppStore } from '../store/useAppStore';
 import { IndicatorsModal } from '../components/chart/IndicatorsModal';
@@ -41,7 +39,7 @@ function makeCandle(
   };
 }
 
-describe('ATAS Part 2: Dynamic Levels, Cluster Search, Absorption & Iceberg Chart Markers', () => {
+describe('Orderflow Markers & Removed Indicators Regression Guard', () => {
   beforeEach(() => {
     useAppStore.setState({
       orderflowMarkersSettings: { ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS },
@@ -76,77 +74,6 @@ describe('ATAS Part 2: Dynamic Levels, Cluster Search, Absorption & Iceberg Char
     const sessionIndices = new Set(sessionPath.map((p) => p.sessionIndex));
     expect(sessionIndices.has(0)).toBe(true);
     expect(sessionIndices.has(1)).toBe(true);
-  });
-
-  it('computes standalone Cluster Search markers from footprint data and OHLC fallback', () => {
-    const baseMs = Date.UTC(2026, 11, 10, 10, 0, 0);
-    const candles: CanonicalCandle[] = [
-      makeCandle(baseMs, 100, 102, 99, 101, 100),
-      makeCandle(baseMs + 900_000, 101, 103, 100, 102, 110),
-      makeCandle(baseMs + 1_800_000, 102, 106, 101, 105, 950), // anomalous volume spike
-      makeCandle(baseMs + 2_700_000, 105, 106, 104, 105, 105),
-    ];
-
-    const ohlcHits = computeChartClusterSearchMarkers({
-      candles,
-      footprintMap: null,
-      tickSize: 0.5,
-      settings: {
-        ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
-        clusterSearchEnabled: true,
-        clusterSearchMin: 0,
-      },
-    });
-    expect(ohlcHits.length).toBe(1);
-    expect(ohlcHits[0].source).toBe('ohlc');
-    expect(ohlcHits[0].candleOpenMs).toBe(baseMs + 1_800_000);
-    expect(ohlcHits[0].side).toBe('BUY');
-
-    const fpMap = new Map<number, FootprintCandle>();
-    fpMap.set(baseMs + 1_800_000, {
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      timeframe: '15m',
-      candleOpenMs: baseMs + 1_800_000,
-      tickSize: 1,
-      captureStartMs: baseMs + 1_800_000,
-      lastTradeMs: baseMs + 1_800_000 + 60_000,
-      totalBidVolume: 250,
-      totalAskVolume: 700,
-      totalUnclassifiedVolume: 0,
-      totalVolume: 950,
-      candleDelta: 450,
-      tradeCount: 111,
-      unclassifiedTradeCount: 0,
-      provenance: 'LIVE_TRADES',
-      aggressorClassification: 'EXCHANGE_SIDE',
-      completenessStatus: 'COMPLETE',
-      hasMissingData: false,
-      isComplete: true,
-      updatedAtMs: baseMs + 1_800_000,
-      levels: [
-        { priceLevel: 102, bidVolume: 40, askVolume: 60, unclassifiedVolume: 0, totalVolume: 100, delta: 20, tradeCount: 12, unclassifiedTradeCount: 0 },
-        { priceLevel: 104, bidVolume: 150, askVolume: 600, unclassifiedVolume: 0, totalVolume: 750, delta: 450, tradeCount: 85, unclassifiedTradeCount: 0 },
-        { priceLevel: 105, bidVolume: 60, askVolume: 40, unclassifiedVolume: 0, totalVolume: 100, delta: -20, tradeCount: 14, unclassifiedTradeCount: 0 },
-      ],
-    });
-
-    const fpHits = computeChartClusterSearchMarkers({
-      candles,
-      footprintMap: fpMap,
-      tickSize: 1,
-      settings: {
-        ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
-        clusterSearchEnabled: true,
-        clusterSearchMin: 500,
-      },
-    });
-    expect(fpHits.length).toBe(1);
-    expect(fpHits[0].source).toBe('footprint');
-    expect(fpHits[0].price).toBeCloseTo(104.5, 4);
-    expect(fpHits[0].value).toBe(750);
   });
 
   it('detects passive limit Absorption markers on both footprint and OHLC bars', () => {
@@ -224,27 +151,27 @@ describe('ATAS Part 2: Dynamic Levels, Cluster Search, Absorption & Iceberg Char
     expect(useAppStore.getState().chartIcebergMarkers).toHaveLength(0);
   });
 
-  it('toggles all 3 new ATAS Part 2 orderflow indicators from IndicatorsModal', () => {
+  it('keeps removed Dynamic Levels, Passive Absorption, Cluster Search, and Key Structural Levels absent from IndicatorsModal', () => {
     useAppStore.setState({ isIndicatorsModalOpen: true });
     render(<IndicatorsModal />);
 
-    // Dynamic Levels is in the default 'profiles' tab
-    const dynItem = screen.getByText(/Dynamic Levels \(Developing POC \/ VAH \/ VAL\)/i);
-    fireEvent.click(dynItem);
-    expect(useAppStore.getState().orderflowMarkersSettings.dynamicLevelsEnabled).toBe(true);
+    expect(screen.queryByText(/Dynamic Levels/i)).toBeNull();
+    expect(screen.queryByTestId('script-row-atas_dynamic_levels')).toBeNull();
 
-    // Switch to 'Indicators' tab to toggle Cluster Search & Iceberg/Absorption
     const indTab = screen.getByRole('button', { name: /Indicators/i });
     fireEvent.click(indTab);
 
-    const csItem = screen.getByText(/ATAS Cluster Search \(Chart Markers\)/i);
-    fireEvent.click(csItem);
-    expect(useAppStore.getState().orderflowMarkersSettings.clusterSearchEnabled).toBe(true);
+    expect(screen.queryByText(/Cluster Search/i)).toBeNull();
+    expect(screen.queryByTestId('script-row-atas_cluster_search')).toBeNull();
+    expect(screen.queryByText(/Key Structural Levels/i)).toBeNull();
+    expect(screen.queryByTestId('script-row-key_structural_levels')).toBeNull();
+    expect(screen.queryByText(/Passive Absorption Markers/i)).toBeNull();
+    expect(screen.queryByTestId('script-row-atas_iceberg_absorption')).toBeNull();
 
-    const absItem = screen.getByText(/Passive Absorption Markers \(Chart\)/i);
-    fireEvent.click(absItem);
-    expect(useAppStore.getState().orderflowMarkersSettings.absorptionMarkersEnabled).toBe(true);
-    expect(useAppStore.getState().orderflowMarkersSettings.icebergMarkersEnabled).toBe(false);
+    // Delta Divergence remains active & configurable
+    const divItem = screen.getByTestId('script-row-atas_sweep_divergence');
+    fireEvent.click(divItem);
+    expect(useAppStore.getState().orderflowMarkersSettings.divergenceMarkersEnabled).toBe(true);
   });
 
   it('binary-searches containing candle open timestamp for Iceberg markers and rejects out-of-range timestamps', () => {
@@ -263,13 +190,14 @@ describe('ATAS Part 2: Dynamic Levels, Cluster Search, Absorption & Iceberg Char
     expect(findContainingCandleOpenSec(candles, t0 + 1_800_000 + 3_600_000)).toBeNull();
   });
 
-  it('activates ATAS Part 2 indicator and closes modal when settings gear button is clicked', () => {
+  it('activates Delta Divergence indicator and closes modal when settings gear button is clicked', () => {
     useAppStore.setState({ isIndicatorsModalOpen: true });
     render(<IndicatorsModal />);
 
-    const gearBtn = screen.getByTestId('script-settings-btn-atas_dynamic_levels');
+    fireEvent.click(screen.getByRole('button', { name: /Indicators/i }));
+    const gearBtn = screen.getByTestId('script-settings-btn-atas_sweep_divergence');
     fireEvent.click(gearBtn);
-    expect(useAppStore.getState().orderflowMarkersSettings.dynamicLevelsEnabled).toBe(true);
+    expect(useAppStore.getState().orderflowMarkersSettings.divergenceMarkersEnabled).toBe(true);
     expect(useAppStore.getState().isIndicatorsModalOpen).toBe(false);
   });
 });

@@ -57,8 +57,9 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     expect(screen.getByTestId('bottom-trading-strip-collapsed')).toBeInTheDocument();
     expect(screen.getByTestId('bottom-panel-toggle-pill')).toHaveTextContent('Paper Trading');
     expect(screen.getByTestId('bottom-panel-journal-pill')).toHaveTextContent('Trading Journal');
-    expect(screen.getByTestId('open-ai-assistant-bottom-btn')).toHaveTextContent('Gemini AI');
-    expect(screen.getByTestId('open-python-studio-bottom-btn')).toHaveTextContent('Python Strategy Tester');
+    // Gemini AI and Custom Script were shifted to Right Panel split dock
+    expect(screen.queryByTestId('open-ai-assistant-bottom-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('open-python-studio-bottom-btn')).not.toBeInTheDocument();
     expect(screen.getByTestId('bottom-dock-connect-account-btn')).toHaveTextContent('Switch Account');
 
     // 1. Click Trading Journal -> ONLY Trading Journal opens ABOVE the fixed bottom dock bar
@@ -76,19 +77,7 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     expect(screen.queryByTestId('ai-assistant-modal')).not.toBeInTheDocument();
     expect(screen.queryByTestId('python-studio-modal')).not.toBeInTheDocument();
 
-    // 2. Switch to Gemini AI from the SAME fixed bottom dock bar -> ONLY Gemini AI renders
-    fireEvent.click(screen.getByTestId('open-ai-assistant-bottom-btn'));
-    expect(useAppStore.getState().bottomTradingMode).toBe('ai');
-    expect(screen.getByTestId('ai-assistant-modal')).toBeInTheDocument();
-    expect(screen.queryByTestId('trading-journal-panel')).not.toBeInTheDocument();
-
-    // 3. Switch to Python Strategy from the SAME fixed bottom dock bar -> ONLY Python Studio renders
-    fireEvent.click(screen.getByTestId('open-python-studio-bottom-btn'));
-    expect(useAppStore.getState().bottomTradingMode).toBe('python');
-    expect(screen.getByTestId('python-studio-modal')).toBeInTheDocument();
-    expect(screen.queryByTestId('ai-assistant-modal')).not.toBeInTheDocument();
-
-    // 4. Open TradingView Broker Connect panel -> clicking Login & Connect on unauthenticated FYERS opens Login Modal first (never falsely connects!)
+    // 2. Open Broker Connect panel -> clicking Login & Connect on unauthenticated FYERS opens Login Modal first (never falsely connects!)
     fireEvent.click(screen.getByTestId('bottom-dock-connect-account-btn'));
     expect(screen.getByTestId('broker-connect-panel')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('broker-connect-fyers-btn'));
@@ -291,6 +280,11 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     expect(expanded.style.minWidth).toMatch(/^0(px)?$/);
     expect(expanded.style.boxSizing).toBe('border-box');
     expect(expanded.style.flexShrink).toBe('0');
+
+    // Connect Broker Account panel auto-fits snugly around broker cards without leaving blank bottom space
+    useAppStore.setState({ isPaperBottomPanelOpen: true, bottomTradingMode: 'connect' });
+    rerender(<BottomTradingPanel />);
+    expect(screen.getByTestId('bottom-trading-panel').style.height).toBe('auto');
 
     // Verify App.tsx mounts BottomTradingPanel inside workspace-center-column strictly between LeftDrawingBar and RightMarketDock
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');

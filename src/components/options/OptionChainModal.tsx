@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ExternalLink,
+  Layers,
   Maximize2,
   Minimize2,
   Minus,
@@ -21,17 +22,20 @@ import {
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import {
+  buildOptionChartInstrumentId,
   getOptionStrikeIv,
   isIndianOptionUnderlying,
   isOptionSymbolLike,
   normalizeOptionUnderlyingKey,
   parseOptionExpiryTimestampMs,
+  recordOptionContractMeta,
   recordOptionStrikeMeta,
 } from '../../services/trading/OptionPricingEngine';
 import { resolveOptionLotMeta } from '../../services/trading/ExchangeSpecEngine';
 import { useAppStore } from '../../store/useAppStore';
 import { OptionContractMiniChart } from './OptionContractMiniChart';
 import { OptionPcrChartView } from './OptionPcrChartView';
+import { OptionChainPayoffBuilderView } from './OptionChainPayoffBuilderView';
 import type { OptionChainSnapshot, OptionStrikeRow, OptionContractQuote } from '../../types/market';
 
 const POPULAR_CRYPTO_SCRIPTS = ['BTC', 'ETH', 'SOL', 'XRP', 'XAUT', 'DOGE', 'BNB', 'SUI', 'LINK'];
@@ -77,7 +81,13 @@ function normalizeOptionUnderlying(raw: string): string {
   return clean;
 }
 
-function publishOptionTicker(symbol: string, price: number, iv?: number, timeMs = Date.now()): void {
+function publishOptionTicker(
+  symbol: string,
+  price: number,
+  iv?: number,
+  provider?: string,
+  timeMs = Date.now(),
+): void {
   if (!symbol || typeof price !== 'number' || !Number.isFinite(price) || price <= 0) return;
   const store = useAppStore.getState();
   const snap = {
@@ -91,6 +101,12 @@ function publishOptionTicker(symbol: string, price: number, iv?: number, timeMs 
   };
   store.setTickerSnapshot(symbol, snap);
   store.setTickerSnapshot(`OPTION:${symbol}`, { ...snap, instrumentId: `OPTION:${symbol}` });
+  if ((provider || '').toUpperCase() === 'COINDCX') {
+    store.setTickerSnapshot(`COINDCX:OPTIONS:${symbol}`, {
+      ...snap,
+      instrumentId: `COINDCX:OPTIONS:${symbol}`,
+    });
+  }
   const existingIv = getOptionStrikeIv(symbol);
   const resolvedIv =
     typeof iv === 'number' && Number.isFinite(iv) && iv > 0
@@ -431,7 +447,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   const callPutColSpan = 4 + activeGreeksCount;
   const totalTableColSpan = 9 + 2 * activeGreeksCount;
 
-  const [viewMode, setViewMode] = useState<'chain' | 'chart' | 'pcr' | 'premium'>('chain');
+  const [viewMode, setViewMode] = useState<'chain' | 'chart' | 'pcr' | 'premium' | 'payoff'>('chain');
   const [chartMetric, setChartMetric] = useState<'oi' | 'oiChange'>('oi');
   const [hoveredChartStrike, setHoveredChartStrike] = useState<number | null>(null);
   const [tradeToast, setTradeToast] = useState<string | null>(null);
@@ -533,11 +549,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         const normalizedProv =
           up === 'NSE' || up === 'FYERS'
             ? 'NSE'
-            : up === 'COINDCX'
-              ? 'COINDCX'
-              : up === 'DERIBIT'
-                ? 'DERIBIT'
-                : optionChainProvider;
+            : 'COINDCX';
         setOptionChainProvider(normalizedProv);
       }
       if (embedded) {
@@ -553,7 +565,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
   );
 
   const handleSwitchProvider = useCallback(
-    (targetProvider: 'DERIBIT' | 'COINDCX' | 'NSE') => {
+    (targetProvider: 'COINDCX' | 'NSE') => {
       const targetIsNse = isNseProvider(targetProvider);
       const currentClean = normalizeOptionUnderlying(optionChainUnderlying);
       setData(null);
@@ -1483,9 +1495,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
 
     const resolvedExchange = isIndianOpt
       ? 'INDIAN_MARKET'
-      : activeProvider.toUpperCase() === 'COINDCX'
-        ? 'COINDCX'
-        : 'DERIBIT';
+      : 'COINDCX';
 
     return {
       isIndianOpt,
@@ -2356,7 +2366,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               ))}
             </div>
 
-            {/* Provider Switcher (Deribit, CoinDCX, NSE · FYERS) */}
+            {/* Provider Switcher (CoinDCX, NSE · FYERS) */}
             <div
               style={{
                 display: 'inline-flex',
@@ -2369,41 +2379,21 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             >
               <button
                 type="button"
-                data-testid="opt-provider-deribit"
-                aria-label="Deribit"
-                style={{
-                  padding: '4px 9px',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                  color: optionChainProvider === 'DERIBIT' || optionChainProvider === 'BINANCE' ? '#ffffff' : themeStyles.pillText,
-                  backgroundColor: optionChainProvider === 'DERIBIT' || optionChainProvider === 'BINANCE' ? '#2962ff' : 'transparent',
-                  border: 'none',
-                  borderRadius: '6px',
-                  cursor: 'pointer',
-                  transition: 'all 0.15s ease',
-                }}
-                onClick={() => handleSwitchProvider('DERIBIT')}
-                title="Deribit: Real-Time Crypto Options (BTC, ETH, SOL, XRP, AVAX)"
-              >
-                Deribit
-              </button>
-              <button
-                type="button"
                 data-testid="opt-provider-coindcx"
                 aria-label="CoinDCX"
                 style={{
                   padding: '4px 9px',
                   fontSize: '11px',
                   fontWeight: 600,
-                  color: optionChainProvider === 'COINDCX' ? '#ffffff' : themeStyles.pillText,
-                  backgroundColor: optionChainProvider === 'COINDCX' ? '#f59e0b' : 'transparent',
+                  color: !isNseMode ? '#ffffff' : themeStyles.pillText,
+                  backgroundColor: !isNseMode ? '#f59e0b' : 'transparent',
                   border: 'none',
                   borderRadius: '6px',
                   cursor: 'pointer',
                   transition: 'all 0.15s ease',
                 }}
                 onClick={() => handleSwitchProvider('COINDCX')}
-                title="CoinDCX: Live CoinDCX Underlying Spot/Futures anchored to Real-Time Deribit Option Chain"
+                title="CoinDCX: Live Crypto Options Chain (BTC, ETH, SOL, XRP, AVAX)"
               >
                 CoinDCX
               </button>
@@ -2415,8 +2405,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   padding: '4px 9px',
                   fontSize: '11px',
                   fontWeight: 600,
-                  color: isNseProvider(optionChainProvider) ? '#ffffff' : themeStyles.pillText,
-                  backgroundColor: isNseProvider(optionChainProvider) ? '#10b981' : 'transparent',
+                  color: isNseMode ? '#ffffff' : themeStyles.pillText,
+                  backgroundColor: isNseMode ? '#10b981' : 'transparent',
                   border: 'none',
                   borderRadius: '6px',
                   cursor: 'pointer',
@@ -2778,11 +2768,11 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               : isNseMode && data?.status === 'DELAYED'
               ? (data.statusReason || `Exchange closing snapshot from ${data?.source === 'FYERS_V3_OPTIONS_API' ? 'FYERS NSE v3' : (data?.exchange || 'NSE')}. Genuine exchange OI, volume and IV preserved (Market hours: 09:15-15:30 IST).`)
               : data?.status === 'DELAYED'
-              ? `Exchange feed: Real contracts, mark prices and Greeks from ${data?.exchange || data?.provider || 'DERIBIT'}. Open Interest delayed ${data?.oiDelayHours ?? 8}h per exchange policy.`
+              ? `Exchange feed: Real contracts, mark prices and Greeks from ${data?.exchange || data?.provider || 'COINDCX'}. Open Interest delayed ${data?.oiDelayHours ?? 8}h per exchange policy.`
               : data?.status === 'LIVE'
               ? (data?.source === 'FYERS_V3_OPTIONS_API'
                 ? 'Live real-time FYERS v3 feed: Genuine NSE LTP, Bid/Ask, Open Interest, Volume and Greeks (2s live sync).'
-                : `Live exchange feed: Genuine Open Interest, volume, mark prices and Greeks from ${data?.exchange || data?.provider || 'DERIBIT'}.`)
+                : `Live exchange feed: Genuine Open Interest, volume, mark prices and Greeks from ${data?.exchange || data?.provider || 'COINDCX'}.`)
               : 'Synthetic model — Black–Scholes estimates. Open interest, volume, prices and Greeks are not live exchange options data.'}
           </span>
           <span
@@ -2941,6 +2931,29 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             >
               <TrendingUp size={13} />
               <span>Premium Chart</span>
+            </button>
+            <button
+              type="button"
+              data-testid="opt-tab-payoff"
+              onClick={() => setViewMode('payoff')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '5px',
+                padding: '3px 9px',
+                fontSize: '11px',
+                fontWeight: 600,
+                borderRadius: '4px',
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: viewMode === 'payoff' ? '#2962ff' : 'transparent',
+                color: viewMode === 'payoff' ? '#ffffff' : themeStyles.subtextColor,
+                transition: 'all 0.15s ease',
+                boxShadow: viewMode === 'payoff' ? '0 1px 4px rgba(41, 98, 255, 0.4)' : 'none',
+              }}
+            >
+              <Layers size={13} />
+              <span>Strategy &amp; Payoff</span>
             </button>
           </div>
 
@@ -3328,7 +3341,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                               </>
                             ) : (
                               <>
-                                Deribit crypto options do not list contracts for {optionChainUnderlying}.
+                                CoinDCX crypto options do not list contracts for {optionChainUnderlying}.
                                 Genuine exchange options are available for: <strong>BTC, ETH, SOL, XRP, AVAX, TRX, and HYPE</strong>.
                               </>
                             )}
@@ -4025,6 +4038,13 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
             </tbody>
             </table>
           </div>
+          ) : viewMode === 'payoff' ? (
+            <OptionChainPayoffBuilderView
+              data={data}
+              underlying={optionChainUnderlying}
+              currencySymbol={currencySymbol}
+              isDark={isDark}
+            />
           ) : viewMode === 'pcr' ? (
             <OptionPcrChartView
               data={data}
@@ -4956,21 +4976,37 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                   );
                 }
 
+                const resolvedOptProvider = isNseMode ? 'NSE' : 'COINDCX';
+                const resolvedOptInstrumentId = buildOptionChartInstrumentId(
+                  activeContract.symbol,
+                  resolvedOptProvider,
+                );
+                const resolvedOptExchange = isNseMode ? 'FYERS' : 'COINDCX';
+
                 return (
                   <div style={{ flex: 1, minHeight: '380px' }}>
                     <OptionContractMiniChart
                       contract={activeContract}
                       underlyingPrice={data?.spotPrice}
                       currencySymbol={currencySymbol}
+                      instrumentId={resolvedOptInstrumentId}
+                      provider={resolvedOptProvider}
                       isDark={isDark}
                       onOpenInMainTab={() => {
-                        publishOptionTicker(activeContract.symbol, activeContract.price);
+                        recordOptionContractMeta(resolvedOptInstrumentId, {
+                          underlying: normalizeOptionUnderlyingKey(optionChainUnderlying) || optionChainUnderlying,
+                          strike: activeContract.strike,
+                          optionType: activeContract.type,
+                          provider: isNseMode ? 'FYERS' : 'COINDCX',
+                        });
+                        publishOptionTicker(activeContract.symbol, activeContract.price, activeContract.iv, resolvedOptProvider);
                         addChartTab({
                           symbol: activeContract.symbol,
-                          instrumentId: `OPTION:${activeContract.symbol}`,
+                          instrumentId: resolvedOptInstrumentId,
                           title: activeContract.symbol,
                           timeframe: '1m',
                           chartType: 'candlestick',
+                          exchange: resolvedOptExchange,
                         });
                         if (!embedded) {
                           closeOptionChain();
@@ -5030,29 +5066,51 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
               </div>
 
               {/* Interactive Option Contract Candlestick Chart & Greeks (skip duplicate mount in Premium viewMode) */}
-              {viewMode !== 'premium' && (
-              <OptionContractMiniChart
-                contract={selectedContract}
-                underlyingPrice={data?.spotPrice}
-                currencySymbol={currencySymbol}
-                isDark={isDark}
-                onOpenInMainTab={() => {
-                  publishOptionTicker(selectedContract.symbol, selectedContract.price, selectedContract.iv);
-                  addChartTab({
-                    symbol: selectedContract.symbol,
-                    instrumentId: `OPTION:${selectedContract.symbol}`,
-                    title: selectedContract.symbol,
-                    timeframe: '1m',
-                    chartType: 'candlestick',
-                  });
-                  if (!embedded) {
-                    closeOptionChain();
-                  } else if (useAppStore.getState().activeWorkspace === 'options') {
-                    useAppStore.getState().setActiveWorkspace('chart');
-                  }
-                }}
-              />
-              )}
+              {viewMode !== 'premium' && (() => {
+                const drawerOptProvider = isNseMode ? 'NSE' : 'COINDCX';
+                const drawerOptInstrumentId = buildOptionChartInstrumentId(
+                  selectedContract.symbol,
+                  drawerOptProvider,
+                );
+                const drawerOptExchange = isNseMode ? 'FYERS' : 'COINDCX';
+                return (
+                  <OptionContractMiniChart
+                    contract={selectedContract}
+                    underlyingPrice={data?.spotPrice}
+                    currencySymbol={currencySymbol}
+                    instrumentId={drawerOptInstrumentId}
+                    provider={drawerOptProvider}
+                    isDark={isDark}
+                    onOpenInMainTab={() => {
+                      recordOptionContractMeta(drawerOptInstrumentId, {
+                        underlying: normalizeOptionUnderlyingKey(optionChainUnderlying) || optionChainUnderlying,
+                        strike: selectedContract.strike,
+                        optionType: selectedContract.type,
+                        provider: isNseMode ? 'FYERS' : 'COINDCX',
+                      });
+                      publishOptionTicker(
+                        selectedContract.symbol,
+                        selectedContract.price,
+                        selectedContract.iv,
+                        drawerOptProvider,
+                      );
+                      addChartTab({
+                        symbol: selectedContract.symbol,
+                        instrumentId: drawerOptInstrumentId,
+                        title: selectedContract.symbol,
+                        timeframe: '1m',
+                        chartType: 'candlestick',
+                        exchange: drawerOptExchange,
+                      });
+                      if (!embedded) {
+                        closeOptionChain();
+                      } else if (useAppStore.getState().activeWorkspace === 'options') {
+                        useAppStore.getState().setActiveWorkspace('chart');
+                      }
+                    }}
+                  />
+                );
+              })()}
 
               {/* Side Switcher: BUY / SELL */}
               <div

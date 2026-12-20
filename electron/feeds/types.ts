@@ -37,10 +37,13 @@ export interface InstrumentCatalogFilter {
   search?: string;
 }
 
+export type L2DepthCapability = 'FULL_1000' | 'TBT_50' | 'SHALLOW_5';
+
 export interface OrderBookLevelDTO {
   price: number;
   quantity: number;
   total: number;
+  orderCount?: number;
 }
 
 export interface OrderBookSnapshotDTO {
@@ -68,6 +71,9 @@ export interface OrderBookSnapshotDTO {
   totalAskQty: number;
   bids: OrderBookLevelDTO[];
   asks: OrderBookLevelDTO[];
+  depthCapability?: L2DepthCapability;
+  windowMinBidIdx?: number;
+  windowMaxAskIdx?: number;
   metrics: {
     snapshotCount: number;
     updateCount: number;

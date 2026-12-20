@@ -130,6 +130,23 @@ export function computeDomAggregationOptions(
 }
 
 /**
+ * Convert a price to an integer tick key relative to `step`, eliminating IEEE-754
+ * floating-point Map-key mismatches (e.g., `80.1 + 0.2 !== 80.3`).
+ */
+export function quantizeDomTickKey(
+  price: number,
+  step: number,
+  side: 'bid' | 'ask' | 'nearest' = 'nearest',
+): number {
+  if (!Number.isFinite(price)) return 0;
+  const safeStep = Number.isFinite(step) && step > 0 ? step : 0.01;
+  const ratio = price / safeStep;
+  if (side === 'bid') return Math.floor(ratio + 1e-9);
+  if (side === 'ask') return Math.ceil(ratio - 1e-9);
+  return Math.round(ratio);
+}
+
+/**
  * Bucket a price to the DOM grid step (floor for bids/neutral, ceil for asks).
  */
 export function quantizeDomPrice(
@@ -141,13 +158,7 @@ export function quantizeDomPrice(
     return price;
   }
   const decs = decimalsFromStep(step);
-  const ratio = price / step;
-  const snappedIdx =
-    side === 'bid'
-      ? Math.floor(ratio + 1e-9)
-      : side === 'ask'
-        ? Math.ceil(ratio - 1e-9)
-        : Math.round(ratio);
+  const snappedIdx = quantizeDomTickKey(price, step, side);
   return roundToDecimals(snappedIdx * step, decs);
 }
 
@@ -162,30 +173,62 @@ export function aggregateOrderBookSnapshot(
     return snapshot;
   }
 
-  const bidBuckets = new Map<number, number>();
+  const bidBuckets = new Map<number, { qty: number; orderCount: number; hasOrderCount: boolean }>();
   for (const lvl of snapshot.bids) {
     const p = quantizeDomPrice(lvl.price, step, 'bid');
-    bidBuckets.set(p, (bidBuckets.get(p) ?? 0) + lvl.quantity);
+    const prev = bidBuckets.get(p);
+    const hasCount = typeof lvl.orderCount === 'number' && Number.isFinite(lvl.orderCount);
+    if (prev) {
+      prev.qty += lvl.quantity;
+      if (hasCount) {
+        prev.orderCount += lvl.orderCount!;
+        prev.hasOrderCount = true;
+      }
+    } else {
+      bidBuckets.set(p, {
+        qty: lvl.quantity,
+        orderCount: hasCount ? lvl.orderCount! : 0,
+        hasOrderCount: hasCount,
+      });
+    }
   }
   const sortedBidPrices = Array.from(bidBuckets.keys()).sort((a, b) => b - a);
   let bidRunningTotal = 0;
   const aggBids: OrderBookLevel[] = sortedBidPrices.map((p) => {
-    const qty = bidBuckets.get(p) ?? 0;
-    bidRunningTotal += qty;
-    return { price: p, quantity: qty, total: bidRunningTotal };
+    const bucket = bidBuckets.get(p)!;
+    bidRunningTotal += bucket.qty;
+    return bucket.hasOrderCount
+      ? { price: p, quantity: bucket.qty, total: bidRunningTotal, orderCount: bucket.orderCount }
+      : { price: p, quantity: bucket.qty, total: bidRunningTotal };
   });
 
-  const askBuckets = new Map<number, number>();
+  const askBuckets = new Map<number, { qty: number; orderCount: number; hasOrderCount: boolean }>();
   for (const lvl of snapshot.asks) {
     const p = quantizeDomPrice(lvl.price, step, 'ask');
-    askBuckets.set(p, (askBuckets.get(p) ?? 0) + lvl.quantity);
+    const prev = askBuckets.get(p);
+    const hasCount = typeof lvl.orderCount === 'number' && Number.isFinite(lvl.orderCount);
+    if (prev) {
+      prev.qty += lvl.quantity;
+      if (hasCount) {
+        prev.orderCount += lvl.orderCount!;
+        prev.hasOrderCount = true;
+      }
+    } else {
+      askBuckets.set(p, {
+        qty: lvl.quantity,
+        orderCount: hasCount ? lvl.orderCount! : 0,
+        hasOrderCount: hasCount,
+      });
+    }
   }
   const sortedAskPrices = Array.from(askBuckets.keys()).sort((a, b) => a - b);
   let askRunningTotal = 0;
   const aggAsks: OrderBookLevel[] = sortedAskPrices.map((p) => {
-    const qty = askBuckets.get(p) ?? 0;
-    askRunningTotal += qty;
-    return { price: p, quantity: qty, total: askRunningTotal };
+    const bucket = askBuckets.get(p)!;
+    askRunningTotal += bucket.qty;
+    return bucket.hasOrderCount
+      ? { price: p, quantity: bucket.qty, total: askRunningTotal, orderCount: bucket.orderCount }
+      : { price: p, quantity: bucket.qty, total: askRunningTotal };
   });
 
   const bestBid = aggBids.length > 0 ? aggBids[0].price : snapshot.bestBid;
@@ -448,18 +491,23 @@ export function computeSmartTapeAnalytics(
  * Signals `isActive` when aggressive volume executes beyond visible resting liquidity
  * while the level persists or reloads across multiple ticks.
  */
+const MAX_ICEBERG_TRACKED_LEVELS = 1200;
+
 export function updateIcebergLevelOnTrade(
   tracker: Map<number, IcebergLevelState>,
   params: {
     price: number;
+    /** Optional integer tick key (defaults to `price` for backward compatibility). */
+    levelKey?: number;
     tradeQty: number;
     visibleQty: number;
     aggressorSide: 'BUY' | 'SELL' | 'UNCLASSIFIED';
     nowMs: number;
   },
 ): IcebergLevelState {
-  const { price, tradeQty, visibleQty, aggressorSide, nowMs } = params;
-  const existing = tracker.get(price);
+  const { price, levelKey, tradeQty, visibleQty, aggressorSide, nowMs } = params;
+  const key = levelKey !== undefined ? levelKey : price;
+  const existing = tracker.get(key);
   const tradeDir: 'BUY' | 'SELL' = aggressorSide === 'SELL' ? 'SELL' : 'BUY';
 
   if (!existing || nowMs - existing.lastSeenMs > 120_000) {
@@ -473,7 +521,15 @@ export function updateIcebergLevelOnTrade(
       lastSeenMs: nowMs,
       side: tradeDir,
     };
-    tracker.set(price, next);
+    tracker.set(key, next);
+    if (tracker.size > MAX_ICEBERG_TRACKED_LEVELS) {
+      for (const [k, st] of tracker) {
+        if (nowMs - st.lastSeenMs > 120_000 || tracker.size > MAX_ICEBERG_TRACKED_LEVELS) {
+          tracker.delete(k);
+        }
+        if (tracker.size <= MAX_ICEBERG_TRACKED_LEVELS - 100) break;
+      }
+    }
     return next;
   }
 
@@ -495,7 +551,7 @@ export function updateIcebergLevelOnTrade(
     lastSeenMs: nowMs,
     side: nextSide,
   };
-  tracker.set(price, updated);
+  tracker.set(key, updated);
   return updated;
 }
 
@@ -503,12 +559,15 @@ export function updateIcebergLevelsOnDepth(
   tracker: Map<number, IcebergLevelState>,
   levels: ReadonlyArray<{ price: number; quantity: number }>,
   nowMs: number,
+  keyForPrice?: (price: number) => number,
 ): void {
+  if (tracker.size === 0) return;
   for (const lvl of levels) {
-    const existing = tracker.get(lvl.price);
+    const key = keyForPrice ? keyForPrice(lvl.price) : lvl.price;
+    const existing = tracker.get(key);
     if (!existing) continue;
     if (nowMs - existing.lastSeenMs > 120_000) {
-      tracker.delete(lvl.price);
+      tracker.delete(key);
       continue;
     }
     if (lvl.quantity > 0 && existing.executedQty > 0 && lvl.quantity > existing.lastVisibleQty * 1.1) {

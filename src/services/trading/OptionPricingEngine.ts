@@ -492,8 +492,14 @@ export function recordOptionContractMeta(
   symbolOrId: string,
   meta: RegisteredOptionContractMeta,
 ): void {
-  const clean = (symbolOrId || '').replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, '').trim().toUpperCase();
+  const raw = (symbolOrId || '').trim().toUpperCase();
+  const clean = raw
+    .replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|COINDCX_OPT:|DERIBIT:OPTIONS:|OPTION:|NSE:|BSE:)/i, '')
+    .trim();
   if (!clean) return;
+  if (raw && raw !== clean) {
+    setBoundedMap(registeredOptionContractMeta, raw, meta);
+  }
   setBoundedMap(registeredOptionContractMeta, clean, meta);
   if (clean.includes(':')) {
     const tail = clean.split(':').pop();
@@ -503,8 +509,65 @@ export function recordOptionContractMeta(
 
 export function getOptionContractMeta(symbolOrId: string): RegisteredOptionContractMeta | undefined {
   const raw = (symbolOrId || '').trim().toUpperCase();
-  const clean = raw.replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, '').trim();
-  return registeredOptionContractMeta.get(clean) ?? registeredOptionContractMeta.get(raw);
+  if (!raw) return undefined;
+  const exact = registeredOptionContractMeta.get(raw);
+  if (exact) return exact;
+  const clean = raw
+    .replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|COINDCX_OPT:|DERIBIT:OPTIONS:|OPTION:|NSE:|BSE:)/i, '')
+    .trim();
+  return registeredOptionContractMeta.get(clean);
+}
+
+/**
+ * Builds the canonical chart instrumentId for an option contract across supported option venues:
+ *  - Indian NSE/BSE options -> `FYERS:OPTIONS:<sym>` (when already qualified) or `OPTION:<sym>`
+ *  - Crypto options -> `COINDCX:OPTIONS:<sym>`
+ */
+export function buildOptionChartInstrumentId(
+  symbol: string,
+  provider?: string | null,
+): string {
+  const raw = (symbol || '').trim().toUpperCase();
+  if (!raw) return '';
+  const provUpper = String(provider || '').trim().toUpperCase();
+  if (raw.startsWith('FYERS:OPTIONS:')) return raw;
+  const clean = raw.replace(/^(?:COINDCX:OPTIONS:|COINDCX_OPT:|DERIBIT:OPTIONS:|OPTION:)/i, '');
+  if (provUpper === 'NSE' || provUpper === 'FYERS' || isIndianOptionSymbol(clean, raw)) {
+    return `OPTION:${clean}`;
+  }
+  return `COINDCX:OPTIONS:${clean}`;
+}
+
+/**
+ * Authoritatively resolves which supported options provider owns an option chart tab (`FYERS` | `COINDCX`).
+ */
+export function resolveOptionChartProvider(
+  symbol: string,
+  instrumentId?: string,
+): 'FYERS' | 'COINDCX' {
+  const sym = (symbol || '').trim().toUpperCase();
+  const id = (instrumentId || '').trim().toUpperCase();
+  if (id.startsWith('FYERS:OPTIONS:') || id.startsWith('NSE_OPT:')) return 'FYERS';
+  if (
+    id.startsWith('COINDCX:OPTIONS:') ||
+    id.startsWith('COINDCX_OPT:') ||
+    id.startsWith('COINDCX:') ||
+    sym.startsWith('COINDCX:OPTIONS:') ||
+    sym.startsWith('COINDCX_OPT:')
+  ) {
+    return 'COINDCX';
+  }
+  if (isIndianOptionSymbol(sym, id)) return 'FYERS';
+  const reg = (id ? getOptionContractMeta(id) : undefined) ?? getOptionContractMeta(sym);
+  if (reg?.provider?.toUpperCase() === 'FYERS' || reg?.provider?.toUpperCase() === 'NSE') return 'FYERS';
+  return 'COINDCX';
+}
+
+/**
+ * Returns true when an option symbol/instrumentId belongs to CoinDCX Options.
+ */
+export function isCoinDcxOptionSymbol(symbol: string, instrumentId?: string): boolean {
+  return resolveOptionChartProvider(symbol, instrumentId) === 'COINDCX';
 }
 
 /**
@@ -517,8 +580,14 @@ export function isOptionSymbolLike(symbol: string, instrumentId?: string): boole
   if (
     sym.startsWith('OPTION:') ||
     sym.startsWith('FYERS:OPTIONS:') ||
+    sym.startsWith('COINDCX:OPTIONS:') ||
+    sym.startsWith('COINDCX_OPT:') ||
+    sym.startsWith('DERIBIT:OPTIONS:') ||
     id.startsWith('OPTION:') ||
-    id.startsWith('FYERS:OPTIONS:')
+    id.startsWith('FYERS:OPTIONS:') ||
+    id.startsWith('COINDCX:OPTIONS:') ||
+    id.startsWith('COINDCX_OPT:') ||
+    id.startsWith('DERIBIT:OPTIONS:')
   ) {
     return true;
   }
@@ -526,7 +595,7 @@ export function isOptionSymbolLike(symbol: string, instrumentId?: string): boole
   if (/^B-[A-Z0-9]+_(?:USDT|INR|USD|USDC)$/.test(sym) || sym.endsWith('-PERPETUAL') || sym.endsWith('-PERP')) {
     return false;
   }
-  const cleanSym = sym.replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/, '');
+  const cleanSym = sym.replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|COINDCX_OPT:|DERIBIT:OPTIONS:|OPTION:|NSE:|BSE:)/, '');
   if (registeredOptionContractMeta.has(cleanSym)) return true;
   if (
     /^[CP]-[A-Z0-9_]+-\d+(?:\.\d+)?/.test(cleanSym) ||
@@ -542,12 +611,19 @@ export function isOptionSymbolLike(symbol: string, instrumentId?: string): boole
 }
 
 /**
- * Returns true when an option symbol belongs to NSE/BSE (INR) rather than Deribit/Delta crypto.
+ * Returns true when an option symbol belongs to NSE/BSE (INR) rather than Deribit/CoinDCX crypto.
  */
 export function isIndianOptionSymbol(symbol: string, instrumentId?: string): boolean {
   const sym = (symbol || '').trim().toUpperCase();
   const id = (instrumentId || '').trim().toUpperCase();
-  if (/^B-[A-Z0-9]+_(?:USDT|INR|USD|USDC)$/.test(sym) || sym.endsWith('-PERPETUAL') || sym.endsWith('-PERP')) {
+  if (
+    id.startsWith('COINDCX:OPTIONS:') ||
+    id.startsWith('COINDCX_OPT:') ||
+    id.startsWith('DERIBIT:OPTIONS:') ||
+    /^B-[A-Z0-9]+_(?:USDT|INR|USD|USDC)$/.test(sym) ||
+    sym.endsWith('-PERPETUAL') ||
+    sym.endsWith('-PERP')
+  ) {
     return false;
   }
   if (id.startsWith('FYERS:OPTIONS:')) return true;
@@ -557,7 +633,7 @@ export function isIndianOptionSymbol(symbol: string, instrumentId?: string): boo
     return true;
   }
   if (/-(?:CE|PE)$/.test(sym)) return true;
-  const bare = sym.replace(/^(?:OPTION:|NSE:|BSE:)/, '');
+  const bare = sym.replace(/^(?:COINDCX:OPTIONS:|COINDCX_OPT:|DERIBIT:OPTIONS:|OPTION:|NSE:|BSE:)/, '');
   if (/^(?:NIFTYNXT50|NIFTY50|[A-Z0-9&.-]+?)\d{2}(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC|[1-9OND]\d{2})\d+(?:\.\d+)?(?:CE|PE)$/.test(bare)) {
     return true;
   }
@@ -603,7 +679,7 @@ export function parseOptionContract(symbol: string): {
 } {
   const registered = getOptionContractMeta(symbol);
   const clean = symbol
-    .replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, '')
+    .replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|COINDCX_OPT:|DERIBIT:OPTIONS:|OPTION:|NSE:|BSE:)/i, '')
     .trim()
     .toUpperCase();
   if (registered) {

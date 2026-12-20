@@ -368,7 +368,7 @@ const ReplayControlBarInner: React.FC = () => {
         title={
           replayGranularity === 'tick'
             ? 'Tick-by-Tick Intra-Bar Replay (click to switch to Bar-by-Bar)'
-            : 'Bar-by-Bar Replay (click to switch to ATAS Tick-by-Tick intra-bar mode)'
+            : 'Bar-by-Bar Replay (click to switch to Tick-by-Tick intra-bar mode)'
         }
         onClick={() => setReplayGranularity(replayGranularity === 'tick' ? 'bar' : 'tick')}
         style={{

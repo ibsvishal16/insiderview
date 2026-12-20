@@ -36,7 +36,6 @@ export interface DiagnosticExportInput {
   indicatorCount: number;
   activeAlertCount: number;
   compareEnabled: boolean;
-  mansfieldRsEnabled: boolean;
   liveFps: number | null;
   liveFrameMs: number | null;
   gpuTelemetry: unknown;
@@ -69,7 +68,6 @@ export interface InsiderviewDiagnosticReport {
     indicatorCount: number;
     activeAlertCount: number;
     compareEnabled: boolean;
-    mansfieldRsEnabled: boolean;
   };
   connectivity: {
     connectionState: string;
@@ -112,7 +110,6 @@ export function buildSanitizedDiagnosticReport(
       indicatorCount: input.indicatorCount,
       activeAlertCount: input.activeAlertCount,
       compareEnabled: input.compareEnabled,
-      mansfieldRsEnabled: input.mansfieldRsEnabled,
     },
     connectivity: {
       connectionState: input.connectionState,

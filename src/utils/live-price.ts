@@ -169,10 +169,12 @@ export function findBestTickerSnapshot(
     resolvedInstrumentId,
     selectedSymbol,
     selectedSymbol ? `OPTION:${selectedSymbol}` : '',
+    selectedSymbol ? `COINDCX:OPTIONS:${selectedSymbol}` : '',
     selectedInstrumentId?.trim().toUpperCase(),
     resolvedInstrumentId?.trim().toUpperCase(),
     selectedSymbol?.trim().toUpperCase(),
     selectedSymbol ? `OPTION:${selectedSymbol.trim().toUpperCase()}` : '',
+    selectedSymbol ? `COINDCX:OPTIONS:${selectedSymbol.trim().toUpperCase()}` : '',
   ];
 
   for (const key of candidates) {

@@ -1,9 +1,30 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, BarChart2, Check, Code2, Layers, Search, Settings, Star, TrendingUp, X } from 'lucide-react';
+import {
+  Activity,
+  BarChart2,
+  Check,
+  Code2,
+  Layers,
+  Pencil,
+  Search,
+  Settings,
+  Star,
+  Trash2,
+  TrendingUp,
+  X,
+} from 'lucide-react';
+import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
-import type { IndicatorTypeId } from '../../types/market';
+import type { IndicatorTypeId, PythonScriptDefinition } from '../../types/market';
 
-export type IndicatorCategoryPill = 'favorites' | 'indicators' | 'profiles' | 'delta_profiles' | 'vwap';
+export type IndicatorCategoryPill =
+  | 'favorites'
+  | 'indicators'
+  | 'profiles'
+  | 'delta_profiles'
+  | 'vwap'
+  | 'my_indicators'
+  | 'my_strategies';
 
 interface ScriptItem {
   id: string;
@@ -16,22 +37,13 @@ interface ScriptItem {
     | 'frvp'
     | 'vrvp'
     | 'svp'
-    | 'pvp'
     | 'avp'
-    | 'adp'
-    | 'frdp'
     | 'vdp'
     | 'tpo'
     | 'volume_bubbles'
     | 'avwap'
-    | 'cluster_search_markers'
-    | 'dynamic_levels'
-    | 'iceberg_absorption_markers'
     | 'sweep_divergence_markers'
-    | 'key_structural_levels'
-    | 'smart_money_concepts'
-    | 'compare_symbol_overlay'
-    | 'mansfield_rs';
+    | 'compare_symbol_overlay';
   description?: string;
 }
 
@@ -46,31 +58,13 @@ const ALL_SCRIPTS: ScriptItem[] = [
     description:
       'Quantitative Delta Profile with Z-Score/MAD climax detection, 300% diagonal & stacked imbalances, passive absorption, Δ-VA 70%, entropy & centroids',
   },
-  {
-    id: 'fixed_range_dp',
-    name: 'Fixed Range Delta Profile (Institutional)',
-    category: 'delta_profiles',
-    alsoInIndicators: true,
-    isAction: 'frdp',
-    description:
-      'Two-point Fixed Range Delta Profile with Δ-POC, Δ-VAH/VAL (70%), Z-Score climax anomalies, 300% stacked imbalances, passive absorption, VW-Δ centroids & auction regime',
-  },
-  {
-    id: 'anchored_delta_profile',
-    name: 'Anchored Delta Profile (Institutional)',
-    category: 'delta_profiles',
-    alsoInIndicators: true,
-    isAction: 'adp',
-    description:
-      'Single-point Anchored Delta Profile forward in time with Δ-POC, Δ-VAH/VAL (70%), Z-Score climax anomalies, 300% stacked imbalances, passive absorption, VW-Δ centroids & auction regime',
-  },
   // VOLUME PROFILES (Volume & Market Profiles)
   {
     id: 'market_profile_tpo',
     name: 'Market Profile (TPO Profile)',
     category: 'profiles',
     isAction: 'tpo',
-    description: 'ATAS-grade 30-min TPO letters (A-Z), Value Area 70%, Initial Balance & POC',
+    description: '30-min TPO letters (A-Z), Value Area 70%, Initial Balance & POC',
   },
   {
     id: 'visible_range_vp',
@@ -100,15 +94,8 @@ const ALL_SCRIPTS: ScriptItem[] = [
     isAction: 'svp',
     description: 'Automatic daily session volume profile with Value Area & POC',
   },
-  {
-    id: 'periodic_volume_profile',
-    name: 'Periodic volume profile',
-    category: 'profiles',
-    isAction: 'pvp',
-    description: 'Periodic multi-session volume profile across trading days',
-  },
 
-  // INDICATORS (Genuinely Developed Technical Indicators)
+  // INDICATORS (Clean Real-Trading Technical & Orderflow Indicators)
   {
     id: 'sma',
     name: 'Simple Moving Average (SMA)',
@@ -154,20 +141,6 @@ const ALL_SCRIPTS: ScriptItem[] = [
     description: 'Momentum oscillator measuring the speed and change of price moves',
   },
   {
-    id: 'wma',
-    name: 'Weighted Moving Average (WMA)',
-    category: 'indicators',
-    indicatorTypeId: 'wma',
-    description: 'Linearly weighted moving average giving higher weight to recent prices',
-  },
-  {
-    id: 'hma',
-    name: 'Hull Moving Average (HMA)',
-    category: 'indicators',
-    indicatorTypeId: 'hma',
-    description: 'Ultra-low lag responsive moving average combining WMA period reductions',
-  },
-  {
     id: 'macd',
     name: 'MACD (Moving Average Convergence Divergence)',
     category: 'indicators',
@@ -189,41 +162,6 @@ const ALL_SCRIPTS: ScriptItem[] = [
     description: 'Dynamic volatility trailing stop indicator based on ATR and median price',
   },
   {
-    id: 'stoch',
-    name: 'Stochastic Oscillator',
-    category: 'indicators',
-    indicatorTypeId: 'stoch',
-    description: 'Momentum oscillator comparing closing price to high-low range over lookback',
-  },
-  {
-    id: 'adx',
-    name: 'Average Directional Index (ADX)',
-    category: 'indicators',
-    indicatorTypeId: 'adx',
-    description: 'Quantifies trend strength and directional movement using +DI and -DI lines',
-  },
-  {
-    id: 'ichimoku',
-    name: 'Ichimoku Cloud (Kinko Hyo)',
-    category: 'indicators',
-    indicatorTypeId: 'ichimoku',
-    description: 'Comprehensive indicator defining support/resistance, momentum, and trend',
-  },
-  {
-    id: 'obv',
-    name: 'On-Balance Volume (OBV)',
-    category: 'indicators',
-    indicatorTypeId: 'obv',
-    description: 'Cumulative volume indicator relating volume flow to price changes',
-  },
-  {
-    id: 'pivot',
-    name: 'Floor Pivot Points',
-    category: 'indicators',
-    indicatorTypeId: 'pivot',
-    description: 'Floor pivot levels (P, R1, S1, R2, S2) derived from daily price action',
-  },
-  {
     id: 'volume',
     name: 'Volume Histogram',
     category: 'indicators',
@@ -239,50 +177,11 @@ const ALL_SCRIPTS: ScriptItem[] = [
     description: 'Cumulative aggressor delta tracking divergence against price highs/lows',
   },
   {
-    id: 'bar_delta',
-    name: 'Per-Bar Delta Oscillator (Max/Min Delta Wicks)',
-    category: 'indicators',
-    alsoInDeltaProfiles: true,
-    indicatorTypeId: 'bar_delta',
-    description: 'ATAS-style per-bar Delta candles anchored at 0 with intra-bar Max/Min Delta exhaustion wicks',
-  },
-  {
-    id: 'bar_statistics',
-    name: 'Bar Statistics Matrix (ATAS Orderflow Grid)',
-    category: 'indicators',
-    indicatorTypeId: 'bar_statistics',
-    description: 'Per-bar table beneath the chart showing Delta, Delta %, Max/Min Delta & Cumulative Delta',
-  },
-  {
     id: 'volume_bubbles',
     name: 'Volume Bubbles (Trade Delta Circles)',
     category: 'indicators',
     isAction: 'volume_bubbles',
     description: 'Colored green/red circular volume & delta print bubbles directly on candles',
-  },
-  {
-    id: 'atas_cluster_search',
-    name: 'ATAS Cluster Search (Chart Markers)',
-    category: 'indicators',
-    alsoInIndicators: true,
-    isAction: 'cluster_search_markers',
-    description: 'Highlights institutional high-volume, delta, or imbalance clusters directly on any chart (Circle/Square/Diamond/Box)',
-  },
-  {
-    id: 'atas_dynamic_levels',
-    name: 'Dynamic Levels (Developing POC / VAH / VAL)',
-    category: 'profiles',
-    alsoInIndicators: true,
-    isAction: 'dynamic_levels',
-    description: 'ATAS-style bar-by-bar Developing POC, VAH, and VAL channel resetting cleanly each session',
-  },
-  {
-    id: 'atas_iceberg_absorption',
-    name: 'Passive Absorption Markers (Chart)',
-    category: 'indicators',
-    alsoInIndicators: true,
-    isAction: 'iceberg_absorption_markers',
-    description: 'Plots passive institutional limit absorption (ABS) zones directly on the price chart',
   },
   {
     id: 'atas_sweep_divergence',
@@ -294,36 +193,12 @@ const ALL_SCRIPTS: ScriptItem[] = [
     description: 'Plots Swing Delta Divergences (DIV ↑ / DIV ↓) directly on the price chart for intraday & swing reversals',
   },
   {
-    id: 'key_structural_levels',
-    name: 'Key Structural Levels (PDH/PDL, PWH/PWL, CPR, Camarilla & ORB)',
-    category: 'indicators',
-    alsoInIndicators: true,
-    isAction: 'key_structural_levels',
-    description: 'Auto-plots Previous Day/Week/Month H/L/C, Narrow & Virgin CPR, Camarilla H3/H4/L3/L4, and Opening Range Breakout (ORB)',
-  },
-  {
-    id: 'smart_money_concepts',
-    name: 'Smart Money Concepts (BOS, CHoCH, FVG, Order Blocks, EQH/EQL)',
-    category: 'indicators',
-    alsoInIndicators: true,
-    isAction: 'smart_money_concepts',
-    description: 'Auto Market Structure (BOS/CHoCH), unmitigated Fair Value Gaps (FVG), Institutional Order Blocks, and Equal Highs/Lows liquidity pools',
-  },
-  {
     id: 'compare_symbol_overlay',
     name: 'Compare Symbol Overlay (Benchmark Curve)',
     category: 'indicators',
     alsoInIndicators: true,
     isAction: 'compare_symbol_overlay',
     description: 'Overlays a benchmark symbol (NIFTY, BTCUSDT, EURUSD, Gold) on the price chart in Rebased or % Change mode',
-  },
-  {
-    id: 'mansfield_rs',
-    name: 'Mansfield Relative Strength (RS Line vs Benchmark)',
-    category: 'indicators',
-    alsoInIndicators: true,
-    isAction: 'mansfield_rs',
-    description: 'Stan Weinstein institutional RS oscillator vs benchmark: above 0 = market leader outperforming, below 0 = laggard',
   },
 ];
 
@@ -337,6 +212,8 @@ const CATEGORY_TABS: Array<{
   { id: 'profiles', label: 'Volume Profile', icon: Layers },
   { id: 'delta_profiles', label: 'Delta Profile', icon: Activity },
   { id: 'vwap', label: 'VWAP', icon: TrendingUp },
+  { id: 'my_indicators', label: 'My Indicator', icon: Code2 },
+  { id: 'my_strategies', label: 'My Strategy', icon: TrendingUp },
 ];
 
 export const IndicatorsModal: React.FC = () => {
@@ -351,10 +228,8 @@ export const IndicatorsModal: React.FC = () => {
   const toggleVolumeProfile = useAppStore((s) => s.toggleVolumeProfile);
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
-  const pvpSettings = useAppStore((s) => s.pvpSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
-  const togglePVP = useAppStore((s) => s.togglePVP);
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
@@ -364,6 +239,12 @@ export const IndicatorsModal: React.FC = () => {
   const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
   const openIndicatorSettingsModal = useAppStore((s) => s.openIndicatorSettingsModal);
   const setPythonStudioOpen = useAppStore((s) => s.setPythonStudioOpen);
+  const openPythonStudioWithDraft = useAppStore((s) => s.openPythonStudioWithDraft);
+  const customScripts = useAppStore((s) => s.customScripts);
+  const removeCustomScript = useAppStore((s) => s.removeCustomScript);
+  const activePythonOverlays = useAppStore((s) => s.activePythonOverlays);
+  const setActivePythonOverlay = useAppStore((s) => s.setActivePythonOverlay);
+  const removeActivePythonOverlay = useAppStore((s) => s.removeActivePythonOverlay);
 
   const favoriteIndicators = useAppStore((s) => s.favoriteIndicators);
   const toggleFavoriteIndicator = useAppStore((s) => s.toggleFavoriteIndicator);
@@ -372,22 +253,10 @@ export const IndicatorsModal: React.FC = () => {
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
   const updateOrderflowMarkersSettings = useAppStore((s) => s.updateOrderflowMarkersSettings);
   const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
-  const mansfieldRsConfig = useAppStore((s) => s.mansfieldRsConfig);
   const updateCompareOverlayConfig = useAppStore((s) => s.updateCompareOverlayConfig);
-  const updateMansfieldRsConfig = useAppStore((s) => s.updateMansfieldRsConfig);
   const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
-  const toggleOrderflowMarkerLayer = useAppStore((s) => s.toggleOrderflowMarkerLayer);
   const setOrderflowMarkersSettingsModalOpen = useAppStore(
     (s) => s.setOrderflowMarkersSettingsModalOpen,
-  );
-  const keyLevelsSettings = useAppStore((s) => s.keyLevelsSettings);
-  const toggleKeyLevelsEnabled = useAppStore((s) => s.toggleKeyLevelsEnabled);
-  const updateKeyLevelsSettings = useAppStore((s) => s.updateKeyLevelsSettings);
-  const smcSettings = useAppStore((s) => s.smcSettings);
-  const toggleSmcEnabled = useAppStore((s) => s.toggleSmcEnabled);
-  const updateSmcSettings = useAppStore((s) => s.updateSmcSettings);
-  const setStructuralSmcSettingsModalOpen = useAppStore(
-    (s) => s.setStructuralSmcSettingsModalOpen,
   );
   const drawings = useAppStore((s) => s.drawings);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
@@ -468,7 +337,37 @@ export const IndicatorsModal: React.FC = () => {
     };
   }, []);
 
+  const myIndicatorScripts = useMemo(
+    () => customScripts.filter((s) => s.mode !== 'backtest'),
+    [customScripts],
+  );
+  const myStrategyScripts = useMemo(
+    () => customScripts.filter((s) => s.mode === 'backtest'),
+    [customScripts],
+  );
+
+  const filteredCustomScripts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (activeCategory === 'my_indicators') {
+      return q
+        ? myIndicatorScripts.filter((s) => s.name.toLowerCase().includes(q))
+        : myIndicatorScripts;
+    }
+    if (activeCategory === 'my_strategies') {
+      return q
+        ? myStrategyScripts.filter((s) => s.name.toLowerCase().includes(q))
+        : myStrategyScripts;
+    }
+    if (q) {
+      return customScripts.filter((s) => s.name.toLowerCase().includes(q));
+    }
+    return [];
+  }, [activeCategory, customScripts, myIndicatorScripts, myStrategyScripts, searchQuery]);
+
   const filteredItems = useMemo(() => {
+    if (activeCategory === 'my_indicators' || activeCategory === 'my_strategies') {
+      return [];
+    }
     const q = searchQuery.trim().toLowerCase();
     if (q) {
       return ALL_SCRIPTS.filter(
@@ -498,10 +397,54 @@ export const IndicatorsModal: React.FC = () => {
       profiles: ALL_SCRIPTS.filter((i) => i.category === 'profiles').length,
       delta_profiles: ALL_SCRIPTS.filter((i) => i.category === 'delta_profiles' || i.alsoInDeltaProfiles).length,
       vwap: ALL_SCRIPTS.filter((i) => i.category === 'vwap').length,
+      my_indicators: myIndicatorScripts.length,
+      my_strategies: myStrategyScripts.length,
     };
-  }, [favoriteIndicators]);
+  }, [favoriteIndicators, myIndicatorScripts.length, myStrategyScripts.length]);
+
+  const [applyingCustomId, setApplyingCustomId] = useState<string | null>(null);
 
   if (!isOpen) return null;
+
+  const handleApplyCustomScript = async (script: PythonScriptDefinition) => {
+    const alreadyApplied = activePythonOverlays.some((o) => o.scriptId === script.id);
+    if (alreadyApplied) {
+      removeActivePythonOverlay(script.id);
+      return;
+    }
+    setApplyingCustomId(script.id);
+    try {
+      const st = useAppStore.getState();
+      const safeCandles = Array.isArray(st.candles) ? st.candles : [];
+      const res = await backendClient.runPythonScript({
+        code: script.code,
+        candles: safeCandles.map((c) => ({
+          openTimeMs: c.openTimeMs,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume,
+          ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+          ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
+        })),
+        symbol: st.selectedSymbol,
+        timeframe: st.activeTimeframe,
+        instrumentId: st.selectedInstrumentId,
+        mode: script.mode,
+      });
+      if (res?.ok) {
+        setActivePythonOverlay(
+          script.id,
+          script.name,
+          Array.isArray(res.plots) ? res.plots : [],
+          Array.isArray(res.markers) ? res.markers : [],
+        );
+      }
+    } finally {
+      setApplyingCustomId(null);
+    }
+  };
 
   const handleItemClick = (item: ScriptItem) => {
     if (item.isAction === 'frvp') {
@@ -519,26 +462,12 @@ export const IndicatorsModal: React.FC = () => {
       setIndicatorsModalOpen(false);
       return;
     }
-    if (item.isAction === 'adp') {
-      setActiveDrawingTool('adp');
-      setIndicatorsModalOpen(false);
-      return;
-    }
-    if (item.isAction === 'frdp') {
-      setActiveDrawingTool('frdp');
-      setIndicatorsModalOpen(false);
-      return;
-    }
     if (item.isAction === 'vrvp') {
       toggleVolumeProfile();
       return;
     }
     if (item.isAction === 'svp') {
       toggleSVP();
-      return;
-    }
-    if (item.isAction === 'pvp') {
-      togglePVP();
       return;
     }
     if (item.isAction === 'vdp') {
@@ -553,21 +482,6 @@ export const IndicatorsModal: React.FC = () => {
       updateChartSettings({ showLargeOrderBubbles: !chartSettings.showLargeOrderBubbles });
       return;
     }
-    if (item.isAction === 'cluster_search_markers') {
-      toggleOrderflowMarkerLayer('clusterSearch');
-      return;
-    }
-    if (item.isAction === 'dynamic_levels') {
-      toggleOrderflowMarkerLayer('dynamicLevels');
-      return;
-    }
-    if (item.isAction === 'iceberg_absorption_markers') {
-      updateOrderflowMarkersSettings({
-        absorptionMarkersEnabled: !orderflowMarkersSettings.absorptionMarkersEnabled,
-        icebergMarkersEnabled: false,
-      });
-      return;
-    }
     if (item.isAction === 'sweep_divergence_markers') {
       updateOrderflowMarkersSettings({
         divergenceMarkersEnabled: !orderflowMarkersSettings.divergenceMarkersEnabled,
@@ -575,20 +489,8 @@ export const IndicatorsModal: React.FC = () => {
       });
       return;
     }
-    if (item.isAction === 'key_structural_levels') {
-      toggleKeyLevelsEnabled();
-      return;
-    }
-    if (item.isAction === 'smart_money_concepts') {
-      toggleSmcEnabled();
-      return;
-    }
     if (item.isAction === 'compare_symbol_overlay') {
       updateCompareOverlayConfig({ enabled: !compareOverlayConfig.enabled, hidden: false });
-      return;
-    }
-    if (item.isAction === 'mansfield_rs') {
-      updateMansfieldRsConfig({ enabled: !mansfieldRsConfig.enabled, hidden: false });
       return;
     }
     if (item.indicatorTypeId) {
@@ -606,10 +508,9 @@ export const IndicatorsModal: React.FC = () => {
       openMarketProfileSettingsModal();
       return;
     }
-    if (item.isAction === 'vrvp' || item.isAction === 'svp' || item.isAction === 'pvp') {
+    if (item.isAction === 'vrvp' || item.isAction === 'svp') {
       if (item.isAction === 'vrvp' && !volumeProfileSettings.enabled) toggleVolumeProfile();
       if (item.isAction === 'svp' && !svpSettings.enabled) toggleSVP();
-      if (item.isAction === 'pvp' && !pvpSettings.enabled) togglePVP();
       openFRVPSettingsModal(item.isAction);
       return;
     }
@@ -624,11 +525,6 @@ export const IndicatorsModal: React.FC = () => {
     if (item.isAction === 'vdp') {
       if (!vdpSettings.enabled) toggleVDP();
       openDeltaProfileSettingsModal('vdp');
-      return;
-    }
-    if (item.isAction === 'adp' || item.isAction === 'frdp') {
-      const existing = drawings.find((d) => d.tool === item.isAction);
-      openDeltaProfileSettingsModal(item.isAction, existing?.id ?? null);
       return;
     }
     if (item.isAction === 'avwap') {
@@ -649,31 +545,6 @@ export const IndicatorsModal: React.FC = () => {
       setSettingsModalOpen(true, 'big-trades');
       return;
     }
-    if (item.isAction === 'cluster_search_markers') {
-      if (!orderflowMarkersSettings.clusterSearchEnabled) {
-        toggleOrderflowMarkerLayer('clusterSearch');
-      }
-      setIndicatorsModalOpen(false);
-      setOrderflowMarkersSettingsModalOpen(true);
-      return;
-    }
-    if (item.isAction === 'dynamic_levels') {
-      if (!orderflowMarkersSettings.dynamicLevelsEnabled) {
-        toggleOrderflowMarkerLayer('dynamicLevels');
-      }
-      setIndicatorsModalOpen(false);
-      setOrderflowMarkersSettingsModalOpen(true);
-      return;
-    }
-    if (item.isAction === 'iceberg_absorption_markers') {
-      updateOrderflowMarkersSettings({
-        absorptionMarkersEnabled: true,
-        icebergMarkersEnabled: false,
-      });
-      setIndicatorsModalOpen(false);
-      setOrderflowMarkersSettingsModalOpen(true);
-      return;
-    }
     if (item.isAction === 'sweep_divergence_markers') {
       updateOrderflowMarkersSettings({
         divergenceMarkersEnabled: true,
@@ -683,33 +554,9 @@ export const IndicatorsModal: React.FC = () => {
       setOrderflowMarkersSettingsModalOpen(true);
       return;
     }
-    if (item.isAction === 'key_structural_levels') {
-      if (!keyLevelsSettings.enabled) {
-        updateKeyLevelsSettings({ enabled: true });
-      }
-      setIndicatorsModalOpen(false);
-      setStructuralSmcSettingsModalOpen(true, 'levels');
-      return;
-    }
-    if (item.isAction === 'smart_money_concepts') {
-      if (!smcSettings.enabled) {
-        updateSmcSettings({ enabled: true });
-      }
-      setIndicatorsModalOpen(false);
-      setStructuralSmcSettingsModalOpen(true, 'smc');
-      return;
-    }
     if (item.isAction === 'compare_symbol_overlay') {
       if (!compareOverlayConfig.enabled) {
         updateCompareOverlayConfig({ enabled: true, hidden: false });
-      }
-      setIndicatorsModalOpen(false);
-      setCompareModalOpen(true);
-      return;
-    }
-    if (item.isAction === 'mansfield_rs') {
-      if (!mansfieldRsConfig.enabled) {
-        updateMansfieldRsConfig({ enabled: true, hidden: false });
       }
       setIndicatorsModalOpen(false);
       setCompareModalOpen(true);
@@ -739,9 +586,6 @@ export const IndicatorsModal: React.FC = () => {
     if (item.isAction === 'svp') {
       return Boolean(svpSettings.enabled);
     }
-    if (item.isAction === 'pvp') {
-      return Boolean(pvpSettings.enabled);
-    }
     if (item.isAction === 'vdp') {
       return Boolean(vdpSettings.enabled);
     }
@@ -751,38 +595,14 @@ export const IndicatorsModal: React.FC = () => {
     if (item.isAction === 'volume_bubbles') {
       return Boolean(chartSettings.showLargeOrderBubbles);
     }
-    if (item.isAction === 'cluster_search_markers') {
-      return Boolean(orderflowMarkersSettings.clusterSearchEnabled);
-    }
-    if (item.isAction === 'dynamic_levels') {
-      return Boolean(orderflowMarkersSettings.dynamicLevelsEnabled);
-    }
-    if (item.isAction === 'iceberg_absorption_markers') {
-      return Boolean(orderflowMarkersSettings.absorptionMarkersEnabled);
-    }
     if (item.isAction === 'sweep_divergence_markers') {
       return Boolean(orderflowMarkersSettings.divergenceMarkersEnabled);
-    }
-    if (item.isAction === 'key_structural_levels') {
-      return Boolean(keyLevelsSettings.enabled);
-    }
-    if (item.isAction === 'smart_money_concepts') {
-      return Boolean(smcSettings.enabled);
     }
     if (item.isAction === 'compare_symbol_overlay') {
       return Boolean(compareOverlayConfig.enabled);
     }
-    if (item.isAction === 'mansfield_rs') {
-      return Boolean(mansfieldRsConfig.enabled);
-    }
     if (item.isAction === 'frvp') {
       return drawings.some((d) => d.tool === 'frvp');
-    }
-    if (item.isAction === 'frdp') {
-      return drawings.some((d) => d.tool === 'frdp');
-    }
-    if (item.isAction === 'adp') {
-      return drawings.some((d) => d.tool === 'adp');
     }
     if (item.isAction === 'avp') {
       return drawings.some((d) => d.tool === 'avp');
@@ -1027,7 +847,10 @@ export const IndicatorsModal: React.FC = () => {
               data-testid="open-python-studio-btn"
               onClick={() => {
                 setIndicatorsModalOpen(false);
-                setPythonStudioOpen(true, 'indicator');
+                setPythonStudioOpen(
+                  true,
+                  activeCategory === 'my_strategies' ? 'backtest' : 'indicator',
+                );
               }}
               style={{
                 display: 'flex',
@@ -1054,7 +877,7 @@ export const IndicatorsModal: React.FC = () => {
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Code2 size={15} />
-                <span>Python Studio</span>
+                <span>Custom Script</span>
               </div>
             </button>
           </div>
@@ -1161,8 +984,62 @@ export const IndicatorsModal: React.FC = () => {
                 gap: 2,
               }}
             >
-              {filteredItems.length === 0 ? (
-                activeCategory === 'favorites' && !searchQuery ? (
+              {filteredItems.length === 0 && filteredCustomScripts.length === 0 ? (
+                activeCategory === 'my_indicators' || activeCategory === 'my_strategies' ? (
+                  <div
+                    data-testid={`empty-${activeCategory}-state`}
+                    style={{
+                      padding: '44px 24px',
+                      textAlign: 'center',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      gap: 10,
+                    }}
+                  >
+                    <div
+                      style={{
+                        width: 46,
+                        height: 46,
+                        borderRadius: '50%',
+                        background: 'rgba(41, 98, 255, 0.14)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Code2 size={22} color="#38BDF8" />
+                    </div>
+                    <div style={{ fontSize: 14.5, fontWeight: 600, color: themeColors.text }}>
+                      No scripts in {activeCategory === 'my_strategies' ? 'My Strategy' : 'My Indicator'} yet
+                    </div>
+                    <div style={{ fontSize: 12, color: themeColors.subText, maxWidth: 340, lineHeight: '18px' }}>
+                      Write a script in Custom Script and click <strong>Add to chart</strong> (Compile) to automatically save it here.
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`create-${activeCategory}-btn`}
+                      onClick={() => {
+                        setIndicatorsModalOpen(false);
+                        setPythonStudioOpen(true, activeCategory === 'my_strategies' ? 'backtest' : 'indicator');
+                      }}
+                      style={{
+                        marginTop: 4,
+                        padding: '7px 14px',
+                        borderRadius: 6,
+                        border: 'none',
+                        background: '#2962FF',
+                        color: '#FFFFFF',
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Open Custom Script
+                    </button>
+                  </div>
+                ) : activeCategory === 'favorites' && !searchQuery ? (
                   <div
                     data-testid="no-favorites-state"
                     style={{
@@ -1202,7 +1079,139 @@ export const IndicatorsModal: React.FC = () => {
                   </div>
                 )
               ) : (
-                filteredItems.map((item) => {
+                <>
+                  {filteredCustomScripts.map((script) => {
+                    const isHovered = hoveredId === script.id;
+                    const isApplied = activePythonOverlays.some((o) => o.scriptId === script.id);
+                    const isBusy = applyingCustomId === script.id;
+                    const isStrat = script.mode === 'backtest';
+
+                    return (
+                      <div
+                        key={script.id}
+                        data-testid={`my-script-row-${script.id}`}
+                        onClick={() => void handleApplyCustomScript(script)}
+                        onMouseEnter={() => setHoveredId(script.id)}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          padding: '8px 10px',
+                          borderRadius: 6,
+                          cursor: isBusy ? 'wait' : 'pointer',
+                          backgroundColor: isHovered ? themeColors.rowHoverBg : 'transparent',
+                          transition: 'background-color 0.12s ease',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
+                          <Code2 size={15} color={isStrat ? '#10B981' : '#38BDF8'} />
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                            <span
+                              style={{
+                                fontSize: 13,
+                                color: themeColors.text,
+                                fontWeight: 600,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {script.name}
+                            </span>
+                            <span
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 600,
+                                textTransform: 'uppercase',
+                                letterSpacing: '0.4px',
+                                padding: '1px 6px',
+                                borderRadius: 4,
+                                background: isStrat ? 'rgba(16, 185, 129, 0.15)' : 'rgba(56, 189, 248, 0.15)',
+                                color: isStrat ? '#10B981' : '#38BDF8',
+                              }}
+                            >
+                              {isStrat ? 'My Strategy' : 'My Indicator'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, justifyContent: 'flex-end' }}>
+                          {isApplied && (
+                            <span
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: 4,
+                                fontSize: 11,
+                                color: '#089981',
+                                background: 'rgba(8, 153, 129, 0.12)',
+                                border: '1px solid rgba(8, 153, 129, 0.25)',
+                                borderRadius: 4,
+                                padding: '2px 8px',
+                                fontWeight: 600,
+                              }}
+                            >
+                              <Check size={12} strokeWidth={2.5} />
+                              Applied
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            data-testid={`my-script-edit-${script.id}`}
+                            title={`Edit ${script.name} in Custom Script`}
+                            aria-label={`Edit ${script.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setIndicatorsModalOpen(false);
+                              openPythonStudioWithDraft({
+                                id: script.id,
+                                name: script.name,
+                                mode: script.mode,
+                                code: script.code,
+                              });
+                            }}
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              borderRadius: 4,
+                              padding: 4,
+                              cursor: 'pointer',
+                              color: isHovered ? themeColors.text : themeColors.subText,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Pencil size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`my-script-delete-${script.id}`}
+                            title={`Delete ${script.name}`}
+                            aria-label={`Delete ${script.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              removeCustomScript(script.id);
+                              void backendClient.deletePythonScript(script.id).catch(() => {});
+                            }}
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              borderRadius: 4,
+                              padding: 4,
+                              cursor: 'pointer',
+                              color: isHovered ? '#F23645' : themeColors.subText,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                            }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {filteredItems.map((item) => {
                   const isHovered = hoveredId === item.id;
                   const isApplied = isItemActiveOnChart(item);
                   const isFav = favoriteIndicators.includes(item.id);
@@ -1355,7 +1364,8 @@ export const IndicatorsModal: React.FC = () => {
                       </div>
                     </div>
                   );
-                })
+                })}
+                </>
               )}
             </div>
           </div>

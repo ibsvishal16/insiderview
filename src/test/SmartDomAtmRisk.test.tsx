@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { act } from '@testing-library/react';
 import {
   ATM_PRESETS,
   DEFAULT_ATM_CONFIG,
@@ -10,11 +10,8 @@ import {
   evaluateRiskManager,
 } from '../utils/smartDomAtm';
 import { useAppStore } from '../store/useAppStore';
-import { OrderBookPanel } from '../components/layout/OrderBookPanel';
-import { backendClient } from '../services/backend-client';
-import type { OrderBookSnapshotView } from '../types/market';
 
-describe('ATAS Smart DOM: ATM Strategy Engine, 1-Click Ladder & Prop Risk Manager', () => {
+describe('ATM Strategy Engine & Prop Risk Manager', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     act(() => {
@@ -26,7 +23,6 @@ describe('ATAS Smart DOM: ATM Strategy Engine, 1-Click Ladder & Prop Risk Manage
         connectedTradingAccount: 'PAPER',
         selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         selectedSymbol: 'BTCUSDT',
-        isOrderBookEnabled: true,
         isReplayActive: false,
         candles: [
           {
@@ -192,92 +188,5 @@ describe('ATAS Smart DOM: ATM Strategy Engine, 1-Click Ladder & Prop Risk Manage
     );
     expect(streakBreach.breached).toBe(true);
     expect(streakBreach.code).toBe('MAX_CONSECUTIVE_LOSSES');
-  });
-
-  it('renders Smart DOM ATM strip, Join Bid/Ask, Shift+Click Stop entry, and Risk Manager controls', async () => {
-    const mockBook: OrderBookSnapshotView = {
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      tickSize: 0.5,
-      sequence: 10,
-      exchangeTimestampMs: Date.now(),
-      updatedAtMs: Date.now(),
-      requestedDepth: 20,
-      supportedMaxDepth: 1000,
-      aggregationStep: 0.5,
-      rawBidCount: 2,
-      rawAskCount: 2,
-      bestBid: 50_000,
-      bestAsk: 50_001,
-      spread: 1,
-      spreadPct: 0.002,
-      midpoint: 50_000.5,
-      totalBidQty: 20,
-      totalAskQty: 24,
-      status: 'SYNCHRONIZED',
-      statusReason: null,
-      bids: [
-        { price: 50_000, quantity: 12, total: 12 },
-        { price: 49_999, quantity: 8, total: 20 },
-      ],
-      asks: [
-        { price: 50_001, quantity: 9, total: 9 },
-        { price: 50_002, quantity: 15, total: 24 },
-      ],
-      metrics: { snapshotCount: 1, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
-    };
-    vi.spyOn(backendClient, 'fetchOrderBook').mockResolvedValue(mockBook);
-
-    render(<OrderBookPanel isCollapsed={false} />);
-    await waitFor(() => {
-      expect(screen.getByTestId('orderbook-bid-row-0')).toBeInTheDocument();
-    });
-
-    // ATM strip & Risk shield render
-    expect(screen.getByTestId('smartdom-atm-strip')).toBeInTheDocument();
-    expect(screen.getByTestId('orderbook-join-bid-btn')).toBeInTheDocument();
-    expect(screen.getByTestId('orderbook-join-ask-btn')).toBeInTheDocument();
-
-    // Switch ATM preset to RUNNER
-    fireEvent.change(screen.getByTestId('smartdom-atm-preset'), { target: { value: 'RUNNER' } });
-    expect(useAppStore.getState().smartDomAtmConfig.preset).toBe('RUNNER');
-    expect(useAppStore.getState().smartDomAtmConfig.trailingEnabled).toBe(true);
-
-    // 1-Click Join Bid -> places LIMIT BUY at 50,000 AND renders queue-ahead badge (Q:11.9) on bid row
-    fireEvent.click(screen.getByTestId('orderbook-join-bid-btn'));
-    const bidLimitOrder = useAppStore
-      .getState()
-      .paperOrders.find((o) => o.type === 'LIMIT' && o.side === 'BUY' && o.price === 50_000);
-    expect(bidLimitOrder).toBeDefined();
-    expect(screen.getByTestId(`orderbook-working-order-tag-${bidLimitOrder!.id}`)).toHaveTextContent(/Q:/);
-
-    // Shift+Click on Ask row -> places BUY STOP AND renders STP badge
-    fireEvent.click(screen.getByTestId('orderbook-ask-row-0'), { shiftKey: true });
-    const askStopOrder = useAppStore.getState().paperOrders.find((o) => o.type === 'STOP' && o.side === 'BUY');
-    expect(askStopOrder).toBeDefined();
-    expect(screen.getByTestId(`orderbook-working-order-tag-${askStopOrder!.id}`)).toHaveTextContent(/STP/);
-
-    // Guard against BE exploit on underwater LONG position (entry 50,500 > bestBid 50,000)
-    act(() => {
-      useAppStore.getState().placePaperOrder({
-        side: 'BUY',
-        type: 'MARKET',
-        qty: 1,
-        price: 50_500,
-        stopLoss: 49_800,
-        symbol: 'BTCUSDT',
-        instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      });
-    });
-    fireEvent.click(screen.getByTestId('orderbook-move-be-btn'));
-    expect(useAppStore.getState().paperPositions[0].stopLoss).toBe(49_800); // unchanged — underwater!
-
-    // Open Risk Manager panel & enable Daily Risk Lock
-    fireEvent.click(screen.getByTestId('smartdom-risk-toggle-btn'));
-    expect(screen.getByTestId('smartdom-risk-panel')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('smartdom-risk-enable-checkbox'));
-    expect(useAppStore.getState().riskManagerConfig.enabled).toBe(true);
   });
 });

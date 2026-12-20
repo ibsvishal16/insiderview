@@ -1,10 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { computeIndicatorSeries } from '../chart-engine/indicators';
-import {
-  computeCompareOverlaySeries,
-  computeMansfieldRsSeries,
-} from '../chart-engine/compareAndRs';
+import { computeCompareOverlaySeries } from '../chart-engine/compareAndRs';
 import { computePositionSizing } from '../utils/positionSizer';
 import {
   dispatchAlertNotifications,
@@ -15,8 +12,6 @@ import {
   buildSanitizedDiagnosticReport,
   scrubSensitiveDiagnosticData,
 } from '../utils/diagnosticsExport';
-import { computeStructuralLevels } from '../utils/structuralLevelsEngine';
-import { computeSmcAnalysis } from '../utils/smcEngine';
 import { CompareSymbolModal } from '../components/chart/CompareSymbolModal';
 import { CreateAlertDialog } from '../components/alerts/CreateAlertDialog';
 import { DrawingQuickToolbar } from '../components/chart/DrawingQuickToolbar';
@@ -24,9 +19,6 @@ import { StatusBar } from '../components/layout/StatusBar';
 import { useAppStore } from '../store/useAppStore';
 import {
   DEFAULT_COMPARE_OVERLAY_CONFIG,
-  DEFAULT_KEY_LEVELS_SETTINGS,
-  DEFAULT_MANSFIELD_RS_CONFIG,
-  DEFAULT_SMC_SETTINGS,
   DEFAULT_TELEGRAM_ALERT_CONFIG,
   type CanonicalCandle,
   type IndicatorConfig,
@@ -65,7 +57,7 @@ function makeCandles(
   return out;
 }
 
-describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Release Gate', () => {
+describe('Phase 3 Audit + Compare Overlay + Upgraded Alerts + Phase C Release Gate', () => {
   beforeEach(() => {
     useAppStore.setState({
       indicators: [],
@@ -75,7 +67,6 @@ describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Relea
       createAlertTarget: null,
       isCompareModalOpen: false,
       compareOverlayConfig: { ...DEFAULT_COMPARE_OVERLAY_CONFIG },
-      mansfieldRsConfig: { ...DEFAULT_MANSFIELD_RS_CONFIG },
       telegramAlertConfig: { ...DEFAULT_TELEGRAM_ALERT_CONFIG },
       selectedSymbol: 'BTCUSDT',
       selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
@@ -143,8 +134,8 @@ describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Relea
     });
   });
 
-  describe('2. Compare Symbol Overlay & Mansfield Relative Strength (RS Line)', () => {
-    it('computes exact rebased/percent compare overlay and positive Mansfield RS for outperforming leader', () => {
+  describe('2. Compare Symbol Overlay (with Mansfield RS removed)', () => {
+    it('computes exact rebased/percent compare overlay for outperforming leader', () => {
       const startMs = Date.UTC(2026, 6, 1, 0, 0, 0);
       // Primary stock rises +50% smoothly; Benchmark rises +10% smoothly -> Leader!
       const primary = makeCandles(80, startMs, 86_400_000, (i) => 100 * (1 + 0.006 * i), 'RELIANCE', '1D');
@@ -159,35 +150,26 @@ describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Relea
       expect(cmpPct).not.toBeNull();
       expect(cmpPct!.points[0].value).toBeCloseTo(0, 4);
       expect(cmpPct!.latestBenchmarkReturnPct).toBeGreaterThan(5);
-
-      const rs = computeMansfieldRsSeries(primary, bench, 52, 10);
-      expect(rs).not.toBeNull();
-      expect(rs!.effectiveMaPeriod).toBe(52);
-      expect(rs!.latestRsValue).toBeGreaterThan(0);
-      expect(rs!.rsLine.length).toBe(80 - 52 + 1);
-      expect(rs!.signalLine.length).toBeGreaterThan(10);
     });
 
-    it('configures Compare Symbol and Mansfield RS interactively via CompareSymbolModal', () => {
+    it('configures Compare Symbol interactively via CompareSymbolModal with Mansfield RS removed', () => {
       useAppStore.getState().setCompareModalOpen(true);
       render(<CompareSymbolModal />);
+
+      expect(screen.queryByTestId('mansfield-rs-toggle')).toBeNull();
+      expect(screen.queryByTestId('mansfield-rs-ma-period')).toBeNull();
 
       fireEvent.click(screen.getByTestId('compare-quick-NIFTY'));
       fireEvent.click(screen.getByTestId('compare-overlay-toggle'));
       fireEvent.change(screen.getByTestId('compare-mode-select'), { target: { value: 'percent' } });
-      fireEvent.click(screen.getByTestId('mansfield-rs-toggle'));
-      fireEvent.change(screen.getByTestId('mansfield-rs-ma-period'), { target: { value: '30' } });
 
       const st = useAppStore.getState();
       expect(st.compareOverlayConfig.enabled).toBe(true);
       expect(st.compareOverlayConfig.benchmarkSymbol).toBe('NIFTY');
       expect(st.compareOverlayConfig.mode).toBe('percent');
-      expect(st.mansfieldRsConfig.enabled).toBe(true);
-      expect(st.mansfieldRsConfig.benchmarkSymbol).toBe('NIFTY');
-      expect(st.mansfieldRsConfig.maPeriod).toBe(30);
     });
 
-    it('renders Compare Symbol and Mansfield RS inside CandlestickChartController even when activeIndicators is empty', async () => {
+    it('renders Compare Symbol inside CandlestickChartController even when activeIndicators is empty', async () => {
       const { CandlestickChartController } = await import('../chart-engine/CandlestickChartController');
       const startMs = Date.UTC(2026, 0, 1, 0, 0, 0);
       const primary = makeCandles(80, startMs, 86_400_000, (i) => 60_000 + i * 300, 'BTCUSD', '1D');
@@ -230,18 +212,14 @@ describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Relea
       ctrl.syncCandlestickMarkers = () => {};
       ctrl.applyOscillatorPaneLayout = () => {};
 
-      (ctrl.setCompareAndRsData as (b: CanonicalCandle[], c: unknown, m: unknown) => void)(
+      (ctrl.setCompareAndRsData as (b: CanonicalCandle[], c: unknown) => void)(
         bench,
         { ...DEFAULT_COMPARE_OVERLAY_CONFIG, enabled: true, benchmarkSymbol: 'ETHUSDT', mode: 'rebased' },
-        { ...DEFAULT_MANSFIELD_RS_CONFIG, enabled: true, benchmarkSymbol: 'ETHUSDT', maPeriod: 20, signalPeriod: 5 },
       );
 
       const seriesMap = ctrl.indicatorSeriesMap as Map<string, unknown>;
       expect(seriesMap.has('__compare__:main')).toBe(true);
-      expect(seriesMap.has('__mansfield_rs__:main')).toBe(true);
-      expect(seriesMap.has('__mansfield_rs__:hist')).toBe(true);
       expect(addedSeries.some((s) => s.paneIndex === 0 && s.data.length === 80)).toBe(true);
-      expect(addedSeries.some((s) => s.paneIndex === 1 && s.data.length > 50)).toBe(true);
     });
   });
 
@@ -404,7 +382,6 @@ describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Relea
         indicatorCount: 3,
         activeAlertCount: 2,
         compareEnabled: true,
-        mansfieldRsEnabled: true,
         liveFps: 60,
         liveFrameMs: 16.6,
         gpuTelemetry: { backend: 'WEBGL2', apiSecret: 'MUST_BE_SCRUBBED' },
@@ -462,29 +439,12 @@ describe('Phase 3 Audit + Compare/Mansfield RS + Upgraded Alerts + Phase C Relea
       expect(mtfEma).not.toBeNull();
       expect(mtfMs).toBeLessThan(120);
 
-      // 2. Compare Symbol + Mansfield RS(52) over 2,000 bars
+      // 2. Compare Symbol Overlay over 2,000 bars
       const t1 = performance.now();
       const cmp = computeCompareOverlaySeries(candles, bench, 'rebased');
-      const rs = computeMansfieldRsSeries(candles, bench, 52, 10);
-      const compareRsMs = performance.now() - t1;
+      const compareMs = performance.now() - t1;
       expect(cmp).not.toBeNull();
-      expect(rs).not.toBeNull();
-      expect(compareRsMs).toBeLessThan(100);
-
-      // 3. Key Structural Levels + Smart Money Concepts over 2,000 bars
-      const t2 = performance.now();
-      const levels = computeStructuralLevels({
-        candles,
-        settings: { ...DEFAULT_KEY_LEVELS_SETTINGS, enabled: true },
-      });
-      const smc = computeSmcAnalysis({
-        candles,
-        settings: { ...DEFAULT_SMC_SETTINGS, enabled: true },
-      });
-      const structSmcMs = performance.now() - t2;
-      expect(levels.levels.length).toBeGreaterThan(0);
-      expect(smc.structures.length + smc.fvgs.length).toBeGreaterThan(0);
-      expect(structSmcMs).toBeLessThan(200);
+      expect(compareMs).toBeLessThan(100);
     });
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import {
   calculateAnchoredVwapSeries,
   calculateVwapSeries,
@@ -8,11 +8,8 @@ import {
 } from '../chart-engine';
 import { computeReplayCutoffTimestampMs } from '../utils/timeframe';
 import { getDefaultDrawingStyleForTool } from '../chart-engine/drawing-tools';
-import { OrderBookPanel } from '../components/layout/OrderBookPanel';
-import { TimeSalesPanel } from '../components/layout/TimeSalesPanel';
 import { IndicatorSettingsModal } from '../components/chart/IndicatorSettingsModal';
 import { DrawingQuickToolbar } from '../components/chart/DrawingQuickToolbar';
-import { backendClient } from '../services/backend-client';
 import { DEFAULT_INDICATORS, useAppStore } from '../store/useAppStore';
 import type { CanonicalCandle } from '../types/market';
 
@@ -171,124 +168,13 @@ describe('VWAP & Session/Replay Orderflow Tools', () => {
     expect(tzSelect.value).toBe('Asia/Kolkata');
   });
 
-  it('synchronizes OrderBook DOM & TimeSales Tape cleanly with active Replay timestamp', async () => {
+  it('computes exact Replay cutoff timestamp for active Replay bar', () => {
     const t1 = Date.parse('2026-11-27T01:00:00Z');
-    const t2 = Date.parse('2026-11-27T01:01:00Z');
     const c1 = makeBar('2026-11-27T01:00:00Z', 95000, 10);
     const c2 = makeBar('2026-11-27T01:01:00Z', 95100, 12);
 
     // Replay cutoff timestamp for [c1] is t1 + 60s - 1
     expect(computeReplayCutoffTimestampMs([c1], true)).toBe(t1 + 59_999);
     expect(computeReplayCutoffTimestampMs([c1, c2], false)).toBeNull();
-
-    vi.spyOn(backendClient, 'fetchOrderBookHistory').mockResolvedValue([
-      {
-        instrumentId: 'BINANCE:SPOT:BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE',
-        productType: 'SPOT',
-        tickSize: 0.01,
-        sequence: 1001,
-        timestampMs: t1 + 15_000, // <= cutoff
-        bestBid: 94999.5,
-        bestAsk: 95000.5,
-        bids: [{ price: 94999.5, quantity: 2.0 }],
-        asks: [{ price: 95000.5, quantity: 2.0 }],
-      },
-      {
-        instrumentId: 'BINANCE:SPOT:BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE',
-        productType: 'SPOT',
-        tickSize: 0.01,
-        sequence: 1002,
-        timestampMs: t2 + 25_000, // > cutoff — must NOT leak into Replay DOM!
-        bestBid: 95998.5,
-        bestAsk: 95999.5,
-        bids: [{ price: 95998.5, quantity: 4.0 }],
-        asks: [{ price: 95999.5, quantity: 4.0 }],
-      },
-    ]);
-
-    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      count: 2,
-      trades: [
-        {
-          tradeId: 'old-1',
-          hasExplicitTradeId: true,
-          instrumentId: 'BINANCE:SPOT:BTCUSDT',
-          symbol: 'BTCUSDT',
-          provider: 'BINANCE',
-          productType: 'SPOT',
-          price: 95000,
-          quantity: 1.5,
-          timestampMs: t1 + 15_000, // <= cutoff
-          receiveTimestampMs: t1 + 15_000,
-          aggressorSide: 'BUY',
-          isOutOfOrder: false,
-          isDelayed: false,
-          source: 'LIVE_WS',
-        },
-        {
-          tradeId: 'future-2',
-          hasExplicitTradeId: true,
-          instrumentId: 'BINANCE:SPOT:BTCUSDT',
-          symbol: 'BTCUSDT',
-          provider: 'BINANCE',
-          productType: 'SPOT',
-          price: 95999,
-          quantity: 9.9,
-          timestampMs: t2 + 25_000, // > cutoff — must be filtered during replay!
-          receiveTimestampMs: t2 + 25_000,
-          aggressorSide: 'SELL',
-          isOutOfOrder: false,
-          isDelayed: false,
-          source: 'LIVE_WS',
-        },
-      ],
-    });
-
-    act(() => {
-      useAppStore.setState({
-        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
-        isOrderBookEnabled: true,
-        isTimeSalesEnabled: true,
-        isReplayActive: true,
-        replayFullCandles: [c1, c2],
-        replayCutIndex: 0,
-        candles: [c1],
-      });
-    });
-
-    render(<OrderBookPanel isCollapsed={false} />);
-    await waitFor(() => {
-      expect(screen.getByTestId('orderbook-status-badge')).toHaveTextContent('REPLAY');
-      expect(screen.getByTestId('orderbook-spread-bar')).toHaveTextContent('95000');
-      expect(screen.getByTestId('orderbook-spread-bar')).not.toHaveTextContent('95999');
-    });
-
-    // Also exit replay briefly to fetch mock TimeSales then re-enter replay to verify TimeSales cutoff filtering
-    act(() => {
-      useAppStore.setState({ isReplayActive: false, candles: [c1, c2] });
-    });
-    render(<TimeSalesPanel isCollapsed={false} />);
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-list')).toHaveTextContent('95999');
-    });
-
-    act(() => {
-      useAppStore.setState({ isReplayActive: true, candles: [c1] });
-    });
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-header')).toHaveTextContent('REPLAY');
-      expect(screen.getByTestId('timesales-list')).toHaveTextContent('95000');
-      expect(screen.getByTestId('timesales-list')).not.toHaveTextContent('95999');
-    });
   });
 });

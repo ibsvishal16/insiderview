@@ -9,7 +9,6 @@ import {
   Globe,
   HardDrive,
   Maximize2,
-  MessageCircle,
   Search,
   ShieldCheck,
 } from 'lucide-react';
@@ -18,6 +17,7 @@ import { DataStorageManagerModal } from '../settings/DataStorageManagerModal';
 import {
   applyMergedCloudSnapshotToDesktopStore,
   buildDesktopSyncSnapshot,
+  isApplyingRemoteCloudSync,
 } from '../settings/CloudSyncModal';
 import { sharedCloudSyncClient, type CloudSyncState } from '../../services/cloudSyncClient';
 import { getGpuRendererTelemetry } from '../../tv-engine';
@@ -330,8 +330,6 @@ export const StatusBar: React.FC = () => {
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
-  const isAiAssistantOpen = useAppStore((s) => s.isAiAssistantOpen);
-  const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const appTheme = useAppStore((s) => s.appTheme);
   const currentUser = useAppStore((s) => s.currentUser);
   const isLightTheme = appTheme === 'light';
@@ -345,7 +343,6 @@ export const StatusBar: React.FC = () => {
   const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>(() =>
     sharedCloudSyncClient.getState(),
   );
-  const isApplyingRemoteCloudRef = useRef(false);
 
   // Ensure TradingView-style silent automatic background cloud sync is always active
   useEffect(() => {
@@ -368,15 +365,19 @@ export const StatusBar: React.FC = () => {
     let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     let initialTimer: ReturnType<typeof setTimeout> | null = null;
     let lastAutoSyncAttemptMs = 0;
-    let lastObservedToken = sharedCloudSyncClient.getState().token;
-    let prevDrawingIds = new Set(useAppStore.getState().drawings.map((d) => d.id));
-    let prevIndicatorIds = new Set(useAppStore.getState().indicators.map((i) => i.id));
-    let prevAlertIds = new Set(useAppStore.getState().alerts.map((a) => a.id));
-    let prevWatchlistIds = new Set(useAppStore.getState().watchlists.map((w) => w.id));
+    let localDirtySeq = 0;
+    let lastSyncedDirtySeq = 0;
+    let pendingResync = false;
+    let lastObservedToken =
+      sharedCloudSyncClient.getState().token || sharedCloudSyncClient.getState().refreshToken || null;
 
-    const runAutoSync = async () => {
+    const runAutoSync = async (forcePush = false) => {
       const cs = sharedCloudSyncClient.getState();
-      if (!cs.token || !cs.autoSyncEnabled || cs.syncing) return;
+      if ((!cs.token && !cs.refreshToken) || !cs.autoSyncEnabled) return;
+      if (cs.syncing) {
+        pendingResync = true;
+        return;
+      }
       const desktopEmail = useAppStore.getState().currentUser?.email?.trim().toLowerCase();
       const cloudEmail = cs.user?.email?.trim().toLowerCase();
       if (desktopEmail && cloudEmail && desktopEmail !== cloudEmail) {
@@ -384,26 +385,35 @@ export const StatusBar: React.FC = () => {
         return;
       }
       lastAutoSyncAttemptMs = Date.now();
+      const startedDirtySeq = localDirtySeq;
+      const isCleanIdlePoll =
+        !forcePush &&
+        startedDirtySeq === lastSyncedDirtySeq &&
+        cs.lastSyncedAtMs !== null &&
+        !sharedCloudSyncClient.hasPendingTombstones();
       try {
-        const res = await sharedCloudSyncClient.syncNow(buildDesktopSyncSnapshot());
-        isApplyingRemoteCloudRef.current = true;
-        try {
-          applyMergedCloudSnapshotToDesktopStore(res.merged);
-          prevDrawingIds = new Set(res.merged.drawings.map((d) => d.id));
-          prevIndicatorIds = new Set(res.merged.indicators.map((i) => i.id));
-          prevAlertIds = new Set(res.merged.alerts.map((a) => a.id));
-          prevWatchlistIds = new Set(res.merged.watchlists.map((w) => w.id));
-        } finally {
-          isApplyingRemoteCloudRef.current = false;
-        }
+        const res = await sharedCloudSyncClient.syncNow(() => buildDesktopSyncSnapshot(), {
+          skipPushIfClean: isCleanIdlePoll,
+        });
+        lastSyncedDirtySeq = Math.max(lastSyncedDirtySeq, startedDirtySeq);
+        applyMergedCloudSnapshotToDesktopStore(res.merged);
       } catch {
         // Non-fatal background sync retry on next interval
+      } finally {
+        if (pendingResync || localDirtySeq > lastSyncedDirtySeq) {
+          pendingResync = false;
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => {
+            debounceTimer = null;
+            void runAutoSync();
+          }, 800);
+        }
       }
     };
 
     const scheduleImmediateSync = (delayMs = 1_000) => {
       const cs = sharedCloudSyncClient.getState();
-      if (!cs.token || !cs.autoSyncEnabled) return;
+      if ((!cs.token && !cs.refreshToken) || !cs.autoSyncEnabled) return;
       if (initialTimer) clearTimeout(initialTimer);
       initialTimer = setTimeout(() => {
         initialTimer = null;
@@ -413,10 +423,11 @@ export const StatusBar: React.FC = () => {
 
     const unsubClient = sharedCloudSyncClient.subscribe((next) => {
       setCloudSyncState(next);
-      if (next.token && next.token !== lastObservedToken && next.autoSyncEnabled) {
-        lastObservedToken = next.token;
+      const nextSessionMarker = next.token || next.refreshToken || null;
+      if (nextSessionMarker && nextSessionMarker !== lastObservedToken && next.autoSyncEnabled) {
+        lastObservedToken = nextSessionMarker;
         scheduleImmediateSync(800);
-      } else if (!next.token) {
+      } else if (!nextSessionMarker) {
         const hadToken = Boolean(lastObservedToken);
         lastObservedToken = null;
         // On Web runtime, if the Cloud JWT expires (401 -> logout), cleanly sign out the workspace
@@ -438,7 +449,12 @@ export const StatusBar: React.FC = () => {
     }
 
     const unsubStore = useAppStore.subscribe((state, prev) => {
-      if (isApplyingRemoteCloudRef.current) return;
+      // Never treat remote cloud merges or auth/account transitions as local edits.
+      // Explicit user deletions are recorded directly inside useAppStore actions (never via blind ID diffs).
+      if (isApplyingRemoteCloudSync()) return;
+      if (state.authState !== 'AUTHENTICATED' || prev.authState !== 'AUTHENTICATED') return;
+      if (state.currentUser?.id !== prev.currentUser?.id) return;
+
       const changed =
         state.drawings !== prev.drawings ||
         state.indicators !== prev.indicators ||
@@ -447,39 +463,10 @@ export const StatusBar: React.FC = () => {
         state.paperAccountsUpdatedAtMs !== prev.paperAccountsUpdatedAtMs;
       if (!changed) return;
 
-      // Record tombstones for deleted items so deletions propagate to Web & Mobile
-      const nowMs = Date.now();
-      if (state.drawings !== prev.drawings) {
-        const nextIds = new Set(state.drawings.map((d) => d.id));
-        for (const oldId of prevDrawingIds) {
-          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('drawing', oldId, nowMs);
-        }
-        prevDrawingIds = nextIds;
-      }
-      if (state.indicators !== prev.indicators) {
-        const nextIds = new Set(state.indicators.map((i) => i.id));
-        for (const oldId of prevIndicatorIds) {
-          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('indicator', oldId, nowMs);
-        }
-        prevIndicatorIds = nextIds;
-      }
-      if (state.alerts !== prev.alerts) {
-        const nextIds = new Set(state.alerts.map((a) => a.id));
-        for (const oldId of prevAlertIds) {
-          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('alert', oldId, nowMs);
-        }
-        prevAlertIds = nextIds;
-      }
-      if (state.watchlists !== prev.watchlists) {
-        const nextIds = new Set(state.watchlists.map((w) => w.id));
-        for (const oldId of prevWatchlistIds) {
-          if (!nextIds.has(oldId)) sharedCloudSyncClient.recordLocalDeletion('watchlist', oldId, nowMs);
-        }
-        prevWatchlistIds = nextIds;
-      }
+      localDirtySeq += 1;
 
       const cs = sharedCloudSyncClient.getState();
-      if (!cs.token || !cs.autoSyncEnabled) return;
+      if ((!cs.token && !cs.refreshToken) || !cs.autoSyncEnabled) return;
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
@@ -893,39 +880,6 @@ export const StatusBar: React.FC = () => {
           <span>Focus</span>
         </button>
 
-        <button
-          type="button"
-          className={`status-chip-btn ${isAiAssistantOpen ? 'open' : ''}`}
-          data-testid="statusbar-ai-assistant-btn"
-          title="Open Insiderview Assistant (Free Built-in Help & Software Guide)"
-          onClick={() => setAiAssistantOpen(!isAiAssistantOpen)}
-          style={{
-            borderColor: isAiAssistantOpen
-              ? isLightTheme
-                ? '#38BDF8'
-                : 'rgba(56, 189, 248, 0.65)'
-              : undefined,
-            backgroundColor: isAiAssistantOpen && isLightTheme ? '#E0F2FE' : undefined,
-            color: isAiAssistantOpen
-              ? isLightTheme
-                ? '#0369A1'
-                : '#7DD3FC'
-              : undefined,
-          }}
-        >
-          <span
-            style={{
-              width: 6,
-              height: 6,
-              borderRadius: '50%',
-              backgroundColor: '#10B981',
-              display: 'inline-block',
-            }}
-          />
-          <MessageCircle size={10} color={isLightTheme ? '#0284C7' : '#38BDF8'} />
-          <span>Assistant</span>
-        </button>
-
         {/* Clean Engine Diagnostics Popover (keeps technical details accessible without noise) */}
         <div className="status-diagnostics-wrap" ref={diagWrapRef}>
           <button
@@ -1299,7 +1253,6 @@ export const StatusBar: React.FC = () => {
                     indicatorCount: st.indicators.length,
                     activeAlertCount: st.alerts.filter((a) => a.status === 'ACTIVE').length,
                     compareEnabled: st.compareOverlayConfig.enabled,
-                    mansfieldRsEnabled: st.mansfieldRsConfig.enabled,
                     liveFps: liveFpsSample?.fps ?? null,
                     liveFrameMs: liveFpsSample?.frameMs ?? null,
                     gpuTelemetry: getGpuRendererTelemetry(),

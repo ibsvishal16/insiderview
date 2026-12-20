@@ -136,9 +136,7 @@ describe('ATAS Non-Time Orderflow Bar Engine & Bar Footprint Overlay', () => {
 
   it('synthesizes non-time Bar Footprint clusters without stale leakage or N-counting and wires all chart types', () => {
     expect(isNonTimeOrderflowBarType('tick-bars')).toBe(true);
-    expect(isNonTimeOrderflowBarType('reversal-bars')).toBe(true);
     expect(usesLogicalOrderflowTimeMap('tick-bars')).toBe(true);
-    expect(usesLogicalOrderflowTimeMap('reversal-bars')).toBe(true);
 
     const candles: CanonicalCandle[] = [
       makeCandle(0, 100, 112, 98, 110, 300, { buyVolume: 210, sellVolume: 90, tradeCount: 300 }),
@@ -148,9 +146,9 @@ describe('ATAS Non-Time Orderflow Bar Engine & Bar Footprint Overlay', () => {
     // Switcher hides base bars when orderflowBarFootprintOverlay is enabled and populates derivedOrderflowBars
     const pipe = buildChartSeriesForType({
       candles,
-      chartType: 'volume-bars',
+      chartType: 'tick-bars',
       pipSize: 1,
-      settings: { volumeBarSize: 100, orderflowBarFootprintOverlay: true },
+      settings: { tickBarSize: 100, orderflowBarFootprintOverlay: true },
     });
     expect(pipe.derivedOrderflowBars?.length).toBe(5);
     expect(pipe.candleData[0].color).toBe('rgba(0, 0, 0, 0)');
@@ -371,8 +369,6 @@ describe('ATAS Non-Time Orderflow Bar Engine & Bar Footprint Overlay', () => {
 
     const totalVol = res.bars.reduce((acc, b) => acc + b.volume, 0);
     expect(totalVol).toBeCloseTo(450, 6);
-    expect(isNonTimeOrderflowBarType('kagi')).toBe(true);
-    expect(usesLogicalOrderflowTimeMap('kagi')).toBe(true);
 
     // Regression: single-candle or sub-threshold Kagi preserves non-zero open->close range and sanitizes NaN volumes
     const singleKagi = buildKagiBars([makeCandle(0, 100, 106, 99, 105, Number.NaN)], {

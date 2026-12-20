@@ -39,16 +39,11 @@ import {
   resolveEffectiveRenkoBoxSize,
 } from './renko';
 import {
-  buildDeltaBars,
-  buildKagiBars,
   buildPointAndFigureBars,
   buildRangeBars,
-  buildReversalBars,
   buildTickBars,
   buildTradeOrderflowBars,
   buildTradeRangeBars,
-  buildTradeReversalBars,
-  buildVolumeBars,
   computeNonTimeBarProgress,
   filterCandlesBySessionMode,
   type DerivedOrderflowBar,
@@ -59,12 +54,8 @@ import { buildVolumeHistogramData, isValidVolumeValue } from './volume-series';
 export function isNonTimeOrderflowBarType(chartType: ChartType): boolean {
   return (
     chartType === 'range-bars' ||
-    chartType === 'volume-bars' ||
-    chartType === 'delta-bars' ||
     chartType === 'tick-bars' ||
-    chartType === 'reversal-bars' ||
-    chartType === 'point-and-figure' ||
-    chartType === 'kagi'
+    chartType === 'point-and-figure'
   );
 }
 
@@ -153,8 +144,6 @@ export function buildChartSeriesForType(params: {
   if (
     params.chartType === 'candlestick' ||
     params.chartType === 'hollow-candles' ||
-    params.chartType === 'bar' ||
-    params.chartType === 'hlc-bars' ||
     params.chartType === 'volume-candles' ||
     params.chartType === 'footprint'
   ) {
@@ -196,8 +185,6 @@ export function buildChartSeriesForType(params: {
         barItem.color = isHollow ? 'rgba(0, 0, 0, 0)' : isUp ? bullBodyColor : bearBodyColor;
         barItem.borderColor = isUp ? bullBorderColor : bearBorderColor;
         barItem.wickColor = isUp ? bullWickColor : bearWickColor;
-      } else if (params.chartType === 'bar' || params.chartType === 'hlc-bars') {
-        barItem.color = isUp ? settings.bullishColor : settings.bearishColor;
       } else if (params.chartType === 'volume-candles') {
         const volRatio =
           meanVolume > 0 && isValidVolumeValue(c.volume) && c.volume > 0
@@ -225,24 +212,9 @@ export function buildChartSeriesForType(params: {
       legendsByTimeSec.set(timeSec, computeOhlcLegendFromCandle(c));
     }
     volumeData = buildVolumeHistogramData(validCandles, volOptions).bars;
-  } else if (
-    params.chartType === 'line' ||
-    params.chartType === 'step-line' ||
-    params.chartType === 'price-histogram' ||
-    params.chartType === 'area' ||
-    params.chartType === 'baseline'
-  ) {
+  } else if (params.chartType === 'line') {
     const lineBuilt = buildLineSeriesData(validCandles, { alreadyValidated: true });
-    lineData =
-      params.chartType === 'price-histogram'
-        ? lineBuilt.points.map((pt, idx) => {
-            const isUp = idx === 0 ? true : pt.value >= lineBuilt.points[idx - 1].value;
-            return {
-              ...pt,
-              color: hexToRgba(isUp ? settings.bullishColor : settings.bearishColor, 0.72),
-            };
-          })
-        : lineBuilt.points;
+    lineData = lineBuilt.points;
     for (const [k, v] of lineBuilt.legendsByTimeSec.entries()) {
       legendsByTimeSec.set(k, v);
     }
@@ -519,18 +491,8 @@ export function buildChartSeriesForType(params: {
       settings.rangeBarMode === 'fixed' && settings.rangeBarSize && settings.rangeBarSize > 0
         ? settings.rangeBarSize
         : undefined;
-    const configuredVol =
-      settings.volumeBarSize && settings.volumeBarSize > 0 ? settings.volumeBarSize : undefined;
-    const configuredDelta =
-      settings.deltaBarSize && settings.deltaBarSize > 0 ? settings.deltaBarSize : undefined;
     const configuredTick =
       settings.tickBarSize && settings.tickBarSize > 0 ? settings.tickBarSize : undefined;
-    const configuredRevMin =
-      settings.reversalBarMinMove && settings.reversalBarMinMove > 0 ? settings.reversalBarMinMove : undefined;
-    const configuredRevSize =
-      settings.reversalBarReversalSize && settings.reversalBarReversalSize > 0
-        ? settings.reversalBarReversalSize
-        : undefined;
 
     const useTickExact =
       Boolean(settings.tickExactNonTimeBars) &&
@@ -561,42 +523,18 @@ export function buildChartSeriesForType(params: {
                 ? settings.rangeBarMinVolume
                 : undefined,
             )
-        : params.chartType === 'volume-bars'
+        : params.chartType === 'tick-bars'
           ? params.timeSalesTrades?.length
-            ? buildTradeOrderflowBars(params.timeSalesTrades, 'VOLUME', configuredVol)
-            : buildVolumeBars(validCandles, configuredVol)
-          : params.chartType === 'delta-bars'
-            ? params.timeSalesTrades && params.timeSalesTrades.some((trade) => trade.aggressorSide === 'BUY' || trade.aggressorSide === 'SELL')
-              ? buildTradeOrderflowBars(params.timeSalesTrades, 'DELTA', configuredDelta)
-              : buildDeltaBars(validCandles, configuredDelta)
-            : params.chartType === 'tick-bars'
-              ? params.timeSalesTrades?.length
-                ? buildTradeOrderflowBars(params.timeSalesTrades, 'TICK', configuredTick)
-                : buildTickBars(validCandles, configuredTick)
-              : params.chartType === 'point-and-figure'
-                ? buildPointAndFigureBars(validCandles, {
-                    boxMethod: settings.pnfBoxMethod ?? 'ATR',
-                    configuredBoxSize: settings.pnfBoxSize,
-                    reversalBoxes: settings.pnfReversalBoxes ?? 3,
-                    source: settings.pnfSource ?? 'HL',
-                    pipSize: params.pipSize,
-                    alreadyValidated: true,
-                  })
-                : params.chartType === 'kagi'
-                  ? buildKagiBars(validCandles, {
-                      reversalMode: settings.kagiReversalMode ?? 'ATR',
-                      configuredReversalAmount: settings.kagiReversalAmount,
-                      pipSize: params.pipSize,
-                      alreadyValidated: true,
-                    })
-                  : useTickExact
-                    ? buildTradeReversalBars(
-                        params.timeSalesTrades!,
-                        configuredRevMin,
-                        configuredRevSize,
-                        params.pipSize,
-                      )
-                    : buildReversalBars(validCandles, configuredRevMin, configuredRevSize, params.pipSize, true);
+            ? buildTradeOrderflowBars(params.timeSalesTrades, 'TICK', configuredTick)
+            : buildTickBars(validCandles, configuredTick)
+          : buildPointAndFigureBars(validCandles, {
+              boxMethod: settings.pnfBoxMethod ?? 'ATR',
+              configuredBoxSize: settings.pnfBoxSize,
+              reversalBoxes: settings.pnfReversalBoxes ?? 3,
+              source: settings.pnfSource ?? 'HL',
+              pipSize: params.pipSize,
+              alreadyValidated: true,
+            });
 
     renkoTimeMap = barRes.timeMap;
     derivedOrderflowBars = barRes.bars;
@@ -605,11 +543,10 @@ export function buildChartSeriesForType(params: {
       typeof barRes.secondaryThreshold === 'number' && barRes.secondaryThreshold > 0
         ? barRes.secondaryThreshold
         : null;
-    // Hide base LWC candle bodies when Footprint overlay is ON OR when custom vector overlay (PnF X/O, Kagi Yang/Yin) paints them
+    // Hide base LWC candle bodies when Footprint overlay is ON OR when custom vector overlay (PnF X/O) paints them
     const hideBaseBarsForOverlay =
       Boolean(settings.orderflowBarFootprintOverlay) ||
-      params.chartType === 'point-and-figure' ||
-      params.chartType === 'kagi';
+      params.chartType === 'point-and-figure';
     const baseSym = validCandles[0]?.symbol || 'SYMBOL';
     const baseTf = validCandles[0]?.timeframe || '1m';
     derivedIndicatorCandles = new Array<CanonicalCandle>(barRes.bars.length);
@@ -618,15 +555,13 @@ export function buildChartSeriesForType(params: {
       const b = barRes.bars[i];
       const timeSec = b.logicalTimeSec as UTCTimestamp;
       const isBull =
-        params.chartType === 'delta-bars'
-          ? b.delta >= 0
-          : params.chartType === 'point-and-figure' || params.chartType === 'kagi'
-            ? b.isBullish
-            : settings.colorBarsBasedOnPreviousClose
-              ? i === 0
-                ? b.close >= b.open
-                : b.close >= barRes.bars[i - 1].close
-              : b.close >= b.open;
+        params.chartType === 'point-and-figure'
+          ? b.isBullish
+          : settings.colorBarsBasedOnPreviousClose
+            ? i === 0
+              ? b.close >= b.open
+              : b.close >= barRes.bars[i - 1].close
+            : b.close >= b.open;
       const bodyColor = hideBaseBarsForOverlay
         ? 'rgba(0, 0, 0, 0)'
         : isBull
@@ -696,12 +631,7 @@ export function buildChartSeriesForType(params: {
     ).bars;
   }
 
-  const isLineGroup =
-    params.chartType === 'line' ||
-    params.chartType === 'step-line' ||
-    params.chartType === 'price-histogram' ||
-    params.chartType === 'area' ||
-    params.chartType === 'baseline';
+  const isLineGroup = params.chartType === 'line';
   const renderedCount = isLineGroup ? lineData.length : candleData.length;
 
   const lastDerivedBar =

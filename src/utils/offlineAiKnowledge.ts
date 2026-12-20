@@ -4,6 +4,9 @@ export interface OfflineAiChartContext {
   chartType?: string;
   candleCount?: number;
   activeIndicators?: string[];
+  liveSnapshotText?: string;
+  positionsSummary?: string;
+  journalSummary?: string;
 }
 
 export interface OfflineAiReply {
@@ -28,7 +31,7 @@ interface KnowledgeTopic {
 
 export const WELCOME_FOLLOW_UPS: readonly string[] = [
   'What is ETH / RTH?',
-  'How does Compare & Mansfield RS work?',
+  'How does Compare Symbol Overlay work?',
   'What are Unlinked / Blue / Green colors?',
   'How to use R:R Position Sizer?',
   'How to set Trendline & Telegram Alerts?',
@@ -93,23 +96,19 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
       '**`ETH` vs `RTH` Button (Top Toolbar):**\n' +
       '• **`ETH` (Extended Trading Hours — Default):** Poora 24-hour session data dikhata hai (overnight + pre-market + regular + after-hours). Crypto (`24×7`) aur Forex (`24×5`) ke liye best.\n' +
       '• **`RTH` (Regular Trading Hours):** Sirf main liquid cash market hours dikhata hai (NSE: `09:15–15:30 IST`, US/Global main session) aur off-hours noise filter kar deta hai.\n' +
-      '• **Use Case:** Intraday CPR, VWAP, aur Session Volume Profile sirf high-volume regular hours par dekhne ke liye `RTH` click karein.',
-    followUps: ['How does Compare & Mansfield RS work?', 'Key Structural Levels (CPR / ORB) kya hai?'],
+      '• **Use Case:** Intraday VWAP aur Session Volume Profile sirf high-volume regular hours par dekhne ke liye `RTH` click karein.',
+    followUps: ['How does Compare Symbol Overlay work?', 'Volume Profile, Delta Profile & VWAP kya hai?'],
   },
   {
-    id: 'compare_mansfield',
-    title: 'Compare Symbol Overlay & Mansfield Relative Strength (RS Line)',
-    phrases: ['mansfield', 'relative strength', 'rs line', 'compare symbol', 'compare overlay', 'benchmark'],
-    keywords: ['compare', 'mansfield', 'rs', 'benchmark', 'rebased', 'leader', 'laggard', 'outperform'],
+    id: 'compare_overlay',
+    title: 'Compare Symbol Overlay (Benchmark Curve)',
+    phrases: ['compare symbol', 'compare overlay', 'benchmark'],
+    keywords: ['compare', 'benchmark', 'rebased', 'outperform'],
     answer:
-      '**`Compare` Button & Mansfield Relative Strength (`RS Line`):**\n' +
-      '1. **Compare Symbol Overlay:** Apne chart par kisi bhi benchmark (`NIFTY`, `BTCUSDT`, `ETHUSDT`, `EURUSD`, `XAUUSD`) ki curve overlay karta hai:\n' +
-      '   • **Rebased Mode:** Benchmark ko primary price ke same starting point par rebase karta hai.\n' +
-      '   • **Percentage (`%`) Mode:** Separate `%` scale par exact relative return dikhata hai.\n' +
-      '2. **Mansfield RS Line (Stan Weinstein — Lower Pane):**\n' +
-      '   • **Zero (`0`) ke UPAR (Green):** Stock/Coin benchmark ko **outperform** kar raha hai (**Market Leader** → best for Long swing/positional setups).\n' +
-      '   • **Zero (`0`) ke NEECHE (Red):** Market se **kamzor (Laggard)** → Long avoid karein.\n' +
-      '   • **Tip:** `1W`/`1D` swing ke liye `MA Period = 52`, fast intraday rotation ke liye `20–30` rakhein.',
+      '**`Compare` Button (Compare Symbol Overlay):**\n' +
+      '• Apne chart par kisi bhi benchmark (`NIFTY`, `BTCUSDT`, `ETHUSDT`, `EURUSD`, `XAUUSD`) ki curve overlay karta hai:\n' +
+      '• **Rebased Mode:** Benchmark ko primary price ke same starting point par rebase karta hai.\n' +
+      '• **Percentage (`%`) Mode:** Separate `%` scale par exact relative return dikhata hai.',
     followUps: ['What is ETH / RTH?', 'How to use MTF Indicators?'],
   },
   {
@@ -119,38 +118,11 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
     keywords: ['unlinked', 'blue', 'green', 'red', 'yellow', 'purple', 'color', 'link', 'linked', 'monitor', 'popout', 'sync'],
     answer:
       '**Top-Right Color Link Dropdown (`Unlinked / Blue / Green / Red / Yellow / Purple`):**\n' +
-      '• Yeh **Multi-Window & Multi-Monitor Symbol Sync** ke liye hai (ATAS / TradingView Pro style).\n' +
+      '• Yeh **Multi-Window & Multi-Monitor Symbol Sync** ke liye hai.\n' +
       '• **Same Color = Auto-Sync:** Agar 2 windows ya charts dono **`Blue`** par hain, to ek mein symbol change karte hi (`BTCUSDT` → `ETHUSDT` ya `RELIANCE` → `TCS`) dusre mein automatically wahi symbol load ho jata hai.\n' +
       '• **Alag Colors = Independent Groups:** Example: `Blue` = Stocks (`1D` + `15m`), `Green` = Crypto (`4h` + `5m`).\n' +
       '• **`Unlinked`:** Window independent rehti hai — koi dusra chart iska symbol change nahi karega.',
     followUps: ['How do Hotkeys & Bar Replay work?', 'How to check Live FPS & Export Diagnostics?'],
-  },
-  {
-    id: 'key_levels',
-    title: 'Key Structural Levels (PDH/PDL, CPR, Virgin CPR, Camarilla, ORB)',
-    phrases: ['key levels', 'structural levels', 'virgin cpr', 'narrow cpr', 'opening range'],
-    keywords: ['pdh', 'pdl', 'pdc', 'pwh', 'pwl', 'pmh', 'pml', 'cpr', 'virgin', 'camarilla', 'orb', 'pivot', 'structural'],
-    answer:
-      '**Key Structural Levels (`Indicators` → `Key Structural Levels`):**\n' +
-      '• **PDH / PDL / PDC, PWH / PWL, PMH / PML:** Previous Day, Week, aur Month ke High/Low/Close key institutional magnet levels.\n' +
-      '• **CPR (TC / Pivot / BC):** Narrow CPR trending breakout day dikhata hai; **Virgin CPR** (untouched prior CPR) future sessions mein powerful support/resistance zone ban kar extend hota hai.\n' +
-      '• **Camarilla (`H3/H4/L3/L4`):** `H3/L3` mean-reversion aur `H4/L4` breakout levels.\n' +
-      '• **ORB (`5m/15m/30m/60m`):** NSE ke liye auto **`09:15 IST`** aur Crypto/Forex ke liye **`00:00 UTC`** opening range high/low plot karta hai.',
-    followUps: ['Smart Money Concepts (SMC) kaise use kare?', 'What is ETH / RTH?'],
-  },
-  {
-    id: 'smc',
-    title: 'Smart Money Concepts (BOS, CHoCH, FVG, Order Blocks, EQH/EQL)',
-    phrases: ['smart money', 'order block', 'fair value gap', 'equal highs', 'equal lows', 'market structure'],
-    keywords: ['smc', 'bos', 'choch', 'fvg', 'ob', 'eqh', 'eql', 'liquidity', 'mitigated'],
-    answer:
-      '**Smart Money Concepts (`Indicators` → `Smart Money Concepts`):**\n' +
-      '• **`BOS ↑ / BOS ↓`:** Break of Structure — trend continuation confirm karta hai.\n' +
-      '• **`CHoCH ↑ / CHoCH ↓`:** Change of Character — trend reversal ka early signal.\n' +
-      '• **`FVG` (Fair Value Gap):** 3-candle imbalance zones (ATR-filtered) jo fill hone par auto-mitigate ho jaate hain.\n' +
-      '• **`OB Demand / OB Supply`:** Har BOS/CHoCH impulse ke origin par last opposing candle (institutional entry zone).\n' +
-      '• **`EQH / EQL`:** Resting stop-loss liquidity pools (swept hone par `✓` mark hota hai).',
-    followUps: ['How to use R:R Position Sizer?', 'Key Structural Levels (CPR / ORB) kya hai?'],
   },
   {
     id: 'mtf_indicators',
@@ -159,10 +131,10 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
     keywords: ['mtf', 'htf', 'timeframe', 'resample', 'higher'],
     answer:
       '**Multi-Timeframe (`MTF`) Indicators Kaise Use Karein:**\n' +
-      '• Chart par koi bhi indicator lagayein (EMA, SMA, Supertrend, RSI, MACD, BB, VWAP, ATR, Ichimoku).\n' +
+      '• Chart par koi bhi indicator lagayein (EMA, SMA, Supertrend, RSI, MACD, BB, VWAP, ATR).\n' +
       '• Indicator row ke **Gear (`⚙`)** icon ya name par **double-click** karein → **Options** tab ke top par **`Timeframe (MTF)`** dropdown se `5m / 15m / 30m / 1h / 4h / 1D / 1W` select karein.\n' +
       '• Indicator causal non-repainting step-projection ke saath lower timeframe chart par `[1h]` ya `[1D]` badge ke saath plot ho jata hai!',
-    followUps: ['How to hide/show indicators on chart?', 'How does Compare & Mansfield RS work?'],
+    followUps: ['How to hide/show indicators on chart?', 'How does Compare Symbol Overlay work?'],
   },
   {
     id: 'position_sizer',
@@ -192,37 +164,37 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   },
   {
     id: 'footprint_orderflow',
-    title: 'Footprint Clusters, Imbalance, Absorption & Volume Bubbles',
-    phrases: ['footprint chart', 'volume bubbles', 'passive absorption', 'delta divergence', 'cluster search'],
-    keywords: ['footprint', 'imbalance', 'absorption', 'cluster', 'bubbles', 'bid', 'ask', 'auction', 'orderflow'],
+    title: 'Footprint Clusters, Imbalance & Volume Bubbles',
+    phrases: ['footprint chart', 'volume bubbles', 'delta divergence'],
+    keywords: ['footprint', 'imbalance', 'cluster', 'bubbles', 'bid', 'ask', 'auction', 'orderflow'],
     answer:
       '**Footprint & Orderflow Suite Guide:**\n' +
       '• Top toolbar → Chart Type **`Footprint`** select karein aur zoom in karein taaki har price level par **Bid × Ask** volume, **POC**, aur **Stacked Imbalances (300%+)** clearly dikhein.\n' +
-      '• **Indicators** mein orderflow overlays bhi available hain: **Volume Bubbles**, **ATAS Cluster Search**, **Passive Absorption (`ABS`)**, **Delta Divergence (`DIV ↑/↓`)**, aur **Bar Statistics Matrix**.',
+      '• **Indicators** mein orderflow overlays bhi available hain: **Volume Bubbles** aur **Delta Divergence (`DIV ↑/↓`)**.',
     followUps: ['Volume Profile, Delta Profile & VWAP kya hai?', 'Chart & Bar Types (Renko/UniRenko) guide'],
   },
   {
     id: 'volume_delta_profile_vwap',
     title: 'Volume Profile, Delta Profile & VWAP Panels',
-    phrases: ['volume profile', 'delta profile', 'anchored vwap', 'market profile', 'dynamic levels'],
-    keywords: ['vrvp', 'frvp', 'avp', 'svp', 'pvp', 'tpo', 'vdp', 'frdp', 'adp', 'cvd', 'vwap', 'avwap', 'poc', 'vah', 'val'],
+    phrases: ['volume profile', 'delta profile', 'anchored vwap', 'market profile'],
+    keywords: ['vrvp', 'frvp', 'avp', 'svp', 'tpo', 'vdp', 'cvd', 'vwap', 'avwap', 'poc', 'vah', 'val'],
     answer:
       '**Volume Profile, Delta Profile & VWAP (`Indicators` Left Sidebar):**\n' +
-      '• **Volume Profile Tab:** `VRVP` (Visible Range), `FRVP` (2-point Fixed Range), `AVP` (Anchored), `SVP` (Session), `PVP` (Periodic), `Market Profile (TPO)`, aur `Dynamic Levels` (Developing POC/VAH/VAL).\n' +
-      '• **Delta Profile Tab:** `Visible Delta Profile`, `Fixed Range Delta Profile`, `Anchored Delta Profile`, `CVD`, `Per-Bar Delta`, aur `Delta Divergence`.\n' +
+      '• **Volume Profile Tab:** `VRVP` (Visible Range), `FRVP` (2-point Fixed Range, 1-click Volume ↔ Delta), `AVP` (Anchored, 1-click Volume ↔ Delta), `SVP` (Session), aur `Market Profile (TPO)`.\n' +
+      '• **Delta Profile Tab:** `Visible Delta Profile`, `CVD`, aur `Delta Divergence`.\n' +
       '• **VWAP Tab:** `Session VWAP` (`UTC / Exchange / NSE IST`) aur `Anchored VWAP` (`±1σ/2σ/3σ` bands).',
-    followUps: ['Footprint & Imbalance kaise dekhein?', 'Key Structural Levels (CPR / ORB) kya hai?'],
+    followUps: ['Footprint & Imbalance kaise dekhein?', 'How to use R:R Position Sizer?'],
   },
   {
     id: 'chart_bar_types',
-    title: 'Chart & Bar Types (Renko, Mean/UniRenko, Range, Volume, PnF, Kagi)',
+    title: 'Chart & Bar Types (Candles, Footprint, Renko, Range, PnF)',
     phrases: ['chart type', 'bar type', 'mean renko', 'uni renko', 'heikin ashi', 'point and figure'],
-    keywords: ['renko', 'unirenko', 'heikin', 'range', 'kagi', 'pnf', 'line-break', 'baseline', 'hollow', 'reversal'],
+    keywords: ['renko', 'unirenko', 'heikin', 'range', 'pnf', 'line-break', 'hollow'],
     answer:
       '**Chart & Bar Types (Top Toolbar Chart Type Menu):**\n' +
-      '• **Time-Based:** Candlestick, Hollow Candles, Bars (OHLC), HLC Bars, Heikin Ashi, Line, Step Line, Area, Baseline, Histogram.\n' +
-      '• **Price / Volume Driven:** Classic Renko, **Mean Renko**, **UniRenko**, Range Bars, Volume Bars, Delta Bars, Reversal Bars, Point & Figure (`PnF`), Kagi, aur Line Break.\n' +
-      '• **Tip:** Intraday/Swing noise kam karne ke liye **Heikin Ashi** ya **Mean/UniRenko** (ATR box size) best rehta hai.',
+      '• **Time-Based:** Candles, Hollow Candles, Volume Candles, Heikin Ashi, Line.\n' +
+      '• **Price / Orderflow Driven:** Footprint, Renko (Classic / Mean / Uni), Range, Point & Figure (`PnF`), aur Line Break.\n' +
+      '• **Tip:** Intraday/Swing noise kam karne ke liye **Heikin Ashi** ya **Renko** (ATR box size) best rehta hai.',
     followUps: ['What is ETH / RTH?', 'Footprint & Imbalance kaise dekhein?'],
   },
   {
@@ -346,7 +318,7 @@ export function answerOfflineInsiderviewQuestion(
       suggestedMode: 'indicator',
       reply:
         'Hello! I am **Insiderview Assistant** — aapke **Insiderview Desktop** software ka built-in free AI guide.\n\n' +
-        'Main aapko chart buttons (`ETH/RTH`, `Compare`, `Mansfield RS`, `Color Linking`), indicators (`SMC`, `CPR/ORB`, `MTF`, `Footprint`, `Volume/Delta Profile`, `VWAP`), Position Sizer, Telegram Alerts, aur Python Strategy code mein instant help karta hoon — bina kisi API key ke!',
+        'Main aapko chart buttons (`ETH/RTH`, `Compare`, `Color Linking`), indicators (`SMC`, `CPR/ORB`, `MTF`, `Footprint`, `Volume/Delta Profile`, `VWAP`), Position Sizer, Telegram Alerts, aur Python Strategy code mein instant help karta hoon — bina kisi API key ke!',
       followUps: [...WELCOME_FOLLOW_UPS],
     };
   }
@@ -359,6 +331,131 @@ export function answerOfflineInsiderviewQuestion(
     lower.includes('python') ||
     lower.includes('script') ||
     lower.includes('backtest');
+
+  // Direct data-driven live chart structure / bullish-bearish / latest / plan / setup rating in Free Normal Mode
+  const asksPlanEntryExit =
+    !asksForCode &&
+    Boolean(chartCtx?.liveSnapshotText) &&
+    (lower.includes('plan entry') ||
+      lower.includes('entry and exit') ||
+      lower.includes('entry exit') ||
+      lower.includes('stop loss') ||
+      lower.includes('trade plan'));
+
+  if (asksPlanEntryExit && chartCtx?.liveSnapshotText) {
+    const posLine =
+      chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
+        ? `\n\n**Active Positions:**\n${chartCtx.positionsSummary}`
+        : '';
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      reply:
+        `**Entry & Exit Trade Plan (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})**\n` +
+        `${chartCtx.liveSnapshotText}${posLine}\n\n` +
+        '• **Long Setup Plan:** Wait for pullback/retest near **VWAP / EMA9** or **Swing Low** with bullish volume confirmation. Place SL `1× ATR` below the structure low and target **Swing High** (`TP1 ≥ 1:2 R:R`).\n' +
+        '• **Short Setup Plan:** Look for rejection near **Swing High** or breakdown below **VWAP** with bearish delta. Place SL `1× ATR` above resistance and target **Swing Low** (`TP1 ≥ 1:2 R:R`).\n' +
+        '• **Tip:** Use **"Mark key levels on this chart"** to plot these levels directly on your chart, then drop the **R:R Position Sizer** tool for automatic risk-based Qty.',
+      followUps: ['Mark key levels on this chart', 'Rate my current setup', 'How to use R:R Position Sizer?'],
+    };
+  }
+
+  const asksRateSetup =
+    !asksForCode &&
+    Boolean(chartCtx?.liveSnapshotText) &&
+    (lower.includes('rate my') ||
+      lower.includes('rate current setup') ||
+      lower.includes('grade my setup') ||
+      lower.includes('setup score'));
+
+  if (asksRateSetup && chartCtx?.liveSnapshotText) {
+    const isBull = chartCtx.liveSnapshotText.includes('BULLISH');
+    const isBear = chartCtx.liveSnapshotText.includes('BEARISH');
+    const grade = isBull || isBear ? '7.5 / 10 (Trending Structure)' : '5.5 / 10 (Range / Choppy — Wait for Breakout)';
+    const indList =
+      Array.isArray(chartCtx.activeIndicators) && chartCtx.activeIndicators.length > 0
+        ? chartCtx.activeIndicators.join(', ')
+        : 'Clean Price Action (No extra indicators)';
+    const posLine =
+      chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
+        ? `\n• **Open Positions:** ${chartCtx.positionsSummary}`
+        : '';
+    const journalLine =
+      chartCtx.journalSummary && !chartCtx.journalSummary.startsWith('No closed')
+        ? `\n\n**Your Journal Edge Check:**\n${chartCtx.journalSummary}`
+        : '';
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      reply:
+        `**Setup Rating (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''}): ${grade}**\n` +
+        `${chartCtx.liveSnapshotText}\n` +
+        `• **Active Chart Stack:** ${indList}${posLine}${journalLine}\n\n` +
+        '• **Checklist before clicking Buy/Sell:** Confirm alignment with higher timeframe (`MTF`), verify `R:R ≥ 1:2`, and avoid chasing extended candles far from `VWAP`.',
+      followUps: ['Plan entry and exit', 'Review my Trading Journal performance', 'Mark key levels on this chart'],
+    };
+  }
+
+  const asksLiveChartReview =
+    !asksForCode &&
+    Boolean(chartCtx?.liveSnapshotText) &&
+    (lower.includes('analyze chart') ||
+      lower.includes('analyze current chart') ||
+      lower.includes('live chart') ||
+      lower.includes('chart structure') ||
+      lower.includes('current structure') ||
+      lower.includes('current bias') ||
+      lower.includes('current price') ||
+      lower.includes('bullish or bearish') ||
+      lower.includes("what's the latest") ||
+      lower.includes('whats the latest') ||
+      lower.includes('latest on'));
+
+  if (asksLiveChartReview && chartCtx?.liveSnapshotText) {
+    const posLine = chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
+      ? `\n\n**Open Positions:**\n${chartCtx.positionsSummary}`
+      : '';
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      reply:
+        `**Live Chart Structure Analysis (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})**\n` +
+        `${chartCtx.liveSnapshotText}${posLine}\n\n` +
+        '• **Actionable Note:** Swing High/Low ke paas Volume Bubbles split ring aur Footprint stacked imbalance confirm karke entry lein. Deeper visual candle-pattern review ke liye **Gemini API** mode me **"Analyze Chart"** click karein.',
+      followUps: ['Plan entry and exit', 'Rate my current setup', 'Review my Trading Journal performance'],
+    };
+  }
+
+  // Direct data-driven Trading Journal audit in Free Normal Mode
+  const asksJournalReview =
+    !asksForCode &&
+    Boolean(chartCtx?.journalSummary) &&
+    (lower.includes('review my journal') ||
+      lower.includes('journal performance') ||
+      lower.includes('journal review') ||
+      lower.includes('trading mistakes') ||
+      lower.includes('meri mistakes') ||
+      lower.includes('analyze my journal'));
+
+  if (asksJournalReview && chartCtx?.journalSummary) {
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      reply:
+        '**Trading Journal Performance Review:**\n' +
+        `${chartCtx.journalSummary}\n\n` +
+        '• **Coaching Focus:** Apne Best Setup par size concentrate karein, weakest setup / negative-emotion trades par hard daily stop lagayein, aur har trade me Planned Risk enter karke **R-Multiple** track karein.',
+      followUps: ['Analyze current chart structure', 'How to use R:R Position Sizer?'],
+    };
+  }
 
   let bestScore = 0;
   let bestTopic: KnowledgeTopic | null = null;
@@ -438,10 +535,8 @@ export function answerOfflineInsiderviewQuestion(
       `**Hello! I am Insiderview Assistant (${sym} · ${tf}) — Free Built-In Guide**\n` +
       'Aap mujhse software ke kisi bhi feature ke baare mein Hinglish ya English mein pooch sakte hain:\n' +
       '• **`ETH / RTH`** — Extended vs Regular Trading Hours session filter\n' +
-      '• **`Compare` & `Mansfield RS`** — Benchmark comparison & Market Leaders/Laggards\n' +
+      '• **`Compare`** — Benchmark symbol overlay (Rebased & `%` mode)\n' +
       '• **Color Linking (`Unlinked / Blue / Green / Red`)** — Multi-monitor symbol sync\n' +
-      '• **Key Structural Levels** — `PDH/PDL`, `PWH/PWL`, `CPR / Virgin CPR`, `Camarilla`, `ORB`\n' +
-      '• **Smart Money Concepts (`SMC`)** — `BOS`, `CHoCH`, `FVG`, `Order Blocks`, `EQH/EQL`\n' +
       '• **`MTF` Indicators** — Higher timeframe indicators (`1h`, `4h`, `1D`, `1W`)\n' +
       '• **R:R Position Sizer** — Auto Risk % Qty & 1-Click `Buy/Sell` with SL/TP\n' +
       '• **Alerts & Telegram** — Price, Sloped Trendline, RSI/EMA/Supertrend & Telegram Bot\n' +

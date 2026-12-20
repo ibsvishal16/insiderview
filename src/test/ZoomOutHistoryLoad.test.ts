@@ -38,28 +38,21 @@ function makeSeries(startIdx: number, count: number): CanonicalCandle[] {
   return out;
 }
 
-const ALL_18_CHART_TYPES: ReadonlyArray<ChartType> = [
+const ALL_ACTIVE_CHART_TYPES: ReadonlyArray<ChartType> = [
   'candlestick',
   'hollow-candles',
   'volume-candles',
-  'bar',
   'line',
-  'area',
-  'baseline',
   'heikin-ashi',
   'renko',
   'line-break',
   'range-bars',
-  'volume-bars',
-  'delta-bars',
   'tick-bars',
-  'reversal-bars',
   'point-and-figure',
-  'kagi',
   'footprint',
 ];
 
-describe('Zoom-Out Historical Data Loading Across All 18 Chart Types', () => {
+describe('Zoom-Out Historical Data Loading Across All Active Chart Types', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
   });
@@ -128,11 +121,11 @@ describe('Zoom-Out Historical Data Loading Across All 18 Chart Types', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 
-  it('expands historical span cleanly on zoom-out prepend across EVERY single one of the 18 chart types', () => {
+  it('expands historical span cleanly on zoom-out prepend across EVERY single active chart type', () => {
     const recentOnly = makeSeries(500, 300);
     const withOlderPrepended = makeSeries(0, 800);
 
-    for (const chartType of ALL_18_CHART_TYPES) {
+    for (const chartType of ALL_ACTIVE_CHART_TYPES) {
       const before = buildChartSeriesForType({
         candles: recentOnly,
         chartType,
@@ -181,7 +174,7 @@ describe('Zoom-Out Historical Data Loading Across All 18 Chart Types', () => {
       expect(after.renderedCount, `${chartType} after`).toBeGreaterThan(before.renderedCount);
 
       const getEarliestMs = (pipe: ReturnType<typeof buildChartSeriesForType>): number => {
-        if (chartType === 'line' || chartType === 'area' || chartType === 'baseline') {
+        if (chartType === 'line') {
           return Number(pipe.lineData[0].time) * 1000;
         }
         const firstSec = Number(pipe.candleData[0].time);

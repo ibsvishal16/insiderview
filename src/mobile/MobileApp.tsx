@@ -56,6 +56,7 @@ import {
 import {
   DEFAULT_CLOUD_SYNC_URL,
   isSameInstrumentId,
+  matchesInstrumentDrawing,
   normalizeInstrumentIdForSync,
   sharedCloudSyncClient,
   type CloudSyncLocalSnapshot,
@@ -226,6 +227,11 @@ const LazyMobileVolumeProfileOverlay = lazy(() =>
     default: m.MobileVolumeProfileOverlay,
   })),
 );
+const LazyMobileOrderflowOverlay = lazy(() =>
+  import('./MobileOrderflowOverlay').then((m) => ({
+    default: m.MobileOrderflowOverlay,
+  })),
+);
 const LazyMobileOptionChainScreen = lazy(() =>
   import('./MobileOptionChainScreen').then((m) => ({
     default: m.MobileOptionChainScreen,
@@ -338,13 +344,6 @@ const ChartTypeGlyph: React.FC<{ type: ChartType; size?: number; color?: string 
       </svg>
     );
   }
-  if (type === 'bar') {
-    return (
-      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
-        <path d="M5.5 3v12M3 7h2.5M5.5 11H8M12.5 2v13M10 10h2.5M12.5 5H15" stroke={color} strokeWidth="1.6" strokeLinecap="round" />
-      </svg>
-    );
-  }
   if (type === 'heikin-ashi') {
     return (
       <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -373,14 +372,6 @@ const ChartTypeGlyph: React.FC<{ type: ChartType; size?: number; color?: string 
       </svg>
     );
   }
-  if (type === 'area') {
-    return (
-      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
-        <path d="M2 13L6.5 8.5L10.5 11L16 4.5V15H2V13Z" fill={color} fillOpacity="0.25" />
-        <path d="M2 13L6.5 8.5L10.5 11L16 4.5" stroke={color} strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-      </svg>
-    );
-  }
   // Default: Candlesticks
   return (
     <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
@@ -403,11 +394,9 @@ const DEFAULT_MOBILE_FAVORITES: readonly string[] = [
 const MOBILE_CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
   { id: 'candlestick', label: 'Candles' },
   { id: 'hollow-candles', label: 'Hollow Candles' },
-  { id: 'bar', label: 'OHLC Bars' },
   { id: 'heikin-ashi', label: 'Heikin-Ashi' },
   { id: 'renko', label: 'Renko' },
   { id: 'line', label: 'Line' },
-  { id: 'area', label: 'Area' },
 ];
 
 const MOBILE_INDICATOR_TEMPLATES: ReadonlyArray<{
@@ -420,23 +409,16 @@ const MOBILE_INDICATOR_TEMPLATES: ReadonlyArray<{
   // Trend
   { typeId: 'ema', name: 'EMA (Exponential MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#38BDF8' },
   { typeId: 'sma', name: 'SMA (Simple MA)', category: 'Trend', defaultParams: { period: 50 }, color: '#F59E0B' },
-  { typeId: 'wma', name: 'WMA (Weighted MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#34D399' },
-  { typeId: 'hma', name: 'HMA (Hull MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#818CF8' },
   { typeId: 'supertrend', name: 'Supertrend', category: 'Trend', defaultParams: { period: 10, multiplier: 3 }, color: '#10B981' },
-  { typeId: 'ichimoku', name: 'Ichimoku Cloud', category: 'Trend', defaultParams: { conversionPeriod: 9, basePeriod: 26, spanBPeriod: 52, displacement: 26 }, color: '#14B8A6' },
-  { typeId: 'adx', name: 'ADX (Directional Index)', category: 'Trend', defaultParams: { period: 14 }, color: '#EAB308' },
-  { typeId: 'pivot', name: 'Floor Pivot Points', category: 'Trend', defaultParams: {}, color: '#F97316' },
   // Momentum
   { typeId: 'rsi', name: 'RSI (Relative Strength)', category: 'Momentum', defaultParams: { period: 14 }, color: '#A855F7' },
   { typeId: 'macd', name: 'MACD (12, 26, 9)', category: 'Momentum', defaultParams: { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 }, color: '#22C55E' },
-  { typeId: 'stoch', name: 'Stochastic Oscillator', category: 'Momentum', defaultParams: { kPeriod: 14, dPeriod: 3, smooth: 3 }, color: '#EC4899' },
   // Volatility
   { typeId: 'bb', name: 'Bollinger Bands (20, 2)', category: 'Volatility', defaultParams: { period: 20, stdDev: 2 }, color: '#60A5FA' },
   { typeId: 'atr', name: 'ATR (Average True Range)', category: 'Volatility', defaultParams: { period: 14 }, color: '#FB923C' },
   // Volume (100% OHLC-native working indicators — Desktop-only tick-footprint tools excluded)
   { typeId: 'vwap', name: 'Session VWAP', category: 'Volume', defaultParams: {}, color: '#F472B6' },
   { typeId: 'volume', name: 'Volume Histogram', category: 'Volume', defaultParams: { maPeriod: 20 }, color: '#38BDF8' },
-  { typeId: 'obv', name: 'OBV (On-Balance Volume)', category: 'Volume', defaultParams: {}, color: '#06B6D4' },
 ];
 
 const MOBILE_VP_INDICATORS: ReadonlyArray<{
@@ -449,14 +431,12 @@ const MOBILE_VP_INDICATORS: ReadonlyArray<{
 }> = [
   { id: 'vrvp', name: 'Visible Range Volume Profile (VRVP)', subtitle: 'Synced to visible bars · POC + VAH/VAL', color: '#F59E0B', toggleKey: 'vrvp' },
   { id: 'svp', name: 'Session Volume Profile (SVP)', subtitle: 'Per-day trading session profile · POC + VA', color: '#38BDF8', toggleKey: 'svp' },
-  { id: 'pvp', name: 'Periodic Volume Profile (PVP)', subtitle: 'Weekly multi-session volume profile', color: '#818CF8', toggleKey: 'pvp' },
   { id: 'vdp', name: 'Visible Range Delta Profile (VDP)', subtitle: 'Net Buy/Sell Delta histogram · Δ-POC', color: '#10B981', toggleKey: 'vdp' },
-  { id: 'dev_poc', name: 'Developing POC / VAH / VAL', subtitle: 'Dynamic session developing value levels', color: '#FBBF24', toggleKey: 'developingLevels' },
   { id: 'tpo', name: 'Market Profile (TPO Profile)', subtitle: 'Session TPO distribution · POC + 70% VA', color: '#14B8A6', toggleKey: 'tpo' },
+  { id: 'volume_bubbles', name: 'Volume Bubbles (Big Trades)', subtitle: 'Institutional prints · Split Buy/Sell Ring · 30d Archive', color: '#22C55E', toggleKey: 'volumeBubbles' },
+  { id: 'footprint', name: 'Footprint (Bid × Ask Ladder)', subtitle: 'Auto-LOD Bid×Ask cells, POC & Bar Delta · 30d Archive', color: '#F97316', toggleKey: 'footprint' },
   { id: 'frvp', name: 'Fixed Range Volume Profile (FRVP)', subtitle: 'Tap 2 points on chart to draw range profile', color: '#60A5FA', drawingTool: 'frvp' },
   { id: 'avp', name: 'Anchored Volume Profile (AVP)', subtitle: 'Tap any bar to anchor profile forward', color: '#34D399', drawingTool: 'avp' },
-  { id: 'frdp', name: 'Fixed Range Delta Profile (FRDP)', subtitle: 'Tap 2 points for net Delta range profile', color: '#A855F7', drawingTool: 'frdp' },
-  { id: 'adp', name: 'Anchored Delta Profile (ADP)', subtitle: 'Tap any bar for anchored Delta profile', color: '#EC4899', drawingTool: 'adp' },
 ];
 
 const MOBILE_UNSUPPORTED_INDICATOR_IDS = new Set<string>([
@@ -464,6 +444,13 @@ const MOBILE_UNSUPPORTED_INDICATOR_IDS = new Set<string>([
   'pace_of_tape',
   'bar_delta',
   'cvd',
+  'wma',
+  'hma',
+  'stoch',
+  'adx',
+  'ichimoku',
+  'obv',
+  'pivot',
 ]);
 
 const DRAWING_RAIL_ITEMS: ReadonlyArray<{
@@ -490,8 +477,6 @@ const DRAWING_RAIL_ITEMS: ReadonlyArray<{
   { id: 'frvp', label: 'Fixed Range Volume Profile', icon: FRVPToolIcon },
   { id: 'avp', label: 'Anchored Volume Profile', icon: AVPToolIcon },
   { id: 'avwap', label: 'Anchored VWAP', icon: AVWAPToolIcon },
-  { id: 'frdp', label: 'Fixed Range Delta Profile', icon: FRVPToolIcon },
-  { id: 'adp', label: 'Anchored Delta Profile', icon: AVPToolIcon },
 ];
 
 const LOCAL_MOBILE_STATE_KEY = 'insiderview_mobile_workspace_v1';
@@ -592,10 +577,12 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     const vpConfig: MobileVolumeProfileConfig = {
       vrvp: savedVp ? Boolean(savedVp.vrvp) : Boolean(parsed.showMobileVolumeProfile),
       svp: Boolean(savedVp?.svp),
-      pvp: Boolean(savedVp?.pvp),
+      pvp: false,
       vdp: Boolean(savedVp?.vdp),
-      developingLevels: Boolean(savedVp?.developingLevels),
+      developingLevels: false,
       tpo: Boolean(savedVp?.tpo),
+      volumeBubbles: Boolean(savedVp?.volumeBubbles),
+      footprint: Boolean(savedVp?.footprint),
     };
     const cleanedIndicators = Array.isArray(parsed.indicators)
       ? parsed.indicators.filter((i) => !MOBILE_UNSUPPORTED_INDICATOR_IDS.has(String(i.typeId)))
@@ -1574,6 +1561,8 @@ export const MobileApp: React.FC = () => {
   const remoteApplySeqRef = useRef(0);
   const hasLocalDirtyRef = useRef(false);
   const pendingResyncRef = useRef(false);
+  const hasCompletedFullCloudPullRef = useRef(false);
+  const cloudSyncPollCountRef = useRef(0);
   const lastAutoSyncAttemptMsRef = useRef(0);
   const hasMountedSyncWatchRef = useRef(false);
   const backHandlerRef = useRef<() => boolean>(() => false);
@@ -3506,20 +3495,38 @@ export const MobileApp: React.FC = () => {
     };
   }, []);
 
-  const runCloudSync = useCallback(async () => {
+  const runCloudSync = useCallback(async (opts?: { fullPull?: boolean }) => {
     const cs = sharedCloudSyncClient.getState();
-    if (!cs.token) return null;
+    if (!cs.token && !cs.refreshToken) return null;
     if (cs.syncing) {
       pendingResyncRef.current = true;
       return null;
     }
     lastAutoSyncAttemptMsRef.current = Date.now();
-    const skipPush = !hasLocalDirtyRef.current && cs.lastSyncedAtMs !== null;
+    cloudSyncPollCountRef.current += 1;
+    // Always run a full reconciliation pull on cold-start, explicit/manual/focus sync, or every
+    // 8th background poll so drawings created on Desktop with clock skew or pushed late from
+    // offline sessions can NEVER be skipped by a delta `sinceMs` cutoff!
+    const shouldFullPull = Boolean(
+      opts?.fullPull ||
+        !hasCompletedFullCloudPullRef.current ||
+        cloudSyncPollCountRef.current % 8 === 0,
+    );
+    const hadDirtyAtStart = hasLocalDirtyRef.current;
+    const skipPush =
+      !hadDirtyAtStart &&
+      cs.lastSyncedAtMs !== null &&
+      !sharedCloudSyncClient.hasPendingTombstones();
     const res = await sharedCloudSyncClient.syncNow(() => buildCloudSnapshot(), {
-      deltaOnly: true,
+      deltaOnly: !shouldFullPull,
       skipPushIfClean: skipPush,
     });
-    hasLocalDirtyRef.current = false;
+    if (shouldFullPull) {
+      hasCompletedFullCloudPullRef.current = true;
+    }
+    if (hadDirtyAtStart && !pendingResyncRef.current) {
+      hasLocalDirtyRef.current = false;
+    }
     const seq = ++remoteApplySeqRef.current;
     isApplyingRemoteCloudRef.current = true;
     let appliedRemoteState = false;
@@ -3642,9 +3649,9 @@ export const MobileApp: React.FC = () => {
 
   // Always-on automatic background cloud sync (startup + focus/visibility/online + appState + 15s poll)
   useEffect(() => {
-    if (!vaultReady || !isAuthenticated || !cloudState.token) return;
+    if (!vaultReady || !isAuthenticated || (!cloudState.token && !cloudState.refreshToken)) return;
     const initTimer = window.setTimeout(() => {
-      void runCloudSync().catch(() => {});
+      void runCloudSync({ fullPull: true }).catch(() => {});
     }, 800);
     const handleReturnFocusSync = () => {
       if (typeof document !== 'undefined' && document.hidden) return;
@@ -3653,7 +3660,7 @@ export const MobileApp: React.FC = () => {
       void coordinateForegroundAuthRefresh().then(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         if (!mobileAppIsActiveRef.current) return;
-        void runCloudSync().catch(() => {});
+        void runCloudSync({ fullPull: true }).catch(() => {});
       });
     };
     window.addEventListener('focus', handleReturnFocusSync);
@@ -3675,7 +3682,7 @@ export const MobileApp: React.FC = () => {
       stopAppState();
       window.clearInterval(id);
     };
-  }, [vaultReady, isAuthenticated, cloudState.token, runCloudSync, coordinateForegroundAuthRefresh]);
+  }, [vaultReady, isAuthenticated, cloudState.token, cloudState.refreshToken, runCloudSync, coordinateForegroundAuthRefresh]);
 
   // Debounced auto-push whenever user locally edits drawings, indicators, alerts, favorites or paper accounts
   useEffect(() => {
@@ -3683,7 +3690,7 @@ export const MobileApp: React.FC = () => {
       hasMountedSyncWatchRef.current = true;
       return;
     }
-    if (!isAuthenticated || !cloudState.token) return;
+    if (!isAuthenticated || (!cloudState.token && !cloudState.refreshToken)) return;
     if (isApplyingRemoteCloudRef.current) {
       isApplyingRemoteCloudRef.current = false;
       return;
@@ -3696,6 +3703,7 @@ export const MobileApp: React.FC = () => {
   }, [
     isAuthenticated,
     cloudState.token,
+    cloudState.refreshToken,
     drawings,
     indicators,
     alerts,
@@ -3719,6 +3727,8 @@ export const MobileApp: React.FC = () => {
     }
     hasLocalDirtyRef.current = false;
     pendingResyncRef.current = false;
+    hasCompletedFullCloudPullRef.current = false;
+    cloudSyncPollCountRef.current = 0;
     favoritesUpdatedAtRef.current = 0;
     paperAccountsUpdatedAtRef.current = 0;
     remoteWatchlistsRef.current = [];
@@ -3883,17 +3893,27 @@ export const MobileApp: React.FC = () => {
   }, [unregisterPushBeforeLogout, resetLocalWorkspaceAfterSignOut]);
 
   const handleAddDrawing = (d: ChartDrawingObject) => {
+    const prevTombTs = sharedCloudSyncClient.getTombstoneTimestamp('drawing', d.id);
+    if (prevTombTs > 0) {
+      sharedCloudSyncClient.clearLocalDeletion('drawing', d.id);
+    }
+    const nowMs = Math.max(Date.now(), prevTombTs + 1);
     const stamped: ChartDrawingObject = {
       ...d,
       instrumentId: normalizeInstrumentIdForSync(d.instrumentId),
-      updatedAtMs: d.updatedAtMs ?? Date.now(),
+      createdAtMs: typeof d.createdAtMs === 'number' && Number.isFinite(d.createdAtMs) ? d.createdAtMs : nowMs,
+      updatedAtMs: Math.max(d.updatedAtMs ?? nowMs, prevTombTs + 1),
     };
     setDrawings((prev) => [...prev, stamped]);
     setActiveTool('cursor');
   };
 
   const handleUpdateDrawing = (updated: ChartDrawingObject) => {
-    const nowMs = Date.now();
+    const prevTombTs = sharedCloudSyncClient.getTombstoneTimestamp('drawing', updated.id);
+    if (prevTombTs > 0) {
+      sharedCloudSyncClient.clearLocalDeletion('drawing', updated.id);
+    }
+    const nowMs = Math.max(Date.now(), prevTombTs + 1, (updated.updatedAtMs ?? updated.createdAtMs ?? 0) + 1);
     const stamped: ChartDrawingObject = {
       ...updated,
       instrumentId: normalizeInstrumentIdForSync(updated.instrumentId),
@@ -3936,7 +3956,7 @@ export const MobileApp: React.FC = () => {
 
   const handleClearSymbolDrawings = () => {
     const removedIds = drawings
-      .filter((d) => isSameInstrumentId(d.instrumentId, activeSymbol.id))
+      .filter((d) => matchesInstrumentDrawing(d.instrumentId, activeSymbol.id, activeSymbol.symbol))
       .map((d) => d.id);
     if (removedIds.length > 0) {
       const removedSet = new Set(removedIds);
@@ -3951,7 +3971,9 @@ export const MobileApp: React.FC = () => {
         setAlerts((prev) => prev.filter((a) => !a.drawingId || !removedSet.has(a.drawingId)));
       }
     }
-    setDrawings((prev) => prev.filter((d) => !isSameInstrumentId(d.instrumentId, activeSymbol.id)));
+    setDrawings((prev) =>
+      prev.filter((d) => !matchesInstrumentDrawing(d.instrumentId, activeSymbol.id, activeSymbol.symbol)),
+    );
     setSelectedDrawingId(null);
     setDrawingAlertModalOpen(false);
   };
@@ -5995,6 +6017,55 @@ export const MobileApp: React.FC = () => {
     return matched.length > 0 ? matched : emptyPaperPositionsRef.current;
   }, [isCoinDcxLiveActiveOnChart, coinDcxLiveAccount?.positions, activeSymbol]);
 
+  // Project active CoinDCX LIVE pending Limit/Stop Buy & Sell orders matching the active chart symbol
+  // so shared chart snapshots include live Buy/Sell pending levels as well as open positions.
+  const liveCoinDcxChartOrders = useMemo<MobilePendingOrder[]>(() => {
+    if (!isCoinDcxLiveActiveOnChart || !coinDcxLiveAccount?.orders?.length) {
+      return emptyPendingOrdersRef.current;
+    }
+    const targetNorm = activeSymbol.symbol
+      .replace(/^COINDCX_(?:FUTURES|SPOT):/i, '')
+      .replace(/[^A-Z0-9]/gi, '')
+      .toUpperCase();
+    const matched: MobilePendingOrder[] = [];
+    for (const lo of coinDcxLiveAccount.orders) {
+      const lpNorm = String(lo.symbol || lo.pair || '')
+        .replace(/^B-/i, '')
+        .replace(/[^A-Z0-9]/gi, '')
+        .toUpperCase();
+      if (!lpNorm || lpNorm !== targetNorm) continue;
+      const limitPrice =
+        typeof lo.price === 'number' && Number.isFinite(lo.price) && lo.price > 0
+          ? lo.price
+          : typeof lo.stopPrice === 'number' && Number.isFinite(lo.stopPrice) && lo.stopPrice > 0
+            ? lo.stopPrice
+            : 0;
+      if (limitPrice <= 0) continue;
+      const side: 'LONG' | 'SHORT' = lo.side === 'SELL' ? 'SHORT' : 'LONG';
+      const isStop =
+        String(lo.orderType || '').toUpperCase().includes('STOP') ||
+        (typeof lo.stopPrice === 'number' && lo.stopPrice > 0 && !(lo.price > 0));
+      const orderType =
+        side === 'LONG' ? (isStop ? 'BUY_STOP' : 'BUY_LIMIT') : isStop ? 'SELL_STOP' : 'SELL_LIMIT';
+      const isUsdtMargin = String(lo.marginCurrency || '').toUpperCase() === 'USDT';
+      matched.push({
+        id: lo.id,
+        accountId: isUsdtMargin ? 'binance_usd' : 'coindcx_usd',
+        currency: isUsdtMargin ? 'USD' : 'INR',
+        instrumentId: activeSymbol.id,
+        symbol: activeSymbol.symbol,
+        side,
+        orderType,
+        qty: Math.abs(lo.remainingQuantity || lo.quantity || 0),
+        limitPrice,
+        leverage: lo.leverage ?? undefined,
+        pricePrecision: activeSymbol.pricePrecision,
+        createdAtMs: lo.createdAtMs || Date.now(),
+      });
+    }
+    return matched.length > 0 ? matched : emptyPendingOrdersRef.current;
+  }, [isCoinDcxLiveActiveOnChart, coinDcxLiveAccount?.orders, activeSymbol]);
+
   const handleChartUpdatePositionSlTp = useCallback(
     (posId: string, patch: { slPrice?: number | null; tpPrice?: number | null }) => {
       if (isCoinDcxLiveActiveOnChart) {
@@ -6311,7 +6382,7 @@ export const MobileApp: React.FC = () => {
           return;
         }
         await sharedCloudSyncClient.resetPasswordWithOtp(email, otpCode.replace(/\D/g, ''), password);
-        const res = await runCloudSync();
+        const res = await runCloudSync({ fullPull: true });
         setSyncMsg({
           ok: true,
           text: res ? `Password reset & Synced (${res.pushedCount} up / ${res.pulledCount} down)` : 'Password reset & Auto-Sync ON',
@@ -6334,7 +6405,7 @@ export const MobileApp: React.FC = () => {
           return;
         }
         await sharedCloudSyncClient.verifyEmailOtp(email, otpCode.replace(/\D/g, ''));
-        const res = await runCloudSync();
+        const res = await runCloudSync({ fullPull: true });
         setSyncMsg({
           ok: true,
           text: res ? `Verified & Synced (${res.pushedCount} up / ${res.pulledCount} down)` : 'Verified & Auto-Sync ON',
@@ -6348,7 +6419,7 @@ export const MobileApp: React.FC = () => {
       } else {
         await sharedCloudSyncClient.login(email, password);
       }
-      const res = await runCloudSync();
+      const res = await runCloudSync({ fullPull: true });
       setSyncMsg({
         ok: true,
         text: res ? `Synced (${res.pushedCount} up / ${res.pulledCount} down)` : 'Signed in · Auto-Sync ON',
@@ -6371,7 +6442,7 @@ export const MobileApp: React.FC = () => {
         onInfo: (msg) => setSyncMsg(msg ? { ok: true, text: msg } : null),
         onError: (msg) => setSyncMsg(msg ? { ok: false, text: msg } : null),
         onAuthenticated: () => {
-          void runCloudSync()
+          void runCloudSync({ fullPull: true })
             .then((res) =>
               setSyncMsg({
                 ok: true,
@@ -6503,16 +6574,15 @@ export const MobileApp: React.FC = () => {
   }, [indicatorSearch]);
 
   const activeAlertsForSymbol = alerts.filter((a) => isSameInstrumentId(a.instrumentId, activeSymbol.id));
-  const symbolDrawings = drawings.filter((d) => isSameInstrumentId(d.instrumentId, activeSymbol.id));
+  const symbolDrawings = drawings.filter((d) =>
+    matchesInstrumentDrawing(d.instrumentId, activeSymbol.id, activeSymbol.symbol),
+  );
   const selectedDrawing = useMemo(() => {
     if (!selectedDrawingId || drawingsHidden) return null;
     const found = drawings.find((d) => d.id === selectedDrawingId) ?? null;
     if (!found) return null;
-    const matchesActive =
-      isSameInstrumentId(found.instrumentId, activeSymbol.id) ||
-      found.instrumentId === `SYM:${activeSymbol.id.split(':').pop() || ''}`;
-    return matchesActive ? found : null;
-  }, [drawings, selectedDrawingId, drawingsHidden, activeSymbol.id]);
+    return matchesInstrumentDrawing(found.instrumentId, activeSymbol.id, activeSymbol.symbol) ? found : null;
+  }, [drawings, selectedDrawingId, drawingsHidden, activeSymbol.id, activeSymbol.symbol]);
 
   const alertDrawingIds = useMemo(() => {
     const ids = new Set<string>();
@@ -6531,10 +6601,16 @@ export const MobileApp: React.FC = () => {
   const activeVpCount =
     (vpConfig.vrvp ? 1 : 0) +
     (vpConfig.svp ? 1 : 0) +
-    (vpConfig.pvp ? 1 : 0) +
     (vpConfig.vdp ? 1 : 0) +
-    (vpConfig.developingLevels ? 1 : 0) +
+    (vpConfig.tpo ? 1 : 0) +
+    (vpConfig.volumeBubbles ? 1 : 0) +
+    (vpConfig.footprint ? 1 : 0);
+  const activeProfileOnlyCount =
+    (vpConfig.vrvp ? 1 : 0) +
+    (vpConfig.svp ? 1 : 0) +
+    (vpConfig.vdp ? 1 : 0) +
     (vpConfig.tpo ? 1 : 0);
+  const activeOrderflowOverlay = Boolean(vpConfig.volumeBubbles || vpConfig.footprint);
   const enabledIndicatorCount = indicators.filter((i) => i.enabled).length + activeVpCount;
   const filteredVpIndicators = useMemo(() => {
     const q = indicatorSearch.trim().toLowerCase();
@@ -6543,7 +6619,7 @@ export const MobileApp: React.FC = () => {
       (vp) =>
         vp.name.toLowerCase().includes(q) ||
         vp.subtitle.toLowerCase().includes(q) ||
-        'volume profile delta tpo'.includes(q),
+        'volume profile delta tpo bubbles big trades footprint orderflow'.includes(q),
     );
   }, [indicatorSearch]);
 
@@ -6578,12 +6654,13 @@ export const MobileApp: React.FC = () => {
         activeSymbol,
         timeframe,
         latestBar,
+        candles,
         livePrice: displayPrice,
         barDeltaPct,
         indicatorLabels: enabledIndLabels,
         drawings: drawingsHidden ? [] : drawings,
         openPositions: isCoinDcxLiveActiveOnChart ? liveCoinDcxChartPositions : paperPositions,
-        pendingOrders: isCoinDcxLiveActiveOnChart ? emptyPendingOrdersRef.current : pendingOrders,
+        pendingOrders: isCoinDcxLiveActiveOnChart ? liveCoinDcxChartOrders : pendingOrders,
         draftPlan: draftOrderPlan,
         alerts,
         quotes: watchlistQuotes,
@@ -6610,10 +6687,18 @@ export const MobileApp: React.FC = () => {
 
       if (res.ok) {
         triggerMobileHaptic('success', hapticsEnabled);
-        const lvlNote =
-          snapshot.levelsRenderedCount > 0
-            ? ` (${snapshot.levelsRenderedCount} level${snapshot.levelsRenderedCount === 1 ? '' : 's'} included)`
-            : '';
+        const summaryParts: string[] = [];
+        if (snapshot.drawingsRenderedCount > 0) {
+          summaryParts.push(
+            `${snapshot.drawingsRenderedCount} drawing${snapshot.drawingsRenderedCount === 1 ? '' : 's'}`,
+          );
+        }
+        if (snapshot.tradingLevelsRenderedCount > 0) {
+          summaryParts.push(
+            `${snapshot.tradingLevelsRenderedCount} level${snapshot.tradingLevelsRenderedCount === 1 ? '' : 's'}`,
+          );
+        }
+        const lvlNote = summaryParts.length > 0 ? ` (${summaryParts.join(', ')} included)` : '';
         if (res.method === 'download') {
           showToast(`Chart snapshot saved${lvlNote}.`, 2_800);
         } else if (res.method === 'web_share') {
@@ -6632,6 +6717,7 @@ export const MobileApp: React.FC = () => {
     activeSymbol,
     alerts,
     barDeltaPct,
+    candles,
     displayPrice,
     draftOrderPlan,
     drawings,
@@ -6641,6 +6727,7 @@ export const MobileApp: React.FC = () => {
     isCoinDcxLiveActiveOnChart,
     isLight,
     latestBar,
+    liveCoinDcxChartOrders,
     liveCoinDcxChartPositions,
     P.accent,
     P.bg,
@@ -7946,7 +8033,7 @@ export const MobileApp: React.FC = () => {
         <MobileAuthGate
           onAuthenticated={() => {
             setAuthGateNotice(null);
-            void runCloudSync().catch(() => {});
+            void runCloudSync({ fullPull: true }).catch(() => {});
           }}
         />
       </div>
@@ -8993,7 +9080,7 @@ export const MobileApp: React.FC = () => {
               showToast('Your account and all cloud data have been permanently deleted.', 4_500);
             }}
             onManualRetrySync={() => {
-              void runCloudSync();
+              void runCloudSync({ fullPull: true });
             }}
           />
         )}
@@ -9550,7 +9637,7 @@ export const MobileApp: React.FC = () => {
                       type="button"
                       data-testid="mobile-order-line-btn"
                       aria-label="Plot Limit Order with SL and TP Lines"
-                      title="Plot MT5 Limit Order + SL/TP Lines on Chart"
+                      title="Plot Limit Order + SL/TP Lines on Chart"
                       onClick={() => {
                         triggerMobileHaptic('light', hapticsEnabled);
                         setSelectedDrawingId(null);
@@ -10309,7 +10396,7 @@ export const MobileApp: React.FC = () => {
             />
 
             {/* Chart-Synchronized 60-FPS Volume Profile Suite (Lazy-mounted when any VP mode is enabled) */}
-            {activeVpCount > 0 && (
+            {activeProfileOnlyCount > 0 && (
               <MobileErrorBoundary sectionName="Volume Profile">
                 <Suspense fallback={null}>
                   <LazyMobileVolumeProfileOverlay
@@ -10318,6 +10405,25 @@ export const MobileApp: React.FC = () => {
                     config={vpConfig}
                     pricePrecision={activeSymbol.pricePrecision}
                     provider={activeSymbol.provider}
+                  />
+                </Suspense>
+              </MobileErrorBoundary>
+            )}
+
+            {/* Mobile Orderflow Parity: HiDPI Volume Bubbles & Auto-LOD Footprint Overlay */}
+            {activeOrderflowOverlay && (
+              <MobileErrorBoundary sectionName="Orderflow">
+                <Suspense fallback={null}>
+                  <LazyMobileOrderflowOverlay
+                    controller={chartController}
+                    candles={candles}
+                    instrumentId={activeSymbol.id}
+                    symbol={activeSymbol.symbol}
+                    provider={activeSymbol.provider}
+                    timeframe={timeframe}
+                    showVolumeBubbles={vpConfig.volumeBubbles}
+                    showFootprint={vpConfig.footprint}
+                    pricePrecision={activeSymbol.pricePrecision}
                   />
                 </Suspense>
               </MobileErrorBoundary>
@@ -10741,6 +10847,7 @@ export const MobileApp: React.FC = () => {
             <MobileDrawingOverlay
               controller={chartController}
               instrumentId={activeSymbol.id}
+              symbol={activeSymbol.symbol}
               drawings={drawingsHidden ? [] : drawings}
               candles={candles}
               timeframe={timeframe}

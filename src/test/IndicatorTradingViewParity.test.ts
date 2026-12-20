@@ -4,7 +4,6 @@ import {
   calculateBollingerBands,
   calculateEmaPoints,
   calculateMacdSeries,
-  calculatePivotPoints,
   calculateRsiPoints,
   calculateSmaPoints,
   calculateSupertrendSeries,
@@ -13,8 +12,7 @@ import {
   computeIndicatorSeries,
 } from '../chart-engine/indicators';
 import { getSessionDayKey } from '../chart-engine/cvd';
-import { computeStructuralLevels } from '../utils/structuralLevelsEngine';
-import { DEFAULT_KEY_LEVELS_SETTINGS, type CanonicalCandle, type IndicatorConfig } from '../types/market';
+import { type CanonicalCandle, type IndicatorConfig } from '../types/market';
 
 function makeBar(
   openTimeMs: number,
@@ -353,18 +351,6 @@ describe('TradingView Math Parity, Exchange Sessions, Non-Repainting & O(1) Live
     const fxEstVwap = calculateVwapSeries(fxEstBars, { source: 'close', period: 'Session' });
     expect(fxEstVwap.vwap[1].value).toBeCloseTo(81.5, 6);
 
-    // Daily Floor Pivots & Auto CPR also align to NY 17:00 ET EST session rollover
-    const fxPivots = calculatePivotPoints(fxEstBars);
-    // Bar 1 starts new session -> uses Bar 0's (80.2, 79.8, 80.0) => P = 80.0
-    expect(fxPivots.pivot[1].value).toBeCloseTo(80.0, 6);
-    const fxCpr = computeStructuralLevels({
-      candles: fxEstBars,
-      settings: { ...DEFAULT_KEY_LEVELS_SETTINGS, enabled: true, showCpr: true, sessionMode: 'auto' },
-      provider: 'EXNESS_API',
-      symbol: 'USOIL',
-    });
-    expect(fxCpr.latestSummary.cprPivot).toBeCloseTo(80.0, 6);
-
     // 4. Crypto resets at 00:00 UTC
     const cryptoBars = [
       makeBar(Date.parse('2026-12-17T23:45:00Z'), 90000, 90100, 89900, 90000, 300, {
@@ -458,16 +444,12 @@ describe('TradingView Math Parity, Exchange Sessions, Non-Repainting & O(1) Live
     const configs: IndicatorConfig[] = [
       { id: 'p-sma', typeId: 'sma', name: 'SMA 20', enabled: true, color: '#F59E0B', params: { period: 20 } },
       { id: 'p-ema', typeId: 'ema', name: 'EMA 20', enabled: true, color: '#2962FF', params: { period: 20 } },
-      { id: 'p-wma', typeId: 'wma', name: 'WMA 20', enabled: true, color: '#10B981', params: { period: 20 } },
       { id: 'p-bb', typeId: 'bb', name: 'BB 20', enabled: true, color: '#8B5CF6', params: { period: 20, stdDev: 2 } },
       { id: 'p-rsi', typeId: 'rsi', name: 'RSI 14', enabled: true, color: '#EC4899', params: { period: 14 } },
       { id: 'p-macd', typeId: 'macd', name: 'MACD', enabled: true, color: '#2962FF', params: { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 } },
       { id: 'p-atr', typeId: 'atr', name: 'ATR 14', enabled: true, color: '#F59E0B', params: { period: 14 } },
       { id: 'p-st', typeId: 'supertrend', name: 'Supertrend', enabled: true, color: '#10B981', params: { period: 10, multiplier: 3 } },
       { id: 'p-vwap', typeId: 'vwap', name: 'VWAP', enabled: true, color: '#06B6D4', source: 'hlc3', period: 'Session', params: {} },
-      { id: 'p-adx', typeId: 'adx', name: 'ADX 14', enabled: true, color: '#EC4899', params: { period: 14 } },
-      { id: 'p-obv', typeId: 'obv', name: 'OBV', enabled: true, color: '#6366F1', params: {} },
-      { id: 'p-pivot', typeId: 'pivot', name: 'Pivots', enabled: true, color: '#EAB308', params: {} },
     ];
 
     const initialSnapshots = configs.map((cfg) =>

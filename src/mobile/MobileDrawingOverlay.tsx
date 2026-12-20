@@ -8,7 +8,10 @@ import {
   type DrawingToolId,
   type DrawingToolType,
 } from '../chart-engine/drawing-tools';
-import { isSameInstrumentId, normalizeInstrumentIdForSync } from '../services/cloudSyncClient';
+import {
+  matchesInstrumentDrawing,
+  normalizeInstrumentIdForSync,
+} from '../services/cloudSyncClient';
 import type { CanonicalCandle, Timeframe } from '../types/market';
 
 export type MobileDrawingToolId = DrawingToolId;
@@ -16,6 +19,7 @@ export type MobileDrawingToolId = DrawingToolId;
 interface MobileDrawingOverlayProps {
   controller: CandlestickChartController | null;
   instrumentId: string;
+  symbol?: string;
   drawings: ChartDrawingObject[];
   candles?: readonly CanonicalCandle[];
   timeframe?: Timeframe;
@@ -87,6 +91,7 @@ function formatVLineAxisDate(timeSec: number, timeframe?: Timeframe): string {
 export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   controller,
   instrumentId,
+  symbol,
   drawings,
   candles = [],
   timeframe,
@@ -156,9 +161,34 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   useEffect(() => {
     refreshSvgRect();
     if (typeof ResizeObserver === 'undefined' || !svgRef.current) return;
-    const ro = new ResizeObserver(() => refreshSvgRect());
+    let lastW = svgRectRef.current?.width ?? 0;
+    let lastH = svgRectRef.current?.height ?? 0;
+    let resizeRaf: number | null = null;
+    const ro = new ResizeObserver(() => {
+      refreshSvgRect();
+      const nextW = svgRectRef.current?.width ?? 0;
+      const nextH = svgRectRef.current?.height ?? 0;
+      if (Math.abs(nextW - lastW) > 0.5 || Math.abs(nextH - lastH) > 0.5) {
+        lastW = nextW;
+        lastH = nextH;
+        lastViewportSigRef.current = '';
+        if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+          setRenderTick((t) => (t + 1) % 1_000_000);
+        } else if (resizeRaf === null) {
+          resizeRaf = window.requestAnimationFrame(() => {
+            resizeRaf = null;
+            setRenderTick((t) => (t + 1) % 1_000_000);
+          });
+        }
+      }
+    });
     ro.observe(svgRef.current);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (resizeRaf !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(resizeRaf);
+      }
+    };
   }, [controller]);
 
   // Safety cleanup: always re-enable chart scroll, detach window drag listeners & cancel rAFs on unmount
@@ -190,10 +220,25 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   const hasRenderableDrawings = drawings.some(
     (d) =>
       d.visible !== false &&
-      (isSameInstrumentId(d.instrumentId, instrumentId) ||
-        d.instrumentId === `SYM:${instrumentId.split(':').pop() || ''}`),
+      matchesInstrumentDrawing(d.instrumentId, instrumentId, symbol),
   );
   const shouldTrackViewportPaint = hasRenderableDrawings || draftPoints.length > 0 || isDragActive;
+
+  // Ensure drawings pulled asynchronously from Cloud Sync or loaded before candles finish
+  // immediately re-project once layout/candles settle.
+  useEffect(() => {
+    if (!controller || !hasRenderableDrawings) return;
+    lastViewportSigRef.current = '';
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      setRenderTick((t) => (t + 1) % 1_000_000);
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      refreshSvgRect();
+      setRenderTick((t) => (t + 1) % 1_000_000);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [controller, hasRenderableDrawings, candles.length, instrumentId, timeframe]);
 
   // Repaint SVG drawings once per animation frame in lockstep with chart pan/zoom/candles
   // (skipped completely when no drawings exist on this chart or viewport signature hasn't changed!)
@@ -803,11 +848,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   };
 
   const visibleDrawings = drawings
-    .filter(
-      (d) =>
-        isSameInstrumentId(d.instrumentId, instrumentId) ||
-        d.instrumentId === `SYM:${instrumentId.split(':').pop() || ''}`,
-    )
+    .filter((d) => matchesInstrumentDrawing(d.instrumentId, instrumentId, symbol))
     .map((d) => (draggingDrawing && draggingDrawing.id === d.id ? draggingDrawing : d));
 
   const renderHandle = (

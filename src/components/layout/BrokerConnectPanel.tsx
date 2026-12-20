@@ -108,7 +108,7 @@ export const BrokerConnectPanel: React.FC<BrokerConnectPanelProps> = ({ colors }
     <div
       data-testid="broker-connect-panel"
       style={{
-        flex: 1,
+        flex: '0 1 auto',
         minHeight: 0,
         display: 'flex',
         flexDirection: 'column',
@@ -214,16 +214,16 @@ export const BrokerConnectPanel: React.FC<BrokerConnectPanelProps> = ({ colors }
         </div>
       </div>
 
-      {/* TradingView-Style 4-Card Broker Grid */}
+      {/* 4-Card Broker Grid */}
       <div
         style={{
-          flex: 1,
+          flex: '0 1 auto',
           minHeight: 0,
           overflowY: 'auto',
-          padding: '14px 16px',
+          padding: '12px 16px 14px',
           display: 'flex',
           flexDirection: 'column',
-          gap: 12,
+          gap: 10,
         }}
       >
         <div

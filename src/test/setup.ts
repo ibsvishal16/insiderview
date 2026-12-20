@@ -80,6 +80,7 @@ if (typeof window !== 'undefined' && typeof window.ResizeObserver === 'undefined
 if (typeof HTMLCanvasElement !== 'undefined') {
   const getContextImpl = () => ({
     fillRect: () => {},
+    strokeRect: () => {},
     clearRect: () => {},
     getImageData: () => ({ data: new Uint8ClampedArray(4) }),
     putImageData: () => {},
@@ -108,7 +109,10 @@ if (typeof HTMLCanvasElement !== 'undefined') {
     clip: () => {},
     setLineDash: () => {},
     getLineDash: () => [],
+    strokeText: () => {},
+    roundRect: () => {},
     createLinearGradient: () => ({ addColorStop: () => {} }),
+    createRadialGradient: () => ({ addColorStop: () => {} }),
     canvas: { width: 960, height: 600 },
   });
 

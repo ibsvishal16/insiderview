@@ -74,18 +74,6 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
   };
-  if (type === 'bar') {
-    return (
-      <svg {...common}>
-        <line x1="7.5" y1="4" x2="7.5" y2="20" />
-        <line x1="4.5" y1="13.5" x2="7.5" y2="13.5" />
-        <line x1="7.5" y1="7.5" x2="10.5" y2="7.5" />
-        <line x1="16.5" y1="5" x2="16.5" y2="19" />
-        <line x1="13.5" y1="9" x2="16.5" y2="9" />
-        <line x1="16.5" y1="14.5" x2="19.5" y2="14.5" />
-      </svg>
-    );
-  }
   if (type === 'candlestick') {
     return (
       <svg {...common}>
@@ -131,25 +119,6 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
       </svg>
     );
   }
-  if (type === 'area') {
-    return (
-      <svg {...common}>
-        <polygon points="3.5,16.5 8.5,10 13.5,13.5 20.5,6 20.5,19 3.5,19" fill="currentColor" fillOpacity="0.16" stroke="none" />
-        <line x1="6" y1="18.5" x2="9.5" y2="13" strokeOpacity="0.45" strokeWidth={1.1} />
-        <line x1="10.5" y1="18.5" x2="14" y2="13.5" strokeOpacity="0.45" strokeWidth={1.1} />
-        <line x1="15" y1="18.5" x2="19.5" y2="11" strokeOpacity="0.45" strokeWidth={1.1} />
-        <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
-      </svg>
-    );
-  }
-  if (type === 'baseline') {
-    return (
-      <svg {...common}>
-        <line x1="3" y1="12.5" x2="21" y2="12.5" strokeDasharray="1.8 2" strokeOpacity="0.7" />
-        <polyline points="3.5,15.5 7,8.5 11.5,16 15.5,7.5 20.5,13.5" />
-      </svg>
-    );
-  }
   if (type === 'footprint') {
     return (
       <svg {...common}>
@@ -159,25 +128,6 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
         <line x1="11.5" y1="7.5" x2="18.5" y2="7.5" />
         <line x1="11.5" y1="12" x2="20" y2="12" />
         <line x1="11.5" y1="16.5" x2="16.5" y2="16.5" />
-      </svg>
-    );
-  }
-  if (type === 'volume-bars') {
-    return (
-      <svg {...common}>
-        <rect x="4.5" y="10" width="3.5" height="9.5" rx="0.4" />
-        <rect x="10.25" y="5" width="3.5" height="14.5" rx="0.4" />
-        <rect x="16" y="12.5" width="3.5" height="7" rx="0.4" />
-      </svg>
-    );
-  }
-  if (type === 'delta-bars') {
-    return (
-      <svg {...common}>
-        <line x1="3" y1="13" x2="21" y2="13" strokeOpacity="0.45" />
-        <rect x="4.5" y="6.5" width="3.5" height="6.5" rx="0.4" />
-        <rect x="10.25" y="13" width="3.5" height="6" rx="0.4" />
-        <rect x="16" y="5" width="3.5" height="8" rx="0.4" />
       </svg>
     );
   }
@@ -236,17 +186,6 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
       </svg>
     );
   }
-  if (type === 'reversal-bars') {
-    return (
-      <svg {...common}>
-        <rect x="4.5" y="10" width="5" height="9" rx="0.5" />
-        <line x1="7" y1="6.5" x2="7" y2="10" />
-        <rect x="14.5" y="6.5" width="5" height="9.5" rx="0.5" />
-        <polyline points="12.5,5 17,5 17,6.5" />
-        <line x1="17" y1="16" x2="17" y2="19.5" />
-      </svg>
-    );
-  }
   if (type === 'point-and-figure') {
     return (
       <svg {...common}>
@@ -263,40 +202,6 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
       </svg>
     );
   }
-  if (type === 'kagi') {
-    return (
-      <svg {...common}>
-        <polyline points="4,18.5 4,10 9.5,10 9.5,15.5 14.5,15.5 14.5,5.5 20,5.5 20,11.5" />
-      </svg>
-    );
-  }
-  if (type === 'hlc-bars') {
-    return (
-      <svg {...common}>
-        <line x1="8" y1="4.5" x2="8" y2="19.5" />
-        <line x1="8" y1="9" x2="11.5" y2="9" />
-        <line x1="16" y1="5.5" x2="16" y2="18.5" />
-        <line x1="16" y1="14" x2="19.5" y2="14" />
-      </svg>
-    );
-  }
-  if (type === 'step-line') {
-    return (
-      <svg {...common}>
-        <polyline points="3.5,16.5 9,16.5 9,10.5 15,10.5 15,6 20.5,6" />
-      </svg>
-    );
-  }
-  if (type === 'price-histogram') {
-    return (
-      <svg {...common}>
-        <line x1="5.5" y1="19.5" x2="5.5" y2="12" />
-        <line x1="10" y1="19.5" x2="10" y2="8" />
-        <line x1="14.5" y1="19.5" x2="14.5" y2="11" />
-        <line x1="19" y1="19.5" x2="19" y2="5.5" />
-      </svg>
-    );
-  }
   return (
     <svg {...common}>
       <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
@@ -305,26 +210,16 @@ const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, siz
 };
 
 const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string; group: string }> = [
-  { id: 'bar', label: 'Bars', short: 'Bars', group: 'candles' },
-  { id: 'hlc-bars', label: 'HLC bars', short: 'HLC', group: 'candles' },
   { id: 'candlestick', label: 'Candles', short: 'Candles', group: 'candles' },
   { id: 'hollow-candles', label: 'Hollow candles', short: 'Hollow', group: 'candles' },
-  { id: 'volume-candles', label: 'Volume Candles (Equivolume)', short: 'Vol Candles', group: 'candles' },
+  { id: 'volume-candles', label: 'Volume Candles', short: 'Vol Candles', group: 'candles' },
   { id: 'line', label: 'Line', short: 'Line', group: 'line' },
-  { id: 'step-line', label: 'Step line', short: 'Step Line', group: 'line' },
-  { id: 'price-histogram', label: 'Price histogram', short: 'Histogram', group: 'line' },
-  { id: 'area', label: 'Area', short: 'Area', group: 'area' },
-  { id: 'baseline', label: 'Baseline', short: 'Baseline', group: 'area' },
   { id: 'footprint', label: 'Footprint', short: 'Footprint', group: 'orderflow' },
-  { id: 'volume-bars', label: 'Volume bars', short: 'Vol Bars', group: 'orderflow' },
-  { id: 'delta-bars', label: 'Delta bars', short: 'Delta Bars', group: 'orderflow' },
   { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA', group: 'price' },
-  { id: 'renko', label: 'Renko (Classic / Mean / Uni)', short: 'Renko', group: 'price' },
+  { id: 'renko', label: 'Renko', short: 'Renko', group: 'price' },
   { id: 'line-break', label: 'Line break', short: 'Line break', group: 'price' },
-  { id: 'range-bars', label: 'Range (US/X/Z/XV)', short: 'Range', group: 'price' },
-  { id: 'reversal-bars', label: 'Reversal bars', short: 'Reversal', group: 'price' },
+  { id: 'range-bars', label: 'Range', short: 'Range', group: 'price' },
   { id: 'point-and-figure', label: 'Point & Figure', short: 'PnF', group: 'price' },
-  { id: 'kagi', label: 'Kagi', short: 'Kagi', group: 'price' },
 ];
 
 type OpenMenu = null | 'chartType' | 'timeframe' | 'layout';
@@ -387,9 +282,7 @@ export const TopToolbar: React.FC = () => {
   const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
   const isCompareModalOpen = useAppStore((s) => s.isCompareModalOpen);
   const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
-  const isCompareActive = useAppStore(
-    (s) => s.compareOverlayConfig.enabled || s.mansfieldRsConfig.enabled,
-  );
+  const isCompareActive = useAppStore((s) => s.compareOverlayConfig.enabled);
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const sessionFilterMode = useAppStore((s) => s.chartSettings.sessionFilterMode ?? 'ETH');
@@ -1427,7 +1320,7 @@ export const TopToolbar: React.FC = () => {
         {sessionFilterMode}
       </button>
 
-      {/* Compare Symbol & Mansfield RS Button */}
+      {/* Compare Symbol Button */}
       <button
         type="button"
         className={`tf-btn ${isCompareModalOpen || isCompareActive ? 'active' : ''}`}
@@ -1437,8 +1330,8 @@ export const TopToolbar: React.FC = () => {
           setOpenMenu(null);
           setCompareModalOpen(true);
         }}
-        title="Compare Symbol Overlay & Mansfield Relative Strength (RS Line)"
-        aria-label="Compare symbol and Mansfield RS"
+        title="Compare Symbol Overlay"
+        aria-label="Compare symbol overlay"
         style={{
           display: 'flex',
           alignItems: 'center',

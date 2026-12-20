@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import { CandlestickChartWorkspace } from '../components/chart/CandlestickChartWorkspace';
+import { getCanvasRenderedBubbles } from '../components/chart/bubble-layout';
 import { useAppStore } from '../store/useAppStore';
 import { backendClient } from '../services/backend-client';
 
@@ -96,16 +97,14 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       render(<CandlestickChartWorkspace />);
 
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        const canvas = screen.getByTestId('volume-bubbles-overlay');
+        const buyBalls = getCanvasRenderedBubbles(canvas).filter((b) => b.isLivePrint && b.side === 'BUY');
+        expect(buyBalls).toHaveLength(1);
+        // Hover tooltip shows exact unmutated trade values
+        expect(buyBalls[0].tooltip).toContain('🟢 LARGE BUY');
+        expect(buyBalls[0].tooltip).toContain('10.50');
+        expect(buyBalls[0].tooltip).toContain('65,000');
       });
-
-      // Hover tooltip shows exact unmutated trade values
-      const circle = screen.getByTestId('chart-3d-ball-buy').querySelector('circle');
-      expect(circle).toBeDefined();
-      const title = circle?.querySelector('title');
-      expect(title?.textContent).toContain('🟢 LARGE BUY');
-      expect(title?.textContent).toContain('10.50');
-      expect(title?.textContent).toContain('65,000');
     });
 
     it('generates deterministic fingerprint for missing trade IDs without Date.now() drift', async () => {
@@ -141,7 +140,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       render(<CandlestickChartWorkspace />);
 
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-sell')).toBeDefined();
+        const canvas = screen.getByTestId('volume-bubbles-overlay');
+        const sellBalls = getCanvasRenderedBubbles(canvas).filter((b) => b.isLivePrint && b.side === 'SELL');
+        expect(sellBalls).toHaveLength(1);
       });
 
       // On subsequent poll with identical trade, verify no duplicate bubble is created
@@ -149,7 +150,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
         await new Promise((r) => setTimeout(r, 50));
       });
 
-      const sellBalls = screen.getAllByTestId('chart-3d-ball-sell');
+      const sellBalls = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay')).filter(
+        (b) => b.isLivePrint && b.side === 'SELL',
+      );
       expect(sellBalls).toHaveLength(1);
     });
 
@@ -186,7 +189,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       render(<CandlestickChartWorkspace />);
 
       await waitFor(() => {
-        const buyBalls = screen.getAllByTestId('chart-3d-ball-buy');
+        const buyBalls = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay')).filter(
+          (b) => b.isLivePrint && b.side === 'BUY',
+        );
         expect(buyBalls).toHaveLength(2);
       });
     });
@@ -262,7 +267,11 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
           await Promise.resolve();
         });
 
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        expect(
+          getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay')).some(
+            (b) => b.isLivePrint && b.side === 'BUY',
+          ),
+        ).toBe(true);
 
         // Subsequent fetch fails with network timeout / error
         fetchSpy.mockRejectedValueOnce(new Error('ETIMEDOUT: Exchange gateway unreachable'));
@@ -274,7 +283,11 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
         });
 
         // Bubble MUST remain intact and visible
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        expect(
+          getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay')).some(
+            (b) => b.isLivePrint && b.side === 'BUY',
+          ),
+        ).toBe(true);
       } finally {
         vi.useRealTimers();
       }
@@ -347,8 +360,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
 
       // Step 1: Render on Spot
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
-        expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
+        const rendered = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay'));
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'BUY')).toBe(true);
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'SELL')).toBe(false);
       });
 
       // Step 2: Switch to Futures (same symbol BTCUSDT, different instrument identity)
@@ -363,8 +377,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
 
       // Verify Spot bubbles are cleared and Futures SELL ball is rendered
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-sell')).toBeDefined();
-        expect(screen.queryByTestId('chart-3d-ball-buy')).toBeNull();
+        const rendered = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay'));
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'SELL')).toBe(true);
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'BUY')).toBe(false);
       });
 
       // Step 3: Switch back to Spot
@@ -378,8 +393,9 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       rerender(<CandlestickChartWorkspace />);
 
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
-        expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
+        const rendered = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay'));
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'BUY')).toBe(true);
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'SELL')).toBe(false);
       });
     });
 
@@ -435,7 +451,8 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       rerender(<CandlestickChartWorkspace />);
 
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        const rendered = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay'));
+        expect(rendered.some((b) => b.isLivePrint && b.side === 'BUY')).toBe(true);
       });
 
       // Now delayed Spot response finally returns
@@ -468,12 +485,16 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       });
 
       // Stale Spot response MUST be rejected: SELL ball from BTCUSDT must NOT appear on ETHUSDT chart
-      expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
+      expect(
+        getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay')).some(
+          (b) => b.isLivePrint && b.side === 'SELL',
+        ),
+      ).toBe(false);
     });
   });
 
-  describe('4. Multi-Chart Instance-Scoped SVG IDs', () => {
-    it('generates unique scoped gradient and filter IDs per chart workspace', async () => {
+  describe('4. Multi-Chart Isolated Canvas Overlays', () => {
+    it('mounts independent HiDPI canvas overlays per chart workspace without shared ID collisions', async () => {
       let container: HTMLElement = document.createElement('div');
       await act(async () => {
         const res = render(
@@ -489,13 +510,11 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
         container = res.container;
       });
 
-      const gradients = container.querySelectorAll('radialGradient[id^="ball-3d-green-"]');
-      expect(gradients.length).toBe(2);
-      expect(gradients[0].id).not.toBe(gradients[1].id);
-
-      const redGradients = container.querySelectorAll('radialGradient[id^="ball-3d-red-"]');
-      expect(redGradients.length).toBe(2);
-      expect(redGradients[0].id).not.toBe(redGradients[1].id);
+      const canvases = container.querySelectorAll('canvas[data-testid="volume-bubbles-overlay"]');
+      expect(canvases.length).toBe(2);
+      expect(canvases[0]).not.toBe(canvases[1]);
+      expect(canvases[0].getAttribute('data-renderer')).toBe('canvas');
+      expect(canvases[1].getAttribute('data-renderer')).toBe('canvas');
     });
   });
 
@@ -532,13 +551,14 @@ describe('TASK: Large Order 3D Balls Final Engineering Audit Suite', () => {
       render(<CandlestickChartWorkspace />);
 
       await waitFor(() => {
-        expect(screen.getByTestId('chart-3d-ball-buy')).toBeDefined();
+        const buyBalls = getCanvasRenderedBubbles(screen.getByTestId('volume-bubbles-overlay')).filter(
+          (b) => b.isLivePrint && b.side === 'BUY',
+        );
+        expect(buyBalls).toHaveLength(1);
+        // Tooltip must contain original unrounded price and quantity
+        expect(buyBalls[0].tooltip).toContain('18.75');
+        expect(buyBalls[0].tooltip).toContain('64,321.5');
       });
-
-      // Tooltip must contain original unrounded price and quantity
-      const tooltip = screen.getByTestId('chart-3d-ball-buy').querySelector('title')?.textContent;
-      expect(tooltip).toContain('18.75');
-      expect(tooltip).toContain('64,321.5');
 
       // Original trade object must not have been mutated with layout fields
       expect((originalTrade as any).x).toBeUndefined();

@@ -93,7 +93,7 @@ const MULTI_DAY_CANDLES: CanonicalCandle[] = [
   },
 ];
 
-describe('Session Volume Profile & Periodic Volume Profile', () => {
+describe('Session Volume Profile (and Removed Periodic Volume Profile)', () => {
   beforeEach(() => {
     act(() => {
       useAppStore.setState({
@@ -105,17 +105,13 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
           ...useAppStore.getState().svpSettings,
           enabled: false,
         },
-        pvpSettings: {
-          ...useAppStore.getState().pvpSettings,
-          enabled: false,
-        },
         isFRVPSettingsModalOpen: false,
         isIndicatorsModalOpen: false,
       });
     });
   });
 
-  it('toggles Session Volume Profile and Periodic Volume Profile from RightMarketDock Layers menu', () => {
+  it('toggles Session Volume Profile from RightMarketDock Layers menu and keeps removed PVP absent', () => {
     render(<RightMarketDock />);
 
     // Open Layers popover and expand Volume Profile section
@@ -135,17 +131,8 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
     fireEvent.click(svpToggle);
     expect(useAppStore.getState().svpSettings.enabled).toBe(false);
 
-    // PVP Toggle
-    const pvpToggle = screen.getByTestId('layer-toggle-pvp');
-    expect(pvpToggle).toBeInTheDocument();
-    expect(pvpToggle).toHaveTextContent('Periodic Volume Profile');
-    expect(pvpToggle.querySelector('.layer-status-badge')).toBeNull(); // no ON/OFF text badge
-
-    fireEvent.click(pvpToggle);
-    expect(useAppStore.getState().pvpSettings.enabled).toBe(true);
-
-    fireEvent.click(pvpToggle);
-    expect(useAppStore.getState().pvpSettings.enabled).toBe(false);
+    // PVP Toggle must be absent
+    expect(screen.queryByTestId('layer-toggle-pvp')).toBeNull();
   });
 
   it('opens Session Volume Profile settings modal from RightMarketDock gear icon', () => {
@@ -169,42 +156,7 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
     expect(within(modal).getByText('Session Volume Profile')).toBeInTheDocument();
   });
 
-  it('opens Periodic Volume Profile settings modal from RightMarketDock gear icon and selects period in inputs', () => {
-    render(
-      <>
-        <RightMarketDock />
-        <FRVPSettingsModal />
-      </>
-    );
-
-    const layersBtn = screen.getByTestId('chart-layers-dropdown-btn');
-    fireEvent.click(layersBtn);
-    fireEvent.click(screen.getByTestId('layers-section-volumeProfile'));
-
-    // Open PVP Settings
-    const pvpGear = screen.getByTestId('layer-pvp-settings-btn');
-    fireEvent.click(pvpGear);
-
-    const modal = screen.getByTestId('frvp-settings-modal');
-    expect(modal).toBeInTheDocument();
-    expect(within(modal).getByText('Periodic Volume Profile')).toBeInTheDocument();
-
-    // Verify Period dropdown exists under Inputs tab
-    const periodSelect = screen.getByTestId('pvp-input-period') as HTMLSelectElement;
-    expect(periodSelect).toBeInTheDocument();
-    expect(periodSelect.value).toBe('1W');
-
-    // Change period to 1D
-    fireEvent.change(periodSelect, { target: { value: '1D' } });
-    expect(periodSelect.value).toBe('1D');
-
-    // Click OK to save
-    const okBtn = screen.getByTestId('frvp-ok-btn');
-    fireEvent.click(okBtn);
-    expect(useAppStore.getState().pvpSettings.period).toBe('1D');
-  });
-
-  it('toggles SVP and PVP from IndicatorsModal Profiles tab', () => {
+  it('toggles SVP from IndicatorsModal Profiles tab while keeping removed PVP absent', () => {
     act(() => {
       useAppStore.setState({ isIndicatorsModalOpen: true });
     });
@@ -220,10 +172,7 @@ describe('Session Volume Profile & Periodic Volume Profile', () => {
     fireEvent.click(svpItem);
     expect(useAppStore.getState().svpSettings.enabled).toBe(true);
 
-    const pvpItem = screen.getByTestId('script-row-periodic_volume_profile');
-    expect(pvpItem).toHaveTextContent('Periodic volume profile');
-    fireEvent.click(pvpItem);
-    expect(useAppStore.getState().pvpSettings.enabled).toBe(true);
+    expect(screen.queryByTestId('script-row-periodic_volume_profile')).toBeNull();
   });
 
   it('renders MultiSessionVolumeProfileOverlay on lower timeframe and supports double-click to open settings', () => {

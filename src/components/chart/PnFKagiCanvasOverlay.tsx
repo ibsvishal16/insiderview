@@ -34,7 +34,7 @@ export const PnFKagiCanvasOverlay: React.FC<PnFKagiCanvasOverlayProps> = React.m
     const shouldRender =
       isCandleVisible &&
       !isFootprintOverlayActive &&
-      (activeChartType === 'point-and-figure' || activeChartType === 'kagi');
+      activeChartType === 'point-and-figure';
 
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -170,105 +170,6 @@ export const PnFKagiCanvasOverlay: React.FC<PnFKagiCanvasOverlayProps> = React.m
             }
             ctx.stroke();
           }
-        } else if (activeChartType === 'kagi') {
-          const margin = Math.max(60, barSpacing * 3);
-          const yangWidth = Math.max(2.4, Math.min(3.4, (chartSettings.lineWidth ?? 2) + 1.1));
-          const yinWidth = Math.max(1.1, Math.min(1.8, (chartSettings.lineWidth ?? 2) * 0.7));
-          ctx.lineCap = 'square';
-          ctx.lineJoin = 'miter';
-
-          let prevX: number | null = null;
-          let prevYang: boolean | null = null;
-
-          for (let i = startIdx; i <= endIdx; i += 1) {
-            const bar = bars[i];
-            const rawX = ctrl.logicalToCoordinate(i);
-            if (rawX === null || !Number.isFinite(rawX)) {
-              prevX = null;
-              prevYang = null;
-              continue;
-            }
-            const x = pLeft + rawX;
-            const inView =
-              (x >= pLeft - margin && x <= pLeft + pWidth + margin) ||
-              (prevX !== null && prevX >= pLeft - margin && prevX <= pLeft + pWidth + margin);
-
-            const endYang = bar.kagiIsYang !== undefined ? bar.kagiIsYang : bar.isBullish;
-            if (!inView) {
-              prevX = x;
-              prevYang = endYang;
-              continue;
-            }
-
-            const rawYOpen = ctrl.priceToCoordinate(bar.open);
-            const rawYClose = ctrl.priceToCoordinate(bar.close);
-            if (rawYOpen === null || rawYClose === null) {
-              prevX = null;
-              prevYang = null;
-              continue;
-            }
-
-            const yOpen = pTop + rawYOpen;
-            const yClose = pTop + rawYClose;
-            const hasFlip =
-              typeof bar.kagiFlipPrice === 'number' &&
-              Number.isFinite(bar.kagiFlipPrice) &&
-              ((bar.close > bar.open && bar.kagiFlipPrice > bar.open && bar.kagiFlipPrice < bar.close) ||
-                (bar.close < bar.open && bar.kagiFlipPrice < bar.open && bar.kagiFlipPrice > bar.close));
-            const startYang = hasFlip ? !endYang : prevYang ?? endYang;
-
-            if (inView) {
-              // 1. Horizontal shoulder/waist connector from prior column to current column
-              if (prevX !== null && Math.abs(x - prevX) > 0.2) {
-                ctx.strokeStyle = startYang ? bullColor : bearColor;
-                ctx.lineWidth = startYang ? yangWidth : yinWidth;
-                ctx.beginPath();
-                ctx.moveTo(prevX, yOpen);
-                ctx.lineTo(x, yOpen);
-                ctx.stroke();
-              }
-
-              // 2. Vertical Kagi leg (with exact Yang <-> Yin flip at shoulder/waist breakout level)
-              if (hasFlip && bar.kagiFlipPrice !== null && bar.kagiFlipPrice !== undefined) {
-                const rawYFlip = ctrl.priceToCoordinate(bar.kagiFlipPrice);
-                if (rawYFlip !== null) {
-                  const yFlip = pTop + rawYFlip;
-                  // Pre-breakout segment
-                  ctx.strokeStyle = startYang ? bullColor : bearColor;
-                  ctx.lineWidth = startYang ? yangWidth : yinWidth;
-                  ctx.beginPath();
-                  ctx.moveTo(x, yOpen);
-                  ctx.lineTo(x, yFlip);
-                  ctx.stroke();
-
-                  // Post-breakout segment
-                  ctx.strokeStyle = endYang ? bullColor : bearColor;
-                  ctx.lineWidth = endYang ? yangWidth : yinWidth;
-                  ctx.beginPath();
-                  ctx.moveTo(x, yFlip);
-                  ctx.lineTo(x, yClose);
-                  ctx.stroke();
-                } else {
-                  ctx.strokeStyle = endYang ? bullColor : bearColor;
-                  ctx.lineWidth = endYang ? yangWidth : yinWidth;
-                  ctx.beginPath();
-                  ctx.moveTo(x, yOpen);
-                  ctx.lineTo(x, yClose);
-                  ctx.stroke();
-                }
-              } else {
-                ctx.strokeStyle = endYang ? bullColor : bearColor;
-                ctx.lineWidth = endYang ? yangWidth : yinWidth;
-                ctx.beginPath();
-                ctx.moveTo(x, yOpen);
-                ctx.lineTo(x, yClose);
-                ctx.stroke();
-              }
-            }
-
-            prevX = x;
-            prevYang = endYang;
-          }
         }
 
         ctx.restore();
@@ -308,8 +209,6 @@ export const PnFKagiCanvasOverlay: React.FC<PnFKagiCanvasOverlayProps> = React.m
       chartSettings.pnfBoxSize,
       chartSettings.pnfReversalBoxes,
       chartSettings.pnfSource,
-      chartSettings.kagiReversalMode,
-      chartSettings.kagiReversalAmount,
       svgTick,
     ]);
 

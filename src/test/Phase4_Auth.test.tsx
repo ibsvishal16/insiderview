@@ -170,6 +170,9 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
 
     await waitFor(() => {
       expect(screen.getByTestId('auth-screen')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-showcase-stage')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-mini-terminal')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-logo-reveal-stage')).toBeInTheDocument();
     });
 
     // Chart tabs must strictly NOT be visible on the auth / login screen
@@ -527,6 +530,9 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
     });
     await waitFor(() => {
       expect(screen.getByTestId('auth-screen')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-showcase-stage')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-mini-terminal')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-logo-reveal-stage')).toBeInTheDocument();
     });
 
     // Chart tabs must strictly NOT be visible on the auth / login screen
@@ -637,6 +643,9 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
 
     await waitFor(() => {
       expect(screen.getByTestId('auth-screen')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-showcase-stage')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-mini-terminal')).toBeInTheDocument();
+      expect(screen.getByTestId('auth-logo-reveal-stage')).toBeInTheDocument();
     });
 
     // Chart tabs must strictly NOT be visible on the auth / login screen

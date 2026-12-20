@@ -15,7 +15,11 @@ import type {
   VolumeProfileSettings,
 } from '../../types/market';
 import { useAppStore } from '../../store/useAppStore';
-import { alignForexMultiHourBucketOpenMs, isForexNyInstrument } from '../../utils/timeframe';
+import {
+  alignForexMultiHourBucketOpenMs,
+  getForexNyTradingDayStartMs,
+  isForexNyInstrument,
+} from '../../utils/timeframe';
 
 export interface MultiSessionVolumeProfileHandle {
   requestDraw: () => void;
@@ -85,7 +89,17 @@ export function getPeriodDurationMinutes(period: '1D' | '1W' | '1M' | '4h' | '1h
   }
 }
 
-function getSessionKey(timestampMs: number): string {
+export function getSessionKey(
+  timestampMs: number,
+  options?: { isForexNy?: boolean; isIndianMarket?: boolean },
+): string {
+  if (options?.isForexNy) {
+    return `NY:${getForexNyTradingDayStartMs(timestampMs)}`;
+  }
+  if (options?.isIndianMarket) {
+    // IST (+5:30) trading day boundary for NSE/BSE/MCX
+    return `IST:${Math.floor((timestampMs + 5.5 * 3_600_000) / 86_400_000)}`;
+  }
   // Fast integer UTC day index (zero Date object allocation per bar across 43,200 bars)
   return `D:${Math.floor(timestampMs / 86_400_000)}`;
 }
@@ -94,6 +108,7 @@ function getPeriodicKey(
   timestampMs: number,
   period: '1D' | '1W' | '1M' | '4h' | '1h' = '1W',
   isForexNy = false,
+  isIndianMarket = false,
 ): string {
   if (period === '1h') {
     return `H1:${Math.floor(timestampMs / 3_600_000)}`;
@@ -105,7 +120,7 @@ function getPeriodicKey(
     return `H4:${bucketOpen}`;
   }
   if (period === '1D') {
-    return getSessionKey(timestampMs);
+    return getSessionKey(timestampMs, { isForexNy, isIndianMarket });
   }
   if (period === '1W') {
     // Unix epoch 1970-01-01 was a Thursday (+3 days from Monday)
@@ -156,13 +171,23 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
           }
         : null,
     );
+    const provUpper = String(instrument?.dataProvider || '').toUpperCase();
+    const idUpper = String(instrument?.id || '').toUpperCase();
+    const isIndianMarket =
+      provUpper === 'FYERS' ||
+      provUpper === 'NSE' ||
+      provUpper === 'BSE' ||
+      provUpper === 'MCX' ||
+      idUpper.startsWith('FYERS:') ||
+      idUpper.startsWith('NSE:') ||
+      idUpper.startsWith('MCX:');
     const groupsMap = new Map<string, CanonicalCandle[]>();
     for (let i = 0; i < candles.length; i++) {
       const c = candles[i];
       const key =
         mode === 'session'
-          ? getSessionKey(c.openTimeMs)
-          : getPeriodicKey(c.openTimeMs, selectedPeriod, isForexNy);
+          ? getSessionKey(c.openTimeMs, { isForexNy, isIndianMarket })
+          : getPeriodicKey(c.openTimeMs, selectedPeriod, isForexNy, isIndianMarket);
       let arr = groupsMap.get(key);
       if (!arr) {
         arr = [];
@@ -623,7 +648,8 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
     const controller = controllerRef.current;
     if (!controller || !isEnabled) return;
     let rafId = 0;
-    const unsub = controller.subscribeVisibleRangeChange(() => {
+    let lastViewportSig = '';
+    const schedule = () => {
       if (rafId !== 0) return;
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         rafId = window.requestAnimationFrame(() => {
@@ -633,9 +659,24 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       } else {
         drawOverlayRef.current();
       }
+    };
+    const unsubRange = controller.subscribeVisibleRangeChange(() => {
+      lastViewportSig = controller.getViewportSyncSignature?.() ?? '';
+      schedule();
     });
+    const unsubPaint =
+      typeof controller.subscribeAfterPaint === 'function'
+        ? controller.subscribeAfterPaint(() => {
+            const sig = controller.getViewportSyncSignature?.() ?? '';
+            if (sig && sig !== lastViewportSig) {
+              lastViewportSig = sig;
+              schedule();
+            }
+          })
+        : () => {};
     return () => {
-      unsub();
+      unsubRange();
+      unsubPaint();
       if (rafId !== 0 && typeof window !== 'undefined') {
         window.cancelAnimationFrame(rafId);
       }
@@ -658,7 +699,7 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       }}
       onDoubleClick={(e) => {
         e.stopPropagation();
-        openFRVPSettingsModal(mode === 'session' ? 'svp' : 'pvp');
+        openFRVPSettingsModal('svp');
       }}
     >
       <canvas

@@ -586,10 +586,15 @@ export class StorageEngine {
 
   public ingestDepthSnapshot(snapshot: StoredDepthSnapshot): void {
     if (!this.isStarted() || !snapshot.instrumentId || !Number.isFinite(snapshot.timestampMs)) return;
-    const cleanLevels = (levels: StoredDepthSnapshot['bids']) => levels
-      .slice(0, 200)
-      .filter((level) => Number.isFinite(level.price) && level.price > 0 && Number.isFinite(level.quantity) && level.quantity > 0)
-      .map((level) => ({ price: level.price, quantity: level.quantity }));
+    const cleanLevels = (levels: StoredDepthSnapshot['bids']) =>
+      levels
+        .slice(0, 200)
+        .filter((level) => Number.isFinite(level.price) && level.price > 0 && Number.isFinite(level.quantity) && level.quantity > 0)
+        .map((level) =>
+          typeof level.orderCount === 'number' && Number.isFinite(level.orderCount) && level.orderCount >= 0
+            ? { price: level.price, quantity: level.quantity, orderCount: Math.trunc(level.orderCount) }
+            : { price: level.price, quantity: level.quantity },
+        );
     const normalized: StoredDepthSnapshot = {
       ...snapshot,
       instrumentId: snapshot.instrumentId.trim().toUpperCase(),
@@ -613,7 +618,25 @@ export class StorageEngine {
   public async getDepthSnapshots(filter: DepthSnapshotQueryFilter): Promise<StoredDepthSnapshot[]> {
     if (!this.isStarted()) return [];
     if (this.pendingDepthSnapshots.length > 0) await this.flushWriteBuffer();
-    return this.marketStore.queryDepthSnapshots(filter);
+    const effectiveEndMs =
+      typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) &&
+      typeof filter.replayCursorMs === 'number' && Number.isFinite(filter.replayCursorMs)
+        ? Math.min(filter.endTimeMs, filter.replayCursorMs)
+        : typeof filter.replayCursorMs === 'number' && Number.isFinite(filter.replayCursorMs)
+          ? filter.replayCursorMs
+          : typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs)
+            ? filter.endTimeMs
+            : undefined;
+    const rows = await this.marketStore.queryDepthSnapshots({
+      ...filter,
+      ...(effectiveEndMs !== undefined ? { endTimeMs: Math.trunc(effectiveEndMs) } : {}),
+    });
+    // Strict Bar Replay boundary enforcement: never return any snapshot newer than effectiveEndMs
+    if (effectiveEndMs !== undefined) {
+      const cutoff = Math.trunc(effectiveEndMs);
+      return rows.filter((row) => row.timestampMs <= cutoff);
+    }
+    return rows;
   }
 
   /** Deterministically drain all queued market writes into DuckDB (safe under concurrent callers). */

@@ -1,13 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUp,
   Bot,
+  Camera,
   Check,
+  ChevronDown,
   Code2,
   Copy,
+  Crosshair,
   ExternalLink,
   KeyRound,
+  MessageSquarePlus,
+  NotebookPen,
+  PanelRightClose,
   Play,
-  Send,
+  Plus,
   Settings,
   Sparkles,
   Trash2,
@@ -16,7 +23,21 @@ import {
 import { backendClient } from '../../services/backend-client';
 import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
+import {
+  buildAiLiveContext,
+  computeAiChartLevels,
+  formatAiPrice,
+} from '../../utils/aiLiveContext';
+import { captureActiveChartDataUrl } from '../../utils/chart-screenshot';
 import { WELCOME_FOLLOW_UPS } from '../../utils/offlineAiKnowledge';
+import {
+  createDefaultDrawingVisibility,
+  getDefaultDrawingStyleForTool,
+  type ChartDrawingObject,
+} from '../../chart-engine/drawing-tools';
+
+const AI_CHAT_HISTORY_STORAGE_KEY = 'insiderview_ai_chat_history_v1';
+const AI_CHAT_SESSIONS_STORAGE_KEY = 'insiderview_ai_chat_sessions_v2';
 
 interface ChatMessage {
   id: string;
@@ -26,8 +47,129 @@ interface ChatMessage {
   suggestedCode?: string | null;
   suggestedMode?: 'indicator' | 'backtest';
   suggestedName?: string;
+  imageDataUrl?: string | null;
   followUps?: string[];
   error?: string;
+}
+
+interface StoredChatSession {
+  id: string;
+  title: string;
+  updatedAtMs: number;
+  messages: ChatMessage[];
+}
+
+const DEFAULT_WELCOME_MESSAGE: ChatMessage = {
+  id: 'welcome',
+  role: 'assistant',
+  modeUsed: 'normal',
+  text:
+    'Hello! I am **Insiderview Assistant**. How can I help you today?\n\n' +
+    'Aap mujhse **Insiderview Desktop** ke kisi bhi feature, live chart structure, Trading Journal review, ya Python strategy code ke baare mein Hinglish ya English mein pooch sakte hain — **100% Free (No API Key needed)**, ya **Gemini API** mode me chart vision analysis karein.',
+  followUps: [...WELCOME_FOLLOW_UPS],
+};
+
+let sessionAiMessagesCache: ChatMessage[] | null = null;
+let sessionAiSessionsCache: StoredChatSession[] | null = null;
+
+export function resetAiChatSessionCache(): void {
+  sessionAiMessagesCache = null;
+  sessionAiSessionsCache = null;
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
+      window.localStorage.removeItem(AI_CHAT_HISTORY_STORAGE_KEY);
+      window.localStorage.removeItem(AI_CHAT_SESSIONS_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore unavailable storage
+  }
+}
+
+function loadPersistedAiMessages(): ChatMessage[] {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      const raw = window.localStorage.getItem(AI_CHAT_HISTORY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const valid = parsed.filter(
+            (m): m is ChatMessage =>
+              Boolean(m) &&
+              typeof m.id === 'string' &&
+              (m.role === 'user' || m.role === 'assistant') &&
+              typeof m.text === 'string',
+          );
+          if (valid.length > 0) return valid.slice(-40);
+        }
+      }
+    }
+  } catch {
+    // Fall through to in-session cache
+  }
+  if (sessionAiMessagesCache && sessionAiMessagesCache.length > 0) {
+    return sessionAiMessagesCache;
+  }
+  return [DEFAULT_WELCOME_MESSAGE];
+}
+
+function persistAiMessages(msgs: ChatMessage[]): void {
+  const trimmed = msgs.slice(-40);
+  let imgSeen = 0;
+  const compacted = [...trimmed]
+    .reverse()
+    .map((m) => {
+      if (!m.imageDataUrl) return m;
+      imgSeen += 1;
+      return imgSeen <= 3 ? m : { ...m, imageDataUrl: null };
+    })
+    .reverse();
+  sessionAiMessagesCache = compacted;
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(AI_CHAT_HISTORY_STORAGE_KEY, JSON.stringify(compacted));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadPersistedSessions(): StoredChatSession[] {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      const raw = window.localStorage.getItem(AI_CHAT_SESSIONS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter(
+            (s): s is StoredChatSession =>
+              Boolean(s) &&
+              typeof s.id === 'string' &&
+              typeof s.title === 'string' &&
+              Array.isArray(s.messages),
+          );
+          return valid.slice(0, 12);
+        }
+      }
+    }
+  } catch {
+    // Fallback
+  }
+  return sessionAiSessionsCache ? [...sessionAiSessionsCache] : [];
+}
+
+function persistSessions(sessions: StoredChatSession[]): void {
+  const capped = sessions.slice(0, 12).map((s) => ({
+    ...s,
+    messages: s.messages.slice(-30).map((m) => ({ ...m, imageDataUrl: null })),
+  }));
+  sessionAiSessionsCache = capped;
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(AI_CHAT_SESSIONS_STORAGE_KEY, JSON.stringify(capped));
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 /** Lightweight inline formatter for **bold** and `code` inside assistant bubbles */
@@ -49,7 +191,7 @@ function renderFormattedChatText(text: string): React.ReactNode {
             padding: '1px 5px',
             borderRadius: 4,
             background: 'rgba(56, 189, 248, 0.14)',
-            color: '#7DD3FC',
+            color: '#38BDF8',
             fontSize: '0.92em',
             fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
           }}
@@ -61,15 +203,6 @@ function renderFormattedChatText(text: string): React.ReactNode {
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });
 }
-
-const QUICK_PROMPTS: Array<{ label: string; prompt: string }> = [
-  { label: 'ETH/RTH & Compare RS', prompt: 'ETH RTH aur Compare Mansfield RS ka kya kaam hai?' },
-  { label: 'SMC & Key Levels', prompt: 'Key Structural Levels (CPR/ORB) aur SMC (BOS/CHoCH/FVG) kaise use kare?' },
-  { label: 'MTF + Position Sizer', prompt: 'MTF Indicators aur R:R Position Sizer 1-click trade kaise use kare?' },
-  { label: 'Trendline & Telegram Alerts', prompt: 'Trendline, Indicator aur Telegram alerts kaise setup kare?' },
-  { label: 'Color Linking & Hotkeys', prompt: 'Top right Unlinked Blue Green Red color linking kya hai?' },
-  { label: 'EMA Crossover Python code', prompt: 'EMA crossover strategy ka backtest Python code do' },
-];
 
 const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
 
@@ -83,12 +216,29 @@ function inferDraftName(promptHint: string, suggestedMode: 'indicator' | 'backte
   return suggestedMode === 'backtest' ? 'AI Custom Strategy' : 'AI Custom Indicator';
 }
 
-export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = false }) => {
+const SOFTWARE_GUIDE_CHIPS: Array<{ label: string; prompt: string }> = [
+  { label: 'ETH / RTH & Compare', prompt: 'ETH RTH aur Compare Symbol Overlay ka kya kaam hai?' },
+  { label: 'Volume & Delta Profile', prompt: 'Volume Profile, Delta Profile & VWAP kya hai?' },
+  { label: 'Alerts & Telegram', prompt: 'Trendline, Indicator aur Telegram alerts kaise setup kare?' },
+  { label: 'EMA Strategy Code', prompt: 'EMA crossover strategy ka backtest Python code do' },
+];
+
+export const AiAssistantModal: React.FC<{
+  embedded?: boolean;
+  dockSide?: 'right' | 'modal';
+}> = ({ embedded = false, dockSide = 'modal' }) => {
   const isOpen = useAppStore((s) => s.isAiAssistantOpen);
   const setIsOpen = useAppStore((s) => s.setAiAssistantOpen);
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
   const openPythonStudioWithDraft = useAppStore((s) => s.openPythonStudioWithDraft);
+  const aiAssistantPanelWidth = useAppStore((s) => s.aiAssistantPanelWidth);
+  const setAiAssistantPanelWidth = useAppStore((s) => s.setAiAssistantPanelWidth);
+  const addDrawing = useAppStore((s) => s.addDrawing);
+  const removeDrawing = useAppStore((s) => s.removeDrawing);
+
+  const isRightDocked = dockSide === 'right' && !embedded;
   const isVisible = embedded || isOpen;
+
   const handleClose = useCallback(() => {
     if (embedded) {
       setPaperBottomPanelOpen(false);
@@ -96,12 +246,17 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
       setIsOpen(false);
     }
   }, [embedded, setIsOpen, setPaperBottomPanelOpen]);
+
   const appTheme = useAppStore((s) => s.appTheme);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const activeChartType = useAppStore((s) => s.activeChartType);
   const candles = useAppStore((s) => s.candles);
   const indicators = useAppStore((s) => s.indicators);
+  const paperPositions = useAppStore((s) => s.paperPositions);
+  const liveOrders = useAppStore((s) => s.liveOrders);
+  const journalEntries = useAppStore((s) => s.journalEntries);
 
   const [mode, setMode] = useState<'normal' | 'api'>('normal');
   const [hasApiKey, setHasApiKey] = useState(false);
@@ -112,42 +267,77 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
   const [showSettings, setShowSettings] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
 
-  const [messages, setMessages] = useState<ChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      modeUsed: 'normal',
-      text:
-        'Hello! I am **Insiderview Assistant**. How can I help you today?\n\n' +
-        'Aap mujhse **Insiderview Desktop** ke kisi bhi feature, button, indicator, chart type, alert ya trading tool ke baare mein Hinglish ya English mein pooch sakte hain — **100% Free (No API Key needed)**.',
-      followUps: [...WELCOME_FOLLOW_UPS],
-    },
-  ]);
+  const [messages, setMessages] = useState<ChatMessage[]>(() => loadPersistedAiMessages());
+  const [sessions, setSessions] = useState<StoredChatSession[]>(() => loadPersistedSessions());
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => `chat_${Date.now()}`);
+  const [chatMenuOpen, setChatMenuOpen] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+
   const [inputText, setInputText] = useState('');
   const [sending, setSending] = useState(false);
+  const [capturingVision, setCapturingVision] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
 
+  const [isResizing, setIsResizing] = useState(false);
+  const resizeDragRef = useRef<{ startX: number; startW: number } | null>(null);
+
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const lastUserPromptRef = useRef<string>('');
+  const chatMenuRef = useRef<HTMLDivElement | null>(null);
+  const plusMenuRef = useRef<HTMLDivElement | null>(null);
 
-  const palette = useMemo(() => {
-    const isLight = appTheme === 'light';
-    const isMidnight = appTheme === 'midnight';
-    return {
-      overlay: 'rgba(2, 6, 15, 0.72)',
-      bg: isLight ? '#F8FAFC' : isMidnight ? '#040812' : '#0B1220',
-      panel: isLight ? '#FFFFFF' : isMidnight ? '#080F1D' : '#111A2E',
-      panelAlt: isLight ? '#F1F5F9' : '#0D1526',
-      border: isLight ? '#CBD5E1' : '#1E293B',
-      text: isLight ? '#0F172A' : '#E2E8F0',
-      subText: isLight ? '#475569' : '#94A3B8',
-      userBubble: isLight ? '#E0F2FE' : 'rgba(56, 189, 248, 0.16)',
-      assistantBubble: isLight ? '#F1F5F9' : '#141F35',
-      codeBg: isLight ? '#0F172A' : '#050912',
-      accent: '#38BDF8',
+  const hasConversation = useMemo(
+    () => messages.some((m) => m.id !== 'welcome'),
+    [messages],
+  );
+
+  const activeChatTitle = useMemo(() => {
+    const firstUser = messages.find((m) => m.role === 'user');
+    if (!firstUser) return 'New chat';
+    const raw = firstUser.text.trim();
+    return raw.length > 26 ? `${raw.slice(0, 26)}…` : raw;
+  }, [messages]);
+
+  useEffect(() => {
+    persistAiMessages(messages);
+  }, [messages]);
+
+  // Close popovers on outside click
+  useEffect(() => {
+    if (!chatMenuOpen && !plusMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (chatMenuOpen && chatMenuRef.current && !chatMenuRef.current.contains(e.target as Node)) {
+        setChatMenuOpen(false);
+      }
+      if (plusMenuOpen && plusMenuRef.current && !plusMenuRef.current.contains(e.target as Node)) {
+        setPlusMenuOpen(false);
+      }
     };
-  }, [appTheme]);
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [chatMenuOpen, plusMenuOpen]);
+
+  // Right-side split resize drag handler (matches Custom Script & reference divider pill)
+  useEffect(() => {
+    if (!isResizing) return;
+    const onMove = (e: MouseEvent) => {
+      const drag = resizeDragRef.current;
+      if (!drag) return;
+      const delta = drag.startX - e.clientX;
+      setAiAssistantPanelWidth(drag.startW + delta);
+    };
+    const onUp = () => {
+      resizeDragRef.current = null;
+      setIsResizing(false);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [isResizing, setAiAssistantPanelWidth]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -155,6 +345,73 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
       setToastMsg((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
+
+  const archiveCurrentSession = useCallback(
+    (msgsToSave: ChatMessage[]) => {
+      const userMsgs = msgsToSave.filter((m) => m.role === 'user');
+      if (userMsgs.length === 0) return;
+      const title =
+        userMsgs[0].text.trim().slice(0, 36) || `${selectedSymbol} (${activeTimeframe})`;
+      setSessions((prev) => {
+        const next: StoredChatSession[] = [
+          { id: activeSessionId, title, updatedAtMs: Date.now(), messages: msgsToSave },
+          ...prev.filter((s) => s.id !== activeSessionId),
+        ].slice(0, 12);
+        persistSessions(next);
+        return next;
+      });
+    },
+    [activeSessionId, activeTimeframe, selectedSymbol],
+  );
+
+  const handleStartNewChat = useCallback(() => {
+    archiveCurrentSession(messages);
+    setActiveSessionId(`chat_${Date.now()}`);
+    setMessages([DEFAULT_WELCOME_MESSAGE]);
+    persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
+    setChatMenuOpen(false);
+  }, [archiveCurrentSession, messages]);
+
+  const handleSelectSession = useCallback(
+    (session: StoredChatSession) => {
+      if (session.id !== activeSessionId) {
+        archiveCurrentSession(messages);
+        setActiveSessionId(session.id);
+        setMessages(session.messages.length > 0 ? session.messages : [DEFAULT_WELCOME_MESSAGE]);
+      }
+      setChatMenuOpen(false);
+    },
+    [activeSessionId, archiveCurrentSession, messages],
+  );
+
+  const handleClearChat = useCallback(() => {
+    setActiveSessionId(`chat_${Date.now()}`);
+    setMessages([DEFAULT_WELCOME_MESSAGE]);
+    persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
+    setChatMenuOpen(false);
+    showToast('Chat history cleared.');
+  }, [showToast]);
+
+  const isLight = appTheme === 'light';
+  const palette = useMemo(() => {
+    const isMidnight = appTheme === 'midnight';
+    return {
+      overlay: 'rgba(2, 6, 15, 0.55)',
+      bg: isLight ? '#FFFFFF' : isMidnight ? '#090D16' : '#111520',
+      panel: isLight ? '#FFFFFF' : isMidnight ? '#0B101B' : '#0E121C',
+      panelAlt: isLight ? '#F3F4F6' : '#161B28',
+      pillBg: isLight ? '#F1F3F6' : 'rgba(148, 163, 184, 0.1)',
+      pillHover: isLight ? '#E5E7EB' : 'rgba(148, 163, 184, 0.16)',
+      border: isLight ? '#E5E7EB' : 'rgba(148, 163, 184, 0.16)',
+      inputBorder: isLight ? '#D1D5DB' : 'rgba(148, 163, 184, 0.24)',
+      text: isLight ? '#0F172A' : '#E2E8F0',
+      subText: isLight ? '#64748B' : '#94A3B8',
+      userBubble: isLight ? '#EFF6FF' : 'rgba(41, 98, 255, 0.16)',
+      assistantBubble: isLight ? '#F8FAFC' : '#151B2B',
+      codeBg: '#0B0F1A',
+      accent: '#2962FF',
+    };
+  }, [appTheme, isLight]);
 
   useEffect(() => {
     if (!isVisible) return;
@@ -179,7 +436,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
   }, [isVisible]);
 
   useEffect(() => {
-    if (embedded || !isOpen) return;
+    if (embedded || isRightDocked || !isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setIsOpen(false);
@@ -187,7 +444,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [embedded, isOpen, setIsOpen]);
+  }, [embedded, isRightDocked, isOpen, setIsOpen]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -216,7 +473,7 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
       if (clearKey) {
         setApiKeyInput('');
         setMode('normal');
-        showToast('Gemini API key cleared. Switched to Normal Mode.');
+        showToast('Gemini API key cleared. Switched to Free Guide Mode.');
       } else {
         if (apiKeyInput.trim()) {
           setApiKeyInput('');
@@ -230,7 +487,10 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
   };
 
   const handleOpenGeminiWeb = async () => {
-    const userDraft = inputText.trim() || lastUserPromptRef.current || 'Write a Python indicator or strategy for this chart.';
+    const userDraft =
+      inputText.trim() ||
+      lastUserPromptRef.current ||
+      `Analyze ${selectedSymbol} (${activeTimeframe}) or write a Custom Script strategy.`;
     const fullPrompt = [
       'You are helping me inside Insiderview Desktop (Trading & Orderflow Platform).',
       `Chart Context: Symbol=${selectedSymbol}, Timeframe=${activeTimeframe}, ChartType=${activeChartType}, Candles=${candles.length}, ActiveIndicators=${activeIndicatorNames.join(', ') || 'None'}.`,
@@ -249,13 +509,117 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     showToast('Prompt copied! Paste into Gemini Web.');
   };
 
-  const sendPrompt = async (promptText: string) => {
+  /** Real chart action: computes Swing High (Resistance), VWAP/Pivot, and Swing Low (Support) and draws them onto the chart */
+  const handleMarkKeyLevelsOnChart = useCallback(
+    (userPromptText = 'Mark key levels on this chart') => {
+      const levels = computeAiChartLevels(candles);
+      const userMsg: ChatMessage = {
+        id: `u_${Date.now()}`,
+        role: 'user',
+        text: userPromptText,
+      };
+      if (!levels) {
+        setMessages((prev) => [
+          ...prev,
+          userMsg,
+          {
+            id: `a_${Date.now()}_nl`,
+            role: 'assistant',
+            modeUsed: 'normal',
+            text: `No live candles loaded for **${selectedSymbol}** yet — wait for chart data to load, then click **Mark key levels on this chart** again.`,
+          },
+        ]);
+        return;
+      }
+
+      const instKey = (selectedInstrumentId || selectedSymbol || 'CHART').trim();
+      const safeKey = instKey.replace(/[^a-zA-Z0-9:_-]/g, '_');
+      const nowMs = Date.now();
+      const baseStyle = getDefaultDrawingStyleForTool('hline');
+      const vis = createDefaultDrawingVisibility();
+
+      const specs: Array<{ id: string; price: number; label: string; color: string; lineStyle: 'dashed' | 'dotted' }> = [
+        {
+          id: `ai-key-res-${safeKey}`,
+          price: levels.swingHigh,
+          label: `AI Resistance · ${formatAiPrice(levels.swingHigh)}`,
+          color: '#F23645',
+          lineStyle: 'dashed',
+        },
+        {
+          id: `ai-key-vwap-${safeKey}`,
+          price: levels.vwap,
+          label: `AI VWAP · ${formatAiPrice(levels.vwap)}`,
+          color: '#38BDF8',
+          lineStyle: 'dotted',
+        },
+        {
+          id: `ai-key-sup-${safeKey}`,
+          price: levels.swingLow,
+          label: `AI Support · ${formatAiPrice(levels.swingLow)}`,
+          color: '#089981',
+          lineStyle: 'dashed',
+        },
+      ];
+
+      // Replace prior AI-marked lines for this symbol cleanly so repeated clicks never spam duplicates
+      for (const spec of specs) {
+        removeDrawing(spec.id);
+        const drawing: ChartDrawingObject = {
+          ...baseStyle,
+          id: spec.id,
+          instrumentId: instKey,
+          tool: 'hline',
+          points: [{ timeSec: levels.anchorTimeSec, price: spec.price }],
+          color: spec.color,
+          lineWidth: 2,
+          lineStyle: spec.lineStyle,
+          text: spec.label,
+          showText: true,
+          textColor: spec.color,
+          showPriceLabel: true,
+          visibility: vis,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+        };
+        addDrawing(drawing);
+      }
+
+      const botMsg: ChatMessage = {
+        id: `a_${Date.now()}_kl`,
+        role: 'assistant',
+        modeUsed: 'normal',
+        text:
+          `**Marked 3 Key Levels on ${selectedSymbol} (${activeTimeframe}):**\n` +
+          `• **Resistance (20-bar Swing High):** \`${formatAiPrice(levels.swingHigh)}\` (Red dashed)\n` +
+          `• **VWAP / Equilibrium:** \`${formatAiPrice(levels.vwap)}\` (Blue dotted — price is ${levels.vwapDistPct >= 0 ? '+' : ''}${levels.vwapDistPct.toFixed(2)}% from VWAP)\n` +
+          `• **Support (20-bar Swing Low):** \`${formatAiPrice(levels.swingLow)}\` (Green dashed)\n\n` +
+          `Current Bias: **${levels.trendBias}**${levels.rsi14 !== null ? ` · RSI(14) = \`${levels.rsi14.toFixed(1)}\`` : ''}. Aap in lines ko chart par drag, alert, ya delete kar sakte hain.`,
+        followUps: ['Plan entry and exit', 'Rate my current setup', 'How to set Trendline & Telegram Alerts?'],
+      };
+      setMessages((prev) => [...prev, userMsg, botMsg]);
+      showToast(`Plotted 3 key levels on ${selectedSymbol}`);
+    },
+    [activeTimeframe, addDrawing, candles, removeDrawing, selectedInstrumentId, selectedSymbol, showToast],
+  );
+
+  const sendPrompt = async (
+    promptText: string,
+    visionAttachment?: { dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' } | null,
+  ) => {
     const trimmed = promptText.trim();
     if (!trimmed || sending) return;
 
+    // Intercept "mark key levels" action directly when no vision snapshot attached
+    if (!visionAttachment && /mark\s+key\s+levels|plot\s+key\s+levels|draw\s+support/i.test(trimmed)) {
+      setInputText('');
+      handleMarkKeyLevelsOnChart(trimmed);
+      return;
+    }
+
     if (mode === 'api' && !hasApiKey && !apiKeyInput.trim()) {
       setShowSettings(true);
-      showToast('Enter & Save your Gemini API Key first, or switch to Normal Mode.');
+      showToast('Enter & Save your Gemini API Key first, or switch to Free Guide Mode.');
       return;
     }
 
@@ -264,12 +628,22 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
       id: `u_${Date.now()}`,
       role: 'user',
       text: trimmed,
+      imageDataUrl: visionAttachment?.dataUrl ?? null,
     };
 
     const historyPayload = messages
       .filter((m) => m.id !== 'welcome')
       .slice(-8)
       .map((m) => ({ role: m.role, text: m.text }));
+
+    const liveContext = buildAiLiveContext({
+      symbol: selectedSymbol,
+      timeframe: activeTimeframe,
+      candles,
+      paperPositions,
+      liveOrders,
+      journalEntries,
+    });
 
     setMessages((prev) => [...prev, userMsg]);
     setInputText('');
@@ -326,12 +700,18 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
         apiKey: apiKeyInput.trim() || undefined,
         model,
         history: historyPayload,
+        ...(visionAttachment
+          ? { imageBase64: visionAttachment.base64, imageMimeType: visionAttachment.mimeType }
+          : {}),
         chartContext: {
           symbol: selectedSymbol,
           timeframe: activeTimeframe,
           chartType: activeChartType,
           candleCount: candles.length,
           activeIndicators: activeIndicatorNames,
+          liveSnapshotText: liveContext.liveSnapshotText,
+          positionsSummary: liveContext.positionsSummary,
+          journalSummary: liveContext.journalSummary,
         },
       });
 
@@ -354,6 +734,25 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     }
   };
 
+  const handleAnalyzeChartVision = async () => {
+    if (sending || capturingVision) return;
+    setCapturingVision(true);
+    try {
+      const snap = await captureActiveChartDataUrl({
+        symbol: selectedSymbol,
+        timeframe: activeTimeframe,
+        maxWidth: 1024,
+        quality: 0.78,
+      });
+      const prompt =
+        inputText.trim() ||
+        `Analyze current chart structure on ${selectedSymbol} (${activeTimeframe}): trend bias, key swing S/R, VWAP/RSI context, and potential traps.`;
+      await sendPrompt(prompt, snap);
+    } finally {
+      setCapturingVision(false);
+    }
+  };
+
   const handleCopyCode = async (msgId: string, code: string) => {
     try {
       if (navigator.clipboard?.writeText) {
@@ -366,13 +765,67 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     }
   };
 
+  const heroQuickPrompts = useMemo(
+    () => [
+      { label: 'What can you do?', prompt: 'What can you do?', action: 'prompt' as const },
+      {
+        label: 'Is this chart bullish or bearish?',
+        prompt: `Is this chart (${selectedSymbol} ${activeTimeframe}) bullish or bearish?`,
+        action: 'prompt' as const,
+      },
+      {
+        label: 'Plan entry and exit',
+        prompt: `Plan entry and exit for ${selectedSymbol} (${activeTimeframe})`,
+        action: 'prompt' as const,
+      },
+      {
+        label: 'Mark key levels on this chart',
+        prompt: 'Mark key levels on this chart',
+        action: 'mark_levels' as const,
+      },
+      {
+        label: 'Rate my current setup',
+        prompt: `Rate my current setup on ${selectedSymbol} (${activeTimeframe})`,
+        action: 'prompt' as const,
+      },
+      {
+        label: 'Review my Trading Journal',
+        prompt: 'Review my Trading Journal performance and highlight key mistakes',
+        action: 'prompt' as const,
+      },
+      {
+        label: `What's the latest on ${selectedSymbol}?`,
+        prompt: `What's the latest on ${selectedSymbol}?`,
+        action: 'prompt' as const,
+      },
+    ],
+    [activeTimeframe, selectedSymbol],
+  );
+
   if (!isVisible) return null;
 
   const panelBody = (
-      <div
-        data-testid={embedded ? 'ai-assistant-modal' : undefined}
-        style={
-          embedded
+    <div
+      data-testid={isRightDocked || embedded ? 'ai-assistant-modal' : undefined}
+      data-dock-side={isRightDocked ? 'right' : embedded ? 'embedded' : 'modal'}
+      style={
+        isRightDocked
+          ? {
+              position: 'relative',
+              width: aiAssistantPanelWidth,
+              minWidth: 340,
+              maxWidth: '58vw',
+              height: '100%',
+              flexShrink: 0,
+              backgroundColor: palette.bg,
+              borderLeft: `1px solid ${palette.border}`,
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+              color: palette.text,
+              zIndex: 18,
+            }
+          : embedded
             ? {
                 width: '100%',
                 height: '100%',
@@ -385,222 +838,379 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                 color: palette.text,
               }
             : {
-                width: 'min(520px, 95vw)',
-                height: 'min(660px, 84vh)',
+                width: 'min(480px, 95vw)',
+                height: 'min(680px, 86vh)',
                 backgroundColor: palette.bg,
                 border: `1px solid ${palette.border}`,
                 borderRadius: 14,
-                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.62)',
+                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.56)',
                 display: 'flex',
                 flexDirection: 'column',
                 overflow: 'hidden',
                 color: palette.text,
               }
-        }
-      >
-        {/* Top Header */}
+      }
+    >
+      {/* Left Vertical Resize Handle Pill (matching reference split layout) */}
+      {isRightDocked && (
         <div
+          data-testid="ai-assistant-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Gemini AI panel"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            resizeDragRef.current = { startX: e.clientX, startW: aiAssistantPanelWidth };
+            setIsResizing(true);
+          }}
           style={{
-            padding: '12px 16px',
-            borderBottom: `1px solid ${palette.border}`,
-            backgroundColor: palette.panel,
+            position: 'absolute',
+            left: -4,
+            top: 0,
+            bottom: 0,
+            width: 8,
+            cursor: 'col-resize',
+            zIndex: 30,
             display: 'flex',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 10,
-            flexWrap: 'wrap',
+            justifyContent: 'center',
           }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <div
-              style={{
-                width: 32,
-                height: 32,
-                borderRadius: 8,
-                background: 'linear-gradient(135deg, rgba(56,189,248,0.2), rgba(168,85,247,0.22))',
-                border: `1px solid ${palette.border}`,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-              }}
-            >
-              <Sparkles size={17} color="#38BDF8" />
-            </div>
-            <div>
-              <div style={{ fontSize: 14, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 6 }}>
-                <span
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: '50%',
-                    backgroundColor: '#10B981',
-                    boxShadow: '0 0 8px rgba(16, 185, 129, 0.8)',
-                    display: 'inline-block',
-                  }}
-                />
-                <span>Insiderview Assistant</span>
-                <span
-                  style={{
-                    fontSize: 10,
-                    padding: '2px 7px',
-                    borderRadius: 999,
-                    backgroundColor: mode === 'api' ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.14)',
-                    color: mode === 'api' ? '#34D399' : '#38BDF8',
-                    fontWeight: 600,
-                  }}
-                >
-                  {mode === 'api' ? 'Gemini API' : 'Online · Free Guide'}
-                </span>
-              </div>
-              <div style={{ fontSize: 11, color: palette.subText }}>
-                Context: <strong>{selectedSymbol}</strong> ({activeTimeframe}) · {activeChartType} · {candles.length} candles
-              </div>
-            </div>
-          </div>
+          <div
+            style={{
+              width: 3,
+              height: 44,
+              borderRadius: 999,
+              backgroundColor: isResizing ? palette.accent : isLight ? '#94A3B8' : '#475569',
+              opacity: isResizing ? 1 : 0.75,
+            }}
+          />
+        </div>
+      )}
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            {/* Dual Mode Switcher */}
-            <div
-              style={{
-                display: 'inline-flex',
-                padding: 2,
-                borderRadius: 8,
-                backgroundColor: palette.panelAlt,
-                border: `1px solid ${palette.border}`,
-              }}
-            >
-              <button
-                type="button"
-                data-testid="ai-mode-normal-btn"
-                onClick={() => setMode('normal')}
-                style={{
-                  padding: '5px 10px',
-                  fontSize: 11,
-                  fontWeight: 500,
-                  borderRadius: 6,
-                  border: 'none',
-                  cursor: 'pointer',
-                  backgroundColor: mode === 'normal' ? '#0284C7' : 'transparent',
-                  color: mode === 'normal' ? '#FFFFFF' : palette.subText,
-                }}
-              >
-                Normal (No API Key)
-              </button>
-              <button
-                type="button"
-                data-testid="ai-mode-api-btn"
-                onClick={() => {
-                  setMode('api');
-                  if (!hasApiKey) setShowSettings(true);
-                }}
-                style={{
-                  padding: '5px 10px',
-                  fontSize: 11,
-                  fontWeight: 500,
-                  borderRadius: 6,
-                  border: 'none',
-                  cursor: 'pointer',
-                  backgroundColor: mode === 'api' ? '#059669' : 'transparent',
-                  color: mode === 'api' ? '#FFFFFF' : palette.subText,
-                }}
-              >
-                Gemini API
-              </button>
-            </div>
-
-            <button
-              type="button"
-              data-testid="ai-settings-toggle-btn"
-              onClick={() => setShowSettings((v) => !v)}
-              title="Configure Gemini API Key & Model"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '6px 10px',
-                borderRadius: 7,
-                fontSize: 11,
-                border: `1px solid ${palette.border}`,
-                backgroundColor: showSettings ? 'rgba(56,189,248,0.14)' : palette.panelAlt,
-                color: palette.text,
-                cursor: 'pointer',
-              }}
-            >
-              <Settings size={13} color={hasApiKey ? '#34D399' : '#38BDF8'} />
-              <span>{hasApiKey ? 'API Key Ready' : 'API Settings'}</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="ai-open-web-btn"
-              onClick={handleOpenGeminiWeb}
-              title="Copy chart prompt & open Gemini Web (no API key needed)"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '6px 10px',
-                borderRadius: 7,
-                fontSize: 11,
-                border: `1px solid ${palette.border}`,
-                backgroundColor: palette.panelAlt,
-                color: '#A78BFA',
-                cursor: 'pointer',
-              }}
-            >
-              <ExternalLink size={13} />
-              <span>Open Gemini Web</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="ai-assistant-close-btn"
-              onClick={handleClose}
-              aria-label="Close AI Assistant"
-              style={{
-                padding: 6,
-                borderRadius: 7,
-                border: `1px solid ${palette.border}`,
-                backgroundColor: palette.panelAlt,
-                color: palette.subText,
-                cursor: 'pointer',
-                display: 'inline-flex',
-              }}
-            >
-              <X size={15} />
-            </button>
-          </div>
+      {/* Row 1: Minimal Header ("Gemini AI" + quick actions + Close) */}
+      <div
+        style={{
+          padding: '10px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+          <PanelRightClose size={15} color={palette.subText} />
+          <span style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap' }}>Gemini AI</span>
+          <span
+            title="Online · Built-in Free Guide + Gemini API"
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: '50%',
+              backgroundColor: '#10B981',
+              display: 'inline-block',
+              flexShrink: 0,
+            }}
+          />
         </div>
 
-        {/* Collapsible API Settings Drawer */}
-        {showSettings && (
-          <div
-            data-testid="ai-settings-drawer"
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          <button
+            type="button"
+            data-testid="ai-open-web-btn"
+            onClick={handleOpenGeminiWeb}
+            title="Copy chart prompt & open Gemini Web (no API key needed)"
             style={{
-              padding: '10px 16px',
-              backgroundColor: palette.panelAlt,
-              borderBottom: `1px solid ${palette.border}`,
-              display: 'flex',
+              display: 'inline-flex',
               alignItems: 'center',
-              gap: 10,
-              flexWrap: 'wrap',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: 'transparent',
+              color: palette.subText,
+              cursor: 'pointer',
             }}
           >
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: palette.subText }}>
-              <KeyRound size={14} color="#38BDF8" />
-              <span>Gemini API Key:</span>
-            </div>
+            <ExternalLink size={14} />
+          </button>
+
+          <button
+            type="button"
+            data-testid="ai-clear-history-btn"
+            onClick={handleClearChat}
+            title="Clear saved chat history"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: 'transparent',
+              color: palette.subText,
+              cursor: 'pointer',
+            }}
+          >
+            <Trash2 size={14} />
+          </button>
+
+          <button
+            type="button"
+            data-testid="ai-assistant-close-btn"
+            onClick={handleClose}
+            aria-label="Close Gemini AI"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: 'transparent',
+              color: palette.subText,
+              cursor: 'pointer',
+            }}
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* Row 2: Sub-header ("New chat v" + blue API Settings link + compact Free / API toggle) */}
+      <div
+        style={{
+          padding: '2px 14px 10px 14px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          borderBottom: `1px solid ${palette.border}`,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+          <div ref={chatMenuRef} style={{ position: 'relative' }}>
+            <button
+              type="button"
+              data-testid="ai-new-chat-menu-btn"
+              onClick={() => setChatMenuOpen((v) => !v)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '2px 4px',
+                border: 'none',
+                background: 'transparent',
+                color: palette.text,
+                fontSize: 16,
+                fontWeight: 700,
+                cursor: 'pointer',
+                maxWidth: 190,
+              }}
+            >
+              <span
+                style={{
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {activeChatTitle}
+              </span>
+              <ChevronDown size={15} color={palette.subText} />
+            </button>
+
+            {chatMenuOpen && (
+              <div
+                data-testid="ai-chat-sessions-menu"
+                style={{
+                  position: 'absolute',
+                  top: 'calc(100% + 6px)',
+                  left: 0,
+                  width: 230,
+                  backgroundColor: palette.panel,
+                  border: `1px solid ${palette.border}`,
+                  borderRadius: 10,
+                  boxShadow: '0 14px 36px rgba(0,0,0,0.35)',
+                  padding: 6,
+                  zIndex: 40,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 2,
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="ai-start-new-chat-btn"
+                  onClick={handleStartNewChat}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '7px 10px',
+                    borderRadius: 7,
+                    border: 'none',
+                    background: 'transparent',
+                    color: palette.accent,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    textAlign: 'left',
+                  }}
+                >
+                  <MessageSquarePlus size={14} />
+                  <span>New chat</span>
+                </button>
+                {sessions.length > 0 && (
+                  <div
+                    style={{
+                      fontSize: 10,
+                      fontWeight: 700,
+                      color: palette.subText,
+                      padding: '6px 10px 3px',
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em',
+                    }}
+                  >
+                    Recent Chats
+                  </div>
+                )}
+                {sessions.slice(0, 6).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => handleSelectSession(s)}
+                    style={{
+                      padding: '6px 10px',
+                      borderRadius: 7,
+                      border: 'none',
+                      background: s.id === activeSessionId ? palette.pillBg : 'transparent',
+                      color: palette.text,
+                      fontSize: 12,
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                      whiteSpace: 'nowrap',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {s.title}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            data-testid="ai-settings-toggle-btn"
+            onClick={() => setShowSettings((v) => !v)}
+            title="Configure Gemini API Key & Model"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              border: 'none',
+              background: 'transparent',
+              color: hasApiKey ? '#10B981' : palette.accent,
+              fontSize: 12,
+              fontWeight: 600,
+              cursor: 'pointer',
+              padding: '2px 4px',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            <Settings size={12} />
+            <span>{hasApiKey ? 'API Key Ready' : 'API Settings'}</span>
+          </button>
+        </div>
+
+        {/* Compact Mode Toggle (Free Assistant vs Gemini API) */}
+        <div
+          style={{
+            display: 'inline-flex',
+            padding: 2,
+            borderRadius: 8,
+            backgroundColor: palette.panelAlt,
+            border: `1px solid ${palette.border}`,
+            flexShrink: 0,
+          }}
+        >
+          <button
+            type="button"
+            data-testid="ai-mode-normal-btn"
+            onClick={() => setMode('normal')}
+            style={{
+              padding: '3px 8px',
+              fontSize: 11,
+              fontWeight: 600,
+              borderRadius: 6,
+              border: 'none',
+              cursor: 'pointer',
+              backgroundColor: mode === 'normal' ? palette.accent : 'transparent',
+              color: mode === 'normal' ? '#FFFFFF' : palette.subText,
+            }}
+          >
+            Free
+          </button>
+          <button
+            type="button"
+            data-testid="ai-mode-api-btn"
+            onClick={() => {
+              setMode('api');
+              if (!hasApiKey) setShowSettings(true);
+            }}
+            style={{
+              padding: '3px 8px',
+              fontSize: 11,
+              fontWeight: 600,
+              borderRadius: 6,
+              border: 'none',
+              cursor: 'pointer',
+              backgroundColor: mode === 'api' ? '#059669' : 'transparent',
+              color: mode === 'api' ? '#FFFFFF' : palette.subText,
+            }}
+          >
+            API
+          </button>
+        </div>
+      </div>
+
+      {/* Collapsible API Settings Drawer */}
+      {showSettings && (
+        <div
+          data-testid="ai-settings-drawer"
+          style={{
+            padding: '10px 14px',
+            backgroundColor: palette.panelAlt,
+            borderBottom: `1px solid ${palette.border}`,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            flexShrink: 0,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: palette.subText }}>
+            <KeyRound size={13} color={palette.accent} />
+            <span>Gemini API Key (Optional — Free Mode works without any key):</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <input
               type="password"
               data-testid="ai-api-key-input"
               value={apiKeyInput}
               onChange={(e) => setApiKeyInput(e.target.value)}
-              placeholder={hasApiKey ? `Saved (${maskedKey}) — enter new key to replace` : 'Paste AIza... Gemini API key'}
+              placeholder={hasApiKey ? `Saved (${maskedKey}) — enter new key` : 'Paste AIza... Gemini API key'}
               style={{
-                flex: '1 1 240px',
-                minWidth: 200,
-                padding: '6px 10px',
-                borderRadius: 6,
+                flex: '1 1 170px',
+                minWidth: 140,
+                padding: '6px 9px',
+                borderRadius: 7,
                 border: `1px solid ${palette.border}`,
                 backgroundColor: palette.panel,
                 color: palette.text,
@@ -614,11 +1224,11 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
               onChange={(e) => setModel(e.target.value)}
               style={{
                 padding: '6px 8px',
-                borderRadius: 6,
+                borderRadius: 7,
                 border: `1px solid ${palette.border}`,
                 backgroundColor: palette.panel,
                 color: palette.text,
-                fontSize: 12,
+                fontSize: 11.5,
               }}
             >
               {supportedModels.map((m) => (
@@ -634,12 +1244,12 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
               onClick={() => handleSaveConfig(false)}
               style={{
                 padding: '6px 12px',
-                borderRadius: 6,
+                borderRadius: 7,
                 border: 'none',
                 backgroundColor: '#059669',
                 color: '#FFFFFF',
-                fontSize: 12,
-                fontWeight: 500,
+                fontSize: 11.5,
+                fontWeight: 600,
                 cursor: savingConfig ? 'wait' : 'pointer',
               }}
             >
@@ -655,8 +1265,8 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: 4,
-                  padding: '6px 10px',
-                  borderRadius: 6,
+                  padding: '6px 9px',
+                  borderRadius: 7,
                   border: `1px solid ${palette.border}`,
                   backgroundColor: 'transparent',
                   color: '#F87171',
@@ -665,340 +1275,656 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
                 }}
               >
                 <Trash2 size={12} />
-                <span>Clear Key</span>
+                <span>Clear</span>
               </button>
             )}
           </div>
-        )}
+        </div>
+      )}
 
-        {/* Quick Prompt Chips */}
+      {/* Toast Banner */}
+      {toastMsg && (
         <div
+          data-testid="ai-toast-banner"
           style={{
-            padding: '8px 16px',
+            padding: '6px 14px',
+            backgroundColor: isLight ? '#EFF6FF' : 'rgba(41, 98, 255, 0.14)',
             borderBottom: `1px solid ${palette.border}`,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 6,
-            overflowX: 'auto',
-            backgroundColor: palette.bg,
+            color: isLight ? '#1D4ED8' : '#7DD3FC',
+            fontSize: 11.5,
+            fontWeight: 500,
+            flexShrink: 0,
           }}
         >
-          <span style={{ fontSize: 11, color: palette.subText, whiteSpace: 'nowrap' }}>Quick Ask:</span>
-          {QUICK_PROMPTS.map((qp) => (
-            <button
-              key={qp.label}
-              type="button"
-              onClick={() => sendPrompt(qp.prompt)}
-              style={{
-                whiteSpace: 'nowrap',
-                padding: '4px 10px',
-                borderRadius: 999,
-                border: `1px solid ${palette.border}`,
-                backgroundColor: palette.panel,
-                color: palette.text,
-                fontSize: 11,
-                cursor: 'pointer',
-              }}
-            >
-              {qp.label}
-            </button>
-          ))}
+          {toastMsg}
         </div>
+      )}
 
-        {/* Toast Banner */}
-        {toastMsg && (
+      {/* Main Content Area: Clean Reference Hero when Empty, Chat Thread once Active */}
+      <div
+        ref={scrollRef}
+        data-testid="ai-messages-list"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          overflowY: 'auto',
+          padding: hasConversation ? '14px' : '16px 16px 12px 16px',
+          display: 'flex',
+          flexDirection: 'column',
+          justifyContent: hasConversation ? 'flex-start' : 'flex-end',
+          gap: hasConversation ? 12 : 14,
+        }}
+      >
+        {!hasConversation ? (
           <div
-            data-testid="ai-toast-banner"
+            data-testid="ai-welcome-hero"
             style={{
-              padding: '6px 16px',
-              backgroundColor: 'rgba(56, 189, 248, 0.14)',
-              borderBottom: `1px solid ${palette.border}`,
-              color: '#38BDF8',
-              fontSize: 12,
+              display: 'flex',
+              flexDirection: 'column',
+              alignItems: 'flex-start',
+              gap: 10,
+              paddingBottom: 6,
             }}
           >
-            {toastMsg}
-          </div>
-        )}
+            <div
+              style={{
+                fontSize: 15,
+                fontWeight: 700,
+                lineHeight: 1.4,
+                color: palette.text,
+                marginBottom: 4,
+              }}
+            >
+              Hi trader, the charts are always waiting. How can I help?
+            </div>
 
-        {/* Messages Stream */}
-        <div
-          ref={scrollRef}
-          data-testid="ai-messages-list"
-          style={{
-            flex: 1,
-            overflowY: 'auto',
-            padding: 16,
-            display: 'flex',
-            flexDirection: 'column',
-            gap: 12,
-          }}
-        >
-          {messages.map((msg) => {
-            const isUser = msg.role === 'user';
-            return (
-              <div
-                key={msg.id}
+            {heroQuickPrompts.map((item) => (
+              <button
+                key={item.label}
+                type="button"
+                data-testid={
+                  item.action === 'mark_levels' ? 'ai-mark-key-levels-btn' : undefined
+                }
+                onClick={() => {
+                  if (item.action === 'mark_levels') {
+                    handleMarkKeyLevelsOnChart(item.prompt);
+                  } else {
+                    void sendPrompt(item.prompt);
+                  }
+                }}
                 style={{
-                  alignSelf: isUser ? 'flex-end' : 'flex-start',
-                  maxWidth: '88%',
-                  backgroundColor: isUser ? palette.userBubble : palette.assistantBubble,
-                  border: `1px solid ${palette.border}`,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  padding: '7px 13px',
                   borderRadius: 10,
-                  padding: '10px 14px',
+                  border: `1px solid ${isLight ? 'rgba(15, 23, 42, 0.06)' : palette.border}`,
+                  backgroundColor: palette.pillBg,
+                  color: palette.text,
+                  fontSize: 12.5,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  textAlign: 'left',
+                  maxWidth: '100%',
                 }}
               >
-                <div
+                <Sparkles size={13} color={isLight ? '#0F172A' : '#38BDF8'} style={{ flexShrink: 0 }} />
+                <span>{item.label}</span>
+              </button>
+            ))}
+
+            {/* Unified Insiderview Assistant Software Guide quick links */}
+            <div
+              style={{
+                marginTop: 6,
+                display: 'flex',
+                flexWrap: 'wrap',
+                gap: 6,
+              }}
+            >
+              {SOFTWARE_GUIDE_CHIPS.map((chip) => (
+                <button
+                  key={chip.label}
+                  type="button"
+                  onClick={() => void sendPrompt(chip.prompt)}
                   style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    fontSize: 11,
+                    padding: '4px 9px',
+                    borderRadius: 999,
+                    border: `1px solid ${palette.border}`,
+                    backgroundColor: 'transparent',
                     color: palette.subText,
-                    marginBottom: 4,
+                    fontSize: 11,
+                    cursor: 'pointer',
                   }}
                 >
-                  {isUser ? (
-                    <span>You</span>
-                  ) : (
-                    <>
-                      <Bot size={13} color="#38BDF8" />
-                      <span>
-                        Insiderview Assistant ({msg.modeUsed === 'api' ? `Gemini API · ${model}` : 'Free Guide'})
-                      </span>
-                    </>
-                  )}
-                </div>
-
+                  {chip.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          messages
+            .filter((m) => m.id !== 'welcome')
+            .map((msg) => {
+              const isUser = msg.role === 'user';
+              return (
                 <div
+                  key={msg.id}
                   style={{
-                    fontSize: 13,
-                    lineHeight: 1.55,
-                    whiteSpace: 'pre-wrap',
-                    color: msg.error && !msg.suggestedCode ? '#FCA5A5' : palette.text,
+                    alignSelf: isUser ? 'flex-end' : 'flex-start',
+                    maxWidth: isUser ? '86%' : '96%',
+                    backgroundColor: isUser ? palette.userBubble : palette.assistantBubble,
+                    border: `1px solid ${palette.border}`,
+                    borderRadius: 12,
+                    padding: '10px 13px',
                   }}
                 >
-                  {isUser ? msg.text : renderFormattedChatText(msg.text)}
-                </div>
-
-                {!isUser && msg.followUps && msg.followUps.length > 0 && (
                   <div
-                    data-testid={`ai-followups-${msg.id}`}
                     style={{
                       display: 'flex',
-                      flexWrap: 'wrap',
+                      alignItems: 'center',
                       gap: 6,
-                      marginTop: 10,
+                      fontSize: 10.5,
+                      color: palette.subText,
+                      marginBottom: 4,
                     }}
                   >
-                    {msg.followUps.map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => sendPrompt(q)}
-                        style={{
-                          padding: '4px 9px',
-                          borderRadius: 999,
-                          border: '1px solid rgba(56, 189, 248, 0.35)',
-                          backgroundColor: 'rgba(56, 189, 248, 0.08)',
-                          color: '#7DD3FC',
-                          fontSize: 11,
-                          fontWeight: 500,
-                          cursor: 'pointer',
-                        }}
-                      >
-                        {q}
-                      </button>
-                    ))}
+                    {isUser ? (
+                      <span>You</span>
+                    ) : (
+                      <>
+                        <Bot size={12} color={palette.accent} />
+                        <span>
+                          Gemini AI · {msg.modeUsed === 'api' ? model : 'Insiderview Guide'}
+                        </span>
+                      </>
+                    )}
                   </div>
-                )}
 
-                {msg.suggestedCode && (
+                  {msg.imageDataUrl && (
+                    <img
+                      data-testid="ai-vision-thumb"
+                      src={msg.imageDataUrl}
+                      alt="Attached chart snapshot"
+                      style={{
+                        width: '100%',
+                        maxHeight: 150,
+                        objectFit: 'cover',
+                        borderRadius: 8,
+                        marginBottom: 8,
+                        border: `1px solid ${palette.border}`,
+                        display: 'block',
+                      }}
+                    />
+                  )}
+
                   <div
-                    data-testid={`ai-code-card-${msg.id}`}
                     style={{
-                      marginTop: 10,
-                      borderRadius: 8,
-                      overflow: 'hidden',
-                      border: `1px solid ${palette.border}`,
-                      backgroundColor: palette.codeBg,
+                      fontSize: 12.5,
+                      lineHeight: 1.55,
+                      whiteSpace: 'pre-wrap',
+                      color: msg.error && !msg.suggestedCode ? '#F87171' : palette.text,
                     }}
                   >
+                    {isUser ? msg.text : renderFormattedChatText(msg.text)}
+                  </div>
+
+                  {!isUser && msg.followUps && msg.followUps.length > 0 && (
                     <div
+                      data-testid={`ai-followups-${msg.id}`}
                       style={{
-                        padding: '6px 10px',
-                        borderBottom: `1px solid ${palette.border}`,
                         display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                        backgroundColor: 'rgba(15, 23, 42, 0.85)',
+                        flexWrap: 'wrap',
+                        gap: 6,
+                        marginTop: 9,
                       }}
                     >
-                      <span style={{ fontSize: 11, color: '#38BDF8', display: 'flex', alignItems: 'center', gap: 5 }}>
-                        <Code2 size={13} />
-                        Python ({msg.suggestedMode === 'backtest' ? 'Backtest Strategy' : 'Custom Indicator'})
-                      </span>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      {msg.followUps.map((q) => (
                         <button
+                          key={q}
                           type="button"
-                          onClick={() => handleCopyCode(msg.id, msg.suggestedCode || '')}
+                          onClick={() => void sendPrompt(q)}
                           style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '4px 8px',
-                            borderRadius: 5,
+                            padding: '4px 9px',
+                            borderRadius: 999,
                             border: `1px solid ${palette.border}`,
-                            backgroundColor: '#1E293B',
-                            color: '#E2E8F0',
-                            fontSize: 11,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          {copiedMsgId === msg.id ? <Check size={12} color="#34D399" /> : <Copy size={12} />}
-                          <span>{copiedMsgId === msg.id ? 'Copied' : 'Copy Code'}</span>
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="ai-load-python-studio-btn"
-                          onClick={() => {
-                            const draft = {
-                              code: msg.suggestedCode || '',
-                              mode: msg.suggestedMode || 'indicator',
-                              name: msg.suggestedName,
-                            } as const;
-                            if (embedded) {
-                              useAppStore.setState({
-                                isAiAssistantOpen: false,
-                                isPythonStudioOpen: false,
-                                isPaperBottomPanelOpen: true,
-                                bottomTradingMode: 'python',
-                                pythonStudioInitialMode: draft.mode,
-                                pythonStudioDraft: { ...draft, nonce: Date.now() },
-                              });
-                            } else {
-                              openPythonStudioWithDraft(draft);
-                            }
-                          }}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '4px 10px',
-                            borderRadius: 5,
-                            border: 'none',
-                            backgroundColor: '#0284C7',
-                            color: '#FFFFFF',
+                            backgroundColor: palette.pillBg,
+                            color: palette.text,
                             fontSize: 11,
                             fontWeight: 500,
                             cursor: 'pointer',
                           }}
                         >
-                          <Play size={11} />
-                          <span>Load in Python Studio</span>
+                          {q}
                         </button>
-                      </div>
+                      ))}
                     </div>
-                    <pre
+                  )}
+
+                  {msg.suggestedCode && (
+                    <div
+                      data-testid={`ai-code-card-${msg.id}`}
                       style={{
-                        margin: 0,
-                        padding: 10,
-                        fontSize: 11.5,
-                        lineHeight: 1.45,
-                        color: '#E2E8F0',
-                        overflowX: 'auto',
-                        maxHeight: 240,
-                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                        marginTop: 10,
+                        borderRadius: 8,
+                        overflow: 'hidden',
+                        border: `1px solid ${palette.border}`,
+                        backgroundColor: palette.codeBg,
                       }}
                     >
-                      {msg.suggestedCode}
-                    </pre>
+                      <div
+                        style={{
+                          padding: '6px 10px',
+                          borderBottom: `1px solid rgba(148,163,184,0.18)`,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 6,
+                          backgroundColor: 'rgba(15, 23, 42, 0.9)',
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: 11,
+                            color: '#38BDF8',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 5,
+                          }}
+                        >
+                          <Code2 size={12} />
+                          Custom Script ({msg.suggestedMode === 'backtest' ? 'Strategy' : 'Indicator'})
+                        </span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCode(msg.id, msg.suggestedCode || '')}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 7px',
+                              borderRadius: 5,
+                              border: '1px solid rgba(148,163,184,0.24)',
+                              backgroundColor: '#1E293B',
+                              color: '#E2E8F0',
+                              fontSize: 10.5,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {copiedMsgId === msg.id ? <Check size={11} color="#34D399" /> : <Copy size={11} />}
+                            <span>{copiedMsgId === msg.id ? 'Copied' : 'Copy'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="ai-load-python-studio-btn"
+                            onClick={() => {
+                              openPythonStudioWithDraft({
+                                code: msg.suggestedCode || '',
+                                mode: msg.suggestedMode || 'indicator',
+                                name: msg.suggestedName,
+                              });
+                            }}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 9px',
+                              borderRadius: 5,
+                              border: 'none',
+                              backgroundColor: palette.accent,
+                              color: '#FFFFFF',
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Play size={10} />
+                            <span>Open in Custom Script</span>
+                          </button>
+                        </div>
+                      </div>
+                      <pre
+                        style={{
+                          margin: 0,
+                          padding: 10,
+                          fontSize: 11.5,
+                          lineHeight: 1.45,
+                          color: '#E2E8F0',
+                          overflowX: 'auto',
+                          maxHeight: 220,
+                          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+                        }}
+                      >
+                        {msg.suggestedCode}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+        )}
+
+        {sending && (
+          <div
+            style={{
+              alignSelf: 'flex-start',
+              padding: '8px 13px',
+              borderRadius: 10,
+              backgroundColor: palette.assistantBubble,
+              border: `1px solid ${palette.border}`,
+              fontSize: 12,
+              color: palette.subText,
+            }}
+          >
+            Analyzing {selectedSymbol}...
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Floating Rounded Input Composer (matching reference screenshot) */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void sendPrompt(inputText);
+        }}
+        style={{
+          padding: '8px 14px 10px 14px',
+          backgroundColor: palette.bg,
+          flexShrink: 0,
+        }}
+      >
+        <div
+          style={{
+            borderRadius: 14,
+            border: `1px solid ${palette.inputBorder}`,
+            backgroundColor: palette.panel,
+            padding: '10px 10px 8px 12px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 8,
+            boxShadow: isLight ? '0 1px 4px rgba(15, 23, 42, 0.05)' : '0 2px 10px rgba(0, 0, 0, 0.25)',
+          }}
+        >
+          <textarea
+            data-testid="ai-chat-input"
+            rows={2}
+            value={inputText}
+            onChange={(e) => setInputText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                void sendPrompt(inputText);
+              }
+            }}
+            placeholder={`Ask anything about ${selectedSymbol}...`}
+            style={{
+              width: '100%',
+              resize: 'none',
+              border: 'none',
+              background: 'transparent',
+              color: palette.text,
+              fontSize: 13,
+              lineHeight: 1.4,
+              outline: 'none',
+              fontFamily: 'inherit',
+            }}
+          />
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            {/* Left Composer Controls: '+' Menu + 1-Click Chart Vision Snapshot */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4, position: 'relative' }}>
+              <div ref={plusMenuRef} style={{ position: 'relative' }}>
+                <button
+                  type="button"
+                  data-testid="ai-composer-plus-btn"
+                  title="Quick chart & assistant actions"
+                  onClick={() => setPlusMenuOpen((v) => !v)}
+                  style={{
+                    width: 28,
+                    height: 28,
+                    borderRadius: 999,
+                    border: 'none',
+                    backgroundColor: plusMenuOpen ? palette.pillBg : 'transparent',
+                    color: palette.subText,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <Plus size={16} />
+                </button>
+
+                {plusMenuOpen && (
+                  <div
+                    data-testid="ai-composer-plus-menu"
+                    style={{
+                      position: 'absolute',
+                      bottom: 'calc(100% + 8px)',
+                      left: 0,
+                      width: 220,
+                      backgroundColor: palette.panel,
+                      border: `1px solid ${palette.border}`,
+                      borderRadius: 10,
+                      boxShadow: '0 14px 36px rgba(0,0,0,0.35)',
+                      padding: 5,
+                      zIndex: 45,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        handleMarkKeyLevelsOnChart('Mark key levels on this chart');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: 'none',
+                        background: 'transparent',
+                        color: palette.text,
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <Crosshair size={13} color="#38BDF8" />
+                      <span>Mark Key Levels on Chart</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        void sendPrompt('Review my Trading Journal performance and highlight key mistakes');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: 'none',
+                        background: 'transparent',
+                        color: palette.text,
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <NotebookPen size={13} color="#10B981" />
+                      <span>Review Trading Journal</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        void sendPrompt('EMA crossover strategy ka backtest Python code do');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: 'none',
+                        background: 'transparent',
+                        color: palette.text,
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <Code2 size={13} color="#A78BFA" />
+                      <span>Generate Custom Script</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlusMenuOpen(false);
+                        void sendPrompt('Show all features');
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: 'none',
+                        background: 'transparent',
+                        color: palette.text,
+                        fontSize: 12,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <Sparkles size={13} color="#F59E0B" />
+                      <span>Software Features Guide</span>
+                    </button>
                   </div>
                 )}
               </div>
-            );
-          })}
 
-          {sending && (
-            <div
-              style={{
-                alignSelf: 'flex-start',
-                padding: '8px 14px',
-                borderRadius: 10,
-                backgroundColor: palette.assistantBubble,
-                border: `1px solid ${palette.border}`,
-                fontSize: 12,
-                color: palette.subText,
-              }}
-            >
-              Thinking...
+              <button
+                type="button"
+                data-testid="ai-analyze-chart-btn"
+                disabled={sending || capturingVision}
+                onClick={handleAnalyzeChartVision}
+                title="Capture live chart screenshot + VWAP/RSI/EMA telemetry and analyze"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '4px 8px',
+                  borderRadius: 999,
+                  border: `1px solid ${palette.border}`,
+                  backgroundColor: palette.pillBg,
+                  color: palette.subText,
+                  fontSize: 11,
+                  fontWeight: 500,
+                  cursor: sending || capturingVision ? 'wait' : 'pointer',
+                }}
+              >
+                <Camera size={12} color={palette.accent} />
+                <span>{capturingVision ? 'Capturing...' : 'Chart Vision'}</span>
+              </button>
             </div>
-          )}
+
+            {/* Right Composer Controls: Model/Auto Selector + Circular Up-Arrow Send Button */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <select
+                aria-label="AI Mode and Model"
+                data-testid="ai-composer-model-select"
+                value={mode === 'normal' ? 'free-auto' : model}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === 'free-auto') {
+                    setMode('normal');
+                  } else {
+                    setModel(val);
+                    setMode('api');
+                    if (!hasApiKey) setShowSettings(true);
+                  }
+                }}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: palette.text,
+                  fontSize: 11.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                  outline: 'none',
+                  maxWidth: 150,
+                }}
+              >
+                <option value="free-auto" style={{ color: '#0F172A' }}>
+                  Free Guide · Auto
+                </option>
+                {supportedModels.map((m) => (
+                  <option key={m} value={m} style={{ color: '#0F172A' }}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="submit"
+                data-testid="ai-send-btn"
+                aria-label="Send message"
+                disabled={sending || !inputText.trim()}
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 999,
+                  border: 'none',
+                  backgroundColor:
+                    sending || !inputText.trim()
+                      ? isLight
+                        ? '#E5E7EB'
+                        : '#1E293B'
+                      : palette.accent,
+                  color: sending || !inputText.trim() ? palette.subText : '#FFFFFF',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: sending || !inputText.trim() ? 'not-allowed' : 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                <ArrowUp size={15} strokeWidth={2.25} />
+              </button>
+            </div>
+          </div>
         </div>
 
-        {/* Input Composer */}
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            sendPrompt(inputText);
-          }}
+        <div
           style={{
-            padding: '10px 16px',
-            borderTop: `1px solid ${palette.border}`,
-            backgroundColor: palette.panel,
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
+            marginTop: 6,
+            fontSize: 10.5,
+            color: palette.subText,
+            paddingLeft: 2,
           }}
         >
-          <input
-            type="text"
-            data-testid="ai-chat-input"
-            value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            placeholder={
-              mode === 'api'
-                ? 'Ask Gemini API about indicators, strategies, or current chart...'
-                : 'Ask Insiderview Assistant anything (e.g. ETH/RTH, Compare, Mansfield RS, Alerts, SMC)...'
-            }
-            style={{
-              flex: 1,
-              padding: '9px 12px',
-              borderRadius: 8,
-              border: `1px solid ${palette.border}`,
-              backgroundColor: palette.panelAlt,
-              color: palette.text,
-              fontSize: 13,
-              outline: 'none',
-            }}
-          />
-          <button
-            type="submit"
-            data-testid="ai-send-btn"
-            disabled={sending || !inputText.trim()}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '9px 16px',
-              borderRadius: 8,
-              border: 'none',
-              backgroundColor: sending || !inputText.trim() ? '#334155' : '#0284C7',
-              color: '#FFFFFF',
-              fontSize: 13,
-              fontWeight: 500,
-              cursor: sending || !inputText.trim() ? 'not-allowed' : 'pointer',
-            }}
-          >
-            <Send size={14} />
-            <span>Send</span>
-          </button>
-        </form>
-      </div>
+          AI can make mistakes. Not financial advice.
+        </div>
+      </form>
+    </div>
   );
 
-  if (embedded) {
+  if (embedded || isRightDocked) {
     return panelBody;
   }
 
@@ -1006,12 +1932,12 @@ export const AiAssistantModal: React.FC<{ embedded?: boolean }> = ({ embedded = 
     <div
       data-testid="ai-assistant-modal"
       role="dialog"
-      aria-label="Insiderview Assistant"
+      aria-label="Gemini AI"
       style={{
         position: 'fixed',
         inset: 0,
         zIndex: 1300,
-        backgroundColor: 'rgba(2, 6, 15, 0.35)',
+        backgroundColor: palette.overlay,
         display: 'flex',
         alignItems: 'flex-end',
         justifyContent: 'flex-end',

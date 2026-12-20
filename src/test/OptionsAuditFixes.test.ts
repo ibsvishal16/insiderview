@@ -1,13 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
+  buildOptionChartInstrumentId,
   calculateBlackScholes,
   evaluateAnchoredOptionPrice,
   generateOptionCandles,
+  isCoinDcxOptionSymbol,
   isIndianOptionSymbol,
   isOptionSymbolLike,
   normalizeOptionUnderlyingKey,
   parseOptionContract,
+  resolveOptionChartProvider,
 } from '../services/trading/OptionPricingEngine';
+import { resolvePaperAccountIdForInstrument } from '../services/trading/DualPaperAccounts';
+import { backendClient } from '../services/backend-client';
+import { deriveExchangeFromInstrumentId, useAppStore } from '../store/useAppStore';
 import { analyzeStrategyPayoff, type StrategyLeg } from '../components/scanner/payoff-engine';
 import { defaultLotSizeForUnderlying, rankSmartStrikes } from '../components/scanner/smart-strike-engine';
 import type { OptionChainSnapshot } from '../types/market';
@@ -239,6 +245,105 @@ describe('Options Subsystem Audit Regression Tests', () => {
       const cryptoRanked = rankSmartStrikes(cryptoChain, { bias: 'BULLISH_BUY', style: 'SCALP' });
       expect(cryptoRanked[0].reason).toContain('OI 25');
       expect(cryptoRanked[0].reason).not.toContain('OI 0.0K');
+    });
+  });
+
+  describe('CoinDCX Option Chart Routing (never falls back to Deribit)', () => {
+    it('preserves COINDCX provider identity across instrumentId, exchange, wallet, and store openOptionChain', () => {
+      const sym = 'BTC-25DEC26-90000-C';
+      const cdxId = buildOptionChartInstrumentId(sym, 'COINDCX');
+      expect(cdxId).toBe('COINDCX:OPTIONS:BTC-25DEC26-90000-C');
+      expect(isOptionSymbolLike(sym, cdxId)).toBe(true);
+      expect(isCoinDcxOptionSymbol(sym, cdxId)).toBe(true);
+      expect(isIndianOptionSymbol(sym, cdxId)).toBe(false);
+      expect(resolveOptionChartProvider(sym, cdxId)).toBe('COINDCX');
+      expect(deriveExchangeFromInstrumentId(cdxId, sym)).toBe('COINDCX');
+      expect(
+        resolvePaperAccountIdForInstrument({ instrumentId: cdxId, symbol: sym }),
+      ).toBe('coindcx_usd');
+
+      // Legacy Deribit IDs auto-migrate to COINDCX; NSE stays FYERS
+      expect(resolveOptionChartProvider(sym, `DERIBIT:OPTIONS:${sym}`)).toBe('COINDCX');
+      expect(resolveOptionChartProvider('NIFTY26DEC25600CE', 'FYERS:OPTIONS:NSE:NIFTY26DEC25600CE')).toBe('FYERS');
+
+      // Store openOptionChain('BTC', 'COINDCX') must preserve COINDCX (not overwrite to DERIBIT)
+      useAppStore.getState().openOptionChain('BTC', 'COINDCX');
+      expect(useAppStore.getState().optionChainProvider).toBe('COINDCX');
+      expect(useAppStore.getState().optionChainUnderlying).toBe('BTC');
+    });
+
+    it('fetches CoinDCX underlying-derived candles instead of Deribit public API for COINDCX:OPTIONS charts', async () => {
+      const sym = 'ETH-25DEC26-1600-C';
+      const cdxId = 'COINDCX:OPTIONS:ETH-25DEC26-1600-C';
+      const now = Date.now();
+      const origBridge = (window as unknown as { insiderview?: unknown }).insiderview;
+      const getCandlesMock = vi.fn().mockResolvedValue({
+        candles: Array.from({ length: 10 }, (_, idx) => ({
+          openTimeMs: now - (10 - idx) * 300_000,
+          open: 1550 + idx * 2,
+          high: 1555 + idx * 2,
+          low: 1548 + idx * 2,
+          close: 1552 + idx * 2,
+          volume: 120,
+        })),
+      });
+      const deribitSpy = vi.spyOn(
+        backendClient as unknown as { fetchDeribitOptionCandles: (...args: unknown[]) => Promise<unknown> },
+        'fetchDeribitOptionCandles',
+      );
+      (window as unknown as { insiderview: unknown }).insiderview = {
+        candles: { get: getCandlesMock },
+      };
+
+      try {
+        const res = await backendClient.fetchCandles({
+          instrumentId: cdxId,
+          symbol: sym,
+          timeframe: '5m',
+          limit: 10,
+          bypassCache: true,
+        });
+
+        expect(deribitSpy).not.toHaveBeenCalled();
+        expect(getCandlesMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            instrumentId: 'COINDCX_FUTURES:B-ETH_USDT',
+            symbol: 'B-ETH_USDT',
+          }),
+        );
+        expect(res.instrumentId).toBe(cdxId);
+        expect(res.candles.length).toBeGreaterThan(0);
+        expect(res.candles[0].instrumentId).toBe(cdxId);
+        expect(res.candles[0].source).toBe('COINDCX_OPTION_DERIVED');
+      } finally {
+        deribitSpy.mockRestore();
+        (window as unknown as { insiderview?: unknown }).insiderview = origBridge;
+      }
+    });
+
+    it('opens a CoinDCX option strike chart tab with COINDCX:OPTIONS instrumentId and COINDCX exchange', async () => {
+      const sym = 'BTC-25DEC26-92000-C';
+      await backendClient.openOptionStrikeChart({
+        symbol: 'BTC 92000 CE',
+        exchange: 'COINDCX',
+        currency: 'USD',
+        referenceLtp: 1450,
+        optionDetails: {
+          strike: 92000,
+          optionType: 'CALL',
+          expiryMs: Date.UTC(2026, 11, 25, 8, 0, 0),
+          iv: 55,
+          delta: 0.48,
+          underlyingSymbol: 'BTC',
+          contractSymbol: sym,
+        },
+      });
+
+      const state = useAppStore.getState();
+      const activeTab = state.chartTabs.find((t) => t.id === state.activeTabId);
+      expect(activeTab?.instrumentId).toBe(`COINDCX:OPTIONS:${sym}`);
+      expect(activeTab?.exchange).toBe('COINDCX');
+      expect(state.selectedInstrumentId).toBe(`COINDCX:OPTIONS:${sym}`);
     });
   });
 });

@@ -37,6 +37,12 @@ import {
 } from './exness-rest-adapter';
 import { FyersRestAdapter, resolveFyersTarget } from './fyers-rest-adapter';
 import {
+  FyersTbtDepthAdapter,
+  type FyersTbtLease,
+  type FyersTbtPlanTier,
+  type FyersTbtTelemetry,
+} from './fyers-tbt-depth-adapter';
+import {
   alignForexMultiHourBucketOpenMs,
   detectForexWeekdayGap,
   getForexMultiHourBucketCloseMs,
@@ -73,6 +79,10 @@ export interface MarketFeedManagerOptions {
   enableWebSocket?: boolean;
   /** Optional injectable WebSocket constructor (useful for deterministic unit tests). */
   webSocketCtor?: WebSocketCtorLike | null;
+  /** Opt-in flag for FYERS 50-level TBT WebSocket depth (falls back cleanly to 5-level dp on limit/auth error). */
+  enableFyersTbt?: boolean;
+  /** FYERS TBT plan tier ('STANDARD' = 1 symbol max, 'PRIME' = 15 symbols max). */
+  fyersTbtPlan?: FyersTbtPlanTier;
 }
 
 interface ActiveLeaseEntry {
@@ -234,6 +244,7 @@ export class MarketFeedManager {
   private readonly wsEngine: BinanceWsStreamEngine | null;
   private readonly coinDcxWsEngine: CoinDcxWsStreamEngine | null;
   private readonly fyersWsEngine: FyersWsStreamEngine | null;
+  private readonly fyersTbtAdapter: FyersTbtDepthAdapter | null;
   private readonly footprintAssembler = new LiveFootprintAssembler();
   private pollTimer: NodeJS.Timeout | null = null;
   private totalPollsCompleted = 0;
@@ -445,6 +456,22 @@ export class MarketFeedManager {
               });
               this.emitTicksToBatcher(fresh, 'fyers_ws');
             },
+            onOrderBookUpdate: (snapshot) => {
+              // Yield cleanly to FYERS 50-level TBT when TBT has a live synchronized book for this symbol
+              if (this.fyersTbtAdapter?.hasActiveSyncedBook(snapshot.instrumentId)) {
+                return;
+              }
+              this.captureDepthSnapshot(snapshot);
+              this.putOrderBookCache(`${snapshot.instrumentId}::5::0`, {
+                snapshot,
+                fetchedAtMs: Date.now(),
+              });
+              this.putOrderBookCache(`${snapshot.instrumentId}::50::0`, {
+                snapshot,
+                fetchedAtMs: Date.now(),
+              });
+              this.liveBatcher?.pushOrderBookUpdate(snapshot);
+            },
             onReconnectGapHeal: () => {
               let touched = false;
               for (const entry of this.activeLeases.values()) {
@@ -461,6 +488,38 @@ export class MarketFeedManager {
           },
         })
       : null;
+
+    this.fyersTbtAdapter =
+      shouldEnableWs && options.enableFyersTbt
+        ? new FyersTbtDepthAdapter({
+            webSocketCtor: options.webSocketCtor,
+            getAuthToken: () => this.getFyersAdapter()?.getWsAccessToken() ?? null,
+            enabled: true,
+            plan: options.fyersTbtPlan ?? 'STANDARD',
+            callbacks: {
+              onOrderBookUpdate: (snapshot) => {
+                this.captureDepthSnapshot(snapshot);
+                this.putOrderBookCache(`${snapshot.instrumentId}::50::0`, {
+                  snapshot,
+                  fetchedAtMs: Date.now(),
+                });
+                if (snapshot.bestBid !== null || snapshot.bestAsk !== null) {
+                  this.upsertHotQuote({
+                    instrumentId: snapshot.instrumentId,
+                    symbol: snapshot.symbol,
+                    lastPrice: snapshot.midpoint ?? snapshot.bestBid ?? snapshot.bestAsk ?? 0,
+                    bid: snapshot.bestBid ?? undefined,
+                    ask: snapshot.bestAsk ?? undefined,
+                  });
+                }
+                this.liveBatcher?.pushOrderBookUpdate(snapshot);
+              },
+              onFallbackToShallow: (instrumentId, _fyersSymbol, reason) => {
+                console.warn(`[FyersTbt] Falling back to 5-level depth for ${instrumentId}: ${reason}`);
+              },
+            },
+          })
+        : null;
 
     // Persist rolled-over live real-tick Footprint clusters straight into DuckDB `footprint_clusters`
     // so captured tick-by-tick price ladders survive restarts & raw tick retention expiry!
@@ -545,6 +604,7 @@ export class MarketFeedManager {
     this.wsEngine?.stop();
     this.coinDcxWsEngine?.stop();
     this.fyersWsEngine?.stop();
+    this.fyersTbtAdapter?.stop();
     this.getExnessAdapter()?.setLiveSwissTickSink(undefined);
     this.liveBatcher?.setBeforeFlushHook(null);
     this.footprintAssembler.clear();
@@ -617,6 +677,7 @@ export class MarketFeedManager {
     const binanceSpecs: WsLeaseSpec[] = [];
     const coinDcxSpecs: CoinDcxWsLease[] = [];
     const fyersSpecs: FyersWsLease[] = [];
+    const fyersTbtSpecs: FyersTbtLease[] = [];
     this.leasesByInstrument.clear();
 
     for (const entry of this.activeLeases.values()) {
@@ -660,17 +721,34 @@ export class MarketFeedManager {
         });
       } else if (entry.instrumentId.startsWith('FYERS:')) {
         const target = resolveFyersTarget(entry.instrumentId);
+        const cachedMeta = this.instrumentMetaCache.get(upperId);
         fyersSpecs.push({
           instrumentId: entry.instrumentId,
           symbol: entry.symbol,
           fyersSymbol: target.fyersSymbol,
+          productType: target.productType,
+          tickSize: cachedMeta?.pipSize ?? 0.05,
         });
+        if (entry.includeOrderBook) {
+          fyersTbtSpecs.push({
+            instrumentId: entry.instrumentId,
+            symbol: entry.symbol,
+            fyersSymbol: target.fyersSymbol,
+            productType: target.productType,
+            tickSize: cachedMeta?.pipSize ?? 0.05,
+          });
+        }
       }
     }
     this.footprintAssembler.pruneInactive(activeKeys);
     this.wsEngine?.syncLeases(binanceSpecs);
     this.coinDcxWsEngine?.syncLeases(coinDcxSpecs);
     this.fyersWsEngine?.syncLeases(fyersSpecs);
+    this.fyersTbtAdapter?.syncLeases(fyersTbtSpecs);
+  }
+
+  public getFyersTbtTelemetry(): FyersTbtTelemetry | null {
+    return this.fyersTbtAdapter?.getTelemetry() ?? null;
   }
 
   private putOrderBookCache(key: string, entry: CachedOrderBookEntry): void {
@@ -707,8 +785,19 @@ export class MarketFeedManager {
       tickSize: snapshot.tickSize,
       bestBid: snapshot.bestBid,
       bestAsk: snapshot.bestAsk,
-      bids: snapshot.bids.map(({ price, quantity }) => ({ price, quantity })),
-      asks: snapshot.asks.map(({ price, quantity }) => ({ price, quantity })),
+      bids: snapshot.bids.map(({ price, quantity, orderCount }) =>
+        orderCount !== undefined ? { price, quantity, orderCount } : { price, quantity },
+      ),
+      asks: snapshot.asks.map(({ price, quantity, orderCount }) =>
+        orderCount !== undefined ? { price, quantity, orderCount } : { price, quantity },
+      ),
+      ...(snapshot.depthCapability ? { depthCapability: snapshot.depthCapability } : {}),
+      ...(typeof snapshot.windowMinBidIdx === 'number' && snapshot.windowMinBidIdx > 0
+        ? { windowMinBidIdx: snapshot.windowMinBidIdx }
+        : {}),
+      ...(typeof snapshot.windowMaxAskIdx === 'number' && snapshot.windowMaxAskIdx > 0
+        ? { windowMaxAskIdx: snapshot.windowMaxAskIdx }
+        : {}),
     };
     this.storage.ingestDepthSnapshot(stored);
   }
@@ -2703,12 +2792,31 @@ export class MarketFeedManager {
   }): Promise<OrderBookSnapshotDTO> {
     const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
     const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
-    const depth = Math.max(5, Math.min(1000, Math.floor(params.depth ?? 50)));
+    const depth = Math.max(5, Math.min(5_000, Math.floor(params.depth ?? 50)));
     const aggregationStep = params.aggregationStep ?? 0;
     const cacheKey = `${instrumentId}::${depth}::${aggregationStep}`;
+    const effectiveTtlMs = depth > 1_000 ? Math.max(this.orderBookTtlMs, 4_000) : this.orderBookTtlMs;
+
+    // Fast-path for wide-range clustered queries when Binance WS local book already holds deep synced depth
+    if (
+      !params.forceRefresh &&
+      aggregationStep > 0 &&
+      this.wsEngine &&
+      (instrumentId.startsWith('BINANCE_SPOT:') || instrumentId.startsWith('BINANCE_FUTURES:'))
+    ) {
+      const minRawLevels = Math.min(Math.floor(depth * 0.5), 500);
+      const localAgg = this.wsEngine.getAggregatedOrderBook(
+        instrumentId,
+        aggregationStep,
+        minRawLevels,
+      );
+      if (localAgg) {
+        return localAgg;
+      }
+    }
 
     const cached = this.orderBookCache.get(cacheKey);
-    if (!params.forceRefresh && cached && Date.now() - cached.fetchedAtMs < this.orderBookTtlMs) {
+    if (!params.forceRefresh && cached && Date.now() - cached.fetchedAtMs < effectiveTtlMs) {
       return cached.snapshot;
     }
 
@@ -2721,9 +2829,12 @@ export class MarketFeedManager {
           depth,
           aggregationStep,
         });
-        this.captureDepthSnapshot(snapshot);
+        if (aggregationStep <= 0) {
+          this.captureDepthSnapshot(snapshot);
+        }
         this.putOrderBookCache(cacheKey, { snapshot, fetchedAtMs: Date.now() });
         if (
+          aggregationStep <= 0 &&
           this.wsEngine &&
           (instrumentId.startsWith('BINANCE_SPOT:') || instrumentId.startsWith('BINANCE_FUTURES:')) &&
           typeof snapshot.sequence === 'number' &&
@@ -2740,7 +2851,9 @@ export class MarketFeedManager {
             ask: snapshot.bestAsk ?? undefined,
           });
         }
-        this.liveBatcher?.pushOrderBookUpdate(snapshot);
+        if (aggregationStep <= 0) {
+          this.liveBatcher?.pushOrderBookUpdate(snapshot);
+        }
         return snapshot;
       } catch (err) {
         if (cached) {

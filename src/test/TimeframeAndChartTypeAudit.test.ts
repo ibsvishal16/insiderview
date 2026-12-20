@@ -54,15 +54,12 @@ describe('Timeframe and Chart Type Audit & Smooth Switching', () => {
     });
   });
 
-  it('all 10 chart types execute pipeline cleanly without exceptions', () => {
+  it('all active chart types execute pipeline cleanly without exceptions', () => {
     const candles = generateMockCandles(50);
     const chartTypes: ChartType[] = [
       'candlestick',
       'hollow-candles',
-      'bar',
       'line',
-      'area',
-      'baseline',
       'volume-candles',
       'heikin-ashi',
       'renko',
@@ -76,7 +73,7 @@ describe('Timeframe and Chart Type Audit & Smooth Switching', () => {
       });
 
       expect(output.renderedCount).toBeGreaterThan(0);
-      if (ct === 'line' || ct === 'area' || ct === 'baseline') {
+      if (ct === 'line') {
         expect(output.lineData.length).toBeGreaterThan(0);
       } else {
         expect(output.candleData.length).toBeGreaterThan(0);
@@ -95,13 +92,9 @@ describe('Timeframe and Chart Type Audit & Smooth Switching', () => {
     controller.setChartType('line');
     expect(controller.getChartType()).toBe('line');
 
-    // Switch to area
-    controller.setChartType('area');
-    expect(controller.getChartType()).toBe('area');
-
-    // Switch to bar
-    controller.setChartType('bar');
-    expect(controller.getChartType()).toBe('bar');
+    // Switch to hollow-candles
+    controller.setChartType('hollow-candles');
+    expect(controller.getChartType()).toBe('hollow-candles');
 
     // Switch to heikin-ashi
     controller.setChartType('heikin-ashi');
@@ -112,9 +105,9 @@ describe('Timeframe and Chart Type Audit & Smooth Switching', () => {
     expect(controller.getChartType()).toBe('volume-candles');
   });
 
-  it('registers live candle bars into renderedTimeSecs for bar, area, and baseline series', () => {
+  it('registers live candle bars into renderedTimeSecs for line and candlestick series', () => {
     const candles = generateMockCandles(10);
-    controller.setCandles(candles, { chartType: 'bar' });
+    controller.setCandles(candles, { chartType: 'line' });
 
     const newLiveCandle: CanonicalCandle = {
       symbol: 'BTCUSDT',

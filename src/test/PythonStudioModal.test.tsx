@@ -11,6 +11,7 @@ describe('PythonStudioModal — Custom Python Indicator & Strategy Backtester', 
     useAppStore.setState({
       isPythonStudioOpen: false,
       isIndicatorsModalOpen: false,
+      customScripts: [],
       activePythonOverlays: [],
       activePythonMarkers: [],
       selectedSymbol: 'SOLUSDT',
@@ -33,18 +34,92 @@ describe('PythonStudioModal — Custom Python Indicator & Strategy Backtester', 
     });
   });
 
-  it('opens Python Studio from IndicatorsModal header button', () => {
+  it('opens Custom Script right-side split editor from IndicatorsModal button with zero templates sidebar', () => {
     useAppStore.getState().setIndicatorsModalOpen(true);
     render(
       <>
         <IndicatorsModal />
-        <PythonStudioModal />
+        <PythonStudioModal dockSide="right" />
       </>,
     );
 
+    expect(screen.getByTestId('open-python-studio-btn')).toHaveTextContent('Custom Script');
+    expect(screen.getByTestId('indicators-pill-my_indicators')).toHaveTextContent('My Indicator');
+    expect(screen.getByTestId('indicators-pill-my_strategies')).toHaveTextContent('My Strategy');
+
     fireEvent.click(screen.getByTestId('open-python-studio-btn'));
     expect(useAppStore.getState().isIndicatorsModalOpen).toBe(false);
-    expect(screen.getByTestId('python-studio-modal')).toBeInTheDocument();
+    const panel = screen.getByTestId('python-studio-modal');
+    expect(panel).toBeInTheDocument();
+    expect(panel.getAttribute('data-dock-side')).toBe('right');
+    expect(screen.getByTestId('custom-script-resizer')).toBeInTheDocument();
+    expect(panel.textContent).not.toContain('STARTER TEMPLATES');
+  });
+
+  it('compiles Indicator & Strategy scripts and automatically adds them into My Indicator and My Strategy sections inside IndicatorsModal', async () => {
+    vi.spyOn(backendClient, 'fetchPythonScripts').mockResolvedValue({ templates: [], scripts: [] });
+    vi.spyOn(backendClient, 'runPythonScript').mockResolvedValue({
+      ok: true,
+      symbol: 'SOLUSDT',
+      timeframe: '1h',
+      candleCount: 1,
+      elapsedMs: 1.5,
+      plots: [
+        {
+          key: 'plot_1',
+          name: 'My Line',
+          color: '#2962FF',
+          lineWidth: 2,
+          dashed: false,
+          overlay: true,
+          data: [{ time: 1700000000, value: 102 }],
+        },
+      ],
+      markers: [],
+      logs: ['OK'],
+      backtest: null,
+    });
+
+    useAppStore.getState().setPythonStudioOpen(true, 'indicator');
+    render(
+      <>
+        <PythonStudioModal dockSide="right" />
+        <IndicatorsModal />
+      </>,
+    );
+
+    // 1. Compile custom Indicator -> auto-added to "My Indicator"
+    fireEvent.change(screen.getByTestId('py-script-name-input'), { target: { value: 'VWAP Scalp Alpha' } });
+    fireEvent.click(screen.getByTestId('py-run-script-btn'));
+    await waitFor(() => {
+      expect(
+        useAppStore.getState().customScripts.some(
+          (s) => s.name === 'VWAP Scalp Alpha' && s.mode === 'indicator',
+        ),
+      ).toBe(true);
+    });
+
+    // 2. Switch to Strategy mode & compile -> auto-added to "My Strategy"
+    fireEvent.click(screen.getByTestId('py-mode-backtest'));
+    fireEvent.change(screen.getByTestId('py-script-name-input'), { target: { value: 'EMA Breakout Strat' } });
+    fireEvent.click(screen.getByTestId('py-run-script-btn'));
+    await waitFor(() => {
+      expect(
+        useAppStore.getState().customScripts.some(
+          (s) => s.name === 'EMA Breakout Strat' && s.mode === 'backtest',
+        ),
+      ).toBe(true);
+    });
+
+    // 3. Open IndicatorsModal and verify both sections show their respective compiled scripts
+    useAppStore.getState().setIndicatorsModalOpen(true);
+    fireEvent.click(await screen.findByTestId('indicators-pill-my_indicators'));
+    expect(screen.getByTestId('indicators-modal-list')).toHaveTextContent('VWAP Scalp Alpha');
+    expect(screen.getByTestId('indicators-modal-list')).not.toHaveTextContent('EMA Breakout Strat');
+
+    fireEvent.click(screen.getByTestId('indicators-pill-my_strategies'));
+    expect(screen.getByTestId('indicators-modal-list')).toHaveTextContent('EMA Breakout Strat');
+    expect(screen.getByTestId('indicators-modal-list')).not.toHaveTextContent('VWAP Scalp Alpha');
   });
 
   it('runs Python script backtest, plots overlays & markers, and saves script', async () => {
@@ -159,7 +234,9 @@ describe('PythonStudioModal — Custom Python Indicator & Strategy Backtester', 
 
     fireEvent.click(screen.getByTestId('py-save-script-btn'));
     await waitFor(() => {
-      expect(screen.getByTestId('py-script-item-py_custom1')).toBeInTheDocument();
+      expect(
+        useAppStore.getState().customScripts.some((s) => s.id === 'py_custom1'),
+      ).toBe(true);
     });
   });
 

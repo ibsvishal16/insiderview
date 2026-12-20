@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { GitCompareArrows, Search, TrendingUp, X } from 'lucide-react';
+import { GitCompareArrows, Search, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 
 const QUICK_BENCHMARKS = [
@@ -20,9 +20,7 @@ export const CompareSymbolModal: React.FC = () => {
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
-  const mansfieldRsConfig = useAppStore((s) => s.mansfieldRsConfig);
   const updateCompareOverlayConfig = useAppStore((s) => s.updateCompareOverlayConfig);
-  const updateMansfieldRsConfig = useAppStore((s) => s.updateMansfieldRsConfig);
   const appTheme = useAppStore((s) => s.appTheme);
   const isLight = appTheme === 'light';
 
@@ -35,8 +33,7 @@ export const CompareSymbolModal: React.FC = () => {
     return active?.dataProvider?.toUpperCase() ?? '';
   }, [instruments, selectedInstrumentId, selectedSymbol]);
 
-  const activeBenchmarkSymbol =
-    compareOverlayConfig.benchmarkSymbol || mansfieldRsConfig.benchmarkSymbol || 'BTCUSDT';
+  const activeBenchmarkSymbol = compareOverlayConfig.benchmarkSymbol || 'BTCUSDT';
 
   const matchingInstruments = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -63,10 +60,6 @@ export const CompareSymbolModal: React.FC = () => {
     const spotMatch = candidates.find((inst) => inst.productType === 'SPOT');
     const matched = instrumentId || sameProviderMatch?.id || spotMatch?.id || candidates[0]?.id;
     updateCompareOverlayConfig({
-      benchmarkSymbol: sym,
-      benchmarkInstrumentId: matched,
-    });
-    updateMansfieldRsConfig({
       benchmarkSymbol: sym,
       benchmarkInstrumentId: matched,
     });
@@ -131,7 +124,7 @@ export const CompareSymbolModal: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <GitCompareArrows size={16} color={accentCyan} />
             <span style={{ fontSize: 15, fontWeight: 700 }}>
-              Compare Symbol &amp; Mansfield RS Line
+              Compare Symbol Overlay
             </span>
           </div>
           <button
@@ -334,87 +327,6 @@ export const CompareSymbolModal: React.FC = () => {
                   />
                 ))}
               </div>
-            </div>
-          </div>
-
-          {/* 2. Mansfield Relative Strength Card */}
-          <div
-            style={{
-              padding: 12,
-              borderRadius: 8,
-              background: cardBg,
-              border: `1px solid ${borderCol}`,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 10,
-            }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <TrendingUp size={15} color={accentCyan} />
-                <div>
-                  <div style={{ fontSize: 13, fontWeight: 700 }}>
-                    Mansfield Relative Strength (RS Line)
-                  </div>
-                  <div style={{ fontSize: 11, color: mutedText }}>
-                    Above 0 = Outperforming {activeBenchmarkSymbol} (Leader) · Below 0 = Laggard
-                  </div>
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                data-testid="mansfield-rs-toggle"
-                checked={mansfieldRsConfig.enabled}
-                onChange={(e) =>
-                  updateMansfieldRsConfig({
-                    enabled: e.target.checked,
-                    hidden: false,
-                    benchmarkSymbol: activeBenchmarkSymbol,
-                  })
-                }
-                style={{ width: 16, height: 16, cursor: 'pointer' }}
-              />
-            </div>
-
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: secondaryText }}>
-                <span>RS Baseline MA Period</span>
-                <input
-                  type="number"
-                  data-testid="mansfield-rs-ma-period"
-                  min={5}
-                  max={250}
-                  value={mansfieldRsConfig.maPeriod}
-                  onChange={(e) => updateMansfieldRsConfig({ maPeriod: Number(e.target.value) || 52 })}
-                  style={{
-                    padding: '5px 8px',
-                    borderRadius: 5,
-                    background: inputBgInner,
-                    border: `1px solid ${borderCol}`,
-                    color: primaryText,
-                    fontSize: 12,
-                  }}
-                />
-              </label>
-              <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5, color: secondaryText }}>
-                <span>Signal Smoothing MA</span>
-                <input
-                  type="number"
-                  data-testid="mansfield-rs-signal-period"
-                  min={2}
-                  max={50}
-                  value={mansfieldRsConfig.signalPeriod}
-                  onChange={(e) => updateMansfieldRsConfig({ signalPeriod: Number(e.target.value) || 10 })}
-                  style={{
-                    padding: '5px 8px',
-                    borderRadius: 5,
-                    background: inputBgInner,
-                    border: `1px solid ${borderCol}`,
-                    color: primaryText,
-                    fontSize: 12,
-                  }}
-                />
-              </label>
             </div>
           </div>
         </div>

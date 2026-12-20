@@ -98,12 +98,13 @@ describe('Cloudflare Worker Options & Scanner Edge Proxy', () => {
       return makeTextResp('Not Found', 404);
     });
 
-    const req = new Request('https://worker.test/api/options/chain?provider=DERIBIT&underlying=BTC');
+    const req = new Request('https://worker.test/api/options/chain?provider=COINDCX&underlying=BTC');
     const res = await handleWorkerRequest(req, dummyEnv, mockFetch);
     expect(res.status).toBe(200);
     const data = (await res.json()) as Record<string, unknown>;
     expect(data.status).toBe('LIVE');
-    expect(data.provider).toBe('DERIBIT');
+    expect(data.provider).toBe('COINDCX');
+    expect(data.exchange).toBe('COINDCX');
     expect(data.underlying).toBe('BTC');
     expect(data.spotPrice).toBe(92000);
     expect(data.selectedExpiry).toBe('26DEC26');
@@ -388,9 +389,10 @@ describe('Cloudflare Worker Options & Scanner Edge Proxy', () => {
       mockFetch,
     );
     expect(optRes.status).toBe(200);
-    const opt = (await optRes.json()) as { status: string; source: string; spotPrice: number; strikes: unknown[] };
+    const opt = (await optRes.json()) as { status: string; provider: string; source: string; spotPrice: number; strikes: unknown[] };
     expect(opt.status).toBe('LIVE');
-    expect(opt.source).toBe('BYBIT_V5_OPTIONS_LIVE');
+    expect(opt.provider).toBe('COINDCX');
+    expect(opt.source).toBe('COINDCX_OPTIONS_LIVE');
     expect(opt.spotPrice).toBe(92000);
     expect(opt.strikes.length).toBe(1);
 

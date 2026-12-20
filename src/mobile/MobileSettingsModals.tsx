@@ -67,7 +67,7 @@ const DRAWING_COLOR_SWATCHES = [
 const CANDLE_PRESETS = [
   {
     id: 'tv',
-    label: 'TradingView Classic',
+    label: 'Insiderview Classic',
     bull: '#089981',
     bear: '#F23645',
   },
@@ -1146,7 +1146,7 @@ export const MobileCandleSettingsModal: React.FC<{
             <button
               type="button"
               onClick={onReset}
-              title="Reset Candle Settings to TradingView Default"
+              title="Reset Candle Settings to Default"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',

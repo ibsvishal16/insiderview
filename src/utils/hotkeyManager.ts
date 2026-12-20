@@ -9,9 +9,6 @@ export type HotkeyActionId =
   | 'trade.reversePosition'
   | 'trade.toggleAtm'
   | 'chart.toggleFootprint'
-  | 'chart.toggleClusterSearch'
-  | 'chart.toggleDynamicLevels'
-  | 'chart.toggleIcebergAbsorption'
   | 'chart.toggleVolumeProfile'
   | 'chart.toggleReplay'
   | 'ui.openHotkeys';
@@ -85,27 +82,6 @@ export const HOTKEY_ACTION_CATALOG: readonly HotkeyActionDefinition[] = [
     description: 'Switch Footprint Bid/Ask cluster overlay ON or OFF',
     category: 'orderflow',
     defaultCombo: 'Alt+F',
-  },
-  {
-    id: 'chart.toggleClusterSearch',
-    label: 'Toggle Cluster Search',
-    description: 'Toggle standalone ATAS Cluster Search markers on chart',
-    category: 'orderflow',
-    defaultCombo: 'Alt+C',
-  },
-  {
-    id: 'chart.toggleDynamicLevels',
-    label: 'Toggle Dynamic Levels',
-    description: 'Toggle session Developing POC / VAH / VAL channel',
-    category: 'orderflow',
-    defaultCombo: 'Alt+D',
-  },
-  {
-    id: 'chart.toggleIcebergAbsorption',
-    label: 'Toggle Passive Absorption (ABS)',
-    description: 'Toggle passive institutional limit absorption (ABS) chart markers',
-    category: 'orderflow',
-    defaultCombo: 'Alt+I',
   },
   {
     id: 'chart.toggleVolumeProfile',

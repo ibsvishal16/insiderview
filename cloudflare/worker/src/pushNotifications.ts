@@ -412,7 +412,7 @@ export function parseProviderAndSymbolForAlert(instrumentId: string, fallbackSym
     if (rawProv === 'EXNESS' || rawProv === 'SWISSQUOTE' || rawProv === 'FOREX' || rawProv === 'EXNESS_API') {
       return { provider: 'EXNESS_API', symbol: sym };
     }
-    if (rawProv === 'NSE' || rawProv === 'FYERS' || rawProv === 'BSE') {
+    if (rawProv === 'NSE' || rawProv === 'FYERS' || rawProv === 'BSE' || rawProv === 'MCX') {
       return { provider: 'FYERS', symbol: fallbackSym || sym };
     }
     if (rawProv === 'BINANCE') {
@@ -442,9 +442,11 @@ export function checkBackgroundAlertHit(
   }
   switch (condition) {
     case 'greater_than':
+      return price >= targetPrice;
     case 'crossing_up':
       return lastEvalPrice !== null ? lastEvalPrice < targetPrice && price >= targetPrice : price >= targetPrice;
     case 'less_than':
+      return price <= targetPrice;
     case 'crossing_down':
       return lastEvalPrice !== null ? lastEvalPrice > targetPrice && price <= targetPrice : price <= targetPrice;
     case 'crossing':
@@ -544,11 +546,15 @@ export async function evaluateBackgroundAlertsAndPush(
         lastEvalPrice:
           typeof p.lastBgEvalPrice === 'number' && Number.isFinite(p.lastBgEvalPrice)
             ? p.lastBgEvalPrice
-            : null,
+            : typeof p.lastEvaluatedPrice === 'number' && Number.isFinite(p.lastEvaluatedPrice)
+              ? p.lastEvaluatedPrice
+              : null,
         lastTriggeredAtMs:
           typeof p.lastTriggeredAtMs === 'number' && Number.isFinite(p.lastTriggeredAtMs)
             ? p.lastTriggeredAtMs
-            : 0,
+            : typeof p.triggeredAtMs === 'number' && Number.isFinite(p.triggeredAtMs)
+              ? p.triggeredAtMs
+              : 0,
       });
     } catch {
       // Skip malformed alert JSON
@@ -629,8 +635,10 @@ export async function evaluateBackgroundAlertsAndPush(
     const updatedPayload: Record<string, unknown> = {
       ...al.payload,
       status: al.triggerMode === 'once' && pushRes.sent > 0 ? 'TRIGGERED' : 'ACTIVE',
+      triggeredAtMs: pushRes.sent > 0 ? nowMs : al.payload.triggeredAtMs,
       lastTriggeredAtMs: pushRes.sent > 0 ? nowMs : al.lastTriggeredAtMs,
       lastBgEvalPrice: livePx,
+      updatedAtMs: nowMs,
     };
     try {
       await env.DB.prepare(

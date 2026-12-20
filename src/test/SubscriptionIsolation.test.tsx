@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, act } from '@testing-library/react';
 import { useAppStore } from '../store/useAppStore';
-import { OrderBookPanel } from '../components/layout/OrderBookPanel';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
 import { ChartBuySellWidget } from '../components/chart/ChartBuySellWidget';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
@@ -117,8 +116,7 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
       ],
       candles: [mockCandle],
       latestLiveCandle: mockCandle,
-      isOrderBookEnabled: true,
-      rightDockTab: 'orderbook',
+      rightDockTab: 'watchlist',
     });
   });
 
@@ -127,31 +125,6 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
     delete (window as any).__orderBookRowRenderCounts;
     delete (window as any).insiderview;
     vi.restoreAllMocks();
-  });
-
-  it('proves that Candle-only updates do NOT trigger OrderBookPanel rerenders', async () => {
-    render(<OrderBookPanel />);
-    await screen.findByTestId('orderbook-spread-bar');
-
-    // Record baseline render counts
-    const obInitialRenders = (window as any).__componentRenderCounts.orderBookPanel;
-    expect(obInitialRenders).toBeGreaterThanOrEqual(1);
-
-    // Simulate 10 live candle updates through store (simulating chart receiving candle stream at 4Hz)
-    act(() => {
-      for (let i = 1; i <= 10; i++) {
-        const nextCandle: CanonicalCandle = {
-          ...mockCandle,
-          close: 65050 + i * 2,
-          openTimeMs: mockCandle.openTimeMs + i * 60000,
-        };
-        useAppStore.getState().recordLiveCandleUpdate(nextCandle);
-      }
-    });
-
-    // OrderBookPanel must NOT have re-rendered!
-    const obFinalRenders = (window as any).__componentRenderCounts.orderBookPanel;
-    expect(obFinalRenders).toBe(obInitialRenders);
   });
 
   it('proves that RightMarketDock does NOT rerender on candle updates with isolated subscriptions', async () => {
@@ -272,30 +245,5 @@ describe('OPT-04: Subscription Isolation & Cross-Component Render Propagation', 
     });
 
     expect(screen.getByTestId('ohlc-close')).toHaveTextContent('66100.25');
-  });
-
-  it('proves that OPT-01, OPT-02, and OPT-03 invariants are fully preserved', async () => {
-    render(<OrderBookPanel />);
-    await screen.findByTestId('orderbook-spread-bar');
-
-    // OPT-02: Virtualized window renders bounded rows (significantly fewer than 100 logical levels)
-    const renderedBids = screen.getAllByTestId(/^orderbook-bid-row-/);
-    const renderedAsks = screen.getAllByTestId(/^orderbook-ask-row-/);
-    const totalRenderedRows = renderedBids.length + renderedAsks.length;
-    expect(totalRenderedRows).toBeLessThan(100);
-    expect(totalRenderedRows).toBeGreaterThan(0);
-
-    // Spacers exist
-    expect(screen.getByTestId('orderbook-asks-top-spacer')).toBeInTheDocument();
-    expect(screen.getByTestId('orderbook-bids-bottom-spacer')).toBeInTheDocument();
-
-    // OPT-03: Format cache is active and populates numbers
-    const stats = orderBookFormatCache.getStats();
-    expect(stats.totalCalls).toBeGreaterThan(0);
-    expect(stats.cacheSize).toBeGreaterThan(0);
-
-    // Numerical correctness check
-    expect(screen.getByTestId('orderbook-bid-row-0')).toHaveTextContent('65000.00');
-    expect(screen.getByTestId('orderbook-ask-row-49')).toHaveTextContent('65000.50');
   });
 });

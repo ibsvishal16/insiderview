@@ -458,7 +458,11 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
     return (await resp.json()) as T;
   }
 
-  private async requestJson<T>(productType: 'SPOT' | 'FUTURES', endpointPath: string): Promise<T> {
+  private async requestJson<T>(
+    productType: 'SPOT' | 'FUTURES',
+    endpointPath: string,
+    options?: { timeoutOverrideMs?: number; skipCircuitBreakerOnTimeout?: boolean },
+  ): Promise<T> {
     const rawUrls = productType === 'FUTURES' ? this.futuresBaseUrls : this.spotBaseUrls;
     const stats = productType === 'FUTURES' ? this.futuresStats : this.spotStats;
     let lastError: Error | null = null;
@@ -480,12 +484,16 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
       orderedUrls.push(rawUrls[0]);
     }
 
-    const perAttemptTimeoutMs =
+    const baseTimeoutMs =
       productType === 'FUTURES' && this.enableFuturesMirrorFallback
         ? Math.min(2_200, this.timeoutMs)
         : rawUrls.length > 1
           ? Math.min(3_000, this.timeoutMs)
           : this.timeoutMs;
+    const perAttemptTimeoutMs =
+      typeof options?.timeoutOverrideMs === 'number' && options.timeoutOverrideMs > 0
+        ? Math.max(baseTimeoutMs, options.timeoutOverrideMs)
+        : baseTimeoutMs;
 
     const failedHostsThisSweep: string[] = [];
 
@@ -511,10 +519,11 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
       } catch (err) {
         lastError = err instanceof Error ? err : new Error(String(err));
         const msg = lastError.message.toLowerCase();
+        const isTimeoutOrAbort = msg.includes('abort') || msg.includes('timeout');
         // Circuit-break network timeouts, DNS/TCP blocks, and HTTP 451/403 geo-blocks
+        // (skip tripping dead-host breaker when a heavy deep-book payload simply timed out)
         if (
-          msg.includes('abort') ||
-          msg.includes('timeout') ||
+          (!options?.skipCircuitBreakerOnTimeout && isTimeoutOrAbort) ||
           msg.includes('fetch failed') ||
           msg.includes('network') ||
           msg.includes('http 451') ||
@@ -1039,7 +1048,7 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
 
   public async fetchOrderBook(req: FeedOrderBookRequest): Promise<OrderBookSnapshotDTO> {
     const target = resolveBinanceTarget(req.instrumentId || req.symbol);
-    const requestedDepth = Math.max(5, Math.min(1000, Math.floor(req.depth ?? 50)));
+    const requestedDepth = Math.max(5, Math.min(5_000, Math.floor(req.depth ?? 50)));
     const binanceLimit =
       target.productType === 'FUTURES'
         ? requestedDepth <= 5
@@ -1052,8 +1061,10 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
                 ? 50
                 : requestedDepth <= 100
                   ? 100
-                  : 500
-        : Math.min(1000, requestedDepth);
+                  : requestedDepth <= 500
+                    ? 500
+                    : 1000
+        : Math.min(5_000, requestedDepth);
 
     const qs = new URLSearchParams({
       symbol: target.symbol,
@@ -1081,9 +1092,43 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
         T?: number;
         bids?: Array<[string, string]>;
         asks?: Array<[string, string]>;
-      }>(target.productType, path);
+      }>(
+        target.productType,
+        path,
+        binanceLimit > 1_000
+          ? { timeoutOverrideMs: 6_500, skipCircuitBreakerOnTimeout: true }
+          : undefined,
+      );
     } catch (err) {
-      if (target.productType === 'FUTURES' && this.enableFuturesMirrorFallback) {
+      if (target.productType === 'SPOT' && binanceLimit > 1_000) {
+        // Heavy 5,000-level Spot depth (weight 250, ~500KB) timed out or hit 429:
+        // gracefully fall back to 1,000 levels (weight 50, ~5x faster) before failing!
+        const fallbackQs = new URLSearchParams({
+          symbol: target.symbol,
+          limit: '1000',
+        });
+        try {
+          raw = await this.requestJson<{
+            lastUpdateId?: number;
+            E?: number;
+            T?: number;
+            bids?: Array<[string, string]>;
+            asks?: Array<[string, string]>;
+          }>('SPOT', `/api/v3/depth?${fallbackQs}`);
+        } catch {
+          const lightQs = new URLSearchParams({
+            symbol: target.symbol,
+            limit: '200',
+          });
+          raw = await this.requestJson<{
+            lastUpdateId?: number;
+            E?: number;
+            T?: number;
+            bids?: Array<[string, string]>;
+            asks?: Array<[string, string]>;
+          }>('SPOT', `/api/v3/depth?${lightQs}`);
+        }
+      } else if (target.productType === 'FUTURES' && this.enableFuturesMirrorFallback) {
         const brokerPair = toBrokerFuturesPair(target.symbol);
         let mirrorBook: typeof raw | null = null;
         if (brokerPair && requestedDepth <= 50) {
@@ -1121,9 +1166,10 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
           }
         }
         if (!mirrorBook) {
+          const spotLimit = Math.min(1_000, requestedDepth);
           const spotQs = new URLSearchParams({
             symbol: target.symbol,
-            limit: String(Math.min(1000, requestedDepth)),
+            limit: String(spotLimit),
           });
           mirrorBook = await this.requestJson<{
             lastUpdateId?: number;
@@ -1174,7 +1220,7 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
       exchangeTimestampMs: typeof raw.T === 'number' ? raw.T : typeof raw.E === 'number' ? raw.E : nowMs,
       updatedAtMs: nowMs,
       requestedDepth,
-      supportedMaxDepth: target.productType === 'FUTURES' ? 500 : 1000,
+      supportedMaxDepth: target.productType === 'FUTURES' ? 1_000 : 5_000,
       aggregationStep: aggStep,
       rawBidCount: rawBids.length,
       rawAskCount: rawAsks.length,

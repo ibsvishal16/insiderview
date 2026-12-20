@@ -250,13 +250,13 @@ describe('Indicators, metrics, and strategies Modal', () => {
     });
     render(<IndicatorsModal />);
 
-    // Delta Profile panel shows Delta Profiles & Delta orderflow tools
+    // Delta Profile panel shows Visible Delta Profile (while duplicate FRDP & ADP entries are removed in favor of FRVP/AVP 1-click toggle)
     const deltaTab = screen.getByTestId('indicators-pill-delta_profiles');
     expect(deltaTab).toHaveTextContent('Delta Profile');
     fireEvent.click(deltaTab);
     expect(screen.getByTestId('script-row-delta_profile')).toBeInTheDocument();
-    expect(screen.getByTestId('script-row-fixed_range_dp')).toBeInTheDocument();
-    expect(screen.getByTestId('script-row-anchored_delta_profile')).toBeInTheDocument();
+    expect(screen.queryByTestId('script-row-fixed_range_dp')).toBeNull();
+    expect(screen.queryByTestId('script-row-anchored_delta_profile')).toBeNull();
 
     // VWAP panel shows Session VWAP & Anchored VWAP
     const vwapTab = screen.getByTestId('indicators-pill-vwap');

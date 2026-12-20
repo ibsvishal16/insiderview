@@ -129,7 +129,7 @@ export const StrategyPayoffPanel: React.FC = () => {
   const loadChain = useCallback(
     async (targetMarket: MarketType, targetUnderlying: string, expiryOverride?: string) => {
       const reqId = ++loadReqIdRef.current;
-      const provider = targetMarket === 'NSE' ? 'NSE' : 'DERIBIT';
+      const provider = targetMarket === 'NSE' ? 'NSE' : 'COINDCX';
       setIsLoading(true);
       setErrorMsg(null);
       try {

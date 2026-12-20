@@ -4066,14 +4066,29 @@ export class BackendSupervisor {
       // Direct pure-TS Gemini REST API call when user selects API mode with a valid API key
       if ((requestedMode === 'api' || requestedMode === 'auto') && apiKey) {
         try {
+          const liveSnapshot =
+            typeof chartCtx.liveSnapshotText === 'string' && chartCtx.liveSnapshotText.trim()
+              ? `\nLive Market Telemetry:\n${chartCtx.liveSnapshotText.trim()}`
+              : '';
+          const positionsSummary =
+            typeof chartCtx.positionsSummary === 'string' && chartCtx.positionsSummary.trim()
+              ? `\nOpen Positions: ${chartCtx.positionsSummary.trim()}`
+              : '';
+          const journalSummary =
+            typeof chartCtx.journalSummary === 'string' && chartCtx.journalSummary.trim()
+              ? `\nTrader Journal Stats:\n${chartCtx.journalSummary.trim()}`
+              : '';
           const systemPrompt = [
             'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (Intraday, Swing & Positional Trading, Orderflow, Options & Journal terminal).',
-            'Key Insiderview Features: ETH/RTH session filter, Compare Symbol Overlay (Rebased/Percent) & Mansfield Relative Strength (RS Line), Top-Right Color Channel Symbol Linking (Unlinked/Blue/Green/Red/Yellow/Purple) for multi-monitor pop-outs, Key Structural Levels (PDH/PDL/PWH/PWL/PMH/PML/CPR/Virgin CPR/Camarilla/ORB), Smart Money Concepts (BOS/CHoCH/FVG/Order Blocks/EQH/EQL), Multi-Timeframe (MTF) Indicators, On-Chart R:R Position Sizer with 1-Click SL/TP Order Execution, Dynamic Sloped Trendline + Indicator (RSI/EMA/Supertrend/VWAP/MACD) + Telegram/Desktop Alerts, Footprint/Volume Profile/Delta Profile/VWAP panels, Bar Replay, Hotkey Manager, System Live FPS & 1-Click Sanitized Diagnostic Export.',
-            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}.`,
-            'Answer concisely in the user language (Hinglish/English). If asked for indicator/strategy code, wrap clean Python in ```python ... ```.',
+            'Key Insiderview Features: ETH/RTH session filter, Compare Symbol Overlay (Rebased/Percent), Top-Right Color Channel Symbol Linking, Multi-Timeframe (MTF) Indicators, On-Chart R:R Position Sizer with 1-Click SL/TP Order Execution, Dynamic Sloped Trendline + Indicator (RSI/EMA/Supertrend/VWAP/MACD) + Telegram/Desktop Alerts, Footprint, Volume Bubbles (Split Buy/Sell Delta Ring & Institutional Sweeps), Volume Profile/Delta Profile/Market Profile/VWAP, Bar Replay, Trading Journal with R-Multiple & Snapshots, Hotkeys, and Local Zero-Server Python Strategy Backtester.',
+            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}.${liveSnapshot}${positionsSummary}${journalSummary}`,
+            'Answer concisely and practically in the user language (Hinglish/English) grounded strictly in the telemetry/chart image provided. If asked for indicator/strategy code, wrap clean Python in ```python ... ```.',
           ].join(' ');
           const historyRaw = Array.isArray(payload.history) ? payload.history : [];
-          const contents: Array<{ role: string; parts: Array<{ text: string }> }> = [];
+          const contents: Array<{
+            role: string;
+            parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }>;
+          }> = [];
           for (const h of historyRaw.slice(-6)) {
             if (h && typeof h === 'object') {
               const role = (h as { role?: string }).role === 'assistant' ? 'model' : 'user';
@@ -4081,7 +4096,23 @@ export class BackendSupervisor {
               if (txt) contents.push({ role, parts: [{ text: txt }] });
             }
           }
-          contents.push({ role: 'user', parts: [{ text: `${systemPrompt}\n\n${message}` }] });
+          const userParts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [
+            { text: `${systemPrompt}\n\n${message}` },
+          ];
+          const imageBase64 = typeof payload.imageBase64 === 'string' ? payload.imageBase64.trim() : '';
+          const imageMimeType =
+            typeof payload.imageMimeType === 'string' && payload.imageMimeType.startsWith('image/')
+              ? payload.imageMimeType
+              : 'image/jpeg';
+          if (imageBase64 && imageBase64.length <= 4_500_000) {
+            userParts.push({
+              inline_data: {
+                mime_type: imageMimeType,
+                data: imageBase64,
+              },
+            });
+          }
+          contents.push({ role: 'user', parts: userParts });
 
           const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
           const resp = await this.fetchWithTimeout(
@@ -4481,7 +4512,11 @@ export class BackendSupervisor {
     serverUrl?: string;
     allowAutoProvisionOnMissing?: boolean;
     timeoutMs?: number;
-  }): Promise<{ cloudToken: string; cloudUser: { id: string; email: string; displayName: string } } | null> {
+  }): Promise<{
+    cloudToken: string;
+    cloudRefreshToken?: string | null;
+    cloudUser: { id: string; email: string; displayName: string };
+  } | null> {
     if (!params.serverUrl || !params.serverUrl.trim()) return null;
     const parsedUrl = this.resolveSafeCloudAuthOrigin(params.serverUrl);
     if (!parsedUrl) return null;
@@ -4499,6 +4534,7 @@ export class BackendSupervisor {
       status: number;
       ok: boolean;
       token?: string;
+      refreshToken?: string | null;
       user?: { id: string; email: string; displayName: string };
     } | null> => {
       const controller = new AbortController();
@@ -4513,12 +4549,14 @@ export class BackendSupervisor {
         const body = (await res.json().catch(() => null)) as {
           ok?: boolean;
           token?: string;
+          refreshToken?: string | null;
           user?: { id?: string; email?: string; displayName?: string };
         } | null;
         return {
           status: res.status,
           ok: Boolean(res.ok && body?.ok),
           token: typeof body?.token === 'string' ? body.token : undefined,
+          refreshToken: typeof body?.refreshToken === 'string' && body.refreshToken.length > 16 ? body.refreshToken : null,
           user:
             body?.user?.email && body?.user?.id
               ? {
@@ -4544,7 +4582,7 @@ export class BackendSupervisor {
         budgetMs,
       );
       if (reg?.ok && reg.token && reg.user) {
-        return { cloudToken: reg.token, cloudUser: reg.user };
+        return { cloudToken: reg.token, cloudRefreshToken: reg.refreshToken ?? null, cloudUser: reg.user };
       }
       // If account already exists on Cloudflare with same password, sign in seamlessly
       if (reg?.status === 409) {
@@ -4554,7 +4592,7 @@ export class BackendSupervisor {
           budgetMs,
         );
         if (login?.ok && login.token && login.user) {
-          return { cloudToken: login.token, cloudUser: login.user };
+          return { cloudToken: login.token, cloudRefreshToken: login.refreshToken ?? null, cloudUser: login.user };
         }
       }
       return null;
@@ -4567,7 +4605,7 @@ export class BackendSupervisor {
       budgetMs,
     );
     if (login?.ok && login.token && login.user) {
-      return { cloudToken: login.token, cloudUser: login.user };
+      return { cloudToken: login.token, cloudRefreshToken: login.refreshToken ?? null, cloudUser: login.user };
     }
     // If local SQLite already verified credentials and Cloudflare doesn't have this account yet,
     // seamlessly provision the cloud account so Desktop + Web + Mobile stay unified.
@@ -4578,7 +4616,7 @@ export class BackendSupervisor {
         budgetMs,
       );
       if (reg?.ok && reg.token && reg.user) {
-        return { cloudToken: reg.token, cloudUser: reg.user };
+        return { cloudToken: reg.token, cloudRefreshToken: reg.refreshToken ?? null, cloudUser: reg.user };
       }
     }
     return null;
@@ -4619,6 +4657,7 @@ export class BackendSupervisor {
             ...stripped,
             cloudSyncActive: true,
             cloudToken: cloud.cloudToken,
+            cloudRefreshToken: cloud.cloudRefreshToken ?? null,
             cloudUser: cloud.cloudUser,
           };
         }
@@ -4663,6 +4702,7 @@ export class BackendSupervisor {
             ...stripped,
             cloudSyncActive: true,
             cloudToken: cloud.cloudToken,
+            cloudRefreshToken: cloud.cloudRefreshToken ?? null,
             cloudUser: cloud.cloudUser,
           };
         }
@@ -4701,6 +4741,7 @@ export class BackendSupervisor {
               ...this.stripTokenFromAuthPayload(syncedLocal),
               cloudSyncActive: true,
               cloudToken: cloud.cloudToken,
+              cloudRefreshToken: cloud.cloudRefreshToken ?? null,
               cloudUser: cloud.cloudUser,
             };
           }
@@ -4873,6 +4914,7 @@ export class BackendSupervisor {
       const body = (await res.json().catch(() => null)) as {
         ok?: boolean;
         token?: string;
+        refreshToken?: string | null;
         user?: { id: string; email: string; displayName: string };
         error?: string;
       } | null;
@@ -4906,6 +4948,7 @@ export class BackendSupervisor {
         return {
           ...this.stripTokenFromAuthPayload(result),
           cloudToken: body.token,
+          cloudRefreshToken: typeof body.refreshToken === 'string' ? body.refreshToken : null,
           cloudUser: body.user,
         };
       }
@@ -4953,6 +4996,7 @@ export class BackendSupervisor {
         ok?: boolean;
         status?: string;
         token?: string;
+        refreshToken?: string | null;
         user?: { id: string; email: string; displayName: string };
         error?: string;
       } | null;
@@ -4991,6 +5035,7 @@ export class BackendSupervisor {
           ok: true,
           status: 'completed',
           cloudToken: body.token,
+          cloudRefreshToken: typeof body.refreshToken === 'string' ? body.refreshToken : null,
           cloudUser: body.user,
           session: this.stripTokenFromAuthPayload(result),
         };
@@ -5056,6 +5101,7 @@ export class BackendSupervisor {
       const body = (await res.json().catch(() => null)) as {
         ok?: boolean;
         token?: string;
+        refreshToken?: string | null;
         user?: { id: string; email: string; displayName: string };
         error?: string;
       } | null;
@@ -5089,6 +5135,7 @@ export class BackendSupervisor {
         return {
           ...this.stripTokenFromAuthPayload(result),
           cloudToken: body.token,
+          cloudRefreshToken: typeof body.refreshToken === 'string' ? body.refreshToken : null,
           cloudUser: body.user,
         };
       }

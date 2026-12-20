@@ -10,10 +10,6 @@
 
 import type {
   CanonicalCandle,
-  ClusterSearchBarDirection,
-  ClusterSearchLocation,
-  ClusterSearchMatch,
-  ClusterSearchMetric,
   FootprintAvailability,
   FootprintAuctionSignal,
   FootprintBlockSizeMode,
@@ -73,18 +69,18 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   stackedSellColor: '#F23645',
   extendStackedZones: true,
   unmitigatedZonesOnly: false,
-  showNakedPoc: true,
+  showNakedPoc: false,
   nakedPocColor: '#F59E0B',
   stackedZoneOpacity: 0.25,
-  showUnfinishedBusiness: true,
+  showUnfinishedBusiness: false,
   unfinishedBusinessColor: '#A855F7',
-  extendUnfinishedLines: true,
+  extendUnfinishedLines: false,
   unmitigatedUnfinishedOnly: true,
-  showAbsorptionZones: true,
+  showAbsorptionZones: false,
   absorptionColor: '#F97316',
-  showExhaustionPrints: true,
+  showExhaustionPrints: false,
   exhaustionColor: '#06B6D4',
-  showSinglePrintNodes: true,
+  showSinglePrintNodes: false,
   tickMultiplier: 'auto',
   fontSize: 10,
   cellOpacity: 0.85,
@@ -99,26 +95,19 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   showBarDelta: true,
   showBarTotalVolume: true,
   showBarCvd: true,
-  showBarDeltaChange: true,
-  showBarMaxMinDelta: true,
-  showBarDeltaFinish: true,
-  showBarBuySellPct: true,
+  showBarDeltaChange: false,
+  showBarMaxMinDelta: false,
+  showBarDeltaFinish: false,
+  showBarBuySellPct: false,
   showBarTradeCount: false,
-  showBarDeltaPct: true,
-  showBarCotHighLow: true,
+  showBarDeltaPct: false,
+  showBarCotHighLow: false,
   barStatsFontSize: 10,
   barStatsPlacement: 'table',
   scalingMode: 'per-bar',
   minClusterVolumeFilter: 0,
   whaleClusterThreshold: 0,
   whaleClusterColor: '#F59E0B',
-  clusterSearchEnabled: false,
-  clusterSearchMetric: 'volume',
-  clusterSearchMin: 0,
-  clusterSearchMax: 0,
-  clusterSearchLocation: 'any',
-  clusterSearchBarDirection: 'any',
-  clusterSearchColor: '#38BDF8',
   showClusterHoverInspector: true,
   autoLodEnabled: true,
 });
@@ -211,12 +200,6 @@ export function sanitizeFootprintSettings(
     const n = Number(val);
     return Number.isFinite(n) && n >= 0 ? n : fb;
   };
-  const clusterSearchMin = parseNonNeg(raw.clusterSearchMin, fallback.clusterSearchMin ?? 0);
-  const rawClusterSearchMax = parseNonNeg(raw.clusterSearchMax, fallback.clusterSearchMax ?? 0);
-  const clusterSearchMax =
-    rawClusterSearchMax > 0 && rawClusterSearchMax < clusterSearchMin
-      ? clusterSearchMin
-      : rawClusterSearchMax;
 
   return {
     styleMode,
@@ -274,51 +257,33 @@ export function sanitizeFootprintSettings(
       typeof raw.unmitigatedZonesOnly === 'boolean'
         ? raw.unmitigatedZonesOnly
         : fallback.unmitigatedZonesOnly ?? false,
-    showNakedPoc:
-      typeof raw.showNakedPoc === 'boolean'
-        ? raw.showNakedPoc
-        : fallback.showNakedPoc ?? true,
+    showNakedPoc: false,
     nakedPocColor: sanitizeHexColor(raw.nakedPocColor, fallback.nakedPocColor ?? '#F59E0B'),
     stackedZoneOpacity:
       Number.isFinite(Number(raw.stackedZoneOpacity))
         ? Math.max(0.05, Math.min(1, Math.round(Number(raw.stackedZoneOpacity) * 100) / 100))
         : fallback.stackedZoneOpacity ?? 0.25,
-    showUnfinishedBusiness:
-      typeof raw.showUnfinishedBusiness === 'boolean'
-        ? raw.showUnfinishedBusiness
-        : fallback.showUnfinishedBusiness ?? true,
+    showUnfinishedBusiness: false,
     unfinishedBusinessColor: sanitizeHexColor(
       raw.unfinishedBusinessColor,
       fallback.unfinishedBusinessColor ?? '#A855F7',
     ),
-    extendUnfinishedLines:
-      typeof raw.extendUnfinishedLines === 'boolean'
-        ? raw.extendUnfinishedLines
-        : fallback.extendUnfinishedLines ?? true,
+    extendUnfinishedLines: false,
     unmitigatedUnfinishedOnly:
       typeof raw.unmitigatedUnfinishedOnly === 'boolean'
         ? raw.unmitigatedUnfinishedOnly
         : fallback.unmitigatedUnfinishedOnly ?? true,
-    showAbsorptionZones:
-      typeof raw.showAbsorptionZones === 'boolean'
-        ? raw.showAbsorptionZones
-        : fallback.showAbsorptionZones ?? true,
+    showAbsorptionZones: false,
     absorptionColor: sanitizeHexColor(
       raw.absorptionColor,
       fallback.absorptionColor ?? '#F97316',
     ),
-    showExhaustionPrints:
-      typeof raw.showExhaustionPrints === 'boolean'
-        ? raw.showExhaustionPrints
-        : fallback.showExhaustionPrints ?? true,
+    showExhaustionPrints: false,
     exhaustionColor: sanitizeHexColor(
       raw.exhaustionColor,
       fallback.exhaustionColor ?? '#06B6D4',
     ),
-    showSinglePrintNodes:
-      typeof raw.showSinglePrintNodes === 'boolean'
-        ? raw.showSinglePrintNodes
-        : fallback.showSinglePrintNodes ?? true,
+    showSinglePrintNodes: false,
     tickMultiplier,
     fontSize,
     cellOpacity,
@@ -415,38 +380,6 @@ export function sanitizeFootprintSettings(
       fallback.whaleClusterThreshold ?? 0,
     ),
     whaleClusterColor: sanitizeHexColor(raw.whaleClusterColor, fallback.whaleClusterColor ?? '#F59E0B'),
-    clusterSearchEnabled:
-      typeof raw.clusterSearchEnabled === 'boolean'
-        ? raw.clusterSearchEnabled
-        : fallback.clusterSearchEnabled ?? false,
-    clusterSearchMetric:
-      raw.clusterSearchMetric === 'volume' ||
-      raw.clusterSearchMetric === 'delta-abs' ||
-      raw.clusterSearchMetric === 'delta-pos' ||
-      raw.clusterSearchMetric === 'delta-neg' ||
-      raw.clusterSearchMetric === 'bid' ||
-      raw.clusterSearchMetric === 'ask' ||
-      raw.clusterSearchMetric === 'trades' ||
-      raw.clusterSearchMetric === 'imbalance'
-        ? (raw.clusterSearchMetric as ClusterSearchMetric)
-        : fallback.clusterSearchMetric ?? 'volume',
-    clusterSearchMin,
-    clusterSearchMax,
-    clusterSearchLocation:
-      raw.clusterSearchLocation === 'any' ||
-      raw.clusterSearchLocation === 'body' ||
-      raw.clusterSearchLocation === 'upper-wick' ||
-      raw.clusterSearchLocation === 'lower-wick' ||
-      raw.clusterSearchLocation === 'high-low'
-        ? (raw.clusterSearchLocation as ClusterSearchLocation)
-        : fallback.clusterSearchLocation ?? 'any',
-    clusterSearchBarDirection:
-      raw.clusterSearchBarDirection === 'any' ||
-      raw.clusterSearchBarDirection === 'bullish' ||
-      raw.clusterSearchBarDirection === 'bearish'
-        ? (raw.clusterSearchBarDirection as ClusterSearchBarDirection)
-        : fallback.clusterSearchBarDirection ?? 'any',
-    clusterSearchColor: sanitizeHexColor(raw.clusterSearchColor, fallback.clusterSearchColor ?? '#38BDF8'),
     showClusterHoverInspector:
       typeof raw.showClusterHoverInspector === 'boolean'
         ? raw.showClusterHoverInspector
@@ -1895,119 +1828,6 @@ export function computeBarCotHighLow(
   return { cotHigh, cotLow };
 }
 
-/**
- * ATAS Cluster Search Engine:
- * Evaluates every grouped price level inside a candle against custom institutional filters
- * (metric, min/max threshold, candle body/wick/extreme location, and bar direction).
- */
-export function evaluateClusterSearchMatches(params: {
-  candleOpenMs: number;
-  levels: readonly FootprintClusterLevel[];
-  effectiveTickStep: number;
-  open: number;
-  high: number;
-  low: number;
-  close: number;
-  settings: FootprintDisplaySettings;
-  imbalanceIndices?: { buyIndices: ReadonlySet<number>; sellIndices: ReadonlySet<number> };
-  autoMinThreshold?: number;
-}): Map<number, ClusterSearchMatch> {
-  const matches = new Map<number, ClusterSearchMatch>();
-  const { candleOpenMs, levels, effectiveTickStep, open, high, low, close, settings, imbalanceIndices, autoMinThreshold } = params;
-  if (!settings.clusterSearchEnabled || levels.length === 0) {
-    return matches;
-  }
-
-  const barDir = settings.clusterSearchBarDirection ?? 'any';
-  const isBullBar = close >= open;
-  if (barDir === 'bullish' && !isBullBar) return matches;
-  if (barDir === 'bearish' && isBullBar) return matches;
-
-  const metric: ClusterSearchMetric = settings.clusterSearchMetric ?? 'volume';
-  const location: ClusterSearchLocation = settings.clusterSearchLocation ?? 'any';
-  const configuredMin = settings.clusterSearchMin ?? 0;
-  const effectiveMin = configuredMin > 0 ? configuredMin : Math.max(0, autoMinThreshold ?? 0);
-  const effectiveMax = settings.clusterSearchMax && settings.clusterSearchMax > 0 ? settings.clusterSearchMax : Infinity;
-
-  const bodyLow = Math.min(open, close);
-  const bodyHigh = Math.max(open, close);
-  const halfStep = Math.max(1e-9, effectiveTickStep * 0.55);
-
-  // Determine candle min/max level prices for exact high-low location checks
-  let maxLvPrice = -Infinity;
-  let minLvPrice = Infinity;
-  for (let i = 0; i < levels.length; i += 1) {
-    const p = levels[i].priceLevel;
-    if (p > maxLvPrice) maxLvPrice = p;
-    if (p < minLvPrice) minLvPrice = p;
-  }
-
-  for (let i = 0; i < levels.length; i += 1) {
-    const lv = levels[i];
-    const p = lv.priceLevel;
-
-    // 1. Location filter (evaluate against bin center so upper/lower wick edges are symmetric)
-    const binMid = p + effectiveTickStep * 0.5;
-    if (location === 'body') {
-      if (binMid < bodyLow - halfStep * 0.5 || binMid > bodyHigh + halfStep * 0.5) continue;
-    } else if (location === 'upper-wick') {
-      if (binMid <= bodyHigh + 1e-9) continue;
-    } else if (location === 'lower-wick') {
-      if (binMid >= bodyLow - 1e-9) continue;
-    } else if (location === 'high-low') {
-      const atHigh = Math.abs(p - maxLvPrice) <= halfStep || Math.abs(binMid - high) <= halfStep;
-      const atLow = Math.abs(p - minLvPrice) <= halfStep || Math.abs(binMid - low) <= halfStep;
-      if (!atHigh && !atLow) continue;
-    }
-
-    // 2. Metric value & side
-    let val = -Infinity;
-    let side: 'BUY' | 'SELL' | 'NEUTRAL' = lv.delta > 0 ? 'BUY' : lv.delta < 0 ? 'SELL' : 'NEUTRAL';
-
-    if (metric === 'volume') {
-      val = lv.totalVolume;
-    } else if (metric === 'delta-abs') {
-      val = Math.abs(lv.delta);
-    } else if (metric === 'delta-pos') {
-      if (lv.delta <= 0) continue;
-      val = lv.delta;
-      side = 'BUY';
-    } else if (metric === 'delta-neg') {
-      if (lv.delta >= 0) continue;
-      val = Math.abs(lv.delta);
-      side = 'SELL';
-    } else if (metric === 'bid') {
-      val = lv.bidVolume;
-      side = 'SELL';
-    } else if (metric === 'ask') {
-      val = lv.askVolume;
-      side = 'BUY';
-    } else if (metric === 'trades') {
-      val = lv.tradeCount;
-    } else if (metric === 'imbalance') {
-      const isBuyImb = imbalanceIndices?.buyIndices.has(i) ?? false;
-      const isSellImb = imbalanceIndices?.sellIndices.has(i) ?? false;
-      if (!isBuyImb && !isSellImb) continue;
-      val = lv.totalVolume;
-      side = isBuyImb && !isSellImb ? 'BUY' : isSellImb && !isBuyImb ? 'SELL' : side;
-    }
-
-    if (!Number.isFinite(val) || val <= 0) continue;
-    if (effectiveMin > 0 && val < effectiveMin) continue;
-    if (val > effectiveMax) continue;
-
-    matches.set(p, {
-      candleOpenMs,
-      priceLevel: p,
-      metricValue: val,
-      metric,
-      side,
-    });
-  }
-
-  return matches;
-}
-
 export interface FootprintProTemplate {
   id: string;
   name: string;
@@ -2019,26 +1839,25 @@ export interface FootprintProTemplate {
 export const FOOTPRINT_PRO_TEMPLATES: readonly FootprintProTemplate[] = [
   {
     id: 'atas-classic',
-    name: 'ATAS Classic',
-    description: 'Bid×Ask cells + Diagonal 300% Stacked Imbalances + Naked POC',
+    name: 'Classic Bid×Ask',
+    description: 'Bid×Ask cells + Diagonal 300% Stacked Imbalances + POC highlight',
     builtIn: true,
     patch: {
       styleMode: 'bid-ask',
       imbalanceMode: 'diagonal',
       imbalanceRatio: 3.0,
+      highlightPoc: true,
       highlightImbalance: true,
       highlightStackedImbalance: true,
       extendStackedZones: true,
-      showNakedPoc: true,
       showValueArea: false,
-      showBarDeltaFinish: true,
       autoLodEnabled: true,
     },
   },
   {
     id: 'pro-profile-bid-ask',
     name: 'Profile + Bid×Ask',
-    description: 'ATAS #1 Split: Volume Profile left + Bid×Ask numbers right',
+    description: 'Volume Profile left + Bid×Ask numbers right + 70% Value Area',
     builtIn: true,
     patch: {
       styleMode: 'profile-bid-ask',
@@ -2047,42 +1866,22 @@ export const FOOTPRINT_PRO_TEMPLATES: readonly FootprintProTemplate[] = [
       highlightPoc: true,
       highlightImbalance: true,
       showValueArea: true,
-      showBarDeltaFinish: true,
       autoLodEnabled: true,
     },
   },
   {
-    id: 'motivewave-delta-pct',
-    name: 'MW Delta %',
-    description: 'MotiveWave Volume Imprint: Delta Dominance % heatmap ladder',
+    id: 'volume-delta-pro',
+    name: 'Volume | Delta',
+    description: 'Split Volume Profile + Net Delta ladder with POC highlight',
     builtIn: true,
     patch: {
-      styleMode: 'delta-pct',
-      imbalanceMode: 'horizontal',
-      imbalanceRatio: 2.5,
-      highlightPoc: true,
-      showCellColor: true,
-      showBarDeltaFinish: true,
-      showBarDeltaPct: true,
-      autoLodEnabled: true,
-    },
-  },
-  {
-    id: 'institutional-auction',
-    name: 'Auction Pro',
-    description: 'Bid×Ask + Delta Split, 70% VA rail, Absorption, Unfinished & Trap Δ',
-    builtIn: true,
-    patch: {
-      styleMode: 'bid-ask-delta',
+      styleMode: 'volume-delta',
       imbalanceMode: 'diagonal',
       imbalanceRatio: 3.0,
       highlightPoc: true,
+      showCellColor: true,
       showValueArea: true,
-      showAbsorptionZones: true,
-      showExhaustionPrints: true,
-      showUnfinishedBusiness: true,
-      extendUnfinishedLines: true,
-      showBarDeltaFinish: true,
+      showBarCvd: true,
       autoLodEnabled: true,
     },
   },

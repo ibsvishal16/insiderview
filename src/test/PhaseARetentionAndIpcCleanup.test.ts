@@ -77,7 +77,7 @@ describe('Phase A IPC Invalid/Disallowed Provider Filtering Cleanup', () => {
       senderFrame: mockWebContents.mainFrame,
     };
 
-    for (const disallowedProvider of ['DELTA', 'DELTA_INDIA', 'SAMCO', 'UNKNOWN_EX']) {
+    for (const disallowedProvider of ['DELTA', 'DELTA_INDIA', 'DERIBIT', 'SAMCO', 'UNKNOWN_EX']) {
       const res = await listHandler!(validEvent, { provider: disallowedProvider });
       expect(res).toEqual({ count: 0, instruments: [] });
     }
@@ -87,11 +87,11 @@ describe('Phase A IPC Invalid/Disallowed Provider Filtering Cleanup', () => {
     expect(badProdRes).toEqual({ count: 0, instruments: [] });
     expect(listInstrumentsSpy).not.toHaveBeenCalled();
 
-    // Valid providers (including active COINDCX & BINANCE FUTURES) pass through cleanly
-    const validRes = await listHandler!(validEvent, { provider: 'DERIBIT', productType: 'OPTIONS' });
+    // Valid providers (including active COINDCX & FYERS) pass through cleanly
+    const validRes = await listHandler!(validEvent, { provider: 'COINDCX', productType: 'OPTIONS' });
     expect(listInstrumentsSpy).toHaveBeenCalledWith({
       category: undefined,
-      provider: 'DERIBIT',
+      provider: 'COINDCX',
       productType: 'OPTIONS',
       search: undefined,
     });

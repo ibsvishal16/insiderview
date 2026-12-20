@@ -203,8 +203,8 @@ describe('Chart & Bar Types 100% Parity Upgrades', () => {
     });
   });
 
-  describe('4. Equivolume Proportional Width, HLC Bars, Step-Line & Price Histogram', () => {
-    it('assigns proportional widthScale on Volume Candles and builds HLC, Step-Line, and Price Histogram cleanly', () => {
+  describe('4. Equivolume Proportional Width on Volume Candles', () => {
+    it('assigns proportional widthScale on Volume Candles cleanly', () => {
       const baseMs = 1_700_000_000_000;
       const candles = [
         makeCandle(baseMs + 0 * 60_000, 100, 105, 98, 103, 50), // low volume
@@ -219,21 +219,11 @@ describe('Chart & Bar Types 100% Parity Upgrades', () => {
       });
       expect(volOut.candleData).toHaveLength(3);
       expect(volOut.candleData[1].widthScale).toBeGreaterThan(volOut.candleData[0].widthScale!);
-
-      const hlcOut = buildChartSeriesForType({ candles, chartType: 'hlc-bars' });
-      expect(hlcOut.candleData).toHaveLength(3);
-
-      const stepOut = buildChartSeriesForType({ candles, chartType: 'step-line' });
-      expect(stepOut.lineData).toHaveLength(3);
-
-      const histOut = buildChartSeriesForType({ candles, chartType: 'price-histogram' });
-      expect(histOut.lineData).toHaveLength(3);
-      expect(histOut.lineData[0].color).toBeTruthy();
     });
   });
 
   describe('5. Non-Time Bar Progress Gauge & RTH / ETH Session Filter', () => {
-    it('computes accurate live completion progress for Volume, Delta, Tick, Range, and Renko bars', () => {
+    it('computes accurate live completion progress for Tick, Range, and Renko bars', () => {
       const dummyBar = {
         logicalTimeSec: 1700000000,
         sourceTimeMs: 1700000000000,
@@ -250,21 +240,6 @@ describe('Chart & Bar Types 100% Parity Upgrades', () => {
         tradeCount: 370,
         isBullish: true,
       };
-      const volProg = computeNonTimeBarProgress({
-        chartType: 'volume-bars',
-        lastBar: dummyBar,
-        threshold: 500,
-      });
-      expect(volProg?.pct).toBe(68);
-      expect(volProg?.label).toContain('340');
-
-      const deltaProg = computeNonTimeBarProgress({
-        chartType: 'delta-bars',
-        lastBar: dummyBar,
-        threshold: 250,
-      });
-      expect(deltaProg?.pct).toBe(52);
-
       const tickProg = computeNonTimeBarProgress({
         chartType: 'tick-bars',
         lastBar: dummyBar,

@@ -1,6 +1,7 @@
 import React, { memo, useEffect, useRef } from 'react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import type { CanonicalCandle } from '../types/market';
+import { getForexNyTradingDayStartMs, isForexNyInstrument } from '../utils/timeframe';
 import {
   DEFAULT_MOBILE_VP_CONFIG,
   type MobileVolumeProfileConfig,
@@ -112,8 +113,15 @@ function computeProfileBins(
   };
 }
 
-function getSessionBucketKey(openTimeMs: number, period: 'day' | 'week', isNse: boolean): number {
-  const offsetMs = isNse ? 5.5 * 3_600_000 : 0;
+export function getMobileVpSessionBucketKey(
+  openTimeMs: number,
+  period: 'day' | 'week',
+  sessionMode: 'ist' | 'forex_ny' | 'utc',
+): number {
+  if (period === 'day' && sessionMode === 'forex_ny') {
+    return getForexNyTradingDayStartMs(openTimeMs);
+  }
+  const offsetMs = sessionMode === 'ist' ? 5.5 * 3_600_000 : 0;
   const shifted = openTimeMs + offsetMs;
   if (period === 'week') {
     const WEEK_MS = 604_800_000;
@@ -132,11 +140,6 @@ interface SessionGroupComputed {
   tpoStats: ProfileBinStats | null;
 }
 
-interface DevelopingCurvePrices {
-  key: number;
-  points: Array<{ tSec: number; poc: number; vah: number; val: number }>;
-}
-
 interface CachedViewportCompute {
   sig: string;
   structuralSig: string;
@@ -144,19 +147,18 @@ interface CachedViewportCompute {
   visibleStats: ProfileBinStats | null;
   dayGroups: SessionGroupComputed[];
   weekGroups: SessionGroupComputed[];
-  developingCurves: DevelopingCurvePrices[];
 }
 
 function buildSessionGroups(
   slice: readonly CanonicalCandle[],
   period: 'day' | 'week',
-  isNse: boolean,
+  sessionMode: 'ist' | 'forex_ny' | 'utc',
   needVol: boolean,
   needTpo: boolean,
 ): SessionGroupComputed[] {
   const groups: Array<{ key: number; candles: CanonicalCandle[] }> = [];
   for (const c of slice) {
-    const k = getSessionBucketKey(c.openTimeMs, period, isNse);
+    const k = getMobileVpSessionBucketKey(c.openTimeMs, period, sessionMode);
     const last = groups[groups.length - 1];
     if (last && last.key === k) {
       last.candles.push(c);
@@ -172,71 +174,6 @@ function buildSessionGroups(
     volStats: needVol && g.candles.length >= 2 ? computeProfileBins(g.candles, 24, 'volume') : null,
     tpoStats: needTpo && g.candles.length >= 2 ? computeProfileBins(g.candles, 24, 'tpo') : null,
   }));
-}
-
-function buildDevelopingCurves(dayGroups: readonly SessionGroupComputed[]): DevelopingCurvePrices[] {
-  const curves: DevelopingCurvePrices[] = [];
-  for (const grp of dayGroups) {
-    if (grp.candles.length < 3) continue;
-    let minP = Infinity;
-    let maxP = -Infinity;
-    for (const c of grp.candles) {
-      if (Number.isFinite(c.low) && c.low < minP) minP = c.low;
-      if (Number.isFinite(c.high) && c.high > maxP) maxP = c.high;
-    }
-    if (!Number.isFinite(minP) || !Number.isFinite(maxP) || !(maxP > minP)) continue;
-    const rows = 28;
-    const step = (maxP - minP) / rows;
-    const bins = new Float64Array(rows);
-    let grand = 0;
-    const pts: Array<{ tSec: number; poc: number; vah: number; val: number }> = [];
-
-    for (const c of grp.candles) {
-      if (!Number.isFinite(c.low) || !Number.isFinite(c.high)) continue;
-      const lo = Math.max(0, Math.min(rows - 1, Math.floor((c.low - minP) / step)));
-      const hi = Math.max(0, Math.min(rows - 1, Math.floor((c.high - minP) / step)));
-      const per = Math.max(0.0001, c.volume || 1) / Math.max(1, hi - lo + 1);
-      for (let b = lo; b <= hi; b += 1) {
-        bins[b] += per;
-        grand += per;
-      }
-      let maxV = 0;
-      let pocIdx = 0;
-      for (let b = 0; b < rows; b += 1) {
-        if (bins[b] > maxV) {
-          maxV = bins[b];
-          pocIdx = b;
-        }
-      }
-      let vaLo = pocIdx;
-      let vaHi = pocIdx;
-      let acc = bins[pocIdx];
-      const tgt = grand * 0.7;
-      while (acc < tgt && (vaLo > 0 || vaHi < rows - 1)) {
-        const up = vaHi < rows - 1 ? bins[vaHi + 1] : -1;
-        const dn = vaLo > 0 ? bins[vaLo - 1] : -1;
-        if (up >= dn && vaHi < rows - 1) {
-          vaHi += 1;
-          acc += bins[vaHi];
-        } else if (vaLo > 0) {
-          vaLo -= 1;
-          acc += bins[vaLo];
-        } else {
-          break;
-        }
-      }
-      pts.push({
-        tSec: Math.floor(c.openTimeMs / 1000),
-        poc: minP + (pocIdx + 0.5) * step,
-        vah: minP + (vaHi + 1) * step,
-        val: minP + vaLo * step,
-      });
-    }
-    if (pts.length >= 2) {
-      curves.push({ key: grp.key, points: pts });
-    }
-  }
-  return curves;
 }
 
 interface MobileVolumeProfileOverlayProps {
@@ -261,7 +198,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
     const rafIdRef = useRef<number | null>(null);
 
     const anyEnabled =
-      config.vrvp || config.svp || config.pvp || config.vdp || config.developingLevels || config.tpo;
+      config.vrvp || config.svp || config.vdp || config.tpo;
 
     const latestPropsRef = useRef({
       controller,
@@ -329,12 +266,33 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
           : barList.length - 1;
       if (toIdx < fromIdx || toIdx - fromIdx + 1 < 2) return;
 
-      const isNse = prov === 'FYERS' || prov === 'NSE';
+      const upProv = String(prov || '').toUpperCase();
+      const firstId = String(barList[0]?.instrumentId || '').toUpperCase();
+      const isIndian =
+        upProv === 'FYERS' ||
+        upProv === 'NSE' ||
+        upProv === 'BSE' ||
+        upProv === 'MCX' ||
+        firstId.startsWith('FYERS:') ||
+        firstId.startsWith('NSE:') ||
+        firstId.startsWith('MCX:');
+      const isForexNy =
+        !isIndian &&
+        isForexNyInstrument({
+          provider: prov,
+          instrumentId: barList[0]?.instrumentId,
+          symbol: barList[0]?.symbol,
+        });
+      const sessionMode: 'ist' | 'forex_ny' | 'utc' = isIndian
+        ? 'ist'
+        : isForexNy
+          ? 'forex_ny'
+          : 'utc';
       const firstVisible = barList[fromIdx];
       const lastVisible = barList[toIdx];
-      const activeKey = `${cfg.vrvp ? 1 : 0}${cfg.svp ? 1 : 0}${cfg.pvp ? 1 : 0}${cfg.vdp ? 1 : 0}${cfg.developingLevels ? 1 : 0}${cfg.tpo ? 1 : 0}`;
+      const activeKey = `${cfg.vrvp ? 1 : 0}${cfg.svp ? 1 : 0}${cfg.vdp ? 1 : 0}${cfg.tpo ? 1 : 0}`;
       const seriesKey = `${barList[0]?.instrumentId ?? ''}:${barList[0]?.timeframe ?? ''}`;
-      const structuralSig = `${seriesKey}:${fromIdx}:${toIdx}:${barList.length}:${isNse ? 1 : 0}:${activeKey}:${firstVisible?.openTimeMs ?? 0}:${lastVisible.openTimeMs}`;
+      const structuralSig = `${seriesKey}:${fromIdx}:${toIdx}:${barList.length}:${sessionMode}:${activeKey}:${firstVisible?.openTimeMs ?? 0}:${lastVisible.openTimeMs}`;
       const safeLastClose = Number.isFinite(lastVisible.close) ? lastVisible.close.toFixed(4) : '0';
       const safeLastVol = Number.isFinite(lastVisible.volume) ? lastVisible.volume.toFixed(2) : '0';
       const sig = `${structuralSig}:${safeLastClose}:${safeLastVol}`;
@@ -349,15 +307,11 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       ) {
         const visibleSlice = barList.slice(fromIdx, toIdx + 1);
         const visibleStats = cfg.vrvp || cfg.vdp ? computeProfileBins(visibleSlice, 34, 'volume') : null;
-        const needDayVol = cfg.svp || cfg.developingLevels;
         const dayGroups =
-          needDayVol || cfg.tpo
-            ? buildSessionGroups(visibleSlice, 'day', isNse, cfg.svp, cfg.tpo)
+          cfg.svp || cfg.tpo
+            ? buildSessionGroups(visibleSlice, 'day', sessionMode, cfg.svp, cfg.tpo)
             : [];
-        const weekGroups = cfg.pvp
-          ? buildSessionGroups(visibleSlice, 'week', isNse, true, false)
-          : [];
-        const developingCurves = cfg.developingLevels ? buildDevelopingCurves(dayGroups) : [];
+        const weekGroups: SessionGroupComputed[] = [];
         computed = {
           sig,
           structuralSig,
@@ -365,7 +319,6 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
           visibleStats,
           dayGroups,
           weekGroups,
-          developingCurves,
         };
         computeCacheRef.current = computed;
       }
@@ -607,42 +560,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       };
 
       if (cfg.svp) drawSessionList(computed.dayGroups, 'volume');
-      if (cfg.pvp) drawSessionList(computed.weekGroups, 'volume');
       if (cfg.tpo) drawSessionList(computed.dayGroups, 'tpo');
-
-      if (cfg.developingLevels && computed.developingCurves.length > 0) {
-        for (const curve of computed.developingCurves) {
-          const strokeCurve = (
-            selector: (p: { tSec: number; poc: number; vah: number; val: number }) => number,
-            strokeStyle: string,
-            lineWidth: number,
-            dashed: boolean,
-          ) => {
-            ctx.save();
-            ctx.strokeStyle = strokeStyle;
-            ctx.lineWidth = lineWidth;
-            if (dashed) ctx.setLineDash([3, 2]);
-            ctx.beginPath();
-            let started = false;
-            for (const p of curve.points) {
-              const x = toPlotX(p.tSec);
-              const y = toPlotY(selector(p));
-              if (x === null || y === null || !Number.isFinite(x) || !Number.isFinite(y)) continue;
-              if (!started) {
-                ctx.moveTo(x, y);
-                started = true;
-              } else {
-                ctx.lineTo(x, y);
-              }
-            }
-            if (started) ctx.stroke();
-            ctx.restore();
-          };
-          strokeCurve((p) => p.vah, 'rgba(56,189,248,0.75)', 1.1, true);
-          strokeCurve((p) => p.val, 'rgba(56,189,248,0.75)', 1.1, true);
-          strokeCurve((p) => p.poc, '#F59E0B', 1.8, false);
-        }
-      }
 
       ctx.restore();
     };

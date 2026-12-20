@@ -413,7 +413,7 @@ describe('BUG-CHART-OI-001: Open Interest (OI) Native Synchronization & Determin
   });
 
   // 19. Chart series recreation
-  it('19. re-attaches native price lines when switching chart types (candle -> line -> area -> bar)', () => {
+  it('19. re-attaches native price lines when switching chart types (candle -> line -> hollow-candles -> heikin-ashi)', () => {
     controller.setOiLevels(SAMPLE_OI_LEVELS, true);
     expect(controller.getOiPriceLines().resistance?.options().price).toBe(68000);
 
@@ -422,12 +422,12 @@ describe('BUG-CHART-OI-001: Open Interest (OI) Native Synchronization & Determin
     expect(controller.getOiPriceLines().resistance?.options().price).toBe(68000);
     expect(controller.getOiPriceLines().support?.options().price).toBe(64000);
 
-    // Switch to area
-    controller.setChartType('area');
+    // Switch to hollow-candles
+    controller.setChartType('hollow-candles');
     expect(controller.getOiPriceLines().resistance?.options().price).toBe(68000);
 
-    // Switch to bar
-    controller.setChartType('bar');
+    // Switch to heikin-ashi
+    controller.setChartType('heikin-ashi');
     expect(controller.getOiPriceLines().resistance?.options().price).toBe(68000);
 
     // Switch back to candlestick
@@ -447,5 +447,65 @@ describe('BUG-CHART-OI-001: Open Interest (OI) Native Synchronization & Determin
     expect(lines.support).toBeNull();
     expect(lines.maxPain).toBeNull();
     expect(controller.getActivePrimarySeries()).toBeNull();
+  });
+
+  // 21. Single-render guard (no duplicate ghost text on OI Resistance / OI Support / Max Pain)
+  it('21. paints OI Resistance, OI Support, and Max Pain titles exactly once on canvas (zero duplicate text)', async () => {
+    const fillTextCalls: string[] = [];
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    const getCtxSpy = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockImplementation(function (this: HTMLCanvasElement, contextId: string, ...args: unknown[]) {
+        const ctx = origGetContext.apply(this, [contextId, ...args] as never) as CanvasRenderingContext2D | null;
+        if (ctx && contextId === '2d' && !(ctx as unknown as { __oiWrapped?: boolean }).__oiWrapped) {
+          const origFillText = ctx.fillText.bind(ctx);
+          ctx.fillText = ((text: string, x: number, y: number, maxWidth?: number) => {
+            fillTextCalls.push(String(text));
+            return origFillText(text, x, y, maxWidth);
+          }) as CanvasRenderingContext2D['fillText'];
+          (ctx as unknown as { __oiWrapped?: boolean }).__oiWrapped = true;
+        }
+        return ctx as never;
+      });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const localController = new CandlestickChartController({
+      container: host,
+      pricePrecision: 2,
+      pipSize: 0.01,
+      settings: { ...DEFAULT_CHART_SETTINGS, showOiLevels: true },
+    });
+
+    try {
+      localController.setCandles(SAMPLE_CANDLES);
+      // Place all 3 OI levels strictly inside SAMPLE_CANDLES' visible price range (64800..66000)
+      localController.setOiLevels(
+        {
+          ...SAMPLE_OI_LEVELS,
+          callWallStrike: 65850,
+          maxPainStrike: 65400,
+          putWallStrike: 64950,
+        },
+        true,
+      );
+      localController.resize(900, 520);
+      await new Promise((r) => setTimeout(r, 40));
+      fillTextCalls.length = 0;
+      localController.resize(901, 520);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const resHits = fillTextCalls.filter((t) => t.includes('OI RESISTANCE'));
+      const supHits = fillTextCalls.filter((t) => t.includes('OI SUPPORT'));
+      const mpHits = fillTextCalls.filter((t) => t.includes('MAX PAIN'));
+
+      expect(resHits.length).toBe(1);
+      expect(supHits.length).toBe(1);
+      expect(mpHits.length).toBe(1);
+    } finally {
+      localController.destroy();
+      host.remove();
+      getCtxSpy.mockRestore();
+    }
   });
 });

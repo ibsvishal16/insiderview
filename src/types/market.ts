@@ -67,23 +67,13 @@ export type ChartType =
   | 'candlestick'
   | 'volume-candles'
   | 'line'
-  | 'step-line'
-  | 'price-histogram'
-  | 'area'
-  | 'bar'
-  | 'hlc-bars'
-  | 'baseline'
   | 'hollow-candles'
   | 'heikin-ashi'
   | 'renko'
   | 'line-break'
   | 'range-bars'
-  | 'volume-bars'
-  | 'delta-bars'
   | 'tick-bars'
-  | 'reversal-bars'
   | 'point-and-figure'
-  | 'kagi'
   | 'footprint';
 
 export type RangeBarVariant = 'grid' | 'range-us' | 'range-x' | 'range-z' | 'range-xv';
@@ -344,28 +334,6 @@ export type FootprintBlockSizeMode = 'auto' | 'manual' | 'atr';
 
 export type FootprintScalingMode = 'per-bar' | 'visible-viewport';
 
-export type ClusterSearchMetric =
-  | 'volume'
-  | 'delta-abs'
-  | 'delta-pos'
-  | 'delta-neg'
-  | 'bid'
-  | 'ask'
-  | 'trades'
-  | 'imbalance';
-
-export type ClusterSearchLocation = 'any' | 'body' | 'upper-wick' | 'lower-wick' | 'high-low';
-
-export type ClusterSearchBarDirection = 'any' | 'bullish' | 'bearish';
-
-export interface ClusterSearchMatch {
-  candleOpenMs: number;
-  priceLevel: number;
-  metricValue: number;
-  metric: ClusterSearchMetric;
-  side: 'BUY' | 'SELL' | 'NEUTRAL';
-}
-
 export interface StackedImbalanceZone {
   candleOpenMs: number;
   side: 'BUY' | 'SELL';
@@ -467,18 +435,11 @@ export interface FootprintDisplaySettings {
   showBarCotHighLow?: boolean;
   barStatsFontSize?: number;
   barStatsPlacement?: 'table' | 'candle';
-  // ATAS 100% Pro Cluster Features
+  // Pro Cluster Features
   scalingMode?: FootprintScalingMode;
   minClusterVolumeFilter?: number;
   whaleClusterThreshold?: number;
   whaleClusterColor?: string;
-  clusterSearchEnabled?: boolean;
-  clusterSearchMetric?: ClusterSearchMetric;
-  clusterSearchMin?: number;
-  clusterSearchMax?: number;
-  clusterSearchLocation?: ClusterSearchLocation;
-  clusterSearchBarDirection?: ClusterSearchBarDirection;
-  clusterSearchColor?: string;
   showClusterHoverInspector?: boolean;
   autoLodEnabled?: boolean;
 }
@@ -657,15 +618,6 @@ export const DEFAULT_SVP_SETTINGS: VolumeProfileSettings = {
   isFixedRange: false,
   placement: 'left',
   widthPercent: 30,
-};
-
-export const DEFAULT_PVP_SETTINGS: VolumeProfileSettings = {
-  ...DEFAULT_VOLUME_PROFILE_SETTINGS,
-  enabled: false,
-  isFixedRange: false,
-  placement: 'left',
-  widthPercent: 30,
-  period: '1W',
 };
 
 export const DEFAULT_AVP_SETTINGS: VolumeProfileSettings = {
@@ -885,6 +837,7 @@ export interface OrderBookLevel {
   price: number;
   quantity: number;
   total: number;
+  orderCount?: number;
 }
 
 export interface ChartVisiblePriceRange {
@@ -919,6 +872,9 @@ export interface OrderBookSnapshotView {
   totalAskQty: number;
   bids: OrderBookLevel[];
   asks: OrderBookLevel[];
+  depthCapability?: 'FULL_1000' | 'TBT_50' | 'SHALLOW_5';
+  windowMinBidIdx?: number;
+  windowMaxAskIdx?: number;
   metrics: {
     snapshotCount: number;
     updateCount: number;
@@ -937,8 +893,11 @@ export interface OrderBookHistorySnapshot {
   tickSize: number;
   bestBid: number | null;
   bestAsk: number | null;
-  bids: Array<{ price: number; quantity: number }>;
-  asks: Array<{ price: number; quantity: number }>;
+  bids: Array<{ price: number; quantity: number; orderCount?: number }>;
+  asks: Array<{ price: number; quantity: number; orderCount?: number }>;
+  depthCapability?: 'FULL_1000' | 'TBT_50' | 'SHALLOW_5';
+  windowMinBidIdx?: number;
+  windowMaxAskIdx?: number;
 }
 
 export type TimeSalesAggressorSide = 'BUY' | 'SELL' | 'UNCLASSIFIED';
@@ -1285,8 +1244,6 @@ export type RightDockTab =
   | 'alerts'
   | 'objects'
   | 'indicators'
-  | 'orderbook'
-  | 'timesales'
   | 'papertrading'
   | 'profile';
 
@@ -1344,6 +1301,7 @@ export interface PaperPosition {
   isReplay?: boolean;
   isAmo?: boolean;
   stopPrice?: number | null;
+  stopLossPrice?: number | null;
   stopTriggered?: boolean;
   currency?: string;
   exchange?: string;
@@ -1371,6 +1329,7 @@ export interface PaperOrder {
   isReplay?: boolean;
   isAmo?: boolean;
   stopPrice?: number | null;
+  stopLossPrice?: number | null;
   stopTriggered?: boolean;
   currency?: string;
   exchange?: string;
@@ -1396,6 +1355,7 @@ export interface PaperTradeRecord {
   isReplay?: boolean;
   isAmo?: boolean;
   stopPrice?: number | null;
+  stopLossPrice?: number | null;
   stopTriggered?: boolean;
   currency?: string;
   exchange?: string;
@@ -1494,6 +1454,10 @@ export interface JournalTradeEntry {
   netPnl: number;
   pnlPct: number;
   currency?: string;
+  stopLossPrice?: number | null;
+  plannedRisk?: number | null;
+  rMultiple?: number | null;
+  screenshotDataUrl?: string | null;
   setup: string;
   emotion: string;
   rating: 1 | 2 | 3 | 4 | 5;
@@ -1555,28 +1519,19 @@ export interface PaperAccount {
   currency: string;
   totalFeesPaid?: number;
 }
-export type ExchangeFilter = 'ALL' | 'BINANCE' | 'COINDCX' | 'EXNESS_API' | 'FYERS' | 'DERIBIT';
+export type ExchangeFilter = 'ALL' | 'BINANCE' | 'COINDCX' | 'EXNESS_API' | 'FYERS';
 export type IndicatorTypeId =
   | 'sma'
   | 'ema'
-  | 'wma'
-  | 'hma'
   | 'bb'
   | 'vwap'
   | 'rsi'
   | 'macd'
   | 'atr'
   | 'supertrend'
-  | 'stoch'
-  | 'adx'
-  | 'ichimoku'
-  | 'obv'
-  | 'pivot'
   | 'volume'
   | 'cvd'
-  | 'bar_delta'
-  | 'pace_of_tape'
-  | 'bar_statistics';
+  | 'pace_of_tape';
 
 export interface UserWatchlistCollection {
   id: string;
@@ -1778,7 +1733,6 @@ export interface UserWorkspacePreferences {
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;
-  pvpSettings?: VolumeProfileSettings;
   avpSettings?: VolumeProfileSettings;
   adpSettings?: DeltaProfileSettings;
   frdpSettings?: DeltaProfileSettings;
@@ -1790,8 +1744,6 @@ export interface UserWorkspacePreferences {
   bottomTradingMode?: BottomTradingMode;
   paperBottomPanelHeight?: number;
   paperDefaultQty?: number;
-  isOrderBookEnabled?: boolean;
-  isTimeSalesEnabled?: boolean;
   optionChainUnderlying?: string;
   optionChainExpiry?: string;
   optionChainProvider?: string;
@@ -1802,7 +1754,6 @@ export interface UserWorkspacePreferences {
   activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
   scannerPreferences?: ScannerWorkspacePrefs;
   compareOverlayConfig?: CompareOverlayConfig;
-  mansfieldRsConfig?: MansfieldRsConfig;
   telegramAlertConfig?: TelegramAlertConfig;
 }
 
@@ -2033,6 +1984,7 @@ export interface AuthSessionResponse {
     }
   >;
   cloudToken?: string;
+  cloudRefreshToken?: string | null;
   cloudUser?: { id: string; email: string; displayName: string };
   error?: string;
   statusCode?: number;
@@ -3149,6 +3101,7 @@ export interface InsiderviewBridge {
     }) => Promise<
       AuthSessionResponse & {
         cloudToken?: string;
+        cloudRefreshToken?: string | null;
         cloudUser?: { id: string; email: string; displayName: string };
       }
     >;
@@ -3160,6 +3113,7 @@ export interface InsiderviewBridge {
       ok?: boolean;
       status?: 'pending' | 'completed' | 'error' | 'expired';
       cloudToken?: string;
+      cloudRefreshToken?: string | null;
       cloudUser?: { id: string; email: string; displayName: string };
       session?: AuthSessionResponse;
       error?: string;
@@ -3174,6 +3128,7 @@ export interface InsiderviewBridge {
       AuthSessionResponse & {
         passwordReset?: boolean;
         cloudToken?: string;
+        cloudRefreshToken?: string | null;
         cloudUser?: { id: string; email: string; displayName: string };
       }
     >;
@@ -3489,6 +3444,11 @@ export interface PythonBacktestMetrics {
   maxDrawdown: number;
   maxDrawdownPct: number;
   sharpeRatio: number;
+  sortinoRatio?: number;
+  calmarRatio?: number;
+  totalFeesPaid?: number;
+  maxConsecutiveWins?: number;
+  maxConsecutiveLosses?: number;
   avgWin: number;
   avgLoss: number;
   avgHoldBars: number;
@@ -3585,21 +3545,7 @@ export interface ChartSweepMarker {
 }
 
 export interface OrderflowMarkersSettings {
-  // 1. Standalone ATAS Cluster Search (works on any chart even when Footprint mode is OFF)
-  clusterSearchEnabled: boolean;
-  clusterSearchHidden?: boolean;
-  clusterSearchMetric: ClusterSearchMetric;
-  clusterSearchLocation: ClusterSearchLocation;
-  clusterSearchBarDirection: ClusterSearchBarDirection;
-  clusterSearchMin: number; // 0 = auto 92nd percentile
-  clusterSearchMax: number; // 0 = unlimited
-  clusterSearchShape: OrderflowMarkerShape;
-  clusterSearchShowLabels: boolean;
-  clusterSearchColor: string;
-  clusterSearchBuyColor: string;
-  clusterSearchSellColor: string;
-
-  // 2. Standalone ATAS Dynamic Levels (Session Developing POC / VAH / VAL)
+  // Legacy deprecated fields (always forced off in sanitizer)
   dynamicLevelsEnabled: boolean;
   dynamicLevelsHidden?: boolean;
   dynamicLevelsResetMode: 'daily' | 'visible';
@@ -3611,7 +3557,6 @@ export interface OrderflowMarkersSettings {
   dynamicLevelsVahColor: string;
   dynamicLevelsValColor: string;
 
-  // 3. Chart Passive Absorption & Live DOM Iceberg Markers
   absorptionMarkersEnabled: boolean;
   absorptionMarkersHidden?: boolean;
   icebergMarkersEnabled: boolean;
@@ -3621,7 +3566,7 @@ export interface OrderflowMarkersSettings {
   icebergSellColor: string;
   absorptionMinRatio: number; // default 1.8x median volume
 
-  // 4. ATAS Tape Patterns (On-Chart Sweeps & Delta Divergences) + Speed of Tape Candle Highlight
+  // On-Chart Delta Divergences & Speed of Tape
   sweepMarkersEnabled: boolean;
   divergenceMarkersEnabled: boolean;
   divergenceMarkersHidden?: boolean;
@@ -3632,19 +3577,6 @@ export interface OrderflowMarkersSettings {
 }
 
 export const DEFAULT_ORDERFLOW_MARKERS_SETTINGS: OrderflowMarkersSettings = {
-  clusterSearchEnabled: false,
-  clusterSearchHidden: false,
-  clusterSearchMetric: 'volume',
-  clusterSearchLocation: 'any',
-  clusterSearchBarDirection: 'any',
-  clusterSearchMin: 0,
-  clusterSearchMax: 0,
-  clusterSearchShape: 'circle',
-  clusterSearchShowLabels: true,
-  clusterSearchColor: '#38BDF8',
-  clusterSearchBuyColor: '#10B981',
-  clusterSearchSellColor: '#F43F5E',
-
   dynamicLevelsEnabled: false,
   dynamicLevelsHidden: false,
   dynamicLevelsResetMode: 'daily',
@@ -3674,73 +3606,6 @@ export const DEFAULT_ORDERFLOW_MARKERS_SETTINGS: OrderflowMarkersSettings = {
   depthHeatmapSpoofEnabled: true,
 };
 
-export type OrbDurationMinutes = 5 | 15 | 30 | 60;
-
-export interface KeyLevelsSettings {
-  enabled: boolean;
-  hidden?: boolean;
-  showPdhPdlPdc: boolean;
-  showPwhPwl: boolean;
-  showPmhPml: boolean;
-  showCpr: boolean;
-  showVirginCpr: boolean;
-  showCamarilla: boolean;
-  showOrb: boolean;
-  orbMinutes: OrbDurationMinutes;
-  /** Session boundary mode: 'auto' uses IST 09:15 for NSE/Indian assets and UTC 00:00 for Crypto/Forex */
-  sessionMode: 'auto' | 'utc' | 'ist';
-  showLabels: boolean;
-  maxHistoricalDays: number; // default 3 days for CPR/Camarilla/ORB clutter control
-}
-
-export const DEFAULT_KEY_LEVELS_SETTINGS: KeyLevelsSettings = {
-  enabled: false,
-  hidden: false,
-  showPdhPdlPdc: true,
-  showPwhPwl: true,
-  showPmhPml: false,
-  showCpr: true,
-  showVirginCpr: true,
-  showCamarilla: false,
-  showOrb: true,
-  orbMinutes: 15,
-  sessionMode: 'auto',
-  showLabels: true,
-  maxHistoricalDays: 3,
-};
-
-export interface SmcSettings {
-  enabled: boolean;
-  hidden?: boolean;
-  showStructure: boolean; // BOS & CHoCH
-  showFvg: boolean; // Fair Value Gaps
-  fvgOnlyUnmitigated: boolean;
-  fvgMinAtrRatio: number; // default 0.25x ATR to filter micro-noise
-  showOrderBlocks: boolean;
-  obOnlyUnmitigated: boolean;
-  showEqualHighsLows: boolean; // EQH / EQL Liquidity Pools
-  swingLookback: number; // default 5 bars left/right
-  maxActiveZones: number; // default 8 per type so chart stays clean
-  bullishColor: string;
-  bearishColor: string;
-}
-
-export const DEFAULT_SMC_SETTINGS: SmcSettings = {
-  enabled: false,
-  hidden: false,
-  showStructure: true,
-  showFvg: true,
-  fvgOnlyUnmitigated: true,
-  fvgMinAtrRatio: 0.25,
-  showOrderBlocks: true,
-  obOnlyUnmitigated: true,
-  showEqualHighsLows: true,
-  swingLookback: 5,
-  maxActiveZones: 8,
-  bullishColor: '#10B981',
-  bearishColor: '#F43F5E',
-};
-
 export interface CompareOverlayConfig {
   enabled: boolean;
   hidden?: boolean;
@@ -3756,25 +3621,6 @@ export const DEFAULT_COMPARE_OVERLAY_CONFIG: CompareOverlayConfig = {
   benchmarkSymbol: 'BTCUSDT',
   mode: 'rebased',
   color: '#F59E0B',
-};
-
-export interface MansfieldRsConfig {
-  enabled: boolean;
-  hidden?: boolean;
-  benchmarkSymbol: string;
-  benchmarkInstrumentId?: string;
-  maPeriod: number;
-  signalPeriod: number;
-  color: string;
-}
-
-export const DEFAULT_MANSFIELD_RS_CONFIG: MansfieldRsConfig = {
-  enabled: false,
-  hidden: false,
-  benchmarkSymbol: 'BTCUSDT',
-  maPeriod: 52,
-  signalPeriod: 10,
-  color: '#22D3EE',
 };
 
 declare global {

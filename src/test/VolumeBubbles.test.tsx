@@ -5,6 +5,7 @@ import {
   VolumeBubblesOverlay,
   type VolumeBubblesOverlayHandle,
 } from '../components/chart/VolumeBubblesOverlay';
+import { getCanvasRenderedBubbles } from '../components/chart/bubble-layout';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
 import { IndicatorsModal } from '../components/chart/IndicatorsModal';
 import { useAppStore } from '../store/useAppStore';
@@ -151,10 +152,12 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       />,
     );
 
-    const sellBubble = screen.getByTestId('chart-volume-bubble-sell');
-    const buyBubble = screen.getByTestId('chart-volume-bubble-buy');
-    expect(sellBubble).toHaveTextContent('166');
-    expect(buyBubble).toHaveTextContent('73');
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
+    const rendered = getCanvasRenderedBubbles(overlayCanvas);
+    const sellBubble = rendered.find((b) => !b.isLivePrint && b.side === 'SELL');
+    const buyBubble = rendered.find((b) => !b.isLivePrint && b.side === 'BUY');
+    expect(sellBubble?.label).toBe('166');
+    expect(buyBubble?.label).toBe('73');
   });
 
   it('toggles Volume Bubbles from Layers popover and Indicators modal', () => {
@@ -273,13 +276,17 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       />,
     );
 
-    const liveBuy = await screen.findAllByTestId('chart-3d-ball-buy');
-    expect(liveBuy.length).toBe(1);
-    expect(liveBuy[0]).toHaveTextContent('2.5');
-    expect(screen.queryByText('0.00')).toBeNull();
-    // Historical OHLC volume spike bars (idx 5 & 12) also show bubbles across session!
-    const histBubbles = screen.getAllByTestId('chart-volume-bubble-buy');
-    expect(histBubbles.length).toBe(2);
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
+    await vi.waitFor(() => {
+      const rendered = getCanvasRenderedBubbles(overlayCanvas);
+      const liveBuy = rendered.filter((b) => b.isLivePrint && b.side === 'BUY');
+      expect(liveBuy.length).toBe(1);
+      expect(liveBuy[0].label).toBe('2.5');
+      expect(rendered.some((b) => b.label === '0.00')).toBe(false);
+      // Historical OHLC volume spike bars (idx 5 & 12) also show bubbles across session!
+      const histBubbles = rendered.filter((b) => !b.isLivePrint && b.side === 'BUY');
+      expect(histBubbles.length).toBe(2);
+    });
   });
 
   it('keeps identical bubble numbers anchored to base 1m data when switching chart timeframe to 15m', async () => {
@@ -380,8 +387,12 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       />,
     );
 
-    const buyBubble = await screen.findByTestId('chart-volume-bubble-buy');
-    expect(buyBubble).toHaveTextContent('166');
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
+    await vi.waitFor(() => {
+      const rendered = getCanvasRenderedBubbles(overlayCanvas);
+      const buyBubble = rendered.find((b) => !b.isLivePrint && b.side === 'BUY');
+      expect(buyBubble?.label).toBe('166');
+    });
   });
 
   it('renders identical range-matching bubbles across zoomed-out, normal, and zoomed-in views without extras appearing on zoom', async () => {
@@ -494,7 +505,8 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
           svgTick={svgTick}
         />,
       );
-      const texts = Array.from(res.container.querySelectorAll('text')).map((el) => el.textContent);
+      const canvas = res.getByTestId('volume-bubbles-overlay');
+      const texts = getCanvasRenderedBubbles(canvas).map((b) => b.label);
       res.unmount();
       return texts;
     };
@@ -565,7 +577,7 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       />,
     );
 
-    expect(container.querySelectorAll('circle').length).toBe(0);
+    expect(getCanvasRenderedBubbles(container.querySelector('canvas'))).toHaveLength(0);
     expect(timeSalesSpy).not.toHaveBeenCalled();
     expect(candlesSpy).not.toHaveBeenCalled();
   });
@@ -691,15 +703,20 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
       />,
     );
 
-    const sellCircle = (await screen.findByTestId('chart-3d-ball-sell')).querySelector('circle')!;
-    const buyCircle = (await screen.findByTestId('chart-3d-ball-buy')).querySelector('circle')!;
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
+    await vi.waitFor(() => {
+      const rendered = getCanvasRenderedBubbles(overlayCanvas);
+      const sellBubble = rendered.find((b) => b.isLivePrint && b.side === 'SELL');
+      const buyBubble = rendered.find((b) => b.isLivePrint && b.side === 'BUY');
+      expect(sellBubble).toBeDefined();
+      expect(buyBubble).toBeDefined();
+      // Exact bar centers: bar 0 -> x=200, bar 1 -> x=280 (must NOT drift to 264 or 333)
+      expect(sellBubble!.x).toBeCloseTo(200, 4);
+      expect(buyBubble!.x).toBeCloseTo(280, 4);
 
-    // Exact bar centers: bar 0 -> x=200, bar 1 -> x=280 (must NOT drift to 264 or 333)
-    expect(Number(sellCircle.getAttribute('cx'))).toBeCloseTo(200, 4);
-    expect(Number(buyCircle.getAttribute('cx'))).toBeCloseTo(280, 4);
-
-    // Buy trade price 25580 clamped inside bar 1 low=25593.85 => y = 400 - (25593.85 - 25560)*4 = 264.6
-    expect(Number(buyCircle.getAttribute('cy'))).toBeCloseTo(264.6, 2);
+      // Buy trade price 25580 clamped inside bar 1 low=25593.85 => y = 400 - (25593.85 - 25560)*4 = 264.6
+      expect(buyBubble!.y).toBeCloseTo(264.6, 2);
+    });
   });
 
   it('updates bubble coordinates synchronously via ref.syncNow(true) without parent re-render', async () => {
@@ -811,8 +828,8 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
     };
 
     render(<ParentHarness />);
-    const bubbleCircle = (await screen.findByTestId('chart-volume-bubble-buy')).querySelector('circle')!;
-    expect(Number(bubbleCircle.getAttribute('cx'))).toBe(220);
+    const overlayCanvas = await screen.findByTestId('volume-bubbles-overlay');
+    expect(getCanvasRenderedBubbles(overlayCanvas)[0].x).toBe(220);
     expect(parentRenderCount).toBe(1);
     expect(overlayHandle).not.toBeNull();
 
@@ -822,7 +839,8 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
     });
 
     expect(parentRenderCount).toBe(1);
-    expect(Number(screen.getByTestId('chart-volume-bubble-buy').querySelector('circle')!.getAttribute('cx'))).toBe(155);
+    expect(overlayHandle!.getRenderedBubbles()[0].x).toBe(155);
+    expect(getCanvasRenderedBubbles(overlayCanvas)[0].x).toBe(155);
   });
 
   it('controls Volume Bubbles SVG opacity from Layers settings popover and clamps sanitized values', async () => {

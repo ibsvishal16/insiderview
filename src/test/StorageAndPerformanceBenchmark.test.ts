@@ -17,10 +17,7 @@ import { computeIndicatorSeries } from '../chart-engine/indicators';
 import { computeVolumeProfile } from '../chart-engine/volume-profile';
 import { calculateRenkoBricks } from '../chart-engine/renko';
 import { calculateHeikinAshi } from '../chart-engine/heikin-ashi';
-import {
-  computeCompareOverlaySeries,
-  computeMansfieldRsSeries,
-} from '../chart-engine/compareAndRs';
+import { computeCompareOverlaySeries } from '../chart-engine/compareAndRs';
 import {
   checkConditionTriggered,
   evaluateIndicatorAlertCondition,
@@ -441,7 +438,7 @@ describe('Industry Benchmark Suite — 3-Tier Storage & Chart Compute Performanc
     const bench5k = generateCanonicalCandles(5_000, 'ETHUSDT', '15m', 900_000, 2_800);
     const candles10k = generateCanonicalCandles(10_000, 'BTCUSDT', '5m', 300_000, 48_000);
 
-    // 1. 11 Heavy Indicators (incl. Ichimoku, Supertrend, ADX, BB, MACD, VWAP + MTF 1h EMA) on 5,000 candles
+    // 1. 11 Heavy Indicators (incl. Supertrend, BB, MACD, VWAP, CVD, PoT + MTF 1h EMA) on 5,000 candles
     const indicatorConfigs: IndicatorConfig[] = [
       { id: 'ema20', typeId: 'ema', name: 'EMA 20', enabled: true, params: { period: 20 }, color: '#38bdf8' },
       { id: 'ema200', typeId: 'ema', name: 'EMA 200', enabled: true, params: { period: 200 }, color: '#f59e0b' },
@@ -451,8 +448,8 @@ describe('Industry Benchmark Suite — 3-Tier Storage & Chart Compute Performanc
       { id: 'st', typeId: 'supertrend', name: 'Supertrend', enabled: true, params: { period: 10, multiplier: 3 }, color: '#10b981' },
       { id: 'vwap', typeId: 'vwap', name: 'VWAP', enabled: true, params: {}, color: '#f43f5e' },
       { id: 'atr', typeId: 'atr', name: 'ATR 14', enabled: true, params: { period: 14 }, color: '#fb923c' },
-      { id: 'adx', typeId: 'adx', name: 'ADX 14', enabled: true, params: { period: 14 }, color: '#eab308' },
-      { id: 'ichi', typeId: 'ichimoku', name: 'Ichimoku', enabled: true, params: { conversionPeriod: 9, basePeriod: 26, spanBPeriod: 52, displacement: 26 }, color: '#14b8a6' },
+      { id: 'cvd', typeId: 'cvd', name: 'CVD', enabled: true, params: {}, color: '#eab308' },
+      { id: 'pot', typeId: 'pace_of_tape', name: 'Pace of Tape', enabled: true, params: { lookback: 20 }, color: '#14b8a6' },
       { id: 'mtf_ema', typeId: 'ema', name: 'MTF 1h EMA 50', enabled: true, params: { period: 50 }, color: '#ec4899', mtfTimeframe: '1h' },
     ];
 
@@ -484,11 +481,10 @@ describe('Industry Benchmark Suite — 3-Tier Storage & Chart Compute Performanc
     const ha = calculateHeikinAshi(candles10k);
     const haMs = performance.now() - tHa0;
 
-    // 4. Compare Symbol Overlay + Mansfield RS Line on 5,000 bars
+    // 4. Compare Symbol Overlay on 5,000 bars
     const tComp0 = performance.now();
     const comp = computeCompareOverlaySeries(candles5k, bench5k, 'rebased');
-    const rs = computeMansfieldRsSeries(candles5k, bench5k, 52, 10);
-    const compareRsMs = performance.now() - tComp0;
+    const compareMs = performance.now() - tComp0;
 
     // 5. Alert Engine: 50 active price alerts + RSI indicator alert evaluated on live tick
     const lastBar = candles5k[candles5k.length - 1];
@@ -519,7 +515,7 @@ describe('Industry Benchmark Suite — 3-Tier Storage & Chart Compute Performanc
     const alertMs = performance.now() - tAlert0;
 
     console.info(
-      `[BENCH][Chart Compute] 11Indicators(5k)=${indicatorsMs.toFixed(2)}ms (${(indicatorsMs / 11).toFixed(2)}ms/ind) | VolProfile(5k)=${vpMs.toFixed(2)}ms | Renko(10k->${renko.bricks.length}bricks)=${renkoMs.toFixed(2)}ms | HeikinAshi(10k)=${haMs.toFixed(2)}ms | Compare+MansfieldRS(5k)=${compareRsMs.toFixed(2)}ms | 50Alerts+RSI=${alertMs.toFixed(2)}ms`,
+      `[BENCH][Chart Compute] 11Indicators(5k)=${indicatorsMs.toFixed(2)}ms (${(indicatorsMs / 11).toFixed(2)}ms/ind) | VolProfile(5k)=${vpMs.toFixed(2)}ms | Renko(10k->${renko.bricks.length}bricks)=${renkoMs.toFixed(2)}ms | HeikinAshi(10k)=${haMs.toFixed(2)}ms | Compare(5k)=${compareMs.toFixed(2)}ms | 50Alerts+RSI=${alertMs.toFixed(2)}ms`,
     );
 
     expect(computedCount).toBe(11);
@@ -528,7 +524,6 @@ describe('Industry Benchmark Suite — 3-Tier Storage & Chart Compute Performanc
     expect(renko.bricks.length).toBeGreaterThan(50);
     expect(ha.length).toBe(10_000);
     expect(comp?.points.length).toBeGreaterThan(4_900);
-    expect(rs?.rsLine.length).toBeGreaterThan(4_900);
     expect(priceAlertChecks).toBe(50);
     expect(typeof indAlertRes.triggered).toBe('boolean');
 
@@ -536,7 +531,7 @@ describe('Industry Benchmark Suite — 3-Tier Storage & Chart Compute Performanc
     expect(vpMs).toBeLessThan(60);
     expect(renkoMs).toBeLessThan(60);
     expect(haMs).toBeLessThan(40);
-    expect(compareRsMs).toBeLessThan(40);
+    expect(compareMs).toBeLessThan(40);
     expect(alertMs).toBeLessThan(25);
   });
 

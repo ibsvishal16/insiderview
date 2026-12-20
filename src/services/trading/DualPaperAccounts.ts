@@ -417,25 +417,25 @@ export function resolvePaperAccountIdForInstrument(params: {
   const cur = String(params.currency || '').toUpperCase();
   const sym = String(params.symbol || '').toUpperCase();
 
-  // 1. CoinDCX (Spot, Futures, Crypto Options)
+  // 1. CoinDCX (Spot, Futures, Crypto Options — including legacy Deribit option IDs migrated to CoinDCX)
   if (
     prov.startsWith('COINDCX') ||
+    prov === 'DERIBIT' ||
     id.startsWith('COINDCX:') ||
     id.startsWith('COINDCX_SPOT:') ||
     id.startsWith('COINDCX_FUTURES:') ||
-    id.startsWith('COINDCX_OPT:')
+    id.startsWith('COINDCX_OPT:') ||
+    id.startsWith('DERIBIT:')
   ) {
     return 'coindcx_usd';
   }
 
-  // 2. Binance / Deribit Crypto
+  // 2. Binance Crypto
   if (
     prov.startsWith('BINANCE') ||
-    prov === 'DERIBIT' ||
     id.startsWith('BINANCE:') ||
     id.startsWith('BINANCE_SPOT:') ||
-    id.startsWith('BINANCE_FUTURES:') ||
-    id.startsWith('DERIBIT:')
+    id.startsWith('BINANCE_FUTURES:')
   ) {
     return 'binance_usd';
   }

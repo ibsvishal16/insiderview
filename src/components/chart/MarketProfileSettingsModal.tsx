@@ -89,7 +89,7 @@ export const MarketProfileSettingsModal: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Layers size={17} color="#FF9800" />
             <span style={{ fontSize: '14px', fontWeight: 600, letterSpacing: '0.02em' }}>
-              ATAS Market Profile & TPO Settings
+              Market Profile & TPO Settings
             </span>
           </div>
           <button
@@ -204,7 +204,7 @@ export const MarketProfileSettingsModal: React.FC = () => {
                   }}
                 >
                   <option value={15}>15 Minutes</option>
-                  <option value={30}>30 Minutes (CBOT / ATAS Standard)</option>
+                  <option value={30}>30 Minutes (Standard)</option>
                   <option value={60}>60 Minutes (1 Hour)</option>
                 </select>
               </div>
@@ -288,7 +288,7 @@ export const MarketProfileSettingsModal: React.FC = () => {
                   }}
                 >
                   <option value="rainbow">Rainbow (Color by 30m Bracket)</option>
-                  <option value="atas_dark">ATAS Professional Slate</option>
+                  <option value="atas_dark">Professional Slate</option>
                   <option value="gradient">Time Decay Gradient</option>
                   <option value="monochrome">Monochrome Clean</option>
                 </select>

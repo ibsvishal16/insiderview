@@ -1,7 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { OrderBookRow } from '../components/layout/OrderBookRow';
-import { BarStatsMatrixOverlay } from '../components/chart/BarStatsMatrixOverlay';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
 import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
@@ -20,7 +18,7 @@ import {
   updateIcebergLevelsOnDepth,
   type IcebergLevelState,
 } from '../utils/orderflowDom';
-import type { CanonicalCandle, FootprintCandle } from '../types/market';
+import type { CanonicalCandle } from '../types/market';
 
 function makeCandles(count = 20): CanonicalCandle[] {
   const baseMs = Date.UTC(2026, 5, 1, 9, 15, 0);
@@ -49,7 +47,7 @@ function makeCandles(count = 20): CanonicalCandle[] {
   });
 }
 
-describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matrix, PoT, Screener)', () => {
+describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, PoT, Screener)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     try {
@@ -57,7 +55,7 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     } catch {}
   });
 
-  it('detects hidden Iceberg reloads on DOM trade + depth replenishment and renders badge in OrderBookRow', () => {
+  it('detects hidden Iceberg reloads on trade + depth replenishment', () => {
     const tracker = new Map<number, IcebergLevelState>();
     const now = Date.now();
 
@@ -79,32 +77,7 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
 
     expect(state.isActive).toBe(true);
     expect(state.executedQty).toBe(185);
-
-    render(
-      <OrderBookRow
-        side="ask"
-        price={25000}
-        quantity={100}
-        total={200}
-        barWidthPct={50}
-        pricePrecision={2}
-        qtyPrecision={0}
-        textColor="#fff"
-        subTextColor="#888"
-        sideColor="#F23645"
-        barBgColor="rgba(242,54,69,0.1)"
-        testId="orderbook-ask-row-0"
-        showProColumns
-        pullStackDelta={15}
-        icebergInfo={{
-          reloadCount: state.reloadCount,
-          executedQty: state.executedQty,
-          isActive: state.isActive,
-        }}
-      />,
-    );
-
-    expect(screen.getByTestId('orderbook-iceberg-orderbook-ask-row-0')).toHaveTextContent('ICE');
+    expect(state.reloadCount).toBeGreaterThanOrEqual(1);
   });
 
   it('builds deterministic Range Bars, Volume Bars, and Delta Bars via chart-type-switcher', () => {
@@ -126,8 +99,8 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     expect(deltaRes.bars.length).toBeGreaterThan(2);
 
     expect(usesLogicalOrderflowTimeMap('range-bars')).toBe(true);
-    expect(usesLogicalOrderflowTimeMap('volume-bars')).toBe(true);
-    expect(usesLogicalOrderflowTimeMap('delta-bars')).toBe(true);
+    expect(usesLogicalOrderflowTimeMap('tick-bars')).toBe(true);
+    expect(usesLogicalOrderflowTimeMap('point-and-figure')).toBe(true);
     expect(usesLogicalOrderflowTimeMap('candlestick')).toBe(false);
 
     const fixedPipe = buildChartSeriesForType({
@@ -169,7 +142,7 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     expect(gcRange.bars[2]).toMatchObject({ open: 110, close: 105, high: 110, low: 105, isBullish: false });
     expect(gcRange.bars[3]).toMatchObject({ open: 105, close: 100, high: 105, low: 100, isBullish: false });
 
-    for (const ct of ['range-bars', 'volume-bars', 'delta-bars'] as const) {
+    for (const ct of ['range-bars', 'tick-bars', 'point-and-figure'] as const) {
       const pipe = buildChartSeriesForType({
         candles,
         chartType: ct,
@@ -181,7 +154,7 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     }
   });
 
-  it('computes Pace of Tape oscillator and renders BarStatsMatrixOverlay aligned with chart coordinates', () => {
+  it('computes Pace of Tape oscillator accurately', () => {
     const candles = makeCandles(15);
     const potSeries = calculatePaceOfTapeSeries(candles, 10);
     expect(potSeries.main.length).toBe(15);
@@ -197,62 +170,6 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     });
     expect(computedPot?.pane).toBe('oscillator');
     expect(computedPot?.lines.length).toBe(2);
-
-    const fpMap = new Map<number, FootprintCandle>();
-    fpMap.set(candles[0].openTimeMs, {
-      candleOpenMs: candles[0].openTimeMs,
-      totalVolume: 300,
-      totalAskVolume: 210,
-      totalBidVolume: 90,
-      totalUnclassifiedVolume: 0,
-      candleDelta: 120,
-      tradeCount: 45,
-      levels: [
-        { price: 100, askVolume: 120, bidVolume: 40, unclassifiedVolume: 0, delta: 80, totalVolume: 160, tradeCount: 25 },
-        { price: 101, askVolume: 90, bidVolume: 50, unclassifiedVolume: 0, delta: 40, totalVolume: 140, tradeCount: 20 },
-      ],
-    } as unknown as FootprintCandle);
-
-    const mockCtrlRef = {
-      current: {
-        timeToCoordinate: (sec: number) => {
-          const idx = candles.findIndex((c) => Math.floor(c.openTimeMs / 1000) === sec);
-          return idx >= 0 ? 120 + idx * 45 : null;
-        },
-      } as any,
-    };
-    const fpRef = { current: fpMap };
-    const onClose = vi.fn();
-
-    render(
-      <BarStatsMatrixOverlay
-        active
-        controllerRef={mockCtrlRef}
-        candles={candles}
-        footprintCandlesMapRef={fpRef}
-        hoveredTimeMs={candles[0].openTimeMs}
-        plotLeft={50}
-        plotWidth={800}
-        svgTick={1}
-        appTheme="dark"
-        onClose={onClose}
-      />,
-    );
-
-    expect(screen.getByTestId('bar-stats-matrix-overlay')).toBeInTheDocument();
-    expect(screen.getByText('Delta')).toBeInTheDocument();
-    expect(screen.getByTitle('Delta: +120 (Footprint)')).toHaveTextContent('+120');
-    expect(screen.getByTitle('Cum Δ: +120 (Footprint)')).toHaveTextContent('+120');
-
-    // Vertical resize presets (S/M/L/XL) & +/- controls enlarge row height cleanly
-    expect(screen.getByTestId('bar-stats-row-delta')).toHaveStyle({ height: '18px' });
-    fireEvent.click(screen.getByTestId('bar-stats-size-XL'));
-    expect(screen.getByTestId('bar-stats-row-delta')).toHaveStyle({ height: '40px' });
-    fireEvent.click(screen.getByTestId('bar-stats-height-dec'));
-    expect(screen.getByTestId('bar-stats-row-delta')).toHaveStyle({ height: '36px' });
-
-    fireEvent.click(screen.getByTestId('bar-stats-close-btn'));
-    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('routes fetchOrderflowScanner through window.insiderview.scanner.orderflow IPC when running in Electron', async () => {
@@ -298,7 +215,7 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     }
   });
 
-  it('opens specific settings sections (range-bars/volume-bars/delta-bars) in ChartSettingsModal and moves modal smoothly on header drag', () => {
+  it('opens specific settings sections (range-bars/renko/point-and-figure) in ChartSettingsModal and moves modal smoothly on header drag', () => {
     vi.spyOn(backendClient, 'saveChartSettings').mockResolvedValue({ ok: true } as any);
     useAppStore.getState().setSettingsModalOpen(true, 'range-bars');
 
@@ -306,11 +223,13 @@ describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, Bar Stats Matri
     expect(screen.getByTestId('settings-section-range-bars')).toBeInTheDocument();
     expect(screen.getByTestId('setting-range-bar-wickless')).toBeInTheDocument();
 
-    // Switch to Volume Bars & Delta Bars sections via nav
-    fireEvent.click(screen.getByTestId('settings-nav-volume-bars'));
-    expect(screen.getByTestId('settings-section-volume-bars')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('settings-nav-delta-bars'));
-    expect(screen.getByTestId('settings-section-delta-bars')).toBeInTheDocument();
+    // Switch to Renko & Point & Figure sections via nav (removed Volume/Delta Bars nav tabs are absent)
+    expect(screen.queryByTestId('settings-nav-volume-bars')).toBeNull();
+    expect(screen.queryByTestId('settings-nav-delta-bars')).toBeNull();
+    fireEvent.click(screen.getByTestId('settings-nav-renko'));
+    expect(screen.getByTestId('settings-section-renko')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('settings-nav-point-and-figure'));
+    expect(screen.getByTestId('settings-section-point-and-figure')).toBeInTheDocument();
 
     // Drag modal via mouse on header
     const header = screen.getByTestId('chart-settings-header');

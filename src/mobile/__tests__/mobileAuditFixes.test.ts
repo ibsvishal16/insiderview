@@ -188,7 +188,7 @@ describe('Mobile Deep Audit — P0/P1 Regression Fixes', () => {
     const reqUrls: string[] = [];
     const pushedPayloads: unknown[] = [];
     const baseNow = Date.now();
-    const expectedSinceMs = Math.max(0, baseNow - 10_000 - 5_000);
+    const expectedSinceMs = Math.max(0, baseNow - 10_000 - 60_000);
     const toB64Url = (obj: unknown) =>
       Buffer.from(JSON.stringify(obj))
         .toString('base64')

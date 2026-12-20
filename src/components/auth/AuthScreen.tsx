@@ -1,12 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   ArrowDown,
   ArrowRight,
   CheckCircle2,
   Cloud,
-  Cpu,
   Eye,
   EyeOff,
   FileText,
@@ -15,7 +13,6 @@ import {
   Lock,
   Mail,
   Shield,
-  ShieldCheck,
   User,
   X,
 } from 'lucide-react';
@@ -23,6 +20,7 @@ import { backendClient } from '../../services/backend-client';
 import { sharedCloudSyncClient } from '../../services/cloudSyncClient';
 import { useAppStore } from '../../store/useAppStore';
 import { TitleBar } from '../layout/TitleBar';
+import { AuthShowcaseStage, InsiderviewBrandGlyph } from './AuthShowcaseStage';
 
 type AuthMode = 'login' | 'register';
 type LoginMethod = 'password' | 'otp';
@@ -78,140 +76,6 @@ const GoogleBrandIcon: React.FC = () => (
     />
   </svg>
 );
-
-const HeroChartBackdropSvg: React.FC = () => (
-  <svg
-    className="auth-hero-chart-svg"
-    viewBox="0 0 460 220"
-    fill="none"
-    aria-hidden="true"
-    preserveAspectRatio="none"
-  >
-    <defs>
-      <linearGradient id="ivAuthCurveFill" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.22" />
-        <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
-      </linearGradient>
-    </defs>
-    {/* Subtle grid lines */}
-    <line x1="0" y1="44" x2="460" y2="44" stroke="currentColor" strokeOpacity="0.06" />
-    <line x1="0" y1="96" x2="460" y2="96" stroke="currentColor" strokeOpacity="0.06" />
-    <line x1="0" y1="148" x2="460" y2="148" stroke="currentColor" strokeOpacity="0.06" />
-    {/* Smooth EMA wave */}
-    <path
-      d="M0 172 C55 156, 85 162, 132 134 C178 106, 210 124, 258 92 C305 60, 352 72, 402 42 C425 28, 444 26, 460 18 L460 220 L0 220 Z"
-      fill="url(#ivAuthCurveFill)"
-    />
-    <path
-      d="M0 172 C55 156, 85 162, 132 134 C178 106, 210 124, 258 92 C305 60, 352 72, 402 42 C425 28, 444 26, 460 18"
-      stroke="#38BDF8"
-      strokeOpacity="0.65"
-      strokeWidth="2"
-    />
-    {/* Stylized institutional candles */}
-    {[
-      { x: 34, o: 162, c: 148, h: 140, l: 170, bull: true },
-      { x: 64, o: 148, c: 158, h: 144, l: 166, bull: false },
-      { x: 94, o: 156, c: 138, h: 130, l: 162, bull: true },
-      { x: 124, o: 138, c: 122, h: 114, l: 145, bull: true },
-      { x: 154, o: 124, c: 134, h: 118, l: 142, bull: false },
-      { x: 184, o: 132, c: 112, h: 102, l: 138, bull: true },
-      { x: 214, o: 114, c: 120, h: 106, l: 129, bull: false },
-      { x: 244, o: 118, c: 90, h: 80, l: 124, bull: true },
-      { x: 274, o: 92, c: 76, h: 68, l: 98, bull: true },
-      { x: 304, o: 78, c: 88, h: 72, l: 96, bull: false },
-      { x: 334, o: 86, c: 62, h: 52, l: 92, bull: true },
-      { x: 364, o: 64, c: 48, h: 38, l: 72, bull: true },
-      { x: 394, o: 50, c: 36, h: 28, l: 58, bull: true },
-      { x: 424, o: 38, c: 24, h: 16, l: 46, bull: true },
-    ].map((b) => {
-      const top = Math.min(b.o, b.c);
-      const bodyH = Math.max(6, Math.abs(b.o - b.c));
-      const color = b.bull ? '#10B981' : '#F43F5E';
-      return (
-        <g key={b.x} opacity="0.55">
-          <line x1={b.x} y1={b.h} x2={b.x} y2={b.l} stroke={color} strokeWidth="1.5" />
-          <rect x={b.x - 5} y={top} width="10" height={bodyH} rx="2" fill={color} />
-        </g>
-      );
-    })}
-  </svg>
-);
-
-const AuthHeroPane: React.FC = React.memo(() => (
-  <aside className="auth-hero-pane" aria-hidden="true">
-    <div className="auth-hero-top">
-      <div className="auth-hero-brand">
-        <div className="auth-logo-mark">
-          <Activity size={20} color="#FFFFFF" strokeWidth={2.5} />
-        </div>
-        <span className="auth-hero-brand-name">Insiderview</span>
-        <span className="auth-hero-beta-badge" data-testid="auth-beta-badge">
-          BETA VERSION
-        </span>
-      </div>
-
-      <h2 className="auth-hero-headline">
-        Institutional Charting.
-        <br />
-        <span>Synced Everywhere.</span>
-      </h2>
-      <p className="auth-hero-desc">
-        Precision multi-asset analysis across Crypto, Forex &amp; Indian Markets —
-        engineered for Intraday, Swing &amp; Positional traders.
-      </p>
-
-      <div className="auth-hero-features">
-        <div className="auth-hero-feature-item">
-          <div className="auth-hero-feature-icon blue">
-            <Cpu size={15} />
-          </div>
-          <div>
-            <div className="auth-hero-feature-title">Sub-Millisecond Chart Engine</div>
-            <div className="auth-hero-feature-sub">
-              60+ FPS Canvas 2D · Footprint, Renko, Volume &amp; Delta Profiles
-            </div>
-          </div>
-        </div>
-
-        <div className="auth-hero-feature-item">
-          <div className="auth-hero-feature-icon cyan">
-            <Cloud size={15} />
-          </div>
-          <div>
-            <div className="auth-hero-feature-title">Desktop · Web · Mobile Cloud Sync</div>
-            <div className="auth-hero-feature-sub">
-              Drawings, indicators, alerts &amp; watchlists synced on Cloudflare Edge
-            </div>
-          </div>
-        </div>
-
-        <div className="auth-hero-feature-item">
-          <div className="auth-hero-feature-icon emerald">
-            <ShieldCheck size={15} />
-          </div>
-          <div>
-            <div className="auth-hero-feature-title">Zero-Trust Encrypted Vault</div>
-            <div className="auth-hero-feature-sub">
-              Salted scrypt passwords &amp; Windows DPAPI hardware credential protection
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <div className="auth-hero-visual">
-      <HeroChartBackdropSvg />
-      <div className="auth-hero-bottom-bar">
-        <span className="auth-hero-live-pill">
-          <span className="auth-hero-live-dot" />
-          Binance · CoinDCX · Swissquote · FYERS
-        </span>
-        <span className="auth-hero-version">Beta · v0.2.0-beta.4</span>
-      </div>
-    </div>
-  </aside>
-));
 
 export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
   initialMode = 'login',
@@ -502,7 +366,11 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
           }
           if (single.status === 'completed' && single.session?.authenticated && single.session.user) {
             if (single.cloudToken && single.cloudUser) {
-              sharedCloudSyncClient.adoptSession(single.cloudToken, single.cloudUser);
+              sharedCloudSyncClient.adoptSession(
+                single.cloudToken,
+                single.cloudUser,
+                single.cloudRefreshToken ?? undefined,
+              );
             }
             setAuthenticatedSession(single.session);
             return;
@@ -637,7 +505,11 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
           return;
         }
         if (resp.cloudToken && resp.cloudUser) {
-          sharedCloudSyncClient.adoptSession(resp.cloudToken, resp.cloudUser);
+          sharedCloudSyncClient.adoptSession(
+            resp.cloudToken,
+            resp.cloudUser,
+            resp.cloudRefreshToken ?? undefined,
+          );
         }
         setAuthenticatedSession(resp);
         return;
@@ -774,7 +646,11 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
           return;
         }
         if (resp.cloudToken && resp.cloudUser) {
-          sharedCloudSyncClient.adoptSession(resp.cloudToken, resp.cloudUser);
+          sharedCloudSyncClient.adoptSession(
+            resp.cloudToken,
+            resp.cloudUser,
+            resp.cloudRefreshToken ?? undefined,
+          );
         }
         setAuthenticatedSession(resp);
         return;
@@ -829,7 +705,11 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
         return;
       }
       if (resp.cloudToken && resp.cloudUser) {
-        sharedCloudSyncClient.adoptSession(resp.cloudToken, resp.cloudUser);
+        sharedCloudSyncClient.adoptSession(
+          resp.cloudToken,
+          resp.cloudUser,
+          resp.cloudRefreshToken ?? undefined,
+        );
       }
       setAuthenticatedSession(resp);
     } catch (err) {
@@ -892,7 +772,11 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
         return;
       }
       if (resp.cloudToken && resp.cloudUser) {
-        sharedCloudSyncClient.adoptSession(resp.cloudToken, resp.cloudUser);
+        sharedCloudSyncClient.adoptSession(
+          resp.cloudToken,
+          resp.cloudUser,
+          resp.cloudRefreshToken ?? undefined,
+        );
       }
       setAuthenticatedSession(resp);
     } catch (err) {
@@ -907,82 +791,105 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
       <TitleBar showTabs={false} />
       <main className="auth-stage">
         <div className="auth-split-frame">
-          {/* Left Hero Showcase Column (React.memo — zero re-renders while typing!) */}
-          <AuthHeroPane />
+          {/* Left Deep-Space Animated 3-Scene Product Showcase (React.memo — zero typing re-renders) */}
+          <AuthShowcaseStage />
 
-          {/* Right Form Column */}
+          {/* Right Minimal Deep-Dark Authentication Column */}
           <section
             className="auth-card"
             role="region"
             aria-label="Insiderview Account Authentication"
           >
-            <div className="auth-card-header">
-              <div className="auth-mobile-brand">
-                <div className="auth-logo-mark small">
-                  <Activity size={17} color="#FFFFFF" strokeWidth={2.5} />
-                </div>
-                <span className="auth-mobile-brand-name">Insiderview Desktop</span>
-                <span className="auth-card-beta-pill">BETA</span>
-              </div>
-              <div className="auth-title-row">
-                <h1 className="auth-title">
-                  {mode === 'login' ? 'Welcome back' : 'Create your account'}
-                </h1>
-                <span className="auth-card-beta-pill" title="Insiderview Desktop is currently in Beta release">
-                  Beta Release
+            {/* Top-Left Brand Lockup matching Luxury Split Layout */}
+            <div className="auth-right-topbar">
+              <div className="auth-right-brand">
+                <InsiderviewBrandGlyph size={24} />
+                <span className="auth-right-brand-name">Insiderview</span>
+                <span className="auth-hero-beta-badge" data-testid="auth-beta-badge">
+                  BETA
                 </span>
               </div>
-              <p className="auth-subtitle">
-                {mode === 'login'
-                  ? 'Sign in to access your charts, indicators, alerts & synced workspace.'
-                  : 'Set up your encrypted Insiderview workspace in seconds.'}
-              </p>
             </div>
 
-            <div className="auth-mode-tabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'login'}
-                data-testid="auth-tab-login"
-                className={`auth-mode-tab ${mode === 'login' ? 'active' : ''}`}
-                onClick={() => switchMode('login')}
-              >
-                Sign In
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === 'register'}
-                data-testid="auth-tab-register"
-                className={`auth-mode-tab ${mode === 'register' ? 'active' : ''}`}
-                onClick={() => switchMode('register')}
-              >
-                Create Account
-              </button>
-            </div>
+            <div className="auth-form-center-wrap">
+              <div className="auth-form-column">
+                <div className="auth-card-header">
+                  <h1 className="auth-title">
+                    {mode === 'login' ? 'Sign in to your account' : 'Create your account'}
+                  </h1>
+                  <p className="auth-subtitle">
+                    {mode === 'login'
+                      ? 'Continue with Google or use your email address'
+                      : 'Set up your encrypted Insiderview workspace in seconds'}
+                  </p>
+                </div>
 
-            {/* 1-Click Direct Google Sign-In Button */}
-            <button
-              type="button"
-              className="auth-google-btn"
-              data-testid="auth-google-btn"
-              onClick={() => void handleGoogleContinue()}
-              disabled={isSubmitting || isOtpVerifying}
-            >
-              <GoogleBrandIcon />
-              <span>
-                {isGooglePending
-                  ? 'Waiting for Google (Click to Cancel)'
-                  : mode === 'login'
-                    ? 'Continue with Google'
-                    : 'Sign up with Google'}
-              </span>
-            </button>
+                <div className="auth-mode-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'login'}
+                    data-testid="auth-tab-login"
+                    className={`auth-mode-tab ${mode === 'login' ? 'active' : ''}`}
+                    onClick={() => switchMode('login')}
+                  >
+                    Sign In
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mode === 'register'}
+                    data-testid="auth-tab-register"
+                    className={`auth-mode-tab ${mode === 'register' ? 'active' : ''}`}
+                    onClick={() => switchMode('register')}
+                  >
+                    Create Account
+                  </button>
+                </div>
 
-            <div className="auth-divider">
-              <span>or continue with email</span>
-            </div>
+                {/* 1-Click Direct Google Sign-In Button */}
+                <button
+                  type="button"
+                  className="auth-google-btn"
+                  data-testid="auth-google-btn"
+                  onClick={() => void handleGoogleContinue()}
+                  disabled={isSubmitting || isOtpVerifying}
+                >
+                  <GoogleBrandIcon />
+                  <span>
+                    {isGooglePending
+                      ? 'Waiting for Google (Click to Cancel)'
+                      : mode === 'login'
+                        ? 'Continue with Google'
+                        : 'Sign up with Google'}
+                  </span>
+                </button>
+
+                {mode === 'login' && (
+                  <p className="auth-legal-note">
+                    By continuing, you agree to the{' '}
+                    <button
+                      type="button"
+                      className="auth-legal-link"
+                      onClick={openTermsModal}
+                    >
+                      Terms of Service
+                    </button>{' '}
+                    and{' '}
+                    <button
+                      type="button"
+                      className="auth-legal-link"
+                      onClick={openTermsModal}
+                    >
+                      Privacy Policy
+                    </button>
+                    .
+                  </p>
+                )}
+
+                <div className="auth-divider">
+                  <span>or</span>
+                </div>
 
             {(errorMessage ||
               (connectionState === 'ERROR' && backendStatus?.errorMessage)) && (
@@ -1212,19 +1119,19 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
                       data-testid="login-submit-btn"
                       disabled={isSubmitting}
                     >
-                      <span>{isSubmitting ? 'Signing In...' : 'Sign In to Workspace'}</span>
+                      <span>{isSubmitting ? 'Signing In...' : 'Continue with email'}</span>
                       {!isSubmitting && <ArrowRight size={15} />}
                     </button>
 
                     <div className="auth-footer-switch">
-                      <span>New to Insiderview Desktop?</span>
+                      <span>Don&apos;t have an account?</span>
                       <button
                         type="button"
                         className="auth-link-btn"
                         data-testid="switch-to-register-btn"
                         onClick={() => switchMode('register')}
                       >
-                        Create Account
+                        Sign up
                       </button>
                     </div>
                   </form>
@@ -1507,10 +1414,13 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
               </form>
             )}
 
+              </div>
+            </div>
+
             <div className="auth-security-footer">
-              <Shield size={13} color="#10B981" />
+              <Shield size={12} color="#10B981" />
               <span>Encrypted SQLite Vault · DPAPI Remember Me · Cloud Sync Ready</span>
-              {connectionState === 'CONNECTED' && <CheckCircle2 size={13} color="#10B981" />}
+              {connectionState === 'CONNECTED' && <CheckCircle2 size={12} color="#10B981" />}
             </div>
           </section>
         </div>
@@ -1583,7 +1493,7 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
                 <h3>2. No Financial, Legal, or Investment Advice</h3>
                 <p>
                   All charts, candlesticks, Renko/Range transformations, technical indicators,
-                  Volume/Delta Profiles, Smart Money Concepts, Mansfield Relative Strength overlays,
+                  Volume/Delta Profiles, Smart Money Concepts, Compare Symbol overlays,
                   Python Strategy Tester backtests, and AI Assistant responses inside Insiderview
                   Desktop are strictly for <strong>analytical, informational, and educational purposes</strong>.
                   Nothing in this software constitutes financial advice, SEBI-registered investment

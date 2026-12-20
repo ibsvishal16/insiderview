@@ -11,7 +11,6 @@ import {
 import { multiWindowLinkBus } from '../utils/multiWindowLinkBus';
 import { useAppStore } from '../store/useAppStore';
 import { HotkeyManagerModal } from '../components/settings/HotkeyManagerModal';
-import { PopoutPanelShell } from '../components/layout/PopoutPanelShell';
 
 describe('ATAS Part 4: Multi-Monitor Pop-Out Windows & Institutional Hotkey Manager', () => {
   beforeEach(() => {
@@ -115,20 +114,12 @@ describe('ATAS Part 4: Multi-Monitor Pop-Out Windows & Institutional Hotkey Mana
     expect(useAppStore.getState().isHotkeyModalOpen).toBe(false);
   });
 
-  it('renders detached PopoutPanelShell with Link Group selector & Pin toggle, and applies remote linked symbols without echo loops', () => {
+  it('applies remote linked symbols without echo loops and deduplicates dual delivery', () => {
     const publishSpy = vi.spyOn(multiWindowLinkBus, 'publishSymbolChange');
-    render(<PopoutPanelShell panel="tape" />);
-
-    expect(screen.getByTestId('popout-panel-shell-tape')).toBeInTheDocument();
-
-    // Switch color link group
-    fireEvent.change(screen.getByTestId('popout-link-group-select'), {
-      target: { value: 'GREEN' },
+    act(() => {
+      useAppStore.getState().setWindowLinkGroup('GREEN');
     });
     expect(useAppStore.getState().windowLinkGroup).toBe('GREEN');
-
-    // Toggle Always-on-Top Pin button
-    fireEvent.click(screen.getByTestId('popout-pin-toggle'));
 
     // Applying a remote linked symbol updates state WITHOUT re-broadcasting to bus and clears stale candles
     publishSpy.mockClear();

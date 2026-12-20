@@ -44,22 +44,30 @@ export class OrderBookFormatCache {
   private partitions: Map<number, Map<number, string>>;
   private maxEntriesPerPrecision: number;
   private maxGlobalEntries: number;
+  private totalSize: number;
   private hits: number;
   private misses: number;
   private evictions: number;
   private lruPromotions: number;
+  private bindToWindow: boolean;
 
   constructor(
     maxEntriesPerPrecision = DEFAULT_MAX_ENTRIES_PER_PRECISION,
-    maxGlobalEntries = DEFAULT_MAX_GLOBAL_ENTRIES
+    maxGlobalEntries = DEFAULT_MAX_GLOBAL_ENTRIES,
+    bindToWindow = false
   ) {
     this.partitions = new Map();
     this.maxEntriesPerPrecision = Math.max(1, maxEntriesPerPrecision);
     this.maxGlobalEntries = Math.max(1, maxGlobalEntries);
+    this.totalSize = 0;
     this.hits = 0;
     this.misses = 0;
     this.evictions = 0;
     this.lruPromotions = 0;
+    this.bindToWindow = bindToWindow;
+    if (bindToWindow) {
+      this.attachWindowInstrumentation();
+    }
   }
 
   /**
@@ -73,7 +81,6 @@ export class OrderBookFormatCache {
       this.maxGlobalEntries = maxGlobalEntries;
     }
     this.enforceGlobalBound();
-    this.syncWindowInstrumentation();
   }
 
   /**
@@ -95,7 +102,9 @@ export class OrderBookFormatCache {
         const oldestP = this.partitions.keys().next().value;
         if (oldestP !== undefined) {
           const removed = this.partitions.get(oldestP);
-          this.evictions += removed ? removed.size : 0;
+          const removedCount = removed ? removed.size : 0;
+          this.evictions += removedCount;
+          this.totalSize = Math.max(0, this.totalSize - removedCount);
           this.partitions.delete(oldestP);
         }
       }
@@ -114,7 +123,6 @@ export class OrderBookFormatCache {
       // True LRU Promotion: move accessed key to the tail (most recently used)
       cache.delete(key);
       cache.set(key, cached);
-      this.syncWindowInstrumentation();
       return cached;
     }
 
@@ -123,7 +131,7 @@ export class OrderBookFormatCache {
     const formatted = key.toFixed(p);
 
     // Enforce global ceiling before insertion if needed
-    if (this.getTotalSize() >= this.maxGlobalEntries) {
+    if (this.totalSize >= this.maxGlobalEntries) {
       this.evictFromLargestPartition();
     }
 
@@ -132,21 +140,18 @@ export class OrderBookFormatCache {
       const oldestKey = cache.keys().next().value;
       if (oldestKey !== undefined) {
         cache.delete(oldestKey);
+        this.totalSize = Math.max(0, this.totalSize - 1);
         this.evictions++;
       }
     }
 
     cache.set(key, formatted);
-    this.syncWindowInstrumentation();
+    this.totalSize++;
     return formatted;
   }
 
   private getTotalSize(): number {
-    let count = 0;
-    for (const p of this.partitions.values()) {
-      count += p.size;
-    }
-    return count;
+    return this.totalSize;
   }
 
   /**
@@ -169,6 +174,7 @@ export class OrderBookFormatCache {
         const oldestKey = targetMap.keys().next().value;
         if (oldestKey !== undefined) {
           targetMap.delete(oldestKey);
+          this.totalSize = Math.max(0, this.totalSize - 1);
           this.evictions++;
         }
       }
@@ -179,7 +185,7 @@ export class OrderBookFormatCache {
    * Enforces global bounds across all partitions.
    */
   private enforceGlobalBound(): void {
-    while (this.getTotalSize() > this.maxGlobalEntries) {
+    while (this.totalSize > this.maxGlobalEntries) {
       this.evictFromLargestPartition();
     }
   }
@@ -228,25 +234,40 @@ export class OrderBookFormatCache {
    */
   public reset(): void {
     this.partitions.clear();
+    this.totalSize = 0;
     this.hits = 0;
     this.misses = 0;
     this.evictions = 0;
     this.lruPromotions = 0;
-    this.syncWindowInstrumentation();
+    if (this.bindToWindow) {
+      this.attachWindowInstrumentation();
+    }
   }
 
   /**
-   * Syncs stats to window object for CDP diagnostic queries.
+   * Binds a zero-overhead lazy getter on `window.__orderBookFormatCacheStats` so CDP
+   * and test diagnostics always read live stats without allocating an object on every `format()` call.
    */
-  private syncWindowInstrumentation(): void {
-    if (typeof window !== 'undefined') {
+  private attachWindowInstrumentation(): void {
+    if (typeof window === 'undefined') return;
+    try {
+      Object.defineProperty(window, '__orderBookFormatCacheStats', {
+        configurable: true,
+        enumerable: true,
+        get: () => this.getStats(),
+      });
+    } catch {
       (window as any).__orderBookFormatCacheStats = this.getStats();
     }
   }
 }
 
 // Singleton format cache instance for OrderBook components
-export const orderBookFormatCache = new OrderBookFormatCache();
+export const orderBookFormatCache = new OrderBookFormatCache(
+  DEFAULT_MAX_ENTRIES_PER_PRECISION,
+  DEFAULT_MAX_GLOBAL_ENTRIES,
+  true
+);
 
 /**
  * Convenient standalone formatting function

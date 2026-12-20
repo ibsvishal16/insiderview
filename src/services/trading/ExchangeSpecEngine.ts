@@ -68,14 +68,14 @@ export const INDIAN_FO_EQUITY_LOT_SIZES: Record<string, number> = {
 export interface OptionLotMeta {
   lotSize: number;
   unitLabel: string;
-  venueLabel: 'NSE' | 'DERIBIT';
+  venueLabel: 'NSE' | 'COINDCX';
   minStep: number;
   defaultLots: number;
   isIntegerLots: boolean;
 }
 
 /**
- * Resolves the authoritative 1-Lot / 1-Contract share or unit size across NSE and Deribit Crypto options.
+ * Resolves the authoritative 1-Lot / 1-Contract share or unit size across NSE and CoinDCX Crypto options.
  */
 export function resolveOptionLotMeta(params: {
   underlying?: string;
@@ -128,7 +128,7 @@ export function resolveOptionLotMeta(params: {
   return {
     lotSize,
     unitLabel: cleanUnd || 'Contracts',
-    venueLabel: 'DERIBIT',
+    venueLabel: 'COINDCX',
     minStep: 0.1,
     defaultLots: 1,
     isIntegerLots: false,
@@ -256,13 +256,16 @@ export function getExchangeSpecification(
     };
   }
 
-  // 2. Crypto Options (Deribit)
+  // 2. Crypto Options (CoinDCX / Deribit)
   const isOption =
     category === 'OPTIONS' ||
     category === 'CRYPTO_OPTIONS' ||
     productType === 'OPTIONS' ||
     rawSym.startsWith('OPTION:') ||
     rawId.startsWith('OPTION:') ||
+    rawId.startsWith('COINDCX:OPTIONS:') ||
+    rawId.startsWith('COINDCX_OPT:') ||
+    rawId.startsWith('DERIBIT:OPTIONS:') ||
     cleanSym.startsWith('C-') ||
     cleanSym.startsWith('P-') ||
     cleanSym.endsWith('-C') ||

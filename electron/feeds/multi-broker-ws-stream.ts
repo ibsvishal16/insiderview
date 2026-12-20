@@ -809,10 +809,13 @@ export interface FyersWsLease {
   instrumentId: string;
   symbol: string;
   fyersSymbol: string;
+  productType?: string;
+  tickSize?: number;
 }
 
 export interface FyersWsCallbacks {
   onTradeTick: (tick: TimeSalesTick, bid?: number, ask?: number) => void;
+  onOrderBookUpdate?: (snapshot: OrderBookSnapshotDTO) => void;
   onReconnectGapHeal?: () => void;
 }
 
@@ -1324,13 +1327,119 @@ export class FyersWsStreamEngine {
     const ask = Number(msg.ask_price ?? msg.ap ?? 0);
     const rawTs = Number(msg.last_traded_time ?? msg.exch_feed_time);
     const hasExchTs = Number.isFinite(rawTs) && rawTs > 0;
-    if (!Number.isFinite(ltp) || ltp <= 0) return;
 
     const tsMs = hasExchTs ? (rawTs < 1e12 ? rawTs * 1000 : rawTs) : nowMs;
     if (hasExchTs) {
       this.recordLatency(nowMs - tsMs);
     }
-    this.emitNormalizedTick(lease, ltp, ltq, bid, ask, tsMs, nowMs);
+
+    // Emit FYERS 5-level `dp` shallow market depth whenever present on Data Socket frames
+    const dpSource = (msg.dp && typeof msg.dp === 'object' ? (msg.dp as Record<string, unknown>) : msg);
+    const rawBids = Array.isArray(dpSource.bids)
+      ? dpSource.bids
+      : Array.isArray(dpSource.bid)
+        ? dpSource.bid
+        : null;
+    const rawAsks = Array.isArray(dpSource.asks)
+      ? dpSource.asks
+      : Array.isArray(dpSource.ask)
+        ? dpSource.ask
+        : null;
+    if (this.callbacks.onOrderBookUpdate && (rawBids || rawAsks)) {
+      this.emitShallowDepthUpdate(lease, rawBids ?? [], rawAsks ?? [], tsMs, nowMs);
+    }
+
+    if (Number.isFinite(ltp) && ltp > 0) {
+      this.emitNormalizedTick(lease, ltp, ltq, bid, ask, tsMs, nowMs);
+    }
+  }
+
+  private emitShallowDepthUpdate(
+    lease: FyersWsLease,
+    rawBids: readonly unknown[],
+    rawAsks: readonly unknown[],
+    tsMs: number,
+    nowMs: number,
+  ): void {
+    const tickSize =
+      typeof lease.tickSize === 'number' && Number.isFinite(lease.tickSize) && lease.tickSize > 0
+        ? lease.tickSize
+        : 0.05;
+    const parseSide = (items: readonly unknown[], desc: boolean): { levels: OrderBookLevelDTO[]; total: number; edgeIdx: number } => {
+      const byIdx = new Map<number, { qty: number; ord?: number }>();
+      for (const raw of items) {
+        if (!raw || typeof raw !== 'object') continue;
+        const lv = raw as Record<string, unknown>;
+        const price = Number(lv.price ?? lv.p);
+        const qty = Number(lv.volume ?? lv.qty ?? lv.v);
+        if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty <= 0) continue;
+        const pIdx = Math.round(price / tickSize);
+        if (!Number.isSafeInteger(pIdx) || pIdx <= 0) continue;
+        const ordRaw = Number(lv.ord ?? lv.nord);
+        const ord = Number.isFinite(ordRaw) && ordRaw >= 0 ? Math.trunc(ordRaw) : undefined;
+        byIdx.set(pIdx, ord !== undefined ? { qty, ord } : { qty });
+      }
+      const sorted = Array.from(byIdx.entries())
+        .sort((a, b) => (desc ? b[0] - a[0] : a[0] - b[0]))
+        .slice(0, 5);
+      const factor = tickSize >= 1 ? 1 : Math.pow(10, Math.min(8, Math.ceil(-Math.log10(tickSize)) + 2));
+      let cum = 0;
+      const levels: OrderBookLevelDTO[] = sorted.map(([pIdx, entry]) => {
+        cum += entry.qty;
+        const cleanPx = Math.round(pIdx * tickSize * factor) / factor;
+        return entry.ord !== undefined
+          ? { price: cleanPx, quantity: entry.qty, total: cum, orderCount: entry.ord }
+          : { price: cleanPx, quantity: entry.qty, total: cum };
+      });
+      const edgeIdx = sorted.length > 0 ? sorted[sorted.length - 1][0] : 0;
+      return { levels, total: cum, edgeIdx };
+    };
+
+    const bidRes = parseSide(rawBids, true);
+    const askRes = parseSide(rawAsks, false);
+    if (bidRes.levels.length === 0 && askRes.levels.length === 0) return;
+
+    const bestBid = bidRes.levels[0]?.price ?? null;
+    const bestAsk = askRes.levels[0]?.price ?? null;
+    const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
+    const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) * 0.5 : null;
+    const spreadPct = spread !== null && midpoint && midpoint > 0 ? (spread / midpoint) * 100 : null;
+
+    this.callbacks.onOrderBookUpdate?.({
+      instrumentId: lease.instrumentId,
+      symbol: lease.symbol,
+      provider: 'FYERS',
+      productType: lease.productType ?? 'STOCK',
+      tickSize,
+      status: 'SYNCHRONIZED',
+      statusReason: null,
+      sequence: null,
+      exchangeTimestampMs: tsMs,
+      updatedAtMs: nowMs,
+      requestedDepth: 5,
+      supportedMaxDepth: 5,
+      aggregationStep: 0,
+      rawBidCount: bidRes.levels.length,
+      rawAskCount: askRes.levels.length,
+      bestBid,
+      bestAsk,
+      spread,
+      spreadPct,
+      midpoint,
+      totalBidQty: bidRes.total,
+      totalAskQty: askRes.total,
+      bids: bidRes.levels,
+      asks: askRes.levels,
+      depthCapability: 'SHALLOW_5',
+      windowMinBidIdx: bidRes.edgeIdx,
+      windowMaxAskIdx: askRes.edgeIdx,
+      metrics: {
+        snapshotCount: 1,
+        updateCount: 1,
+        gapResyncCount: 0,
+        staleEventsCount: 0,
+      },
+    });
   }
 
   /**

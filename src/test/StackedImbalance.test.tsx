@@ -32,7 +32,7 @@ describe('Stacked Imbalance Orderflow Engine & Settings', () => {
     expect(s1.stackedSellColor).toBe('#F23645');
     expect(s1.extendStackedZones).toBe(true);
     expect(s1.unmitigatedZonesOnly).toBe(false);
-    expect(s1.showNakedPoc).toBe(true);
+    expect(s1.showNakedPoc).toBe(false);
     expect(s1.nakedPocColor).toBe('#F59E0B');
 
     const s2 = sanitizeFootprintSettings({
@@ -233,16 +233,10 @@ describe('Stacked Imbalance Orderflow Engine & Settings', () => {
     fireEvent.click(unmitigatedToggle);
     expect(onUpdateSettings).toHaveBeenCalledWith({ unmitigatedZonesOnly: true });
 
-    // Verify Naked POC toggle
-    const nakedPocToggle = screen.getByTestId('footprint-toggle-naked-poc');
-    expect(nakedPocToggle).toBeInTheDocument();
-    fireEvent.click(nakedPocToggle);
-    expect(onUpdateSettings).toHaveBeenCalledWith({ showNakedPoc: false });
-
-    // Verify Naked POC color input
-    const nakedPocColorInput = screen.getByTestId('footprint-naked-poc-color');
-    fireEvent.change(nakedPocColorInput, { target: { value: '#eab308' } });
-    expect(onUpdateSettings).toHaveBeenCalledWith({ nakedPocColor: '#eab308' });
+    // Verify Naked POC & Unfinished Auction toggles are removed from Footprint Settings
+    expect(screen.queryByTestId('footprint-toggle-naked-poc')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('footprint-naked-poc-color')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('footprint-toggle-unfinished-business')).not.toBeInTheDocument();
 
     // Verify Stacked Buy/Sell color inputs
     const buyColorInput = screen.getByTestId('footprint-stacked-buy-color');

@@ -794,11 +794,11 @@ describe('ISTS-6.5 — Dedicated Scanner Workspace & Top-Level Navigation', () =
       expect(screen.getByTestId('ssp-best-pick-card')).toHaveTextContent('1300 CE');
     });
 
-    // Switch Market to Crypto -> defaults to BTC via DERIBIT
+    // Switch Market to Crypto -> defaults to BTC via COINDCX
     fireEvent.click(screen.getByTestId('ssp-market-CRYPTO'));
     await waitFor(() => {
       expect(chainSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ underlying: 'BTC', provider: 'DERIBIT' }),
+        expect.objectContaining({ underlying: 'BTC', provider: 'COINDCX' }),
       );
       expect(screen.getByTestId('ssp-active-underlying-badge')).toHaveTextContent('BTC (Crypto)');
       expect(screen.getByTestId('ssp-best-pick-card')).toHaveTextContent('96000 CE');

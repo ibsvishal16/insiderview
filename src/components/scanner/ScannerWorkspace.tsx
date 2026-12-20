@@ -24,6 +24,7 @@ import { OptionWallScannerPanel } from './OptionWallScannerPanel';
 import { SectorRotationPanel } from './SectorRotationPanel';
 import { SmartStrikePicker } from './SmartStrikePicker';
 import { StrategyPayoffPanel } from './StrategyPayoffPanel';
+import { openNseSpotChart } from './nse-chart-helper';
 import type { StrikePickerBias } from './smart-strike-engine';
 
 interface BannerTickerDef {
@@ -353,6 +354,8 @@ export const ScannerWorkspace: React.FC = () => {
     let isCancelled = false;
     let livePollInFlight = false;
     let fallbackInFlight = false;
+    let pollFailStreak = 0;
+    let nextPollAllowedMs = 0;
     const lastLiveQuoteAtByBanner = new Map<string, number>();
 
     const commitBannerSnapshot = (
@@ -446,9 +449,16 @@ export const ScannerWorkspace: React.FC = () => {
 
         if (Object.keys(batch).length > 0 && !isCancelled) {
           useAppStore.getState().setBatchTickerSnapshots(batch);
+          pollFailStreak = 0;
+          nextPollAllowedMs = 0;
+        } else if (!isCancelled) {
+          pollFailStreak = Math.min(5, pollFailStreak + 1);
+          nextPollAllowedMs = Date.now() + Math.min(30_000, 2_000 * Math.pow(2, pollFailStreak));
         }
       } catch {
-        // Silent fallback to candle hydration below
+        // Exponential backoff on network/rate-limit failure
+        pollFailStreak = Math.min(5, pollFailStreak + 1);
+        nextPollAllowedMs = Date.now() + Math.min(30_000, 2_000 * Math.pow(2, pollFailStreak));
       } finally {
         livePollInFlight = false;
       }
@@ -631,15 +641,18 @@ export const ScannerWorkspace: React.FC = () => {
       lastLiveQuoteAtByBanner.set(matchedDef.id, Date.now());
     });
 
-    // Real-time 2-second live quote refresh loop (pauses when tab/window hidden, single-flight guarded)
+    // Real-time 2-second live quote refresh loop (pauses when hidden or outside Scanner workspace, backoff-guarded)
     const livePollTimer = window.setInterval(() => {
       if (isCancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      if (useAppStore.getState().activeWorkspace !== 'scanner') return;
+      if (nextPollAllowedMs > 0 && Date.now() < nextPollAllowedMs) return;
       void pollMainLiveQuotes();
     }, 2_000);
 
     // Backup fallback refresh every 15s ONLY for any card whose live quote is stale
     const fallbackTimer = window.setInterval(() => {
       if (isCancelled || fallbackInFlight || (typeof document !== 'undefined' && document.hidden)) return;
+      if (useAppStore.getState().activeWorkspace !== 'scanner') return;
       const nowMs = Date.now();
       const staleDefs = SCANNER_TOP_BANNER_TICKERS.filter(
         (d) => nowMs - (lastLiveQuoteAtByBanner.get(d.id) ?? 0) >= 15_000,
@@ -670,6 +683,10 @@ export const ScannerWorkspace: React.FC = () => {
 
   const handleOpenTickerChart = useCallback((def: BannerTickerDef, matchedInst: Instrument | null) => {
     const store = useAppStore.getState();
+    if (!matchedInst && (def.id === 'nifty50' || def.id === 'banknifty' || def.id === 'indiavix')) {
+      openNseSpotChart(def.candidateSymbols[0], { isIndex: true, timeframe: '5m' });
+      return;
+    }
     const chartTab = store.chartTabs.find(
       (t) => t.tabType !== 'option-chain' && t.tabType !== 'scanner',
     );
@@ -681,7 +698,13 @@ export const ScannerWorkspace: React.FC = () => {
     if (matchedInst) {
       store.setSelectedInstrument(matchedInst);
     } else {
-      store.setSelectedSymbol(def.candidateSymbols[0]);
+      store.addChartTab({
+        symbol: def.candidateSymbols[0],
+        instrumentId: def.candidateIds[0],
+        title: `${def.label} · 5m`,
+        timeframe: '5m',
+        chartType: 'candlestick',
+      });
     }
     store.setActiveWorkspace('chart');
   }, []);

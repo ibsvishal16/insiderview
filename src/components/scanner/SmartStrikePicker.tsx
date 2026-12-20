@@ -11,6 +11,11 @@ import {
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import {
+  buildOptionChartInstrumentId,
+  recordOptionContractMeta,
+  recordOptionStrikeMeta,
+} from '../../services/trading/OptionPricingEngine';
 import { useAppStore } from '../../store/useAppStore';
 import type { OptionChainSnapshot } from '../../types/market';
 import {
@@ -154,7 +159,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
     () => ({
       id: underlying,
       label: underlying === 'NIFTY' ? 'NIFTY 50' : underlying === 'BANKNIFTY' ? 'BANK NIFTY' : underlying,
-      provider: market === 'NSE' ? ('NSE' as const) : ('DERIBIT' as const),
+      provider: market === 'NSE' ? ('NSE' as const) : ('COINDCX' as const),
       currency: market === 'NSE' ? '₹' : '$',
     }),
     [market, underlying],
@@ -174,7 +179,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
   // Discover supported option underlyings for active market (NSE / CRYPTO)
   useEffect(() => {
     let cancelled = false;
-    const provider = market === 'NSE' ? 'NSE' : 'DERIBIT';
+    const provider = market === 'NSE' ? 'NSE' : 'COINDCX';
     void backendClient
       .fetchSupportedOptionsUnderlyings(provider)
       .then((res) => {
@@ -272,7 +277,7 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
   const loadChain = useCallback(
     async (targetMarket: PickerMarket, targetUnderlying: string, expiryOverride?: string) => {
       const reqId = ++loadReqIdRef.current;
-      const provider = targetMarket === 'NSE' ? 'NSE' : 'DERIBIT';
+      const provider = targetMarket === 'NSE' ? 'NSE' : 'COINDCX';
       setIsLoading(true);
       setErrorMsg(null);
       try {
@@ -382,8 +387,21 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
   const topPick = rankedStrikes[0] ?? null;
 
   const handleOpenStrikeChart = (pick: RankedSmartStrike) => {
-    const exchange = market === 'NSE' ? 'FYERS' : 'DERIBIT';
-    const instrumentId = `OPTION:${pick.symbol}`;
+    const exchange = market === 'NSE' ? 'FYERS' : 'COINDCX';
+    const provider = market === 'NSE' ? 'NSE' : 'COINDCX';
+    const instrumentId = buildOptionChartInstrumentId(pick.symbol, provider);
+    const expiryMs =
+      chain && Number.isFinite(chain.dte) && chain.dte > 0
+        ? Date.now() + Math.round(chain.dte * 86_400_000)
+        : null;
+    recordOptionContractMeta(instrumentId, {
+      underlying: underlyingMeta.id,
+      strike: pick.strike,
+      optionType: pick.side,
+      expiryMs,
+      provider,
+    });
+    recordOptionStrikeMeta(instrumentId, pick.iv, pick.ltp);
     const snap = {
       instrumentId,
       lastPrice: pick.ltp,

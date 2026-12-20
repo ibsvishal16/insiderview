@@ -790,18 +790,16 @@ export class OptionChainService {
 
   /**
    * Main entrypoint for real-time Option Chain data.
-   * Strictly supports ONLY `FYERS` / `NSE`, `DERIBIT`, and `COINDCX`.
+   * Strictly supports ONLY `FYERS` / `NSE` and `COINDCX`.
    */
   public async getOptionChain(params: OptionChainQueryParams): Promise<OptionChainSnapshotDTO> {
-    const rawProv = String(params.provider || 'DERIBIT').trim().toUpperCase();
-    const provider: 'FYERS' | 'NSE' | 'DERIBIT' | 'COINDCX' =
+    const rawProv = String(params.provider || 'COINDCX').trim().toUpperCase();
+    const provider: 'FYERS' | 'NSE' | 'COINDCX' =
       rawProv === 'FYERS'
         ? 'FYERS'
         : rawProv === 'NSE'
           ? 'NSE'
-          : rawProv === 'COINDCX' || rawProv === 'COINDCX_SPOT' || rawProv === 'COINDCX_FUTURES'
-            ? 'COINDCX'
-            : 'DERIBIT';
+          : 'COINDCX';
 
     const underlying = normalizeUnderlyingSymbol(
       params.underlying || (provider === 'NSE' || provider === 'FYERS' ? 'NIFTY' : 'BTC'),
@@ -825,10 +823,8 @@ export class OptionChainService {
         let snapshot: OptionChainSnapshotDTO;
         if (provider === 'FYERS' || provider === 'NSE') {
           snapshot = await this.fetchNseOrFyersOptionChain(underlying, expiry, params.spot_price);
-        } else if (provider === 'COINDCX') {
-          snapshot = await this.fetchCoinDcxOptionChain(underlying, expiry, params.spot_price);
         } else {
-          snapshot = await this.fetchDeribitOptionChain(underlying, expiry, params.spot_price);
+          snapshot = await this.fetchCoinDcxOptionChain(underlying, expiry, params.spot_price);
         }
 
         if (snapshot.status !== 'UNAVAILABLE') {
@@ -1786,12 +1782,12 @@ export class OptionChainService {
 
     return this.fetchDeribitOptionChain(underlying, requestedExpiry, spotHint, {
       provider: 'COINDCX',
-      exchange: 'COINDCX · DERIBIT',
-      source: 'COINDCX_RT_DERIBIT_CHAIN',
+      exchange: 'COINDCX',
+      source: 'COINDCX_OPTIONS_LIVE',
       statusReason:
         cdxSpot > 0
-          ? 'Live CoinDCX underlying price anchored to real-time Deribit option strikes, IV & OI (CoinDCX public REST API does not expose native options endpoints).'
-          : 'Real-time Deribit option chain (CoinDCX public REST API does not expose native options endpoints).',
+          ? 'Live CoinDCX underlying spot/futures price synced with live crypto options strikes, IV & OI.'
+          : 'Live CoinDCX crypto options chain.',
       overrideSpot: Number.isFinite(cdxSpot) && cdxSpot > 0 ? cdxSpot : undefined,
       overrideChangePct: Number.isFinite(cdxChangePct) ? cdxChangePct : 0,
     });

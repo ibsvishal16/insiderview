@@ -748,7 +748,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
       expect(screen.getByTestId('footprint-delta-value')).toHaveTextContent('+7.50');
     });
 
-    // Visual Controls popover toggling
+    // Visual Controls popover toggling (streamlined 4 core Footprint modes + Auto/Manual step)
     fireEvent.click(screen.getByTestId('footprint-controls-btn'));
     expect(screen.getByTestId('footprint-controls-popover')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('footprint-toggle-delta'));
@@ -757,11 +757,11 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     expect(screen.getByTestId('footprint-delta-value')).toBeInTheDocument();
     expect(useAppStore.getState().footprintSettings.styleMode).toBe('bid-ask');
     expect(useAppStore.getState().footprintSettings.clusterAlignment).toBe('right');
-    fireEvent.click(screen.getByTestId('footprint-style-volume-btn'));
-    expect(useAppStore.getState().footprintSettings.styleMode).toBe('volume');
-    fireEvent.click(screen.getByTestId('footprint-style-delta-btn'));
+    fireEvent.change(screen.getByTestId('footprint-style-mode-select'), { target: { value: 'volume-delta' } });
+    expect(useAppStore.getState().footprintSettings.styleMode).toBe('volume-delta');
+    fireEvent.change(screen.getByTestId('footprint-style-mode-select'), { target: { value: 'delta' } });
     expect(useAppStore.getState().footprintSettings.styleMode).toBe('delta');
-    fireEvent.click(screen.getByTestId('footprint-style-bidask-btn'));
+    fireEvent.change(screen.getByTestId('footprint-style-mode-select'), { target: { value: 'bid-ask' } });
     expect(useAppStore.getState().footprintSettings.styleMode).toBe('bid-ask');
     fireEvent.change(screen.getByTestId('footprint-poc-color-input'), { target: { value: '#38bdf8' } });
     fireEvent.change(screen.getByTestId('footprint-bid-imb-color-input'), { target: { value: '#e11d48' } });
@@ -775,20 +775,6 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     expect(useAppStore.getState().footprintSettings.blockSizeMode).toBe('manual');
     expect(useAppStore.getState().footprintSettings.manualBlockSize).toBe(2.5);
 
-    fireEvent.click(screen.getByTestId('footprint-blocksize-atr-btn'));
-    expect(useAppStore.getState().footprintSettings.blockSizeMode).toBe('atr');
-    expect(useAppStore.getState().footprintSettings.atrMultiplier).toBe(1);
-    expect(useAppStore.getState().footprintSettings.atrPeriod).toBe(14);
-    expect(screen.getByTestId('footprint-controls-btn')).toHaveTextContent('');
-    const atrMultEl = screen.getByTestId('footprint-atr-multiplier-input') as HTMLInputElement;
-    const atrPeriodEl = screen.getByTestId('footprint-atr-period-input') as HTMLInputElement;
-    expect(atrMultEl.type).toBe('text');
-    expect(atrPeriodEl.type).toBe('text');
-    fireEvent.change(atrMultEl, { target: { value: '0.5' } });
-    fireEvent.change(atrPeriodEl, { target: { value: '20' } });
-    expect(useAppStore.getState().footprintSettings.atrMultiplier).toBe(0.5);
-    expect(useAppStore.getState().footprintSettings.atrPeriod).toBe(20);
-
     fireEvent.click(screen.getByTestId('footprint-blocksize-auto-btn'));
     expect(useAppStore.getState().footprintSettings.blockSizeMode).toBe('auto');
     fireEvent.change(screen.getByTestId('footprint-select-imbalance-ratio'), { target: { value: '4' } });
@@ -797,6 +783,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     expect(useAppStore.getState().footprintSettings.tickMultiplier).toBe(10);
     expect(useAppStore.getState().footprintSettings.imbalanceRatio).toBe(4);
     expect(useAppStore.getState().footprintSettings.fontSize).toBe(12);
+    expect(useAppStore.getState().footprintSettings.barStatsFontSize).toBe(12);
     expect(useAppStore.getState().footprintSettings.cellOpacity).toBe(0.6);
 
     // Draggable header interaction
@@ -813,17 +800,13 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
     fireEvent.change(screen.getByTestId('footprint-sell-color-input'), { target: { value: '#ef4444' } });
     expect(useAppStore.getState().footprintSettings.sellCellColor).toBe('#EF4444');
 
-    // Bar header metrics (Cum Δ, Δ Ch, Δ, V) checkboxes and font size slider
+    // Summary Table toggles (Cum Δ, Max/Min Δ, Bar Δ, Total Vol)
     fireEvent.click(screen.getByTestId('footprint-toggle-bar-cvd'));
     expect(useAppStore.getState().footprintSettings.showBarCvd).toBe(false);
-    fireEvent.click(screen.getByTestId('footprint-toggle-bar-delta-change'));
-    expect(useAppStore.getState().footprintSettings.showBarDeltaChange).toBe(false);
-    fireEvent.click(screen.getByTestId('footprint-toggle-bar-delta'));
-    expect(useAppStore.getState().footprintSettings.showBarDelta).toBe(false);
+    fireEvent.click(screen.getByTestId('footprint-toggle-bar-maxmin-delta'));
+    expect(useAppStore.getState().footprintSettings.showBarMaxMinDelta).toBe(true);
     fireEvent.click(screen.getByTestId('footprint-toggle-bar-total-volume'));
     expect(useAppStore.getState().footprintSettings.showBarTotalVolume).toBe(false);
-    fireEvent.change(screen.getByTestId('footprint-slider-bar-stats-font-size'), { target: { value: '13' } });
-    expect(useAppStore.getState().footprintSettings.barStatsFontSize).toBe(13);
 
     // Clicking anywhere on the chart outside the settings popover closes it cleanly
     const wrapper = screen.getByTestId('chart-drawings-svg').parentElement!;
@@ -910,7 +893,7 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         showBarDelta: true,
         showBarTotalVolume: true,
         showBarCvd: true,
-        showBarDeltaChange: true,
+        showBarDeltaChange: false,
         barStatsFontSize: 16,
       }),
     );
@@ -1505,26 +1488,19 @@ describe('Phase 6.2 — Footprint Chart Rendering, Order-Flow Math & Live Valida
         />
       );
 
-      // 1. UI cluster alignment buttons & quick buy/sell imbalance color pickers
+      // 1. UI imbalance color pickers & Value Area toggle in streamlined Orderflow & Zones tab
       const { rerender, unmount } = render(renderOverlay({ styleMode: 'bid-ask', clusterAlignment: 'center' }));
       fireEvent.click(screen.getByTestId('footprint-controls-btn'));
-      fireEvent.click(screen.getByTestId('footprint-align-left-btn'));
-      expect(onUpdateSettings).toHaveBeenCalledWith({ clusterAlignment: 'left' });
-      fireEvent.click(screen.getByTestId('footprint-align-right-btn'));
-      expect(onUpdateSettings).toHaveBeenCalledWith({ clusterAlignment: 'right' });
-      fireEvent.click(screen.getByTestId('footprint-align-center-btn'));
-      expect(onUpdateSettings).toHaveBeenCalledWith({ clusterAlignment: 'center' });
-
-      fireEvent.change(screen.getByTestId('footprint-quick-ask-imb-color-input'), {
+      fireEvent.change(screen.getByTestId('footprint-ask-imb-color-input'), {
         target: { value: '#16A34A' },
       });
       expect(onUpdateSettings).toHaveBeenCalledWith({ askImbalanceColor: '#16a34a' });
-      fireEvent.change(screen.getByTestId('footprint-quick-bid-imb-color-input'), {
+      fireEvent.change(screen.getByTestId('footprint-bid-imb-color-input'), {
         target: { value: '#DC2626' },
       });
       expect(onUpdateSettings).toHaveBeenCalledWith({ bidImbalanceColor: '#dc2626' });
-      fireEvent.click(screen.getByTestId('footprint-toggle-volume-histogram'));
-      expect(onUpdateSettings).toHaveBeenCalledWith({ showVolumeHistogram: true });
+      fireEvent.click(screen.getByTestId('footprint-toggle-value-area'));
+      expect(onUpdateSettings).toHaveBeenCalledWith({ showValueArea: true });
 
       // 2. Bid x Ask alignment check relative to centerX = 250
       act(() => {

@@ -1,6 +1,8 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { LeftDrawingBar } from '../components/layout/LeftDrawingBar';
+import { IndicatorsModal } from '../components/chart/IndicatorsModal';
+import { RightMarketDock } from '../components/layout/RightMarketDock';
 import { useAppStore } from '../store/useAppStore';
 
 describe('Left Toolbar Delete Button 3-Option Menu', () => {
@@ -186,5 +188,183 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     expect(useAppStore.getState().drawings).toHaveLength(1);
     expect(useAppStore.getState().drawings[0].id).toBe('drw-opt-2');
     expect(useAppStore.getState().selectedDrawingId).toBeNull();
+  });
+
+  it('option 3 (Delete Both) clears ALL indicator types including L2 Heatmap, OI/GEX, Volume, Python overlays, Market Profile, and indicator-anchored profiles', () => {
+    act(() => {
+      useAppStore.setState({
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
+        selectedSymbol: 'BTCUSDT',
+        selectedDrawingId: null,
+        drawings: [
+          {
+            id: 'd-trend-1',
+            tool: 'trendline',
+            instrumentId: 'BINANCE:BTCUSDT', // short form vs canonical selectedInstrumentId
+            points: [
+              { timeSec: 1000, price: 100 },
+              { timeSec: 2000, price: 200 },
+            ],
+            color: '#2962FF',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+          {
+            id: 'd-avwap-1',
+            tool: 'avwap',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            points: [{ timeSec: 1500, price: 150 }],
+            color: '#F59E0B',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+        ],
+        indicators: [
+          {
+            id: 'ind-ema-20',
+            typeId: 'ema',
+            name: 'EMA (20)',
+            enabled: true,
+            color: '#2962FF',
+            lineWidth: 2,
+            params: { period: 20 },
+          },
+        ],
+        isMarketProfileActive: true,
+        marketProfileSettings: {
+          ...useAppStore.getState().marketProfileSettings,
+          enabled: true,
+        },
+        volumeProfileSettings: {
+          ...useAppStore.getState().volumeProfileSettings,
+          enabled: true,
+        },
+        vdpSettings: {
+          ...useAppStore.getState().vdpSettings,
+          enabled: true,
+        },
+        compareOverlayConfig: {
+          ...useAppStore.getState().compareOverlayConfig,
+          enabled: true,
+        },
+        activePythonOverlays: [
+          {
+            scriptId: 'py-1',
+            scriptName: 'Custom EMA',
+            plots: [{ key: 'ema', name: 'EMA', color: '#00FF00', lineWidth: 2, dashed: false, overlay: true, data: [] }],
+          },
+        ],
+        activePythonMarkers: [
+          { timeSec: 1000, side: 'BUY', price: 100, label: 'Long', color: '#22C55E' },
+        ],
+        chartSettings: {
+          ...useAppStore.getState().chartSettings,
+          showLargeOrderBubbles: true,
+          showOiLevels: true,
+          showGexLevels: true,
+          showVolume: true,
+          orderflowBarFootprintOverlay: true,
+        },
+      });
+    });
+
+    render(<LeftDrawingBar />);
+    fireEvent.click(screen.getByTestId('drawing-action-delete'));
+    fireEvent.click(screen.getByTestId('drawing-delete-both-btn'));
+
+    const st = useAppStore.getState();
+    expect(st.drawings).toHaveLength(0);
+    expect(st.indicators).toHaveLength(0);
+    expect(st.isMarketProfileActive).toBe(false);
+    expect(st.marketProfileSettings.enabled).toBe(false);
+    expect(st.volumeProfileSettings.enabled).toBe(false);
+    expect(st.vdpSettings.enabled).toBe(false);
+    expect(st.compareOverlayConfig.enabled).toBe(false);
+    expect(st.activePythonOverlays).toHaveLength(0);
+    expect(st.activePythonMarkers).toHaveLength(0);
+    expect(st.chartSettings.showLargeOrderBubbles).toBe(false);
+    expect(st.chartSettings.showOiLevels).toBe(false);
+    expect(st.chartSettings.showGexLevels).toBe(false);
+    expect(st.chartSettings.showVolume).toBe(false);
+    expect(st.chartSettings.orderflowBarFootprintOverlay).toBe(false);
+  });
+
+  it('enables trash button when only Volume Bubbles is active and option 2 removes indicator-anchored AVWAP while keeping regular trendlines', () => {
+    act(() => {
+      useAppStore.setState({
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
+        selectedSymbol: 'BTCUSDT',
+        selectedDrawingId: null,
+        drawings: [],
+        indicators: [],
+        chartSettings: {
+          ...useAppStore.getState().chartSettings,
+          showLargeOrderBubbles: true,
+        },
+      });
+    });
+
+    const { rerender } = render(<LeftDrawingBar />);
+    expect(screen.getByTestId('drawing-action-delete')).not.toBeDisabled();
+
+    // Add both a regular trendline and an indicator-anchored AVWAP
+    act(() => {
+      useAppStore.setState({
+        drawings: [
+          {
+            id: 'd-trend-keep',
+            tool: 'trendline',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            points: [
+              { timeSec: 1000, price: 100 },
+              { timeSec: 2000, price: 200 },
+            ],
+            color: '#2962FF',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+          {
+            id: 'd-avwap-remove',
+            tool: 'avwap',
+            instrumentId: 'BINANCE:SPOT:BTCUSDT',
+            points: [{ timeSec: 1500, price: 150 }],
+            color: '#F59E0B',
+            lineWidth: 2,
+            createdAtMs: Date.now(),
+          },
+        ],
+      });
+    });
+    rerender(<LeftDrawingBar />);
+
+    fireEvent.click(screen.getByTestId('drawing-action-delete'));
+    fireEvent.click(screen.getByTestId('drawing-delete-indicators-btn'));
+
+    const st = useAppStore.getState();
+    expect(st.chartSettings.showLargeOrderBubbles).toBe(false);
+    expect(st.drawings.map((d) => d.id)).toEqual(['d-trend-keep']);
+  });
+
+  it('keeps L2 Heatmap, Order Book (DOM), and Time & Sales completely removed from IndicatorsModal and RightMarketDock', () => {
+    act(() => {
+      useAppStore.setState({ isIndicatorsModalOpen: true });
+    });
+    const indRender = render(<IndicatorsModal />);
+    expect(screen.queryByTestId('script-row-l2_heatmap')).toBeNull();
+    expect(screen.queryByText(/L2 Liquidity Heatmap/i)).toBeNull();
+    indRender.unmount();
+
+    act(() => {
+      useAppStore.getState().setRightDockTab('orderbook' as unknown as 'watchlist');
+    });
+    expect(useAppStore.getState().rightDockTab).toBe('watchlist');
+
+    const dockRender = render(<RightMarketDock />);
+    expect(screen.queryByTestId('right-dock-tab-orderbook')).toBeNull();
+    expect(screen.queryByTestId('right-dock-tab-timesales')).toBeNull();
+    expect(screen.getByTestId('right-dock-tab-watchlist')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-alerts')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-objects')).toBeInTheDocument();
+    dockRender.unmount();
   });
 });

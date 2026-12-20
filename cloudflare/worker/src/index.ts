@@ -86,6 +86,14 @@ import {
   pruneExpiredOhlcBuffer,
 } from './ohlcBuffer';
 import {
+  pruneExpiredTickArchive,
+  queryCloudFootprintArchive,
+  queryCloudWhaleArchive,
+  TICK_ARCHIVE_RETENTION_DAYS,
+  upsertCloudFootprintArchive,
+  upsertCloudWhaleArchive,
+} from './tickArchive';
+import {
   fetchEdgeDelivery,
   fetchEdgeEvents,
   fetchEdgeFiiDii,
@@ -1440,13 +1448,13 @@ export async function handleWorkerRequest(
   // 8. Real-Time Option Chain & Institutional Scanner Edge Endpoints (0 D1 reads/writes)
   if (pathname === '/api/options/chain' && request.method === 'GET') {
     const underlying = url.searchParams.get('underlying') || 'BTC';
-    const provider = url.searchParams.get('provider') || 'DERIBIT';
+    const rawProvider = (url.searchParams.get('provider') || 'COINDCX').trim().toUpperCase();
+    const provider = rawProvider === 'NSE' || rawProvider === 'FYERS' ? rawProvider : 'COINDCX';
     const expiry = url.searchParams.get('expiry') || '';
     const spotRaw = Number(url.searchParams.get('spot_price') || url.searchParams.get('spotPrice') || '0');
     const spotPrice = Number.isFinite(spotRaw) && spotRaw > 0 ? spotRaw : undefined;
     const snap = await fetchEdgeOptionChain({ underlying, provider, expiry, spotPrice }, fetchFn, undefined, env);
-    const isCryptoOpt =
-      provider.trim().toUpperCase() === 'DERIBIT' || provider.trim().toUpperCase().startsWith('COINDCX');
+    const isCryptoOpt = provider === 'COINDCX';
     const maxAge = snap.status === 'UNAVAILABLE' ? 5 : isCryptoOpt ? 1 : 2;
     return jsonResponse(snap, 200, cors, { 'Cache-Control': `public, max-age=${maxAge}` });
   }
@@ -2718,6 +2726,114 @@ export async function handleWorkerRequest(
     });
   }
 
+  // Server-Side 30-Day Cloud Tick Archive (Whale Prints & Tick-Exact Footprint Bars)
+  if (pathname === '/api/archive/whales' && request.method === 'GET') {
+    const instrumentId = (url.searchParams.get('instrumentId') || '').trim();
+    if (!instrumentId) {
+      return jsonResponse({ ok: false, error: 'Missing instrumentId query parameter.' }, 400, cors);
+    }
+    const startTimeMsParam = Number(url.searchParams.get('startTimeMs') || '0');
+    const endTimeMsParam = Number(url.searchParams.get('endTimeMs') || '0');
+    const minNotionalParam = Number(url.searchParams.get('minNotionalValue') || '0');
+    const limitParam = Number(url.searchParams.get('limit') || '200');
+    const rawSide = (url.searchParams.get('side') || '').trim().toUpperCase();
+    const side = rawSide === 'BUY' || rawSide === 'SELL' ? rawSide : undefined;
+    const isLiveBypass =
+      url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
+
+    const result = await queryCloudWhaleArchive(env.DB, {
+      instrumentId,
+      startTimeMs: Number.isFinite(startTimeMsParam) && startTimeMsParam > 0 ? startTimeMsParam : undefined,
+      endTimeMs: Number.isFinite(endTimeMsParam) && endTimeMsParam > 0 ? endTimeMsParam : undefined,
+      minNotionalValue: Number.isFinite(minNotionalParam) && minNotionalParam > 0 ? minNotionalParam : undefined,
+      side,
+      limit: Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 200,
+    });
+
+    return jsonResponse(
+      { ok: true, ...result },
+      200,
+      cors,
+      { 'Cache-Control': isLiveBypass ? 'no-store' : 'public, max-age=30' },
+    );
+  }
+
+  if (pathname === '/api/archive/whales' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Authentication required to archive whale ticks.' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `archive:whales:${claims.sub}`,
+      maxAttempts: 30,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Archive write rate limit exceeded.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
+    const body = await readJsonBody<{ events?: unknown[] }>(request);
+    if (!body || !Array.isArray(body.events)) {
+      return jsonResponse({ ok: false, error: 'Expected JSON body with events array.' }, 400, cors);
+    }
+    const result = await upsertCloudWhaleArchive(env.DB, body.events);
+    return jsonResponse({ ok: true, ...result, retentionDays: TICK_ARCHIVE_RETENTION_DAYS }, 200, cors);
+  }
+
+  if (pathname === '/api/archive/footprint' && request.method === 'GET') {
+    const instrumentId = (url.searchParams.get('instrumentId') || '').trim();
+    if (!instrumentId) {
+      return jsonResponse({ ok: false, error: 'Missing instrumentId query parameter.' }, 400, cors);
+    }
+    const timeframe = (url.searchParams.get('timeframe') || '1m').trim();
+    const startTimeMsParam = Number(url.searchParams.get('startTimeMs') || '0');
+    const endTimeMsParam = Number(url.searchParams.get('endTimeMs') || '0');
+    const limitParam = Number(url.searchParams.get('limit') || '250');
+    const isLiveBypass =
+      url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
+
+    const result = await queryCloudFootprintArchive(env.DB, {
+      instrumentId,
+      timeframe,
+      startTimeMs: Number.isFinite(startTimeMsParam) && startTimeMsParam > 0 ? startTimeMsParam : undefined,
+      endTimeMs: Number.isFinite(endTimeMsParam) && endTimeMsParam > 0 ? endTimeMsParam : undefined,
+      limit: Number.isFinite(limitParam) && limitParam > 0 ? limitParam : 250,
+    });
+
+    return jsonResponse(
+      { ok: true, ...result },
+      200,
+      cors,
+      { 'Cache-Control': isLiveBypass ? 'no-store' : 'public, max-age=30' },
+    );
+  }
+
+  if (pathname === '/api/archive/footprint' && request.method === 'POST') {
+    const claims = await authenticateRequest(request, env);
+    if (!claims) {
+      return jsonResponse({ ok: false, error: 'Authentication required to archive footprint bars.' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `archive:footprint:${claims.sub}`,
+      maxAttempts: 30,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Archive write rate limit exceeded.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
+    const body = await readJsonBody<{ bars?: unknown[] }>(request);
+    if (!body || !Array.isArray(body.bars)) {
+      return jsonResponse({ ok: false, error: 'Expected JSON body with bars array.' }, 400, cors);
+    }
+    const result = await upsertCloudFootprintArchive(env.DB, body.bars);
+    return jsonResponse({ ok: true, ...result, retentionDays: TICK_ARCHIVE_RETENTION_DAYS }, 200, cors);
+  }
+
   return jsonResponse({ ok: false, error: `Route not found: ${pathname}` }, 404, cors);
 }
 
@@ -2749,6 +2865,8 @@ export default {
           normPath === '/api/options/chain' ||
           normPath === '/api/app/latest-release' ||
           normPath === '/api/coindcx/instrument' ||
+          normPath === '/api/archive/whales' ||
+          normPath === '/api/archive/footprint' ||
           normPath.startsWith('/api/scanner/'));
 
       const edgeCache =
@@ -2845,6 +2963,7 @@ export default {
     } else {
       tasks.push(
         pruneExpiredOhlcBuffer(env.DB),
+        pruneExpiredTickArchive(env.DB),
         pruneExpiredAuthArtifacts(env.DB),
         pruneExpiredTelemetryEvents(env.DB),
         pruneSecurityTables(env),

@@ -1,16 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import {
   CandlestickChartController,
   alignBubbleBucketOpenMs,
+  computeAdaptiveBubbleFloors,
+  computeAdaptivePriceStep,
   computeVolumeBubbles,
   declutterAndPositionBubbles,
+  mergeInstitutionalLiveSweeps,
   resolveBubbleScreenXY,
   type BubbleCandidate,
   type PersistedLargeOrderBubble,
   type StoredBubbleTrade,
 } from '../chart-engine';
 import { VolumeBubblesOverlay } from '../components/chart/VolumeBubblesOverlay';
+import {
+  drawBubblesToCanvas,
+  getCanvasRenderedBubbles,
+  shouldShowSplitDeltaRing,
+} from '../components/chart/bubble-layout';
 import { backendClient } from '../services/backend-client';
 import { DEFAULT_CHART_SETTINGS, useAppStore } from '../store/useAppStore';
 import type { CanonicalCandle, FootprintCandle, Instrument, TimeSalesTradeRecord } from '../types/market';
@@ -337,11 +345,13 @@ describe('Volume Bubbles Deep Audit & Hardening Suite', () => {
       />,
     );
 
-    // 1. Normal scale projection
+    // 1. Normal scale projection on HiDPI canvas
     const expectedLinearY = controller.priceToCoordinate(500)!;
-    const bubbleGroup = await screen.findByTestId('chart-volume-bubble-buy');
-    const circleEl = bubbleGroup.querySelector('circle')!;
-    expect(Math.abs(Number(circleEl.getAttribute('cy')) - expectedLinearY)).toBeLessThan(0.05);
+    const overlayCanvas = await screen.findByTestId('volume-bubbles-overlay');
+    expect(overlayCanvas.tagName).toBe('CANVAS');
+    expect(overlayCanvas.getAttribute('data-renderer')).toBe('canvas');
+    const getFirstBubbleY = () => getCanvasRenderedBubbles(overlayCanvas)[0]?.y ?? Number.NaN;
+    expect(Math.abs(getFirstBubbleY() - expectedLinearY)).toBeLessThan(0.05);
 
     // 2. Toggle to Logarithmic scale -> controller.applySettings notifies VolumeBubblesOverlay directly
     act(() => {
@@ -350,7 +360,7 @@ describe('Volume Bubbles Deep Audit & Hardening Suite', () => {
     });
     const expectedLogY = controller.priceToCoordinate(500)!;
     expect(expectedLogY).toBeLessThan(expectedLinearY - 15);
-    expect(Math.abs(Number(circleEl.getAttribute('cy')) - expectedLogY)).toBeLessThan(0.05);
+    expect(Math.abs(getFirstBubbleY() - expectedLogY)).toBeLessThan(0.05);
 
     // 3. Toggle to Percentage scale -> bubble re-projects cleanly back to percentage scale Y
     act(() => {
@@ -358,7 +368,7 @@ describe('Volume Bubbles Deep Audit & Hardening Suite', () => {
       useAppStore.getState().updateChartSettings({ priceScaleMode: 'percentage', logScale: false });
     });
     const expectedPctY = controller.priceToCoordinate(500)!;
-    expect(Math.abs(Number(circleEl.getAttribute('cy')) - expectedPctY)).toBeLessThan(0.05);
+    expect(Math.abs(getFirstBubbleY() - expectedPctY)).toBeLessThan(0.05);
 
     unmount();
     controller.dispose();
@@ -506,8 +516,10 @@ describe('Volume Bubbles Deep Audit & Hardening Suite', () => {
       />,
     );
 
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
     await waitFor(() => {
-      expect(screen.getByTestId('chart-3d-ball-buy')).toHaveTextContent('7.5');
+      const rendered = getCanvasRenderedBubbles(overlayCanvas);
+      expect(rendered.some((b) => b.isLivePrint && b.side === 'BUY' && b.label === '7.5')).toBe(true);
     });
 
     // Switch synchronously to ETHUSDT -> BTC whale bubble MUST vanish immediately (no stale render!)
@@ -523,7 +535,7 @@ describe('Volume Bubbles Deep Audit & Hardening Suite', () => {
         svgTick={2}
       />,
     );
-    expect(screen.queryByTestId('chart-3d-ball-buy')).toBeNull();
+    expect(getCanvasRenderedBubbles(overlayCanvas).some((b) => b.isLivePrint && b.side === 'BUY')).toBe(false);
   });
 
   it('enforces strict Bar Replay cutoff across live tape, persisted whales, footprint clusters, and fetch ranges', async () => {
@@ -689,5 +701,255 @@ describe('Volume Bubbles Deep Audit & Hardening Suite', () => {
     });
     // Per-cell density cap keeps the 80px strip crisp instead of dumping 180 overlapping circles on top of each other
     expect(zoomedOutPositioned.length).toBeLessThanOrEqual(24);
+  });
+
+  it('merges multi-level Institutional Market Sweeps within 300ms, prevents chaining, and adapts auto floors by asset liquidity', () => {
+    // 1. Multi-level institutional BUY sweep across 4 distinct price levels within 180ms -> 1 merged VWAP sweep bubble
+    const sweepTrades = [
+      { key: 's1', side: 'BUY' as const, qty: 1.0, price: 46_500, timestampMs: BASE_MS + 100 },
+      { key: 's2', side: 'BUY' as const, qty: 1.5, price: 46_510, timestampMs: BASE_MS + 150 },
+      { key: 's3', side: 'BUY' as const, qty: 2.0, price: 46_522, timestampMs: BASE_MS + 210 },
+      { key: 's4', side: 'BUY' as const, qty: 0.5, price: 46_536, timestampMs: BASE_MS + 280 },
+      // Separate trade 340ms after first fill (> 300ms total span cap) -> must NOT chain!
+      { key: 's5', side: 'BUY' as const, qty: 1.0, price: 46_550, timestampMs: BASE_MS + 440 },
+    ];
+    const merged = mergeInstitutionalLiveSweeps(sweepTrades, 300);
+    expect(merged).toHaveLength(2);
+    expect(merged[0].isSweep).toBe(true);
+    expect(merged[0].fillCount).toBe(4);
+    expect(merged[0].priceLevelsSwept).toBe(4);
+    expect(merged[0].qty).toBeCloseTo(5.0, 6);
+    const expectedVwap = (1 * 46_500 + 1.5 * 46_510 + 2 * 46_522 + 0.5 * 46_536) / 5.0;
+    expect(merged[0].price).toBeCloseTo(expectedVwap, 4);
+    expect(merged[1].isSweep).toBe(false);
+    expect(merged[1].key).toBe('s5');
+
+    // Adaptive price step scales cleanly across asset prices (~4 bps snapped to 1/2/5*10^n)
+    expect(computeAdaptivePriceStep(100_000)).toBe(50);
+    expect(computeAdaptivePriceStep(46_100)).toBe(20);
+    expect(computeAdaptivePriceStep(100)).toBeCloseTo(0.05, 6);
+
+    // 2. Asset-Adaptive Auto Floor: mega-cap BTC scales UP to block $8K retail noise; small-cap alt scales DOWN to show $2.5K whales
+    const megaBtcCandles = Array.from({ length: 30 }, (_, i) =>
+      makeCandle(BASE_MS + i * 60_000, 60_000, 60_100, 59_900, 60_000, 50), // $3,000,000/min turnover
+    );
+    const smallAltCandles = Array.from({ length: 30 }, (_, i) =>
+      makeCandle(BASE_MS + i * 60_000, 2.0, 2.05, 1.95, 2.0, 15_000, {
+        instrumentId: 'BINANCE:SPOT:ALTUSDT',
+        symbol: 'ALTUSDT',
+      }), // $30,000/min turnover
+    );
+    const btcFloors = computeAdaptiveBubbleFloors(megaBtcCandles, '1m', false);
+    const altFloors = computeAdaptiveBubbleFloors(smallAltCandles, '1m', false);
+    expect(btcFloors.liveNotionalFloor).toBeGreaterThanOrEqual(100_000); // Blocks $8K retail noise on BTC!
+    expect(altFloors.liveNotionalFloor).toBeLessThanOrEqual(2_000); // Surfaces $2.5K whales on small-cap alt!
+    expect(altFloors.barNotionalFloor).toBeGreaterThanOrEqual(3_000);
+    expect(altFloors.barNotionalFloor).toBeLessThan(btcFloors.barNotionalFloor);
+  });
+
+  it('computes Split Buy/Sell Delta Ratio, renders HiDPI DPR canvas with dashed estimated vs solid exact rings, and shows Split HUD on hover', async () => {
+    // 1. Two-sided absorption OHLC spike (52% Buy / 48% Sell) vs exact Footprint dominant sweep (94% Buy)
+    const candles = Array.from({ length: 24 }, (_, i) =>
+      makeCandle(
+        BASE_MS + i * 60_000,
+        50_000,
+        50_100,
+        49_900,
+        50_050,
+        i === 10 ? 500 : 20,
+        {
+          buyVolume: i === 10 ? 260 : 10, // 52% Buy / 48% Sell absorption battle!
+          sellVolume: i === 10 ? 240 : 10,
+        },
+      ),
+    );
+
+    const fpMap = new Map<number, FootprintCandle>();
+    fpMap.set(candles[15].openTimeMs, {
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      provider: 'BINANCE',
+      productType: 'SPOT',
+      timeframe: '1m',
+      candleOpenMs: candles[15].openTimeMs,
+      tickSize: 1,
+      captureStartMs: candles[15].openTimeMs,
+      lastTradeMs: candles[15].openTimeMs + 10_000,
+      totalBidVolume: 12,
+      totalAskVolume: 188,
+      totalUnclassifiedVolume: 0,
+      candleDelta: 176,
+      totalVolume: 200,
+      tradeCount: 20,
+      unclassifiedTradeCount: 0,
+      provenance: 'LIVE',
+      aggressorClassification: 'EXACT',
+      completenessStatus: 'COMPLETE',
+      isComplete: true,
+      hasMissingData: false,
+      updatedAtMs: candles[15].openTimeMs + 10_000,
+      levels: [
+        {
+          priceLevel: 50_040,
+          bidVolume: 12,
+          askVolume: 188,
+          unclassifiedVolume: 0,
+          delta: 176,
+          totalVolume: 200,
+          tradeCount: 20,
+          unclassifiedTradeCount: 0,
+        },
+      ],
+    });
+
+    const res = computeVolumeBubbles({
+      candles,
+      timeframe: '1m',
+      liveTrades: [],
+      persistedLargeOrders: [],
+      chartFpMap: fpMap,
+      minQty: 100,
+      minNotional: 0,
+      lookbackDays: 30,
+      aggregationMs: 0,
+      replayCutoffMs: null,
+      isInrMarket: false,
+      currencySymbol: '$',
+      nowMs: BASE_MS + 25 * 60_000,
+    });
+
+    const absorptionOhlc = res.candidates.find((c) => c.source === 'OHLC_SPIKE');
+    const exactFp = res.candidates.find((c) => c.source === 'FOOTPRINT_CLUSTER');
+    expect(absorptionOhlc).toBeDefined();
+    expect(absorptionOhlc!.isEstimated).toBe(true);
+    expect(absorptionOhlc!.buyRatio).toBeCloseTo(0.52, 2);
+    expect(absorptionOhlc!.tooltip).toContain('Split 52%B/48%S');
+
+    expect(exactFp).toBeDefined();
+    expect(exactFp!.isEstimated).toBe(false);
+    expect(exactFp!.buyRatio).toBeCloseTo(0.94, 2);
+
+    // 2. Verify HiDPI DPR scaling (1.5x) + dashed stroke for estimated vs solid for exact + split dual arcs
+    const positioned = declutterAndPositionBubbles(res.candidates, {
+      candles,
+      controller: {
+        timeToCoordinate: (sec) => 120 + (sec - BASE_MS / 1000) * 0.5,
+        priceToCoordinate: (p) => 300 - (p - 49_900),
+      },
+      plotBounds: { width: 900, height: 500 },
+      minQty: 100,
+    });
+
+    const posOhlc = positioned.find((b) => b.source === 'OHLC_SPIKE')!;
+    const posFp = positioned.find((b) => b.source === 'FOOTPRINT_CLUSTER')!;
+    expect(shouldShowSplitDeltaRing(posOhlc)).toBe(true);
+    expect(shouldShowSplitDeltaRing(posFp)).toBe(false);
+
+    const prevDpr = window.devicePixelRatio;
+    Object.defineProperty(window, 'devicePixelRatio', { value: 1.5, configurable: true });
+    try {
+      const mockCanvas = document.createElement('canvas');
+      const setLineDashCalls: number[][] = [];
+      const arcCalls: Array<{ r: number; start: number; end: number }> = [];
+      const mockCtx = {
+        setTransform: vi.fn(),
+        clearRect: vi.fn(),
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        arc: vi.fn((_x: number, _y: number, r: number, start: number, end: number) => {
+          arcCalls.push({ r, start, end });
+        }),
+        fill: vi.fn(),
+        stroke: vi.fn(),
+        setLineDash: vi.fn((dash: number[]) => {
+          setLineDashCalls.push([...dash]);
+        }),
+        strokeText: vi.fn(),
+        fillText: vi.fn(),
+        createRadialGradient: vi.fn(() => ({ addColorStop: vi.fn() })),
+      };
+      vi.spyOn(mockCanvas, 'getContext').mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+
+      drawBubblesToCanvas(mockCanvas, { width: 900, height: 500 }, positioned, true, {
+        shape: 'circle',
+        whaleHighlight: true,
+      });
+
+      // HiDPI backing store strictly 900*1.5 = 1350 x 500*1.5 = 750
+      expect(mockCanvas.width).toBe(1350);
+      expect(mockCanvas.height).toBe(750);
+      // Estimated OHLC bar spike uses dashed border; exact FP print uses solid border
+      expect(setLineDashCalls.some((d) => d.length === 2 && d[0] > 0)).toBe(true);
+      expect(setLineDashCalls.some((d) => d.length === 0)).toBe(true);
+      // Split Buy/Sell ring emits partial arcs (not just full 2*PI circles!)
+      expect(arcCalls.some((a) => Math.abs(a.end - a.start) < Math.PI * 1.9)).toBe(true);
+    } finally {
+      Object.defineProperty(window, 'devicePixelRatio', { value: prevDpr, configurable: true });
+    }
+
+    // 3. Hovering over the 52/48 absorption bubble on the chart host displays the Split Buy/Sell HUD bar
+    vi.spyOn(backendClient, 'fetchLargeOrders').mockResolvedValue({ count: 0, events: [] });
+    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      provider: 'BINANCE',
+      productType: 'SPOT',
+      available: true,
+      reason: null,
+      count: 0,
+      trades: [],
+    });
+    useAppStore.setState({
+      chartSettings: {
+        ...useAppStore.getState().chartSettings,
+        showLargeOrderBubbles: true,
+        bigTradesMinQty: 100,
+      },
+    });
+    const { container } = render(
+      <div data-testid="chart-host">
+        <VolumeBubblesOverlay
+          controllerRef={{
+            current: {
+              timeToCoordinate: (sec: number) => 120 + (sec - BASE_MS / 1000) * 0.5,
+              priceToCoordinate: (p: number) => 300 - (p - 49_900),
+            } as never,
+          }}
+          plotBounds={{ left: 0, top: 0, width: 900, height: 500 }}
+          candles={candles}
+          footprintCandlesMapRef={{ current: fpMap }}
+          instrument={null}
+          selectedSymbol="BTCUSDT"
+          timeframe="1m"
+          svgTick={1}
+        />
+      </div>,
+    );
+
+    const canvasEl = screen.getByTestId('volume-bubbles-overlay');
+    vi.spyOn(canvasEl, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 900,
+      bottom: 500,
+      width: 900,
+      height: 500,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    const targetBubble = getCanvasRenderedBubbles(canvasEl).find((b) => b.source === 'OHLC_SPIKE')!;
+    expect(targetBubble).toBeDefined();
+
+    fireEvent.mouseMove(container.querySelector('[data-testid="chart-host"]')!, {
+      clientX: targetBubble.x,
+      clientY: targetBubble.y,
+    });
+
+    const hud = await screen.findByTestId('bigtrade-hover-hud');
+    expect(hud).toHaveTextContent('52% Buy');
+    expect(hud).toHaveTextContent('48% Sell');
+    expect(hud).toHaveTextContent('BAR SPIKE (EST)');
   });
 });

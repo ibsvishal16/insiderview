@@ -266,18 +266,6 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(screen.queryByTestId('range-bar-wickless-btn')).not.toBeInTheDocument();
 
     act(() => {
-      useAppStore.setState({ activeChartType: 'volume-bars' });
-    });
-    expect(screen.queryByTestId('orderflow-bar-size-controls')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('volume-bar-size-input')).not.toBeInTheDocument();
-
-    act(() => {
-      useAppStore.setState({ activeChartType: 'delta-bars' });
-    });
-    expect(screen.queryByTestId('orderflow-bar-size-controls')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('delta-bar-size-input')).not.toBeInTheDocument();
-
-    act(() => {
       useAppStore.setState({ activeChartType: 'range-bars' });
     });
 
@@ -320,15 +308,31 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(document.querySelector('.tf-slider-next-btn')).toBeNull();
   });
 
-  it('includes Line break, Point & Figure, and Kagi chart types with TradingView icon groups and omits unimplemented chart styles', () => {
+  it('includes clean labels for Volume Candles, Renko, Range, Line break, and Point & Figure and omits removed chart styles', () => {
     render(<TopToolbar />);
     fireEvent.click(screen.getByTestId('chart-type-dropdown-btn'));
 
     const lineBreakOption = screen.getByTestId('chart-type-menu-option-line-break');
     expect(lineBreakOption).toHaveTextContent('Line break');
     expect(screen.getByTestId('chart-type-menu-option-point-and-figure')).toHaveTextContent('Point & Figure');
-    expect(screen.getByTestId('chart-type-menu-option-kagi')).toHaveTextContent('Kagi');
-    expect(screen.queryByTestId('chart-type-menu-option-columns')).not.toBeInTheDocument();
+    expect(screen.getByTestId('chart-type-menu-option-volume-candles').textContent?.trim()).toBe('Volume Candles');
+    expect(screen.getByTestId('chart-type-menu-option-renko').textContent?.trim()).toBe('Renko');
+    expect(screen.getByTestId('chart-type-menu-option-range-bars').textContent?.trim()).toBe('Range');
+    for (const removedType of [
+      'bar',
+      'area',
+      'volume-bars',
+      'delta-bars',
+      'step-line',
+      'price-histogram',
+      'baseline',
+      'hlc-bars',
+      'kagi',
+      'reversal-bars',
+      'columns',
+    ]) {
+      expect(screen.queryByTestId(`chart-type-menu-option-${removedType}`)).not.toBeInTheDocument();
+    }
 
     fireEvent.click(lineBreakOption);
     expect(useAppStore.getState().activeChartType).toBe('line-break');

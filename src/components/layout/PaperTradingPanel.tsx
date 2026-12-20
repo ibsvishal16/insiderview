@@ -942,6 +942,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                               void backendClient.openOptionStrikeChart({
                                 symbol: pos.symbol,
                                 instrumentId: pos.instrumentId,
+                                exchange: pos.exchange,
                                 currency: pos.currency,
                                 optionDetails: pos.optionDetails,
                                 referenceLtp: pos.currentPrice,
@@ -1097,6 +1098,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                             void backendClient.openOptionStrikeChart({
                               symbol: ord.symbol,
                               instrumentId: ord.instrumentId,
+                              exchange: ord.exchange,
                               currency: ord.currency,
                               optionDetails: ord.optionDetails,
                               referenceLtp: ord.price,
@@ -1232,6 +1234,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                               void backendClient.openOptionStrikeChart({
                                 symbol: trd.symbol,
                                 instrumentId: trd.instrumentId,
+                                exchange: trd.exchange,
                                 currency: trd.currency,
                                 optionDetails: trd.optionDetails,
                                 referenceLtp: trd.exitPrice,

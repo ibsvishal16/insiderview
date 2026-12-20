@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { VolumeBubblesOverlay } from '../components/chart/VolumeBubblesOverlay';
+import { getCanvasRenderedBubbles } from '../components/chart/bubble-layout';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
 import { useAppStore } from '../store/useAppStore';
 import { backendClient } from '../services/backend-client';
@@ -142,17 +143,20 @@ describe('Volume Bubbles 30-Day Large-Trade-Only Audit Suite', () => {
       />,
     );
 
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
     await waitFor(() => {
+      const rendered = getCanvasRenderedBubbles(overlayCanvas);
       // Persisted Day-5 DuckDB Whale SELL bubble rendered
-      const whaleSell = screen.getByTestId('chart-3d-ball-sell');
-      expect(whaleSell).toHaveTextContent('13'); // 12.5 rounds to 13 in compact format (>=10)
-      expect(whaleSell.querySelector('title')?.textContent).toContain('$750.6K');
+      const whaleSell = rendered.find((b) => b.isLivePrint && b.side === 'SELL');
+      expect(whaleSell).toBeDefined();
+      expect(whaleSell!.label).toBe('13'); // 12.5 rounds to 13 in compact format (>=10)
+      expect(whaleSell!.tooltip).toContain('$750.6K');
 
       // Day 1 (idx 10) AND Day 15 (idx 360 — red bar with dominant buyVolume!) MUST BOTH be rendered as BUY!
-      const histBuys = screen.getAllByTestId('chart-volume-bubble-buy');
+      const histBuys = rendered.filter((b) => !b.isLivePrint && b.side === 'BUY');
       expect(histBuys.length).toBeGreaterThanOrEqual(2);
       // Confirm Day 1 (x near 32) and Day 15 (x near 470) are BOTH present across the 30-day axis!
-      const xs = histBuys.map((el) => Number(el.querySelector('circle')?.getAttribute('cx') || 0));
+      const xs = histBuys.map((b) => b.x);
       expect(xs.some((x) => x < 100)).toBe(true); // Day 1 whale bubble!
       expect(xs.some((x) => x > 400 && x < 550)).toBe(true); // Day 15 whale bubble!
     });
@@ -268,14 +272,16 @@ describe('Volume Bubbles 30-Day Large-Trade-Only Audit Suite', () => {
       />,
     );
 
+    const overlayCanvas = screen.getByTestId('volume-bubbles-overlay');
     await waitFor(() => {
-      const buys = screen.getAllByTestId('chart-3d-ball-buy');
+      const rendered = getCanvasRenderedBubbles(overlayCanvas);
+      const buys = rendered.filter((b) => b.isLivePrint && b.side === 'BUY');
       expect(buys).toHaveLength(1);
-      expect(buys[0]).toHaveTextContent('2.5');
-      expect(buys[0].querySelector('title')?.textContent).toContain('$150.1K');
+      expect(buys[0].label).toBe('2.5');
+      expect(buys[0].tooltip).toContain('$150.1K');
+      // Small retail SELL ($1,200) must NOT render!
+      expect(rendered.some((b) => b.isLivePrint && b.side === 'SELL')).toBe(false);
     });
-    // Small retail SELL ($1,200) must NOT render!
-    expect(screen.queryByTestId('chart-3d-ball-sell')).toBeNull();
   });
 
   it('never teleports unmappable off-screen historical bubbles to x = width * 0.65', async () => {
@@ -344,7 +350,7 @@ describe('Volume Bubbles 30-Day Large-Trade-Only Audit Suite', () => {
     );
 
     await new Promise((r) => setTimeout(r, 40));
-    expect(container.querySelectorAll('circle')).toHaveLength(0);
+    expect(getCanvasRenderedBubbles(container.querySelector('canvas'))).toHaveLength(0);
   });
 
   it('exposes 30-day lookback and Min Large Trade ($) controls in Layers Volume Bubbles settings', () => {

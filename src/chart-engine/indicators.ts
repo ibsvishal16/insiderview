@@ -10,7 +10,7 @@
  */
 
 import type { UTCTimestamp } from '../tv-engine';
-import type { CanonicalCandle, FootprintCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
+import type { CanonicalCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
 import {
   computeCVD,
   formatSessionDayKeyForMode,
@@ -77,24 +77,6 @@ export const IMPLEMENTED_INDICATORS_CATALOG: readonly IndicatorCatalogItem[] = [
     defaultColor: '#EC4899',
   },
   {
-    typeId: 'wma',
-    name: 'Weighted Moving Average (WMA)',
-    shortLabel: 'WMA',
-    pane: 'overlay',
-    description: 'Linearly weighted moving average giving linearly increasing weights to newer data.',
-    defaultParams: { period: 20 },
-    defaultColor: '#10B981',
-  },
-  {
-    typeId: 'hma',
-    name: 'Hull Moving Average (HMA)',
-    shortLabel: 'HMA',
-    pane: 'overlay',
-    description: 'Ultra-low lag responsive moving average combining WMA period reductions and square root smoothing.',
-    defaultParams: { period: 20 },
-    defaultColor: '#06B6D4',
-  },
-  {
     typeId: 'macd',
     name: 'MACD (Moving Average Convergence Divergence)',
     shortLabel: 'MACD',
@@ -122,51 +104,6 @@ export const IMPLEMENTED_INDICATORS_CATALOG: readonly IndicatorCatalogItem[] = [
     defaultColor: '#10B981',
   },
   {
-    typeId: 'stoch',
-    name: 'Stochastic Oscillator',
-    shortLabel: 'Stoch',
-    pane: 'oscillator',
-    description: 'Momentum indicator comparing closing price to high-low range over a chosen lookback period.',
-    defaultParams: { kPeriod: 14, dPeriod: 3, smoothK: 3 },
-    defaultColor: '#8B5CF6',
-  },
-  {
-    typeId: 'adx',
-    name: 'Average Directional Index (ADX)',
-    shortLabel: 'ADX',
-    pane: 'oscillator',
-    description: 'Quantifies trend strength and directional movement using +DI and -DI lines.',
-    defaultParams: { period: 14 },
-    defaultColor: '#EC4899',
-  },
-  {
-    typeId: 'ichimoku',
-    name: 'Ichimoku Cloud (Kinko Hyo)',
-    shortLabel: 'Ichimoku',
-    pane: 'overlay',
-    description: 'Comprehensive indicator defining support/resistance, momentum, and trend direction.',
-    defaultParams: { tenkanPeriod: 9, kijunPeriod: 26, senkouBPeriod: 52 },
-    defaultColor: '#3B82F6',
-  },
-  {
-    typeId: 'obv',
-    name: 'On-Balance Volume (OBV)',
-    shortLabel: 'OBV',
-    pane: 'oscillator',
-    description: 'Cumulative volume indicator relating volume flow to price changes.',
-    defaultParams: {},
-    defaultColor: '#6366F1',
-  },
-  {
-    typeId: 'pivot',
-    name: 'Floor Pivot Points',
-    shortLabel: 'Pivots',
-    pane: 'overlay',
-    description: 'Standard floor pivot levels (P, R1, S1, R2, S2) derived from daily price action.',
-    defaultParams: {},
-    defaultColor: '#EAB308',
-  },
-  {
     typeId: 'volume',
     name: 'Volume Histogram',
     shortLabel: 'Volume',
@@ -185,15 +122,6 @@ export const IMPLEMENTED_INDICATORS_CATALOG: readonly IndicatorCatalogItem[] = [
     defaultColor: '#00BCD4',
   },
   {
-    typeId: 'bar_delta',
-    name: 'Per-Bar Delta (Max/Min Delta Wicks)',
-    shortLabel: 'Delta',
-    pane: 'oscillator',
-    description: 'ATAS-style per-bar Delta candles anchored at 0 with intra-bar Max Delta / Min Delta wicks showing buyer/seller exhaustion.',
-    defaultParams: {},
-    defaultColor: '#089981',
-  },
-  {
     typeId: 'pace_of_tape',
     name: 'Pace of Tape (PoT)',
     shortLabel: 'Pace of Tape',
@@ -201,15 +129,6 @@ export const IMPLEMENTED_INDICATORS_CATALOG: readonly IndicatorCatalogItem[] = [
     description: 'Normalized orderflow volume & trade velocity ratio relative to rolling session median (2.0x = burst alert level).',
     defaultParams: { lookback: 20 },
     defaultColor: '#FACC15',
-  },
-  {
-    typeId: 'bar_statistics',
-    name: 'Bar Statistics Matrix',
-    shortLabel: 'Bar Stats',
-    pane: 'oscillator',
-    description: 'ATAS-style bottom grid showing per-bar Delta, Delta %, Max/Min Delta, Cum Delta, and Volume Pace.',
-    defaultParams: {},
-    defaultColor: '#38BDF8',
   },
 ] as const;
 
@@ -860,105 +779,7 @@ export function calculateRsiPoints(
 }
 
 // ---------------------------------------------------------------------------
-// 1. WMA (Weighted Moving Average) — O(N) sliding weighted sum
-// ---------------------------------------------------------------------------
-export function calculateWmaPoints(
-  candles: readonly CandleClosePoint[],
-  period: number,
-): LinePoint[] {
-  const p = Math.max(1, Math.min(500, Math.floor(period)));
-  if (candles.length < p) return [];
-
-  const weightSum = (p * (p + 1)) / 2;
-  const out: LinePoint[] = [];
-
-  let plainSum = 0;
-  let weightedSum = 0;
-  let invalidCount = 0;
-  for (let i = 0; i < p; i++) {
-    const raw = candles[i].close;
-    if (!Number.isFinite(raw)) {
-      invalidCount++;
-    } else {
-      plainSum += raw;
-      weightedSum += raw * (i + 1);
-    }
-  }
-  if (invalidCount === 0) {
-    out.push({
-      time: toUtcSec(candles[p - 1].openTimeMs),
-      value: weightedSum / weightSum,
-    });
-  }
-
-  for (let i = p; i < candles.length; i++) {
-    if ((i & 511) === 511) {
-      plainSum = 0;
-      weightedSum = 0;
-      invalidCount = 0;
-      for (let k = 0; k < p; k++) {
-        const ck = candles[i - p + 1 + k].close;
-        if (!Number.isFinite(ck)) {
-          invalidCount++;
-        } else {
-          plainSum += ck;
-          weightedSum += ck * (k + 1);
-        }
-      }
-    } else {
-      const cRaw = candles[i].close;
-      const oldRaw = candles[i - p].close;
-      if (!Number.isFinite(cRaw)) invalidCount++;
-      if (!Number.isFinite(oldRaw)) invalidCount--;
-      const c = Number.isFinite(cRaw) ? cRaw : 0;
-      const leaving = Number.isFinite(oldRaw) ? oldRaw : 0;
-      weightedSum = weightedSum + p * c - plainSum;
-      plainSum = plainSum + c - leaving;
-    }
-    if (invalidCount === 0) {
-      out.push({
-        time: toUtcSec(candles[i].openTimeMs),
-        value: weightedSum / weightSum,
-      });
-    }
-  }
-  return out;
-}
-
-// ---------------------------------------------------------------------------
-// 2. HMA (Hull Moving Average) — O(N) index-aligned without Map allocations
-// ---------------------------------------------------------------------------
-export function calculateHmaPoints(
-  candles: readonly CandleClosePoint[],
-  period: number,
-): LinePoint[] {
-  const p = Math.max(2, Math.min(500, Math.floor(period)));
-  if (candles.length < p) return [];
-
-  const halfP = Math.max(1, Math.floor(p / 2));
-  const sqrtP = Math.max(1, Math.round(Math.sqrt(p)));
-
-  const wmaHalf = calculateWmaPoints(candles, halfP);
-  const wmaFull = calculateWmaPoints(candles, p);
-  const offset = p - halfP;
-
-  const diffCandles: CandleClosePoint[] = new Array(wmaFull.length);
-  for (let i = 0; i < wmaFull.length; i++) {
-    const fullPt = wmaFull[i];
-    const halfPt = wmaHalf[i + offset];
-    diffCandles[i] = {
-      openTimeMs: candles[i + p - 1].openTimeMs,
-      close: 2 * halfPt.value - fullPt.value,
-    };
-  }
-
-  if (diffCandles.length < sqrtP) return [];
-
-  return calculateWmaPoints(diffCandles, sqrtP);
-}
-
-// ---------------------------------------------------------------------------
-// 3. MACD (Moving Average Convergence Divergence) — O(N) index-aligned
+// MACD (Moving Average Convergence Divergence) — O(N) index-aligned
 // ---------------------------------------------------------------------------
 export interface MacdResult {
   macd: LinePoint[];
@@ -1148,396 +969,6 @@ export function calculateSupertrendSeries(
   return { supertrend, upperBand, lowerBand, trend };
 }
 
-/**
- * O(N) sliding window min/max helper using monotonic deques (replaces O(N*P) nested scans).
- */
-function computeSlidingMinMax(
-  candles: readonly CanonicalCandle[],
-  period: number,
-): { mins: Float64Array; maxs: Float64Array } {
-  const n = candles.length;
-  const mins = new Float64Array(n);
-  const maxs = new Float64Array(n);
-  const minDeque: number[] = [];
-  const maxDeque: number[] = [];
-  let minHead = 0;
-  let maxHead = 0;
-
-  for (let i = 0; i < n; i++) {
-    const lo = candles[i].low;
-    const hi = candles[i].high;
-    const windowStart = i - period + 1;
-
-    while (minHead < minDeque.length && minDeque[minHead] < windowStart) minHead++;
-    while (minDeque.length > minHead && candles[minDeque[minDeque.length - 1]].low >= lo) {
-      minDeque.pop();
-    }
-    minDeque.push(i);
-    mins[i] = candles[minDeque[minHead]].low;
-
-    while (maxHead < maxDeque.length && maxDeque[maxHead] < windowStart) maxHead++;
-    while (maxDeque.length > maxHead && candles[maxDeque[maxDeque.length - 1]].high <= hi) {
-      maxDeque.pop();
-    }
-    maxDeque.push(i);
-    maxs[i] = candles[maxDeque[maxHead]].high;
-  }
-
-  return { mins, maxs };
-}
-
-// ---------------------------------------------------------------------------
-// 6. Stochastic Oscillator (%K, %D) — O(N) monotonic deque
-// ---------------------------------------------------------------------------
-export interface StochasticResult {
-  k: LinePoint[];
-  d: LinePoint[];
-}
-
-export function calculateStochasticSeries(
-  candles: readonly CanonicalCandle[],
-  kPeriod = 14,
-  dPeriod = 3,
-  smoothK = 3,
-): StochasticResult {
-  const kp = Math.max(1, Math.min(200, Math.floor(kPeriod)));
-  const dp = Math.max(1, Math.min(50, Math.floor(dPeriod)));
-  const sk = Math.max(1, Math.min(50, Math.floor(smoothK)));
-
-  if (candles.length < kp) return { k: [], d: [] };
-
-  const { mins, maxs } = computeSlidingMinMax(candles, kp);
-  const rawKCandles: CandleClosePoint[] = new Array(candles.length - kp + 1);
-  for (let i = kp - 1; i < candles.length; i++) {
-    const c = candles[i];
-    const diff = maxs[i] - mins[i];
-    const rawK = diff === 0 ? 50 : ((c.close - mins[i]) / diff) * 100;
-    rawKCandles[i - kp + 1] = {
-      openTimeMs: c.openTimeMs,
-      close: rawK,
-    };
-  }
-
-  const smoothedK = calculateSmaPoints(rawKCandles, sk);
-  if (smoothedK.length === 0) return { k: [], d: [] };
-
-  const smoothedKCandles: CandleClosePoint[] = smoothedK.map((pt) => ({
-    openTimeMs: (pt.time as number) * 1000,
-    close: pt.value,
-  }));
-
-  const d = calculateSmaPoints(smoothedKCandles, dp);
-  return { k: smoothedK, d };
-}
-
-// ---------------------------------------------------------------------------
-// 7. ADX (Average Directional Index)
-// ---------------------------------------------------------------------------
-export interface AdxResult {
-  adx: LinePoint[];
-  plusDi: LinePoint[];
-  minusDi: LinePoint[];
-}
-
-export function calculateAdxSeries(
-  candles: readonly CanonicalCandle[],
-  period = 14,
-): AdxResult {
-  const p = Math.max(1, Math.min(100, Math.floor(period)));
-  if (candles.length <= p) {
-    return { adx: [], plusDi: [], minusDi: [] };
-  }
-
-  const dmLen = candles.length - 1;
-  const tr = new Float64Array(dmLen);
-  const plusDm = new Float64Array(dmLen);
-  const minusDm = new Float64Array(dmLen);
-
-  for (let i = 1; i < candles.length; i++) {
-    const c = candles[i];
-    const prev = candles[i - 1];
-    const upMove = c.high - prev.high;
-    const downMove = prev.low - c.low;
-
-    const pDm = upMove > downMove && upMove > 0 ? upMove : 0;
-    const mDm = downMove > upMove && downMove > 0 ? downMove : 0;
-    const rawTr = Math.max(c.high - c.low, Math.abs(c.high - prev.close), Math.abs(c.low - prev.close));
-
-    plusDm[i - 1] = Number.isFinite(pDm) ? pDm : 0;
-    minusDm[i - 1] = Number.isFinite(mDm) ? mDm : 0;
-    tr[i - 1] = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
-  }
-
-  let smoothedTr = 0;
-  let smoothedPlusDm = 0;
-  let smoothedMinusDm = 0;
-  for (let i = 0; i < p; i++) {
-    smoothedTr += tr[i];
-    smoothedPlusDm += plusDm[i];
-    smoothedMinusDm += minusDm[i];
-  }
-
-  const diLen = dmLen - p + 1;
-  const plusDiPoints: LinePoint[] = new Array(diLen);
-  const minusDiPoints: LinePoint[] = new Array(diLen);
-  const dxTimes = new Float64Array(diLen);
-  const dxVals = new Float64Array(diLen);
-
-  // Emit initial Wilder seed (+DI, -DI, DX) at candle index `p` before smoothing subsequent bars
-  const emitDi = (outIdx: number, candleIdx: number) => {
-    const plusDi = smoothedTr === 0 ? 0 : (smoothedPlusDm / smoothedTr) * 100;
-    const minusDi = smoothedTr === 0 ? 0 : (smoothedMinusDm / smoothedTr) * 100;
-    const diSum = plusDi + minusDi;
-    const dx = diSum === 0 ? 0 : (Math.abs(plusDi - minusDi) / diSum) * 100;
-    const t = toUtcSec(candles[candleIdx].openTimeMs);
-    plusDiPoints[outIdx] = { time: t, value: plusDi };
-    minusDiPoints[outIdx] = { time: t, value: minusDi };
-    dxTimes[outIdx] = t as number;
-    dxVals[outIdx] = dx;
-  };
-
-  emitDi(0, p);
-
-  for (let i = p; i < dmLen; i++) {
-    smoothedTr = smoothedTr - smoothedTr / p + tr[i];
-    smoothedPlusDm = smoothedPlusDm - smoothedPlusDm / p + plusDm[i];
-    smoothedMinusDm = smoothedMinusDm - smoothedMinusDm / p + minusDm[i];
-    emitDi(i - p + 1, i + 1);
-  }
-
-  if (diLen < p) {
-    return { adx: [], plusDi: plusDiPoints, minusDi: minusDiPoints };
-  }
-
-  let adxSum = 0;
-  for (let i = 0; i < p; i++) {
-    adxSum += dxVals[i];
-  }
-  let currentAdx = adxSum / p;
-  const adxPoints: LinePoint[] = new Array(diLen - p + 1);
-  adxPoints[0] = { time: dxTimes[p - 1] as UTCTimestamp, value: currentAdx };
-
-  for (let i = p; i < diLen; i++) {
-    currentAdx = (currentAdx * (p - 1) + dxVals[i]) / p;
-    adxPoints[i - p + 1] = { time: dxTimes[i] as UTCTimestamp, value: currentAdx };
-  }
-
-  return { adx: adxPoints, plusDi: plusDiPoints, minusDi: minusDiPoints };
-}
-
-// ---------------------------------------------------------------------------
-// 8. Ichimoku Cloud (Kinko Hyo) — O(N) monotonic deques
-// ---------------------------------------------------------------------------
-export interface IchimokuResult {
-  tenkan: LinePoint[];
-  kijun: LinePoint[];
-  spanA: LinePoint[];
-  spanB: LinePoint[];
-  chikou: LinePoint[];
-}
-
-export function calculateIchimokuSeries(
-  candles: readonly CanonicalCandle[],
-  tenkanPeriod = 9,
-  kijunPeriod = 26,
-  senkouBPeriod = 52,
-  displacement?: number,
-): IchimokuResult {
-  const tp = Math.max(1, Math.floor(tenkanPeriod));
-  const kp = Math.max(1, Math.floor(kijunPeriod));
-  const sbp = Math.max(1, Math.floor(senkouBPeriod));
-  // Hosoda / TradingView standard displacement: 26 periods inclusive => offset = displacement - 1 bars
-  const disp = Math.max(1, Math.floor(displacement ?? kp));
-  const shift = Math.max(0, disp - 1);
-
-  if (candles.length < Math.min(tp, kp, sbp)) {
-    return { tenkan: [], kijun: [], spanA: [], spanB: [], chikou: [] };
-  }
-
-  const tenkanMM = candles.length >= tp ? computeSlidingMinMax(candles, tp) : null;
-  const kijunMM = candles.length >= kp ? computeSlidingMinMax(candles, kp) : null;
-  const spanBMM = candles.length >= sbp ? computeSlidingMinMax(candles, sbp) : null;
-
-  let barIntervalSec = 60;
-  if (candles.length >= 2) {
-    const sampleStart = Math.max(1, candles.length - 16);
-    const diffs: number[] = [];
-    for (let k = sampleStart; k < candles.length; k++) {
-      const dt = Math.floor(candles[k].openTimeMs / 1000) - Math.floor(candles[k - 1].openTimeMs / 1000);
-      if (dt > 0) diffs.push(dt);
-    }
-    if (diffs.length > 0) {
-      diffs.sort((a, b) => a - b);
-      barIntervalSec = Math.max(1, diffs[diffs.length >>> 1]);
-    }
-  }
-  const lastIdx = candles.length - 1;
-  const lastTimeSec = toUtcSec(candles[lastIdx].openTimeMs) as number;
-  const resolveDisplacedTime = (barIdx: number): UTCTimestamp => {
-    const targetIdx = barIdx + shift;
-    if (targetIdx <= lastIdx) {
-      return toUtcSec(candles[targetIdx].openTimeMs);
-    }
-    return (lastTimeSec + (targetIdx - lastIdx) * barIntervalSec) as UTCTimestamp;
-  };
-
-  const tenkan: LinePoint[] = [];
-  const kijun: LinePoint[] = [];
-  const spanA: LinePoint[] = [];
-  const spanB: LinePoint[] = [];
-  const chikou: LinePoint[] = [];
-  const spanAStart = Math.max(tp, kp) - 1;
-
-  for (let i = 0; i < candles.length; i++) {
-    const t = toUtcSec(candles[i].openTimeMs);
-    let tenkanVal = 0;
-    let kijunVal = 0;
-
-    if (tenkanMM && i >= tp - 1) {
-      tenkanVal = (tenkanMM.mins[i] + tenkanMM.maxs[i]) / 2;
-      tenkan.push({ time: t, value: tenkanVal });
-    }
-
-    if (kijunMM && i >= kp - 1) {
-      kijunVal = (kijunMM.mins[i] + kijunMM.maxs[i]) / 2;
-      kijun.push({ time: t, value: kijunVal });
-    }
-
-    if (tenkanMM && kijunMM && i >= spanAStart) {
-      spanA.push({ time: resolveDisplacedTime(i), value: (tenkanVal + kijunVal) / 2 });
-    }
-
-    if (spanBMM && i >= sbp - 1) {
-      const spanBVal = (spanBMM.mins[i] + spanBMM.maxs[i]) / 2;
-      spanB.push({ time: resolveDisplacedTime(i), value: spanBVal });
-    }
-
-    if (i >= shift) {
-      chikou.push({
-        time: toUtcSec(candles[i - shift].openTimeMs),
-        value: candles[i].close,
-      });
-    }
-  }
-
-  return { tenkan, kijun, spanA, spanB, chikou };
-}
-
-// ---------------------------------------------------------------------------
-// 9. OBV (On-Balance Volume)
-// ---------------------------------------------------------------------------
-export function calculateObvPoints(candles: readonly CanonicalCandle[]): LinePoint[] {
-  if (candles.length === 0) return [];
-
-  const firstVol = Number.isFinite(candles[0].volume) ? candles[0].volume : 0;
-  const out: LinePoint[] = new Array(candles.length);
-  out[0] = { time: toUtcSec(candles[0].openTimeMs), value: firstVol };
-  let obv = firstVol;
-
-  for (let i = 1; i < candles.length; i++) {
-    const c = candles[i];
-    const prevC = candles[i - 1];
-    const vol = Number.isFinite(c.volume) ? c.volume : 0;
-
-    if (c.close > prevC.close) {
-      obv += vol;
-    } else if (c.close < prevC.close) {
-      obv -= vol;
-    }
-    out[i] = { time: toUtcSec(candles[i].openTimeMs), value: obv };
-  }
-
-  return out;
-}
-
-// ---------------------------------------------------------------------------
-// 10. Floor Pivot Points
-// ---------------------------------------------------------------------------
-export interface PivotPointsResult {
-  pivot: LinePoint[];
-  r1: LinePoint[];
-  s1: LinePoint[];
-  r2: LinePoint[];
-  s2: LinePoint[];
-}
-
-export function calculatePivotPoints(
-  candles: readonly CanonicalCandle[],
-  options?: { resetTimezone?: string; provider?: string; symbol?: string; instrumentId?: string },
-): PivotPointsResult {
-  if (candles.length === 0) {
-    return { pivot: [], r1: [], s1: [], r2: [], s2: [] };
-  }
-
-  interface DayStats {
-    high: number;
-    low: number;
-    close: number;
-  }
-  const sessionMode = resolveSessionDayMode(
-    options?.resetTimezone,
-    options?.provider ?? candles[0]?.provider,
-    options?.symbol ?? candles[0]?.symbol,
-    options?.instrumentId ?? candles[0]?.instrumentId,
-  );
-  const dayStatsMap = new Map<string, DayStats>();
-  const daysInOrder: string[] = [];
-  const candleDayKeys: string[] = new Array(candles.length);
-
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    const dayKey = formatSessionDayKeyForMode(c.openTimeMs, sessionMode);
-    candleDayKeys[i] = dayKey;
-    const h = Number.isFinite(c.high) ? c.high : c.close;
-    const l = Number.isFinite(c.low) ? c.low : c.close;
-    const cl = Number.isFinite(c.close) ? c.close : c.open;
-    const existing = dayStatsMap.get(dayKey);
-    if (!existing) {
-      dayStatsMap.set(dayKey, { high: h, low: l, close: cl });
-      daysInOrder.push(dayKey);
-    } else {
-      if (h > existing.high) existing.high = h;
-      if (l < existing.low) existing.low = l;
-      existing.close = cl;
-    }
-  }
-
-  const dayLevelsMap = new Map<
-    string | number,
-    { p: number; r1: number; s1: number; r2: number; s2: number }
-  >();
-
-  for (let i = 0; i < daysInOrder.length; i++) {
-    const dayKey = daysInOrder[i];
-    const prevStats = i > 0 ? dayStatsMap.get(daysInOrder[i - 1])! : dayStatsMap.get(dayKey)!;
-    const p = (prevStats.high + prevStats.low + prevStats.close) / 3;
-    const r1 = 2 * p - prevStats.low;
-    const s1 = 2 * p - prevStats.high;
-    const r2 = p + (prevStats.high - prevStats.low);
-    const s2 = p - (prevStats.high - prevStats.low);
-    dayLevelsMap.set(dayKey, { p, r1, s1, r2, s2 });
-  }
-
-  const pivot: LinePoint[] = new Array(candles.length);
-  const r1: LinePoint[] = new Array(candles.length);
-  const s1: LinePoint[] = new Array(candles.length);
-  const r2: LinePoint[] = new Array(candles.length);
-  const s2: LinePoint[] = new Array(candles.length);
-
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    const levels = dayLevelsMap.get(candleDayKeys[i])!;
-    const t = toUtcSec(c.openTimeMs);
-    pivot[i] = { time: t, value: levels.p };
-    r1[i] = { time: t, value: levels.r1 };
-    s1[i] = { time: t, value: levels.s1 };
-    r2[i] = { time: t, value: levels.r2 };
-    s2[i] = { time: t, value: levels.s2 };
-  }
-
-  return { pivot, r1, s1, r2, s2 };
-}
-
 export function calculatePaceOfTapeSeries(
   candles: readonly CanonicalCandle[],
   lookback = 20,
@@ -1599,113 +1030,6 @@ export function calculatePaceOfTapeSeries(
     threshold[i] = { time: t, value: 2.0 };
   }
   return { main, threshold };
-}
-
-export interface BarDeltaSeriesResult {
-  candles: CVDCandlePoint[];
-  zeroLine: LinePoint[];
-  deltaProvenance: 'UNAVAILABLE' | 'ESTIMATED_OHLCV' | 'FOOTPRINT' | 'MIXED';
-}
-
-/**
- * ATAS-style Per-Bar Delta Oscillator with Max/Min Delta Wicks.
- * Every bar opens at 0, closes at bar Delta, and projects upper/lower wicks to
- * intra-bar Max Delta and Min Delta (exposing buyer/seller exhaustion & trapped flow).
- */
-export function computeBarDeltaSeries(
-  candles: readonly CanonicalCandle[],
-  footprintMap?: ReadonlyMap<number, FootprintCandle> | null,
-): BarDeltaSeriesResult {
-  const n = candles.length;
-  if (n === 0) {
-    return { candles: [], zeroLine: [], deltaProvenance: 'UNAVAILABLE' };
-  }
-
-  const out: CVDCandlePoint[] = new Array(n);
-  const zeroLine: LinePoint[] = new Array(n);
-  let usedReal = false;
-  let usedEst = false;
-  const round6 = (v: number): number => Math.round(v * 1e6) / 1e6;
-
-  for (let i = 0; i < n; i += 1) {
-    const c = candles[i];
-    const t = toUtcSec(c.openTimeMs);
-    const fp = footprintMap?.get(c.openTimeMs) ?? footprintMap?.get(t as number);
-    const cBuyVol = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
-    const cSellVol = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
-    const hasTakerSplit = cBuyVol + cSellVol > 0;
-
-    let delta = 0;
-    if (fp && Number.isFinite(fp.candleDelta)) {
-      delta = round6(fp.candleDelta);
-      if (fp.isEstimated) usedEst = true;
-      else usedReal = true;
-    } else if (hasTakerSplit) {
-      delta = round6(cBuyVol - cSellVol);
-      usedReal = true;
-    } else {
-      const range = c.high - c.low;
-      const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
-      if (range > 0) {
-        const factor = (c.close - c.open) / range;
-        delta = round6(vol * factor * 0.65);
-      } else {
-        delta = 0;
-      }
-      usedEst = true;
-    }
-
-    const bodyMax = Math.max(0, delta);
-    const bodyMin = Math.min(0, delta);
-    let maxDelta = bodyMax;
-    let minDelta = bodyMin;
-
-    if (fp && fp.levels && fp.levels.length > 0) {
-      let sumPos = 0;
-      let sumNeg = 0;
-      for (let k = 0; k < fp.levels.length; k += 1) {
-        const d = fp.levels[k].delta;
-        if (d > 0) sumPos += d;
-        else if (d < 0) sumNeg += d;
-      }
-      maxDelta = round6(Math.max(bodyMax, sumPos));
-      minDelta = round6(Math.min(bodyMin, sumNeg));
-    } else {
-      const range = c.high - c.low;
-      if (range > 0) {
-        const effVol = fp
-          ? fp.totalVolume || Math.abs(delta) || 100
-          : Number.isFinite(c.volume) && c.volume > 0
-            ? c.volume
-            : 100;
-        const wickBase = Math.max(Math.abs(delta), effVol * 0.28);
-        const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
-        const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
-        maxDelta = round6(bodyMax + upperRatio * wickBase * 0.7);
-        minDelta = round6(bodyMin - lowerRatio * wickBase * 0.7);
-      }
-    }
-
-    out[i] = {
-      time: t,
-      open: 0,
-      high: maxDelta,
-      low: minDelta,
-      close: delta,
-    };
-    zeroLine[i] = { time: t, value: 0 };
-  }
-
-  const deltaProvenance: BarDeltaSeriesResult['deltaProvenance'] =
-    usedReal && usedEst
-      ? 'MIXED'
-      : usedReal
-        ? 'FOOTPRINT'
-        : usedEst
-          ? 'ESTIMATED_OHLCV'
-          : 'UNAVAILABLE';
-
-  return { candles: out, zeroLine, deltaProvenance };
 }
 
 export function getIndicatorMeta(typeId: IndicatorTypeId): IndicatorCatalogItem {
@@ -1866,20 +1190,6 @@ type WindowedCheckpoint =
       data: LinePoint[];
     }
   | {
-      kind: 'wma';
-      p: number;
-      weightSum: number;
-      source: string;
-      isHeikin: boolean;
-      haSeries?: number[];
-      prevHaOpen: number;
-      prevHaClose: number;
-      plainSum: number;
-      weightedSum: number;
-      invalidCount: number;
-      data: LinePoint[];
-    }
-  | {
       kind: 'bb';
       p: number;
       mult: number;
@@ -1971,79 +1281,10 @@ type WindowedCheckpoint =
       lower3: LinePoint[];
     }
   | {
-      kind: 'adx';
-      p: number;
-      smoothedTr: number;
-      smoothedPlusDm: number;
-      smoothedMinusDm: number;
-      adx: number;
-      prevHigh: number;
-      prevLow: number;
-      prevClose: number;
-      adxLine: LinePoint[];
-      plusDi: LinePoint[];
-      minusDi: LinePoint[];
-    }
-  | {
-      kind: 'obv';
-      obv: number;
-      prevClose: number;
-      data: LinePoint[];
-    }
-  | {
-      kind: 'pivot';
-      sessionMode: SessionDayMode;
-      lastDayKey: string;
-      todayLevels: { p: number; r1: number; s1: number; r2: number; s2: number };
-      pivot: LinePoint[];
-      r1: LinePoint[];
-      s1: LinePoint[];
-      r2: LinePoint[];
-      s2: LinePoint[];
-    }
-  | {
-      kind: 'hma';
-      p: number;
-      suffixLen: number;
-      source: string;
-      isHeikin: boolean;
-      haSeries?: number[];
-      prevHaOpen: number;
-      prevHaClose: number;
-      data: LinePoint[];
-    }
-  | {
-      kind: 'stoch';
-      kp: number;
-      dp: number;
-      sk: number;
-      suffixLen: number;
-      k: LinePoint[];
-      d: LinePoint[];
-    }
-  | {
-      kind: 'ichimoku';
-      tp: number;
-      kp: number;
-      sbp: number;
-      tenkan: LinePoint[];
-      kijun: LinePoint[];
-      spanA: LinePoint[];
-      spanB: LinePoint[];
-      chikou: LinePoint[];
-    }
-  | {
       kind: 'pace_of_tape';
       lookback: number;
       main: LinePoint[];
       threshold: LinePoint[];
-    }
-  | {
-      kind: 'bar_delta';
-      upColor: string;
-      downColor: string;
-      zeroLine: LinePoint[];
-      candles: CVDCandlePoint[];
     };
 
 interface IncrementalCacheEntry {
@@ -2120,39 +1361,21 @@ function resolveIndicatorTypeId(config: IndicatorConfig): IndicatorTypeId {
       ? 'rsi'
       : config.id.startsWith('sma')
         ? 'sma'
-        : config.id.startsWith('wma')
-          ? 'wma'
-          : config.id.startsWith('hma')
-            ? 'hma'
-            : config.id.startsWith('bb')
-              ? 'bb'
-              : config.id.startsWith('vwap')
-                ? 'vwap'
-                : config.id.startsWith('macd')
-                  ? 'macd'
-                  : config.id.startsWith('atr')
-                    ? 'atr'
-                    : config.id.startsWith('supertrend')
-                      ? 'supertrend'
-                      : config.id.startsWith('stoch')
-                        ? 'stoch'
-                        : config.id.startsWith('adx')
-                          ? 'adx'
-                          : config.id.startsWith('ichimoku')
-                            ? 'ichimoku'
-                            : config.id.startsWith('obv')
-                              ? 'obv'
-                              : config.id.startsWith('pivot')
-                                ? 'pivot'
-                                : config.id.startsWith('cvd')
-                                  ? 'cvd'
-                                  : config.id.startsWith('bar_delta')
-                                    ? 'bar_delta'
-                                    : config.id.startsWith('pace_of_tape')
-                                      ? 'pace_of_tape'
-                                      : config.id.startsWith('bar_statistics')
-                                        ? 'bar_statistics'
-                                        : 'ema')
+        : config.id.startsWith('bb')
+          ? 'bb'
+          : config.id.startsWith('vwap')
+            ? 'vwap'
+            : config.id.startsWith('macd')
+              ? 'macd'
+              : config.id.startsWith('atr')
+                ? 'atr'
+                : config.id.startsWith('supertrend')
+                  ? 'supertrend'
+                  : config.id.startsWith('cvd')
+                    ? 'cvd'
+                    : config.id.startsWith('pace_of_tape')
+                      ? 'pace_of_tape'
+                      : 'ema')
   );
 }
 
@@ -2219,39 +1442,6 @@ function macdHistColor(val: number, prevVal: number): string {
     : val <= prevVal
       ? 'rgba(242, 54, 69, 0.78)'
       : 'rgba(242, 54, 69, 0.42)';
-}
-
-function computeBarDeltaAt(c: CanonicalCandle): { candle: CVDCandlePoint; zero: LinePoint } {
-  const round6 = (v: number): number => Math.round(v * 1e6) / 1e6;
-  const t = toUtcSec(c.openTimeMs);
-  const cBuyVol = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
-  const cSellVol = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
-  const hasTakerSplit = cBuyVol + cSellVol > 0;
-  let delta = 0;
-  if (hasTakerSplit) {
-    delta = round6(cBuyVol - cSellVol);
-  } else {
-    const range = c.high - c.low;
-    const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
-    delta = range > 0 ? round6(vol * ((c.close - c.open) / range) * 0.65) : 0;
-  }
-  const bodyMax = Math.max(0, delta);
-  const bodyMin = Math.min(0, delta);
-  let maxDelta = bodyMax;
-  let minDelta = bodyMin;
-  const range = c.high - c.low;
-  if (range > 0) {
-    const effVol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
-    const wickBase = Math.max(Math.abs(delta), effVol * 0.28);
-    const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
-    const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
-    maxDelta = round6(bodyMax + upperRatio * wickBase * 0.7);
-    minDelta = round6(bodyMin - lowerRatio * wickBase * 0.7);
-  }
-  return {
-    candle: { time: t, open: 0, high: maxDelta, low: minDelta, close: delta },
-    zero: { time: t, value: 0 },
-  };
 }
 
 function advanceCheckpointAndBuildResult(
@@ -2354,68 +1544,6 @@ function advanceCheckpointAndBuildResult(
       id: config.id,
       typeId: 'ema',
       label: `EMA (${cp.p})`,
-      pane: 'overlay',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
-      ],
-    };
-  }
-
-  if (cp.kind === 'wma') {
-    let valSrc = 0;
-    let nextHaOpen = cp.prevHaOpen;
-    let nextHaClose = cp.prevHaClose;
-    if (cp.isHeikin) {
-      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
-      valSrc = ha.val;
-      nextHaOpen = ha.haOpen;
-      nextHaClose = ha.haClose;
-    } else {
-      valSrc = getSourceValAt(candles, idx, cp.source);
-    }
-    let nextPlain = cp.plainSum;
-    let nextWeighted = cp.weightedSum;
-    let nextInvalid = cp.invalidCount;
-    if ((idx & 511) === 511) {
-      nextPlain = 0;
-      nextWeighted = 0;
-      nextInvalid = 0;
-      for (let k = 0; k < cp.p; k++) {
-        const srcIdx = idx - cp.p + 1 + k;
-        const vk = srcIdx === idx ? valSrc : getSourceValAt(candles, srcIdx, cp.source, cp.haSeries);
-        if (!Number.isFinite(vk)) nextInvalid++;
-        else {
-          nextPlain += vk;
-          nextWeighted += vk * (k + 1);
-        }
-      }
-    } else {
-      const oldRaw = getSourceValAt(candles, idx - cp.p, cp.source, cp.haSeries);
-      if (!Number.isFinite(valSrc)) nextInvalid++;
-      if (!Number.isFinite(oldRaw)) nextInvalid--;
-      const cv = Number.isFinite(valSrc) ? valSrc : 0;
-      const leaving = Number.isFinite(oldRaw) ? oldRaw : 0;
-      nextWeighted = nextWeighted + cp.p * cv - nextPlain;
-      nextPlain = nextPlain + cv - leaving;
-    }
-    if (nextInvalid !== 0) return null;
-    const pt: LinePoint = { time: t, value: nextWeighted / cp.weightSum };
-    if (commitIntoCheckpoint) {
-      cp.plainSum = nextPlain;
-      cp.weightedSum = nextWeighted;
-      cp.invalidCount = nextInvalid;
-      cp.prevHaOpen = nextHaOpen;
-      cp.prevHaClose = nextHaClose;
-      if (cp.haSeries) cp.haSeries.push(valSrc);
-      cp.data.push(pt);
-      return null;
-    }
-    const nextData = cp.data.slice();
-    nextData.push(pt);
-    return {
-      id: config.id,
-      typeId: 'wma',
-      label: `WMA (${cp.p})`,
       pane: 'overlay',
       lines: [
         { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
@@ -2817,233 +1945,6 @@ function advanceCheckpointAndBuildResult(
     };
   }
 
-  if (cp.kind === 'adx') {
-    const upMove = c.high - cp.prevHigh;
-    const downMove = cp.prevLow - c.low;
-    const pDm = upMove > downMove && upMove > 0 && Number.isFinite(upMove) ? upMove : 0;
-    const mDm = downMove > upMove && downMove > 0 && Number.isFinite(downMove) ? downMove : 0;
-    const rawTr = Math.max(c.high - c.low, Math.abs(c.high - cp.prevClose), Math.abs(c.low - cp.prevClose));
-    const trVal = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
-    const smoothedTr = cp.smoothedTr - cp.smoothedTr / cp.p + trVal;
-    const smoothedPlusDm = cp.smoothedPlusDm - cp.smoothedPlusDm / cp.p + pDm;
-    const smoothedMinusDm = cp.smoothedMinusDm - cp.smoothedMinusDm / cp.p + mDm;
-    const plusDi = smoothedTr === 0 ? 0 : (smoothedPlusDm / smoothedTr) * 100;
-    const minusDi = smoothedTr === 0 ? 0 : (smoothedMinusDm / smoothedTr) * 100;
-    const diSum = plusDi + minusDi;
-    const dx = diSum === 0 ? 0 : (Math.abs(plusDi - minusDi) / diSum) * 100;
-    const nextAdx = (cp.adx * (cp.p - 1) + dx) / cp.p;
-    if (!Number.isFinite(nextAdx)) return null;
-    const adxPt: LinePoint = { time: t, value: nextAdx };
-    const pPt: LinePoint = { time: t, value: plusDi };
-    const mPt: LinePoint = { time: t, value: minusDi };
-    if (commitIntoCheckpoint) {
-      cp.smoothedTr = smoothedTr;
-      cp.smoothedPlusDm = smoothedPlusDm;
-      cp.smoothedMinusDm = smoothedMinusDm;
-      cp.adx = nextAdx;
-      cp.prevHigh = c.high;
-      cp.prevLow = c.low;
-      cp.prevClose = c.close;
-      cp.adxLine.push(adxPt);
-      cp.plusDi.push(pPt);
-      cp.minusDi.push(mPt);
-      return null;
-    }
-    const nextAdxLine = cp.adxLine.slice();
-    const nextPlus = cp.plusDi.slice();
-    const nextMinus = cp.minusDi.slice();
-    nextAdxLine.push(adxPt);
-    nextPlus.push(pPt);
-    nextMinus.push(mPt);
-    return {
-      id: config.id,
-      typeId: 'adx',
-      label: `ADX (${cp.p})`,
-      pane: 'oscillator',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextAdxLine },
-        { key: 'plusDi', color: '#10B981', lineWidth: 1, lineStyle: 'solid', data: nextPlus },
-        { key: 'minusDi', color: '#EF4444', lineWidth: 1, lineStyle: 'solid', data: nextMinus },
-      ],
-    };
-  }
-
-  if (cp.kind === 'obv') {
-    const vol = Number.isFinite(c.volume) ? c.volume : 0;
-    const nextObv = c.close > cp.prevClose ? cp.obv + vol : c.close < cp.prevClose ? cp.obv - vol : cp.obv;
-    const pt: LinePoint = { time: t, value: nextObv };
-    if (commitIntoCheckpoint) {
-      cp.obv = nextObv;
-      cp.prevClose = c.close;
-      cp.data.push(pt);
-      return null;
-    }
-    const nextData = cp.data.slice();
-    nextData.push(pt);
-    return {
-      id: config.id,
-      typeId: 'obv',
-      label: 'OBV',
-      pane: 'oscillator',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
-      ],
-    };
-  }
-
-  if (cp.kind === 'pivot') {
-    const dayKey = formatSessionDayKeyForMode(c.openTimeMs, cp.sessionMode);
-    if (dayKey !== cp.lastDayKey) return null;
-    const pPt: LinePoint = { time: t, value: cp.todayLevels.p };
-    const r1Pt: LinePoint = { time: t, value: cp.todayLevels.r1 };
-    const s1Pt: LinePoint = { time: t, value: cp.todayLevels.s1 };
-    const r2Pt: LinePoint = { time: t, value: cp.todayLevels.r2 };
-    const s2Pt: LinePoint = { time: t, value: cp.todayLevels.s2 };
-    if (commitIntoCheckpoint) {
-      cp.pivot.push(pPt);
-      cp.r1.push(r1Pt);
-      cp.s1.push(s1Pt);
-      cp.r2.push(r2Pt);
-      cp.s2.push(s2Pt);
-      return null;
-    }
-    const np = cp.pivot.slice();
-    const nr1 = cp.r1.slice();
-    const ns1 = cp.s1.slice();
-    const nr2 = cp.r2.slice();
-    const ns2 = cp.s2.slice();
-    np.push(pPt);
-    nr1.push(r1Pt);
-    ns1.push(s1Pt);
-    nr2.push(r2Pt);
-    ns2.push(s2Pt);
-    return {
-      id: config.id,
-      typeId: 'pivot',
-      label: 'Floor Pivots (P, R1/S1, R2/S2)',
-      pane: 'overlay',
-      lines: [
-        { key: 'pivot', color: color || '#EAB308', lineWidth: mainWidth === 2 ? 1 : mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: np },
-        { key: 'r1', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nr1 },
-        { key: 's1', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: ns1 },
-        { key: 'r2', color: '#DC2626', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nr2 },
-        { key: 's2', color: '#059669', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: ns2 },
-      ],
-    };
-  }
-
-  if (cp.kind === 'hma') {
-    const start = Math.max(0, idx - cp.suffixLen + 1);
-    const sliceCandles: CandleClosePoint[] = new Array(idx - start + 1);
-    let nextHaOpen = cp.prevHaOpen;
-    let nextHaClose = cp.prevHaClose;
-    for (let k = start; k <= idx; k++) {
-      let closeVal: number;
-      if (cp.isHeikin && k === idx) {
-        const ha = extractHaValueAt(candles[k], k, cp.source, cp.prevHaOpen, cp.prevHaClose);
-        closeVal = ha.val;
-        nextHaOpen = ha.haOpen;
-        nextHaClose = ha.haClose;
-      } else {
-        closeVal = getSourceValAt(candles, k, cp.source, cp.haSeries);
-      }
-      sliceCandles[k - start] = { openTimeMs: candles[k].openTimeMs, close: closeVal };
-    }
-    const hmaTail = calculateHmaPoints(sliceCandles, cp.p);
-    if (hmaTail.length === 0) return null;
-    const pt = hmaTail[hmaTail.length - 1];
-    if (commitIntoCheckpoint) {
-      cp.prevHaOpen = nextHaOpen;
-      cp.prevHaClose = nextHaClose;
-      if (cp.haSeries) cp.haSeries.push(sliceCandles[sliceCandles.length - 1].close);
-      cp.data.push(pt);
-      return null;
-    }
-    const nextData = cp.data.slice();
-    nextData.push(pt);
-    return {
-      id: config.id,
-      typeId: 'hma',
-      label: `HMA (${cp.p})`,
-      pane: 'overlay',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
-      ],
-    };
-  }
-
-  if (cp.kind === 'stoch') {
-    const start = Math.max(0, idx - cp.suffixLen + 1);
-    const stochTail = calculateStochasticSeries(candles.slice(start, idx + 1), cp.kp, cp.dp, cp.sk);
-    if (stochTail.k.length === 0 || stochTail.d.length === 0) return null;
-    const kPt = stochTail.k[stochTail.k.length - 1];
-    const dPt = stochTail.d[stochTail.d.length - 1];
-    if (commitIntoCheckpoint) {
-      cp.k.push(kPt);
-      cp.d.push(dPt);
-      return null;
-    }
-    const nextK = cp.k.slice();
-    const nextD = cp.d.slice();
-    nextK.push(kPt);
-    nextD.push(dPt);
-    return {
-      id: config.id,
-      typeId: 'stoch',
-      label: `Stoch (${cp.kp}, ${cp.dp}, ${cp.sk})`,
-      pane: 'oscillator',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextK },
-        { key: 'signal', color: '#EC4899', lineWidth: 1, lineStyle: 'solid', data: nextD },
-      ],
-    };
-  }
-
-  if (cp.kind === 'ichimoku') {
-    if (commitIntoCheckpoint) return null;
-    const windowMid = (len: number): number => {
-      let lo = Infinity;
-      let hi = -Infinity;
-      const start = Math.max(0, idx - len + 1);
-      for (let i = start; i <= idx; i++) {
-        if (candles[i].low < lo) lo = candles[i].low;
-        if (candles[i].high > hi) hi = candles[i].high;
-      }
-      return (lo + hi) / 2;
-    };
-    const tenkanVal = windowMid(cp.tp);
-    const kijunVal = windowMid(cp.kp);
-    const spanAVal = (tenkanVal + kijunVal) / 2;
-    const spanBVal = windowMid(cp.sbp);
-    const nextTenkan = cp.tenkan.slice();
-    const nextKijun = cp.kijun.slice();
-    const nextSpanA = cp.spanA.slice();
-    const nextSpanB = cp.spanB.slice();
-    const nextChikou = cp.chikou.slice();
-    nextTenkan.push({ time: t, value: tenkanVal });
-    nextKijun.push({ time: t, value: kijunVal });
-    const saLast = nextSpanA[nextSpanA.length - 1];
-    const sbLast = nextSpanB[nextSpanB.length - 1];
-    const chLast = nextChikou[nextChikou.length - 1];
-    if (saLast) nextSpanA[nextSpanA.length - 1] = { time: saLast.time, value: spanAVal };
-    if (sbLast) nextSpanB[nextSpanB.length - 1] = { time: sbLast.time, value: spanBVal };
-    if (chLast) nextChikou[nextChikou.length - 1] = { time: chLast.time, value: c.close };
-    const tenkanColor = color !== '#3B82F6' ? color : '#06B6D4';
-    return {
-      id: config.id,
-      typeId: 'ichimoku',
-      label: `Ichimoku (${cp.tp}, ${cp.kp}, ${cp.sbp})`,
-      pane: 'overlay',
-      lines: [
-        { key: 'tenkan', color: tenkanColor, lineWidth: mainWidth === 2 ? 1 : mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextTenkan },
-        { key: 'kijun', color: '#EC4899', lineWidth: 1, lineStyle: 'solid', data: nextKijun },
-        { key: 'spanA', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextSpanA },
-        { key: 'spanB', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextSpanB },
-        { key: 'chikou', color: '#A855F7', lineWidth: 1, lineStyle: 'solid', data: nextChikou },
-      ],
-    };
-  }
-
   if (cp.kind === 'pace_of_tape') {
     const start = Math.max(0, idx - cp.lookback);
     const potTail = calculatePaceOfTapeSeries(candles.slice(start, idx + 1), cp.lookback);
@@ -3067,35 +1968,6 @@ function advanceCheckpointAndBuildResult(
       lines: [
         { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextMain },
         { key: 'zero', color: 'rgba(245, 158, 11, 0.55)', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextThresh },
-      ],
-    };
-  }
-
-  if (cp.kind === 'bar_delta') {
-    const bd = computeBarDeltaAt(c);
-    if (commitIntoCheckpoint) {
-      cp.candles.push(bd.candle);
-      cp.zeroLine.push(bd.zero);
-      return null;
-    }
-    const nextCandles = cp.candles.slice();
-    const nextZero = cp.zeroLine.slice();
-    nextCandles.push(bd.candle);
-    nextZero.push(bd.zero);
-    const hasTakerSplit =
-      typeof c.buyVolume === 'number' &&
-      typeof c.sellVolume === 'number' &&
-      c.buyVolume + c.sellVolume > 0;
-    return {
-      id: config.id,
-      typeId: 'bar_delta',
-      label: `Delta (Max/Min Wicks) · ${hasTakerSplit ? 'Real Δ' : 'OHLCV Δ'}`,
-      pane: 'oscillator',
-      lines: [
-        { key: 'zero', color: 'rgba(120, 123, 134, 0.45)', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextZero },
-      ],
-      candles: [
-        { key: 'main', upColor: cp.upColor, downColor: cp.downColor, data: nextCandles },
       ],
     };
   }
@@ -3187,36 +2059,6 @@ function buildIncrementalCheckpoint(
       prevHaClose,
       ema: dataThroughN2[dataThroughN2.length - 1].value,
       data: dataThroughN2,
-    };
-  }
-
-  if (typeId === 'wma') {
-    const p = Math.max(1, Math.min(500, Math.floor(config.params?.period ?? 20)));
-    if (n < Math.max(4, p + 1)) return null;
-    const baseLine = fullResult.lines[0]?.data;
-    if (!baseLine || baseLine.length !== n - p + 1) return null;
-    const { pts, haSeries, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
-    let plainSum = 0;
-    let weightedSum = 0;
-    for (let k = 0; k < p; k++) {
-      const vk = pts[cpIdx - p + 1 + k].close;
-      if (!Number.isFinite(vk)) return null;
-      plainSum += vk;
-      weightedSum += vk * (k + 1);
-    }
-    return {
-      kind: 'wma',
-      p,
-      weightSum: (p * (p + 1)) / 2,
-      source,
-      isHeikin,
-      ...(isHeikin ? { haSeries } : {}),
-      prevHaOpen,
-      prevHaClose,
-      plainSum,
-      weightedSum,
-      invalidCount: 0,
-      data: baseLine.slice(0, -1),
     };
   }
 
@@ -3453,170 +2295,6 @@ function buildIncrementalCheckpoint(
     };
   }
 
-  if (typeId === 'adx') {
-    const p = Math.max(1, Math.min(100, Math.floor(config.params?.period ?? 14)));
-    if (n < Math.max(4, 2 * p + 1)) return null;
-    const adxL = fullResult.lines[0]?.data;
-    const pL = fullResult.lines[1]?.data;
-    const mL = fullResult.lines[2]?.data;
-    if (!adxL || !pL || !mL || adxL.length === 0) return null;
-    let smoothedTr = 0;
-    let smoothedPlusDm = 0;
-    let smoothedMinusDm = 0;
-    for (let i = 1; i <= p; i++) {
-      const c = candles[i];
-      const prev = candles[i - 1];
-      const upMove = c.high - prev.high;
-      const downMove = prev.low - c.low;
-      smoothedPlusDm += upMove > downMove && upMove > 0 && Number.isFinite(upMove) ? upMove : 0;
-      smoothedMinusDm += downMove > upMove && downMove > 0 && Number.isFinite(downMove) ? downMove : 0;
-      const rawTr = Math.max(c.high - c.low, Math.abs(c.high - prev.close), Math.abs(c.low - prev.close));
-      smoothedTr += Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
-    }
-    for (let i = p + 1; i <= cpIdx; i++) {
-      const c = candles[i];
-      const prev = candles[i - 1];
-      const upMove = c.high - prev.high;
-      const downMove = prev.low - c.low;
-      const pDm = upMove > downMove && upMove > 0 && Number.isFinite(upMove) ? upMove : 0;
-      const mDm = downMove > upMove && downMove > 0 && Number.isFinite(downMove) ? downMove : 0;
-      const rawTr = Math.max(c.high - c.low, Math.abs(c.high - prev.close), Math.abs(c.low - prev.close));
-      const trVal = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
-      smoothedTr = smoothedTr - smoothedTr / p + trVal;
-      smoothedPlusDm = smoothedPlusDm - smoothedPlusDm / p + pDm;
-      smoothedMinusDm = smoothedMinusDm - smoothedMinusDm / p + mDm;
-    }
-    const adxThroughN2 = adxL.slice(0, -1);
-    return {
-      kind: 'adx',
-      p,
-      smoothedTr,
-      smoothedPlusDm,
-      smoothedMinusDm,
-      adx: adxThroughN2[adxThroughN2.length - 1].value,
-      prevHigh: candles[cpIdx].high,
-      prevLow: candles[cpIdx].low,
-      prevClose: candles[cpIdx].close,
-      adxLine: adxThroughN2,
-      plusDi: pL.slice(0, -1),
-      minusDi: mL.slice(0, -1),
-    };
-  }
-
-  if (typeId === 'obv') {
-    const baseLine = fullResult.lines[0]?.data;
-    if (!baseLine || baseLine.length !== n) return null;
-    const throughN2 = baseLine.slice(0, -1);
-    return {
-      kind: 'obv',
-      obv: throughN2[throughN2.length - 1].value,
-      prevClose: candles[cpIdx].close,
-      data: throughN2,
-    };
-  }
-
-  if (typeId === 'pivot') {
-    const sessionMode = resolveSessionDayMode(
-      config.resetTimezone,
-      context?.provider ?? candles[0]?.provider,
-      context?.symbol ?? candles[0]?.symbol,
-      context?.instrumentId ?? candles[0]?.instrumentId,
-    );
-    const pL = fullResult.lines[0]?.data;
-    const r1L = fullResult.lines[1]?.data;
-    const s1L = fullResult.lines[2]?.data;
-    const r2L = fullResult.lines[3]?.data;
-    const s2L = fullResult.lines[4]?.data;
-    if (!pL || !r1L || !s1L || !r2L || !s2L || pL.length !== n) return null;
-    const lastDayKey = formatSessionDayKeyForMode(candles[cpIdx].openTimeMs, sessionMode);
-    const firstDayKey = formatSessionDayKeyForMode(candles[0].openTimeMs, sessionMode);
-    if (lastDayKey === firstDayKey) return null; // Single-day dataset still depends on current day high/low
-    if (formatSessionDayKeyForMode(candles[n - 1].openTimeMs, sessionMode) !== lastDayKey) return null;
-    const idxLast = n - 1;
-    return {
-      kind: 'pivot',
-      sessionMode,
-      lastDayKey,
-      todayLevels: {
-        p: pL[idxLast].value,
-        r1: r1L[idxLast].value,
-        s1: s1L[idxLast].value,
-        r2: r2L[idxLast].value,
-        s2: s2L[idxLast].value,
-      },
-      pivot: pL.slice(0, -1),
-      r1: r1L.slice(0, -1),
-      s1: s1L.slice(0, -1),
-      r2: r2L.slice(0, -1),
-      s2: s2L.slice(0, -1),
-    };
-  }
-
-  if (typeId === 'hma') {
-    const p = Math.max(2, Math.min(500, Math.floor(config.params?.period ?? 20)));
-    const sqrtP = Math.max(1, Math.round(Math.sqrt(p)));
-    const suffixLen = p + sqrtP;
-    if (n < Math.max(4, suffixLen + 1)) return null;
-    const baseLine = fullResult.lines[0]?.data;
-    if (!baseLine || baseLine.length < 2) return null;
-    const { haSeries, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
-    return {
-      kind: 'hma',
-      p,
-      suffixLen,
-      source,
-      isHeikin,
-      ...(isHeikin ? { haSeries } : {}),
-      prevHaOpen,
-      prevHaClose,
-      data: baseLine.slice(0, -1),
-    };
-  }
-
-  if (typeId === 'stoch') {
-    const kp = Math.max(1, Math.min(200, Math.floor(config.params?.kPeriod ?? 14)));
-    const dp = Math.max(1, Math.min(50, Math.floor(config.params?.dPeriod ?? 3)));
-    const sk = Math.max(1, Math.min(50, Math.floor(config.params?.smoothK ?? 3)));
-    const suffixLen = kp + dp + sk;
-    if (n < Math.max(4, suffixLen + 1)) return null;
-    const kL = fullResult.lines[0]?.data;
-    const dL = fullResult.lines[1]?.data;
-    if (!kL || !dL || dL.length < 2) return null;
-    return {
-      kind: 'stoch',
-      kp,
-      dp,
-      sk,
-      suffixLen,
-      k: kL.slice(0, -1),
-      d: dL.slice(0, -1),
-    };
-  }
-
-  if (typeId === 'ichimoku') {
-    const tp = Math.max(1, Math.floor(config.params?.tenkanPeriod ?? config.params?.conversionPeriod ?? 9));
-    const kp = Math.max(1, Math.floor(config.params?.kijunPeriod ?? config.params?.basePeriod ?? 26));
-    const sbp = Math.max(1, Math.floor(config.params?.senkouBPeriod ?? config.params?.spanBPeriod ?? 52));
-    if (n < Math.max(4, Math.max(tp, kp, sbp) + 2)) return null;
-    const tenkan = fullResult.lines[0]?.data;
-    const kijun = fullResult.lines[1]?.data;
-    const spanA = fullResult.lines[2]?.data;
-    const spanB = fullResult.lines[3]?.data;
-    const chikou = fullResult.lines[4]?.data;
-    if (!tenkan || !kijun || !spanA || !spanB || !chikou || chikou.length === 0) return null;
-    return {
-      kind: 'ichimoku',
-      tp,
-      kp,
-      sbp,
-      tenkan: tenkan.slice(0, -1),
-      kijun: kijun.slice(0, -1),
-      spanA,
-      spanB,
-      chikou,
-    };
-  }
-
   if (typeId === 'pace_of_tape') {
     const lookback = Math.max(5, Math.min(100, Math.round(config.params?.lookback ?? config.params?.period ?? 20)));
     const mL = fullResult.lines[0]?.data;
@@ -3627,19 +2305,6 @@ function buildIncrementalCheckpoint(
       lookback,
       main: mL.slice(0, -1),
       threshold: tL.slice(0, -1),
-    };
-  }
-
-  if (typeId === 'bar_delta') {
-    const cArr = fullResult.candles?.[0]?.data;
-    const zL = fullResult.lines[0]?.data;
-    if (!cArr || !zL || cArr.length !== n) return null;
-    return {
-      kind: 'bar_delta',
-      upColor: config.upColor || '#089981',
-      downColor: config.downColor || '#F23645',
-      zeroLine: zL.slice(0, -1),
-      candles: cArr.slice(0, -1),
     };
   }
 
@@ -3661,9 +2326,6 @@ export function computeIndicatorSeries(
   const mtfTf = config.mtfTimeframe;
   const isMtfActive = Boolean(mtfTf && mtfTf !== 'chart' && mtfTf in MTF_TIMEFRAME_DURATION_MS);
   const typeId = resolveIndicatorTypeId(config);
-  if (typeId === 'bar_statistics') {
-    return null;
-  }
 
   const n = candles.length;
   const cacheContextProvider = context?.provider ?? candles[0]?.provider ?? '';
@@ -3737,7 +2399,6 @@ export function computeIndicatorSeries(
           }
         } else if (
           n === cached.sourceLen + 1 &&
-          cached.cp.kind !== 'ichimoku' &&
           matchesCandleSnap(candles[n - 2], cached.tailSnap) &&
           toUtcSec(candles[n - 1].openTimeMs) > toUtcSec(candles[n - 2].openTimeMs)
         ) {
@@ -3956,48 +2617,6 @@ function computeIndicatorSeriesUncached(
       ],
     };
   }
-  if (typeId === 'wma') {
-    const period = config.params?.period ?? 20;
-    const src = extractSourceCandles(candles, config.source);
-    return {
-      id: config.id,
-      typeId,
-      label: `WMA (${period})`,
-      pane: 'overlay',
-      lines: [
-        {
-          key: 'main',
-          color,
-          lineWidth: mainWidth,
-          dashed: mainDashed,
-          lineStyle: mainStyle,
-          isPrimary: true,
-          data: sanitizeLinePoints(calculateWmaPoints(src, period)),
-        },
-      ],
-    };
-  }
-  if (typeId === 'hma') {
-    const period = config.params?.period ?? 20;
-    const src = extractSourceCandles(candles, config.source);
-    return {
-      id: config.id,
-      typeId,
-      label: `HMA (${period})`,
-      pane: 'overlay',
-      lines: [
-        {
-          key: 'main',
-          color,
-          lineWidth: mainWidth,
-          dashed: mainDashed,
-          lineStyle: mainStyle,
-          isPrimary: true,
-          data: sanitizeLinePoints(calculateHmaPoints(src, period)),
-        },
-      ],
-    };
-  }
   if (typeId === 'macd') {
     const fast = config.params?.fastPeriod ?? 12;
     const slow = config.params?.slowPeriod ?? 26;
@@ -4073,98 +2692,6 @@ function computeIndicatorSeriesUncached(
       ],
     };
   }
-  if (typeId === 'stoch') {
-    const kp = config.params?.kPeriod ?? 14;
-    const dp = config.params?.dPeriod ?? 3;
-    const sk = config.params?.smoothK ?? 3;
-    const res = calculateStochasticSeries(candles, kp, dp, sk);
-    return {
-      id: config.id,
-      typeId,
-      label: `Stoch (${kp}, ${dp}, ${sk})`,
-      pane: 'oscillator',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: sanitizeLinePoints(res.k) },
-        { key: 'signal', color: '#EC4899', lineWidth: 1, lineStyle: 'solid', data: sanitizeLinePoints(res.d) },
-      ],
-    };
-  }
-  if (typeId === 'adx') {
-    const period = config.params?.period ?? 14;
-    const res = calculateAdxSeries(candles, period);
-    return {
-      id: config.id,
-      typeId,
-      label: `ADX (${period})`,
-      pane: 'oscillator',
-      lines: [
-        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: sanitizeLinePoints(res.adx) },
-        { key: 'plusDi', color: '#10B981', lineWidth: 1, lineStyle: 'solid', data: sanitizeLinePoints(res.plusDi) },
-        { key: 'minusDi', color: '#EF4444', lineWidth: 1, lineStyle: 'solid', data: sanitizeLinePoints(res.minusDi) },
-      ],
-    };
-  }
-  if (typeId === 'ichimoku') {
-    const tenkan = config.params?.tenkanPeriod ?? config.params?.conversionPeriod ?? 9;
-    const kijun = config.params?.kijunPeriod ?? config.params?.basePeriod ?? 26;
-    const senkouB = config.params?.senkouBPeriod ?? config.params?.spanBPeriod ?? 52;
-    const displacement = config.params?.displacement;
-    const res = calculateIchimokuSeries(candles, tenkan, kijun, senkouB, displacement);
-    const tenkanColor = color !== '#3B82F6' ? color : '#06B6D4';
-    return {
-      id: config.id,
-      typeId,
-      label: `Ichimoku (${tenkan}, ${kijun}, ${senkouB})`,
-      pane: 'overlay',
-      lines: [
-        { key: 'tenkan', color: tenkanColor, lineWidth: mainWidth === 2 ? 1 : mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: sanitizeLinePoints(res.tenkan) },
-        { key: 'kijun', color: '#EC4899', lineWidth: 1, lineStyle: 'solid', data: sanitizeLinePoints(res.kijun) },
-        { key: 'spanA', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.spanA) },
-        { key: 'spanB', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.spanB) },
-        { key: 'chikou', color: '#A855F7', lineWidth: 1, lineStyle: 'solid', data: sanitizeLinePoints(res.chikou) },
-      ],
-    };
-  }
-  if (typeId === 'obv') {
-    return {
-      id: config.id,
-      typeId,
-      label: 'OBV',
-      pane: 'oscillator',
-      lines: [
-        {
-          key: 'main',
-          color,
-          lineWidth: mainWidth,
-          dashed: mainDashed,
-          lineStyle: mainStyle,
-          isPrimary: true,
-          data: sanitizeLinePoints(calculateObvPoints(candles)),
-        },
-      ],
-    };
-  }
-  if (typeId === 'pivot') {
-    const res = calculatePivotPoints(candles, {
-      resetTimezone: config.resetTimezone,
-      provider: context?.provider,
-      symbol: context?.symbol,
-      instrumentId: context?.instrumentId,
-    });
-    return {
-      id: config.id,
-      typeId,
-      label: 'Floor Pivots (P, R1/S1, R2/S2)',
-      pane: 'overlay',
-      lines: [
-        { key: 'pivot', color: color || '#EAB308', lineWidth: mainWidth === 2 ? 1 : mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: sanitizeLinePoints(res.pivot) },
-        { key: 'r1', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.r1) },
-        { key: 's1', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.s1) },
-        { key: 'r2', color: '#DC2626', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.r2) },
-        { key: 's2', color: '#059669', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.s2) },
-      ],
-    };
-  }
   if (typeId === 'cvd') {
     const resetOnSession = (config.params?.resetSession ?? 1) === 1;
     const sessionTimezone = config.resetTimezone;
@@ -4233,41 +2760,6 @@ function computeIndicatorSeriesUncached(
       divergences: res.divergences,
     };
   }
-  if (typeId === 'bar_delta') {
-    const upColor = config.upColor || '#089981';
-    const downColor = config.downColor || '#F23645';
-    const res = computeBarDeltaSeries(candles);
-    const provenanceLabel =
-      res.deltaProvenance === 'FOOTPRINT'
-        ? 'Real Δ'
-        : res.deltaProvenance === 'MIXED'
-          ? 'Mixed Δ'
-          : 'OHLCV Δ';
-    return {
-      id: config.id,
-      typeId,
-      label: `Delta (Max/Min Wicks) · ${provenanceLabel}`,
-      pane: 'oscillator',
-      lines: [
-        {
-          key: 'zero',
-          color: 'rgba(120, 123, 134, 0.45)',
-          lineWidth: 1,
-          dashed: true,
-          lineStyle: 'dashed',
-          data: sanitizeLinePoints(res.zeroLine),
-        },
-      ],
-      candles: [
-        {
-          key: 'main',
-          upColor,
-          downColor,
-          data: res.candles,
-        },
-      ],
-    };
-  }
   if (typeId === 'pace_of_tape') {
     const lookback = config.params?.lookback ?? config.params?.period ?? 20;
     const res = calculatePaceOfTapeSeries(candles, lookback);
@@ -4281,10 +2773,6 @@ function computeIndicatorSeriesUncached(
         { key: 'zero', color: 'rgba(245, 158, 11, 0.55)', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: sanitizeLinePoints(res.threshold) },
       ],
     };
-  }
-  if (typeId === 'bar_statistics') {
-    // Rendered natively by BarStatsMatrixOverlay aligned below the chart plot.
-    return null;
   }
   return null;
 }

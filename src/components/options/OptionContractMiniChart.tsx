@@ -17,6 +17,8 @@ export interface OptionContractMiniChartProps {
   };
   underlyingPrice?: number;
   currencySymbol?: string;
+  instrumentId?: string;
+  provider?: string;
   isDark?: boolean;
   onOpenInMainTab: () => void;
 }
@@ -34,6 +36,8 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
   contract,
   underlyingPrice,
   currencySymbol = '$',
+  instrumentId,
+  provider,
   isDark = true,
   onOpenInMainTab,
 }) => {
@@ -42,15 +46,20 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
   const [realCandles, setRealCandles] = useState<MiniCandle[] | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
 
-  // Fetch real option candles from FYERS/Deribit/analytical backend (limit: 50 hits backendClient seriesCache!)
+  // Fetch real option candles from FYERS/CoinDCX/Deribit backend (limit: 50 hits backendClient seriesCache!)
   useEffect(() => {
     let cancelled = false;
     setRealCandles(null);
     setHoveredCandle(null);
     setIsLoading(true);
 
+    const resolvedInstrumentId =
+      instrumentId ||
+      (provider?.toUpperCase() === 'COINDCX' ? `COINDCX:OPTIONS:${contract.symbol}` : undefined);
+
     backendClient
       .fetchCandles({
+        ...(resolvedInstrumentId ? { instrumentId: resolvedInstrumentId } : {}),
         symbol: contract.symbol,
         timeframe: activeTf,
         limit: 50,
@@ -85,7 +94,7 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
     return () => {
       cancelled = true;
     };
-  }, [contract.symbol, activeTf]);
+  }, [contract.symbol, instrumentId, provider, activeTf]);
 
   const initialPriceRef = React.useRef<number>(contract.price);
   React.useEffect(() => {

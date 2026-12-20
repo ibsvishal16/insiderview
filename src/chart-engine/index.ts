@@ -145,9 +145,17 @@ export {
 } from './volume-series';
 
 export {
+  runLocalPythonStrategy,
+  type LocalPythonCandleInput,
+  type LocalPythonRunInput,
+} from './local-python-strategy-engine';
+
+export {
   VOLUME_BUBBLES_DAY_MS,
   VOLUME_BUBBLES_MIN_LOOKBACK_DAYS,
   alignBubbleBucketOpenMs,
+  computeAdaptiveBubbleFloors,
+  computeAdaptivePriceStep,
   computeBubblePercentile,
   computeVolumeBubbles,
   declutterAndPositionBubbles,
@@ -159,10 +167,13 @@ export {
   formatCompactNotional,
   inferBubbleCandleIntervalMs,
   isForexInstrument,
+  mergeInstitutionalLiveSweeps,
   normalizeAndDeduplicateBubbleTrades,
   resolveBubbleScreenXY,
+  type AdaptiveBubbleFloors,
   type BubbleCandidate,
   type BubbleCoordinateProjector,
+  type MergedLiveSweepPrint,
   type PersistedLargeOrderBubble,
   type PositionedBubble,
   type StoredBubbleTrade,
@@ -257,5 +268,45 @@ export {
   type CandlePixelLodColumn,
   type ChartRenderStats,
 } from '../tv-engine';
+
+export {
+  L2ColumnRingBuffer,
+  LocalL2BookSynchronizer,
+  dequantizeTickIdxToPrice,
+  deserializePersistedRecordToNormalizedL2,
+  filterPersistedL2HistoryByReplayCutoff,
+  inferDepthCapabilityFromProvider,
+  inferTickPrecision,
+  isPriceIdxWithinReportedWindow,
+  normalizeTradeTick,
+  packLevelsToFloat64Array,
+  quantizePriceToTickIdx,
+  serializeNormalizedL2ToPersistedRecord,
+  unpackSnapshotLevels,
+  type L2ColumnRingBufferOptions,
+  type LocalL2BookSynchronizerOptions,
+} from './l2-orderbook-engine';
+
+export {
+  L2_PACKED_LEVEL_STRIDE,
+  L2_SIDE_ASK,
+  L2_SIDE_BID,
+  type BinanceDepthRestSnapshotRaw,
+  type BinanceDepthWsDiffRaw,
+  type FyersShallowDepthRaw,
+  type FyersShallowLevelRaw,
+  type FyersTbtDepthPacketRaw,
+  type FyersTbtLevelRaw,
+  type L2BookSide,
+  type L2DepthCapability,
+  type L2LevelTuple,
+  type L2QuantizedColumnSlice,
+  type L2SyncActionResult,
+  type L2SynchronizerMetrics,
+  type NormalizedL2Diff,
+  type NormalizedL2Snapshot,
+  type NormalizedTradeTick,
+  type PersistedL2DepthRecord,
+} from '../types/l2Heatmap';
 
 

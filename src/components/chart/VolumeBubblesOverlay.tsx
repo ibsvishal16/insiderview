@@ -2,14 +2,12 @@ import React, {
   forwardRef,
   useCallback,
   useEffect,
-  useId,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from 'react';
-import { flushSync } from 'react-dom';
 import { backendClient } from '../../services/backend-client';
 import {
   computeReplayCutoffTimestampMs,
@@ -47,10 +45,15 @@ import {
 } from '../../chart-engine/volume-bubbles';
 import { playBigTradeChime } from '../../utils/bigTradesAudio';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
-import { SvgBubbleLayer } from './bubble-layout';
+import {
+  drawBubblesToCanvas,
+  hitTestCanvasBubble,
+  type CanvasBubbleRenderStyle,
+} from './bubble-layout';
 
 export interface VolumeBubblesOverlayHandle {
   syncNow: (useFlushSync?: boolean) => void;
+  getRenderedBubbles: () => readonly PositionedBubble[];
 }
 
 interface VolumeBubblesOverlayProps {
@@ -67,11 +70,15 @@ interface VolumeBubblesOverlayProps {
   svgTick: number;
 }
 
-const sourceTag = (src: PositionedBubble['source']): string => {
-  if (src === 'WHALE_ALERT') return 'WHALE PRINT';
-  if (src === 'LIVE_TRADE') return 'LIVE TAPE';
-  if (src === 'FOOTPRINT_CLUSTER') return 'FOOTPRINT PEAK';
-  return 'VOLUME SPIKE';
+const sourceTag = (b: PositionedBubble): string => {
+  if (b.source === 'WHALE_ALERT') return 'WHALE PRINT';
+  if (b.source === 'LIVE_TRADE') {
+    return b.isSweep && b.priceLevelsSwept >= 2
+      ? `SWEEP · ${b.priceLevelsSwept} LVLS`
+      : 'LIVE TAPE';
+  }
+  if (b.source === 'FOOTPRINT_CLUSTER') return 'FOOTPRINT PEAK';
+  return 'BAR SPIKE (EST)';
 };
 
 function mergeRetainedLiveTrades(
@@ -112,15 +119,6 @@ const EMPTY_PERSISTED_ORDERS: PersistedLargeOrderBubble[] = [];
 const EMPTY_CANONICAL_CANDLES: CanonicalCandle[] = [];
 const EMPTY_FP_MAP: Map<number, FootprintCandle> = new Map();
 
-const getBubbleItemTestId = (b: PositionedBubble): string =>
-  b.isLivePrint
-    ? b.side === 'BUY'
-      ? 'chart-3d-ball-buy'
-      : 'chart-3d-ball-sell'
-    : b.side === 'BUY'
-      ? 'chart-volume-bubble-buy'
-      : 'chart-volume-bubble-sell';
-
 export const VolumeBubblesOverlay = React.memo(
   forwardRef<VolumeBubblesOverlayHandle, VolumeBubblesOverlayProps>(
   function VolumeBubblesOverlay(
@@ -139,8 +137,8 @@ export const VolumeBubblesOverlay = React.memo(
     },
     ref,
   ) {
-    const rawUid = useId();
-    const scopeId = rawUid.replace(/[^a-zA-Z0-9_-]/g, '');
+    const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const displayBubblesRef = useRef<PositionedBubble[]>([]);
 
     const showLargeOrderBubbles = useAppStore((s) => Boolean(s.chartSettings.showLargeOrderBubbles));
     const bigTradesMinQty = useAppStore((s) => s.chartSettings.bigTradesMinQty ?? 0);
@@ -166,10 +164,9 @@ export const VolumeBubblesOverlay = React.memo(
     const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
     const isReplayActive = useAppStore((s) => s.isReplayActive);
     const connectionState = useAppStore((s) => s.connectionState);
-    const [hoveredBubbleKey, setHoveredBubbleKey] = useState<string | null>(null);
-    const handleHoverBubble = useCallback((b: PositionedBubble | null) => {
-      setHoveredBubbleKey(b ? b.key : null);
-    }, []);
+    const [hoveredBubble, setHoveredBubble] = useState<PositionedBubble | null>(null);
+    const hoveredBubbleRef = useRef<PositionedBubble | null>(null);
+    hoveredBubbleRef.current = hoveredBubble;
     const alertedLiveKeysRef = useRef<Set<string>>(new Set());
     const hasSeededLiveAlertsRef = useRef<boolean>(false);
     const liveAlertFloorMsRef = useRef<number>(Date.now());
@@ -190,46 +187,27 @@ export const VolumeBubblesOverlay = React.memo(
     const enabled = showLargeOrderBubbles && !isForexInstrument(instrument, targetInstrumentId);
     const enabledRef = useRef(enabled);
     enabledRef.current = enabled;
-    const [paintTick, setPaintTick] = useState(0);
-    const isCommittingRef = useRef(true);
-    isCommittingRef.current = true;
     const lastLiveTradeEventMsRef = useRef<number>(0);
     const lastViewportSigRef = useRef<string>('');
-
-    useLayoutEffect(() => {
-      isCommittingRef.current = false;
-    });
-
-    const scheduleCoalescedPaint = useCallback((useFlushSync = false) => {
-      if (!enabledRef.current) return;
-      const bump = () => setPaintTick((t) => (t + 1) % 1_000_000_000);
-      if (useFlushSync && !isCommittingRef.current) {
-        try {
-          flushSync(bump);
-          return;
-        } catch {
-          // Fall back to scheduled update if called from an unsupported lifecycle context
-        }
-      }
-      bump();
-    }, []);
+    const repaintCanvasRef = useRef<() => void>(() => {});
 
     useImperativeHandle(
       ref,
       () => ({
-        syncNow: (useFlushSync = false) => {
+        syncNow: () => {
           const ctrl = controllerRef.current;
           if (ctrl && typeof ctrl.getViewportSyncSignature === 'function') {
             lastViewportSigRef.current = ctrl.getViewportSyncSignature();
           }
-          scheduleCoalescedPaint(useFlushSync);
+          repaintCanvasRef.current();
         },
+        getRenderedBubbles: () => displayBubblesRef.current,
       }),
-      [controllerRef, scheduleCoalescedPaint],
+      [controllerRef],
     );
 
     // Direct controller subscription so scale mode switches (Log / % / Auto), price-axis drags,
-    // and pan/zoom always re-project Volume Bubbles immediately even if mounted outside workspace.
+    // and pan/zoom repaint the HiDPI canvas imperatively with ZERO React re-renders.
     const activeController = controllerRef.current;
     useEffect(() => {
       if (!enabled || !activeController) return;
@@ -241,7 +219,7 @@ export const VolumeBubblesOverlay = React.memo(
             : '';
         if (nextSig && nextSig === lastViewportSigRef.current) return;
         lastViewportSigRef.current = nextSig;
-        scheduleCoalescedPaint(false);
+        repaintCanvasRef.current();
       };
       const unsubRange =
         typeof activeController.subscribeVisibleRangeChange === 'function'
@@ -255,7 +233,7 @@ export const VolumeBubblesOverlay = React.memo(
         unsubRange();
         unsubAfterPaint();
       };
-    }, [enabled, activeController, scheduleCoalescedPaint]);
+    }, [enabled, activeController]);
 
     const minQty = Math.max(0, Number(bigTradesMinQty) || 0);
     const maxQty = Math.max(0, Number(bigTradesMaxQty) || 0);
@@ -300,12 +278,12 @@ export const VolumeBubblesOverlay = React.memo(
     // Clear hover state whenever overlay is disabled or timeframe changes
     useEffect(() => {
       if (!enabled) {
-        setHoveredBubbleKey(null);
+        setHoveredBubble(null);
       }
     }, [enabled]);
 
     useEffect(() => {
-      setHoveredBubbleKey(null);
+      setHoveredBubble(null);
     }, [timeframe]);
 
     // Suppress stale replay-exit burst chimes when transitioning out of Replay
@@ -324,7 +302,7 @@ export const VolumeBubblesOverlay = React.memo(
       alertedLiveKeysRef.current.clear();
       hasSeededLiveAlertsRef.current = false;
       liveAlertFloorMsRef.current = Date.now();
-      setHoveredBubbleKey(null);
+      setHoveredBubble(null);
       setLiveTradesState({ owner: targetInstrumentId, items: [] });
       setPersistedState({ owner: targetInstrumentId, items: [] });
       setBase1mState({ owner: targetInstrumentId, items: [] });
@@ -885,7 +863,7 @@ export const VolumeBubblesOverlay = React.memo(
 
     const isDerivedChart = usesLogicalOrderflowTimeMap(activeChartType);
 
-    // STAGE 2: Ultra-fast projection-only memo (< 0.2ms on 60/120Hz pan/zoom & Log/% scale toggle!)
+    // STAGE 2: Imperative HiDPI Canvas projection & painting (< 0.3ms on 60/120Hz pan/zoom & Log/% scale toggle!)
     const marketContext = useMemo(
       () => ({
         symbol: targetSymbol,
@@ -896,31 +874,118 @@ export const VolumeBubblesOverlay = React.memo(
       [targetSymbol, instrument?.dataProvider, instrument?.assetCategory, providerFamily, targetInstrumentId],
     );
 
-    const displayBubbles = useMemo<PositionedBubble[]>(() => {
+    const canvasVisible = enabled && !hidden;
+    const layerOpacity =
+      typeof bigTradesOpacity === 'number' && Number.isFinite(bigTradesOpacity)
+        ? Math.max(0.1, Math.min(1, bigTradesOpacity))
+        : 1;
+
+    const renderParamsRef = useRef<{
+      visible: boolean;
+      candidates: BubbleCandidate[];
+      candles: CanonicalCandle[];
+      plotBounds: { left: number; top: number; width: number; height: number };
+      minQty: number;
+      sizeMode: typeof bigTradesSizeMode;
+      minRadius: number;
+      maxRadius: number;
+      isDerivedChart: boolean;
+      precomputedIntervalMs: number;
+      timeframe: Timeframe;
+      marketContext: typeof marketContext;
+      style: CanvasBubbleRenderStyle;
+    }>({
+      visible: canvasVisible,
+      candidates: bubbleCandidates,
+      candles,
+      plotBounds,
+      minQty,
+      sizeMode: bigTradesSizeMode,
+      minRadius: bigTradesMinRadius,
+      maxRadius: bigTradesMaxRadius,
+      isDerivedChart,
+      precomputedIntervalMs,
+      timeframe,
+      marketContext,
+      style: {
+        shape: bigTradesShape,
+        whaleHighlight: bigTradesWhaleHighlight,
+        buyColor: bigTradesBuyColor,
+        sellColor: bigTradesSellColor,
+        opacity: layerOpacity,
+      },
+    });
+
+    renderParamsRef.current = {
+      visible: canvasVisible,
+      candidates: bubbleCandidates,
+      candles,
+      plotBounds,
+      minQty,
+      sizeMode: bigTradesSizeMode,
+      minRadius: bigTradesMinRadius,
+      maxRadius: bigTradesMaxRadius,
+      isDerivedChart,
+      precomputedIntervalMs,
+      timeframe,
+      marketContext,
+      style: {
+        shape: bigTradesShape,
+        whaleHighlight: bigTradesWhaleHighlight,
+        buyColor: bigTradesBuyColor,
+        sellColor: bigTradesSellColor,
+        opacity: layerOpacity,
+      },
+    };
+
+    const recomputeAndPaintCanvas = useCallback(() => {
+      const p = renderParamsRef.current;
+      const positioned =
+        p.visible && p.candidates.length > 0
+          ? declutterAndPositionBubbles(p.candidates, {
+              candles: p.candles,
+              controller: controllerRef.current,
+              plotBounds: p.plotBounds,
+              minQty: p.minQty,
+              sizeMode: p.sizeMode,
+              minRadius: p.minRadius,
+              maxRadius: p.maxRadius,
+              isDerivedChart: p.isDerivedChart,
+              precomputedIntervalMs: p.precomputedIntervalMs,
+              timeframe: p.timeframe,
+              marketContext: p.marketContext,
+            })
+          : [];
+      displayBubblesRef.current = positioned;
+      drawBubblesToCanvas(canvasRef.current, p.plotBounds, positioned, p.visible, p.style);
+
+      // Keep hover HUD synchronized if the currently hovered bubble moved or scrolled out of view
+      const prevHovered = hoveredBubbleRef.current;
+      if (prevHovered) {
+        const updated = positioned.find((b) => b.key === prevHovered.key) ?? null;
+        if (
+          !updated ||
+          Math.abs(updated.x - prevHovered.x) > 0.5 ||
+          Math.abs(updated.y - prevHovered.y) > 0.5
+        ) {
+          setHoveredBubble(updated);
+        }
+      }
+    }, [controllerRef]);
+
+    repaintCanvasRef.current = recomputeAndPaintCanvas;
+
+    useLayoutEffect(() => {
       void svgTick;
-      void paintTick;
       void priceScaleMode;
       void logScale;
       void autoScale;
-      if (!enabled || bubbleCandidates.length === 0) return [];
-      return declutterAndPositionBubbles(bubbleCandidates, {
-        candles,
-        controller: controllerRef.current,
-        plotBounds,
-        minQty,
-        sizeMode: bigTradesSizeMode,
-        minRadius: bigTradesMinRadius,
-        maxRadius: bigTradesMaxRadius,
-        isDerivedChart,
-        precomputedIntervalMs,
-        timeframe,
-        marketContext,
-      });
+      recomputeAndPaintCanvas();
     }, [
-      enabled,
+      recomputeAndPaintCanvas,
+      canvasVisible,
       bubbleCandidates,
       candles,
-      controllerRef,
       plotBounds,
       minQty,
       bigTradesSizeMode,
@@ -930,28 +995,67 @@ export const VolumeBubblesOverlay = React.memo(
       precomputedIntervalMs,
       timeframe,
       marketContext,
+      bigTradesShape,
+      bigTradesWhaleHighlight,
+      bigTradesBuyColor,
+      bigTradesSellColor,
+      layerOpacity,
       priceScaleMode,
       logScale,
       autoScale,
       svgTick,
-      paintTick,
     ]);
 
-    const hoveredBubble = useMemo(
-      () => (hoveredBubbleKey ? displayBubbles.find((b) => b.key === hoveredBubbleKey) ?? null : null),
-      [displayBubbles, hoveredBubbleKey],
-    );
+    // Zero-overhead passive hover hit-testing on the chart container without stealing pointer events from pan/zoom
+    useEffect(() => {
+      if (!canvasVisible) return;
+      const canvas = canvasRef.current;
+      const host = canvas?.parentElement;
+      if (!canvas || !host) return;
+
+      const onMouseMove = (e: MouseEvent) => {
+        const bubbles = displayBubblesRef.current;
+        if (bubbles.length === 0) {
+          if (hoveredBubbleRef.current !== null) setHoveredBubble(null);
+          return;
+        }
+        const rect = canvas.getBoundingClientRect();
+        const localX = e.clientX - rect.left;
+        const localY = e.clientY - rect.top;
+        if (localX < 0 || localY < 0 || localX > rect.width || localY > rect.height) {
+          if (hoveredBubbleRef.current !== null) setHoveredBubble(null);
+          return;
+        }
+        const matched = hitTestCanvasBubble(bubbles, localX, localY);
+        const prevKey = hoveredBubbleRef.current?.key ?? null;
+        const nextKey = matched?.key ?? null;
+        if (prevKey !== nextKey) {
+          setHoveredBubble(matched);
+        }
+      };
+
+      const onMouseLeave = () => {
+        if (hoveredBubbleRef.current !== null) setHoveredBubble(null);
+      };
+
+      host.addEventListener('mousemove', onMouseMove, { passive: true });
+      host.addEventListener('mouseleave', onMouseLeave, { passive: true });
+      return () => {
+        host.removeEventListener('mousemove', onMouseMove);
+        host.removeEventListener('mouseleave', onMouseLeave);
+      };
+    }, [canvasVisible]);
 
     const isLight = appTheme === 'light';
     const plotW = plotBounds.width || 600;
-    const preferLeftHud = hoveredBubble ? hoveredBubble.x + hoveredBubble.radius + 210 > plotW : false;
+    const preferLeftHud = hoveredBubble ? hoveredBubble.x + hoveredBubble.radius + 224 > plotW : false;
     const hudLeft = hoveredBubble
       ? Math.max(
           (plotBounds.left ?? 0) + 8,
           Math.min(
-            (plotBounds.left ?? 0) + plotW - 210,
+            (plotBounds.left ?? 0) + plotW - 224,
             preferLeftHud
-              ? (plotBounds.left ?? 0) + hoveredBubble.x - hoveredBubble.radius - 204
+              ? (plotBounds.left ?? 0) + hoveredBubble.x - hoveredBubble.radius - 218
               : (plotBounds.left ?? 0) + hoveredBubble.x + hoveredBubble.radius + 10,
           ),
         )
@@ -960,29 +1064,40 @@ export const VolumeBubblesOverlay = React.memo(
       ? Math.max(
           (plotBounds.top ?? 0) + 8,
           Math.min(
-            (plotBounds.top ?? 0) + (plotBounds.height || 400) - 110,
-            (plotBounds.top ?? 0) + hoveredBubble.y - 44,
+            (plotBounds.top ?? 0) + (plotBounds.height || 400) - 134,
+            (plotBounds.top ?? 0) + hoveredBubble.y - 52,
           ),
         )
       : 0;
 
+    const showHoveredSplit =
+      hoveredBubble !== null &&
+      Number.isFinite(hoveredBubble.buyRatio) &&
+      hoveredBubble.buyRatio > 0.01 &&
+      hoveredBubble.buyRatio < 0.99;
+    const buyPct = hoveredBubble ? Math.round(hoveredBubble.buyRatio * 100) : 0;
+    const sellPct = hoveredBubble ? Math.max(0, 100 - buyPct) : 0;
+    const netDeltaPct = buyPct - sellPct;
+
     return (
       <>
-        <SvgBubbleLayer
-          testId="volume-bubbles-overlay"
-          scopeId={scopeId}
-          enabled={enabled && !hidden}
-          plotBounds={plotBounds}
-          bubbles={displayBubbles}
-          opacity={bigTradesOpacity}
-          shape={bigTradesShape}
-          whaleHighlight={bigTradesWhaleHighlight}
-          buyColor={bigTradesBuyColor}
-          sellColor={bigTradesSellColor}
-          getItemTestId={getBubbleItemTestId}
-          onHoverBubble={handleHoverBubble}
+        <canvas
+          ref={canvasRef}
+          data-testid="volume-bubbles-overlay"
+          data-renderer="canvas"
+          style={{
+            position: 'absolute',
+            top: plotBounds.top ?? 0,
+            left: plotBounds.left ?? 0,
+            width: plotBounds.width || '100%',
+            height: plotBounds.height || '100%',
+            pointerEvents: 'none',
+            zIndex: 15,
+            opacity: layerOpacity,
+            contain: 'strict',
+          }}
         />
-        {enabled && hoveredBubble && (
+        {canvasVisible && hoveredBubble && (
           <div
             data-testid="bigtrade-hover-hud"
             style={{
@@ -991,7 +1106,7 @@ export const VolumeBubblesOverlay = React.memo(
               top: hudTop,
               zIndex: 42,
               pointerEvents: 'none',
-              minWidth: 192,
+              minWidth: 208,
               padding: '7px 10px',
               borderRadius: 8,
               background: isLight ? 'rgba(255,255,255,0.96)' : 'rgba(13, 18, 29, 0.94)',
@@ -1025,7 +1140,7 @@ export const VolumeBubblesOverlay = React.memo(
                   color: isLight ? '#475569' : '#94a3b8',
                 }}
               >
-                {sourceTag(hoveredBubble.source)}
+                {sourceTag(hoveredBubble)}
               </span>
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', rowGap: 2, columnGap: 10, fontSize: 10.5 }}>
@@ -1043,6 +1158,30 @@ export const VolumeBubblesOverlay = React.memo(
               <span style={{ opacity: 0.65 }}>Time</span>
               <span style={{ textAlign: 'right', opacity: 0.85 }}>{formatBubbleTimestamp(hoveredBubble.timestampMs, true)}</span>
             </div>
+            {showHoveredSplit && (
+              <div style={{ marginTop: 6, paddingTop: 5, borderTop: isLight ? '1px solid rgba(15,23,42,0.08)' : '1px solid rgba(148,163,184,0.14)' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 9.5, marginBottom: 3 }}>
+                  <span style={{ color: bigTradesBuyColor, fontWeight: 600 }}>{buyPct}% Buy</span>
+                  <span style={{ opacity: 0.75, fontWeight: 600 }}>
+                    {netDeltaPct > 0 ? `Δ +${netDeltaPct}%` : netDeltaPct < 0 ? `Δ ${netDeltaPct}%` : 'Δ 0%'}
+                  </span>
+                  <span style={{ color: bigTradesSellColor, fontWeight: 600 }}>{sellPct}% Sell</span>
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    width: '100%',
+                    height: 4,
+                    borderRadius: 99,
+                    overflow: 'hidden',
+                    background: isLight ? 'rgba(15,23,42,0.1)' : 'rgba(148,163,184,0.2)',
+                  }}
+                >
+                  <div style={{ width: `${buyPct}%`, background: bigTradesBuyColor }} />
+                  <div style={{ width: `${sellPct}%`, background: bigTradesSellColor }} />
+                </div>
+              </div>
+            )}
           </div>
         )}
       </>

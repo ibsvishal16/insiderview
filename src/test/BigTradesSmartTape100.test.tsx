@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import {
   DEFAULT_CHART_SETTINGS,
   sanitizeChartSettings,
@@ -16,10 +16,8 @@ import {
 import { playBigTradeChime } from '../utils/bigTradesAudio';
 import { SvgBubbleLayer } from '../components/chart/bubble-layout';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
-import { TimeSalesPanel } from '../components/layout/TimeSalesPanel';
 import { useAppStore } from '../store/useAppStore';
-import { backendClient } from '../services/backend-client';
-import type { CanonicalCandle, TimeSalesResponse, TimeSalesTradeRecord } from '../types/market';
+import type { CanonicalCandle, TimeSalesTradeRecord } from '../types/market';
 
 const BASE_MS = Date.UTC(2026, 5, 1, 10, 0, 0);
 
@@ -224,59 +222,8 @@ describe('100% ATAS Big Trades & Smart Tape Suite', () => {
     expect(st.bigTradesLabelMode).toBe('both');
   });
 
-  it('renders Smart Tape ATAS controls (Pause/Freeze, Big Only, Max Size, Iceberg badge, Milliseconds, Notional Value)', async () => {
-    const mockResp: TimeSalesResponse = {
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      count: 4,
-      trades: [
-        makeTrade('i3', 95_000, 0.5, 'BUY', 5_060),
-        makeTrade('i2', 95_000, 0.5, 'BUY', 5_040),
-        makeTrade('i1', 95_000, 0.5, 'BUY', 5_020),
-        makeTrade('small1', 94_995, 0.02, 'SELL', 1_000),
-      ],
-    };
-    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue(mockResp);
-    act(() => {
-      useAppStore.setState({
-        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
-        isTimeSalesEnabled: true,
-        isReplayActive: false,
-      });
-    });
-
-    render(<TimeSalesPanel isCollapsed={false} />);
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-row-0')).toBeInTheDocument();
-    });
-
-    // Enable Sweep reconstruction -> 3 same-price fills merge into 1 Iceberg + Whale row!
-    fireEvent.click(screen.getByTestId('timesales-sweep-toggle-btn'));
-    expect(screen.getByTestId('timesales-sweep-window-select')).toBeInTheDocument();
-    expect(screen.getByTestId('timesales-group-price-btn')).toBeInTheDocument();
-    expect(screen.getByTestId('timesales-iceberg-badge')).toHaveTextContent('ICE');
-    expect(screen.getByTestId('timesales-row-0')).toHaveAttribute('data-whale', 'true');
-    expect(screen.getByTestId('timesales-row-0')).toHaveAttribute('data-iceberg', 'true');
-
-    // Toggle Big Only -> small 0.02 print disappears, Whale/Iceberg row stays!
-    fireEvent.click(screen.getByTestId('timesales-big-only-btn'));
-    expect(screen.getByTestId('timesales-row-0')).toBeInTheDocument();
-    expect(screen.queryByTestId('timesales-row-1')).not.toBeInTheDocument();
-
-    // Toggle Milliseconds & Pause/Resume
-    fireEvent.click(screen.getByTestId('timesales-ms-toggle-btn'));
-    expect(screen.getByTestId('timesales-row-0').textContent).toMatch(/\.\d{3}/);
-    fireEvent.click(screen.getByTestId('timesales-pause-btn'));
-    fireEvent.click(screen.getByTestId('timesales-pause-btn'));
-    expect(screen.getByTestId('timesales-smart-telemetry')).toHaveTextContent(/Whales:/);
-  });
-
-  it('prevents sweep chaining past total windowMs span and reconstructs sweeps BEFORE minSize filtering', async () => {
-    // 1. Unit: adjacent deltas 150ms and 130ms <= 200ms, but total span 280ms > 200ms -> must split into 2 rows!
+  it('prevents sweep chaining past total windowMs span', () => {
+    // Adjacent deltas 150ms and 130ms <= 200ms, but total span 280ms > 200ms -> must split into 2 rows!
     const chained = [
       makeTrade('c3', 95_020, 0.5, 'BUY', 1_280),
       makeTrade('c2', 95_010, 0.5, 'BUY', 1_150),
@@ -286,101 +233,6 @@ describe('100% ATAS Big Trades & Smart Tape Suite', () => {
     expect(fixedRows.length).toBe(2);
     expect(fixedRows[0].fillCount).toBe(2);
     expect(fixedRows[1].fillCount).toBe(1);
-
-    // 2. Integration: 3 sequential 0.4 BTC BUY fills merge to 1.2 BTC BEFORE minSize=1.0 filter runs!
-    const mockResp: TimeSalesResponse = {
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      count: 4,
-      trades: [
-        makeTrade('sw3', 95_020, 0.4, 'BUY', 2_060),
-        makeTrade('sw2', 95_010, 0.4, 'BUY', 2_030),
-        makeTrade('sw1', 95_000, 0.4, 'BUY', 2_000),
-        makeTrade('small-sell', 94_990, 0.3, 'SELL', 1_000),
-      ],
-    };
-    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue(mockResp);
-    act(() => {
-      useAppStore.setState({
-        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
-        isTimeSalesEnabled: true,
-        isReplayActive: false,
-      });
-    });
-
-    render(<TimeSalesPanel isCollapsed={false} />);
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-row-0')).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByTestId('timesales-sweep-toggle-btn'));
-    fireEvent.change(screen.getByTestId('timesales-min-size-input'), { target: { value: '1' } });
-
-    expect(screen.getByTestId('timesales-row-0')).toBeInTheDocument();
-    expect(screen.getByTestId('timesales-sweep-badge')).toHaveTextContent('×3·3L');
-    expect(screen.queryByTestId('timesales-row-1')).not.toBeInTheDocument();
-  });
-
-  it('buffers frozen Smart Tape live prints cleanly and merges without duplicates on unfreeze', async () => {
-    const mockResp: TimeSalesResponse = {
-      instrumentId: 'BINANCE:SPOT:BTCUSDT',
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      count: 1,
-      trades: [makeTrade('init-1', 95_000, 0.5, 'BUY', 1_000)],
-    };
-    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue(mockResp);
-
-    const listeners = new Set<(ev: any) => void>();
-    (window as any).insiderview = {
-      ...(window as any).insiderview,
-      stream: {
-        ...((window as any).insiderview?.stream ?? {}),
-        onEvent: (cb: (ev: any) => void) => {
-          listeners.add(cb);
-          return () => listeners.delete(cb);
-        },
-      },
-    };
-
-    act(() => {
-      useAppStore.setState({
-        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
-        isTimeSalesEnabled: true,
-        isReplayActive: false,
-      });
-    });
-
-    render(<TimeSalesPanel isCollapsed={false} />);
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-row-0')).toBeInTheDocument();
-    });
-
-    // Freeze tape
-    fireEvent.click(screen.getByTestId('timesales-pause-btn'));
-    act(() => {
-      for (const cb of listeners) {
-        cb({ type: 'live_trade_update', payload: makeTrade('init-1', 95_000, 0.5, 'BUY', 1_000) }); // duplicate ignored
-        cb({ type: 'live_trade_update', payload: makeTrade('frozen-new-1', 95_100, 1.5, 'SELL', 5_000) });
-      }
-    });
-
-    // Frozen row count remains 1 until unfreeze
-    expect(screen.queryByTestId('timesales-row-1')).not.toBeInTheDocument();
-
-    // Unfreeze -> queued live print appears once, newest first
-    fireEvent.click(screen.getByTestId('timesales-pause-btn'));
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-row-1')).toBeInTheDocument();
-    });
-    expect(screen.getByTestId('timesales-row-0')).toHaveTextContent('95100.00');
   });
 
   it('infers UNCLASSIFIED side via tick rule, honors minNotional on historical spikes, preserves live bars, prevents Replay lookahead, and declutters dense prints in O(N)', () => {

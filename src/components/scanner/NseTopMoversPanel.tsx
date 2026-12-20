@@ -90,6 +90,7 @@ export const NseTopMoversPanel: React.FC<NseTopMoversPanelProps> = React.memo(({
     void loadMovers(universe, false);
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (useAppStore.getState().activeWorkspace !== 'scanner') return;
       void loadMovers(universe, true);
     }, 30_000);
     return () => window.clearInterval(timer);

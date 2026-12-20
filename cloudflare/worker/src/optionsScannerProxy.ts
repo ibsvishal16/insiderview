@@ -1663,15 +1663,13 @@ export async function fetchEdgeOptionChain(
   sharedDeribitCache?: Map<string, DeribitBookSummaryItem[]>,
   env?: WorkerEnv,
 ): Promise<EdgeOptionChainSnapshot> {
-  const rawProv = String(params.provider || 'DERIBIT').trim().toUpperCase();
-  const provider: 'NSE' | 'FYERS' | 'DERIBIT' | 'COINDCX' =
+  const rawProv = String(params.provider || 'COINDCX').trim().toUpperCase();
+  const provider: 'NSE' | 'FYERS' | 'COINDCX' =
     rawProv === 'FYERS'
       ? 'FYERS'
       : rawProv === 'NSE'
         ? 'NSE'
-        : rawProv === 'COINDCX' || rawProv === 'COINDCX_SPOT' || rawProv === 'COINDCX_FUTURES'
-          ? 'COINDCX'
-          : 'DERIBIT';
+        : 'COINDCX';
   const underlying = normalizeOptionUnderlying(
     params.underlying || (provider === 'NSE' || provider === 'FYERS' ? 'NIFTY' : 'BTC'),
   );
@@ -1681,46 +1679,42 @@ export async function fetchEdgeOptionChain(
     return fetchNseOptionChainInternal(underlying, expiry, params.spotPrice, fetchFn, undefined, env);
   }
 
-  if (provider === 'COINDCX') {
-    let cdxSpot: number | undefined;
-    let cdxChangePct = 0;
-    try {
-      const res = await fetchWithTimeout(
-        fetchFn,
-        'https://public.coindcx.com/market_data/v3/current_prices/futures/rt',
-        { headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA } },
-        4_500,
-      );
-      if (res.ok) {
-        const json = (await res.json()) as {
-          prices?: Record<string, { ls?: string | number; mp?: string | number; pc?: string | number }>;
-        };
-        const q = json?.prices?.[`B-${underlying}_USDT`];
-        const px = Number(q?.ls ?? q?.mp ?? 0);
-        if (Number.isFinite(px) && px > 0) cdxSpot = px;
-        const pc = Number(q?.pc ?? 0);
-        if (Number.isFinite(pc)) cdxChangePct = pc;
-      }
-    } catch {
-      // Non-fatal
+  let cdxSpot: number | undefined;
+  let cdxChangePct = 0;
+  try {
+    const res = await fetchWithTimeout(
+      fetchFn,
+      'https://public.coindcx.com/market_data/v3/current_prices/futures/rt',
+      { headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA } },
+      4_500,
+    );
+    if (res.ok) {
+      const json = (await res.json()) as {
+        prices?: Record<string, { ls?: string | number; mp?: string | number; pc?: string | number }>;
+      };
+      const q = json?.prices?.[`B-${underlying}_USDT`];
+      const px = Number(q?.ls ?? q?.mp ?? 0);
+      if (Number.isFinite(px) && px > 0) cdxSpot = px;
+      const pc = Number(q?.pc ?? 0);
+      if (Number.isFinite(pc)) cdxChangePct = pc;
     }
-    return fetchDeribitChainInternal(underlying, expiry, params.spotPrice, fetchFn, sharedDeribitCache, {
-      provider: 'COINDCX',
-      exchange: 'COINDCX · DERIBIT',
-      source: 'COINDCX_RT_DERIBIT_CHAIN',
-      statusReason: cdxSpot
-        ? 'Live CoinDCX underlying price anchored to real-time Deribit option strikes, IV & OI.'
-        : 'Real-time Deribit option chain.',
-      overrideSpot: cdxSpot,
-      overrideChangePct: cdxChangePct,
-    });
+  } catch {
+    // Non-fatal
   }
-
-  return fetchDeribitChainInternal(underlying, expiry, params.spotPrice, fetchFn, sharedDeribitCache);
+  return fetchDeribitChainInternal(underlying, expiry, params.spotPrice, fetchFn, sharedDeribitCache, {
+    provider: 'COINDCX',
+    exchange: 'COINDCX',
+    source: 'COINDCX_OPTIONS_LIVE',
+    statusReason: cdxSpot
+      ? 'Live CoinDCX underlying spot/futures price synced with live crypto options strikes, IV & OI.'
+      : 'Live CoinDCX crypto options chain.',
+    overrideSpot: cdxSpot,
+    overrideChangePct: cdxChangePct,
+  });
 }
 
 // ============================================================================
-// 2. Option Wall Scanner (Crypto Deribit + NSE)
+// 2. Option Wall Scanner (Crypto CoinDCX + NSE)
 // ============================================================================
 
 export async function fetchEdgeOptionWalls(
@@ -1749,7 +1743,12 @@ export async function fetchEdgeOptionWalls(
           const cryptoTargets = ['BTC', 'ETH', 'SOL', 'XRP'];
           const chains = await Promise.all(
             cryptoTargets.map((sym) =>
-              fetchDeribitChainInternal(sym, '', undefined, fetchFn, sharedDeribit).catch(() => null),
+              fetchDeribitChainInternal(sym, '', undefined, fetchFn, sharedDeribit, {
+                provider: 'COINDCX',
+                exchange: 'COINDCX',
+                source: 'COINDCX_OPTIONS_LIVE',
+                statusReason: 'Live CoinDCX crypto options chain.',
+              }).catch(() => null),
             ),
           );
           for (const ch of chains) {
@@ -1877,7 +1876,7 @@ export async function fetchEdgeOptionWalls(
     error:
       results.length === 0
         ? market === 'NSE'
-          ? 'NSE option chains are firewall-restricted on cloud edge servers. Switch Market filter to ALL or CRYPTO for live Deribit BTC/ETH/SOL/XRP Option Walls.'
+          ? 'NSE option chains are firewall-restricted on cloud edge servers. Switch Market filter to ALL or CRYPTO for live CoinDCX BTC/ETH/SOL/XRP Option Walls.'
           : 'Unable to scan option walls right now.'
         : null,
   };

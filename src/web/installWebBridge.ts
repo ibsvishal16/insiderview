@@ -234,8 +234,6 @@ function toMobileSymbolEntry(inst: Instrument): MobileSymbolEntry {
   let provider: MobileSymbolEntry['provider'] = 'BINANCE_SPOT';
   if (inst.dataProvider === 'FYERS' || inst.dataProvider === 'NSE') {
     provider = 'FYERS';
-  } else if (inst.dataProvider === 'DERIBIT') {
-    provider = 'DERIBIT';
   } else if (inst.dataProvider === 'EXNESS_API' || inst.productType === 'FOREX') {
     provider = 'EXNESS_API';
   } else if (inst.dataProvider === 'COINDCX' || String(inst.dataProvider).startsWith('COINDCX_')) {
@@ -419,6 +417,7 @@ function buildAuthSessionResponse(
     },
     workspace,
     cloudToken,
+    cloudRefreshToken: sharedCloudSyncClient.getState().refreshToken ?? null,
     cloudUser,
   };
 }
@@ -651,7 +650,8 @@ export function createWebBridge(): InsiderviewBridge {
     const wantsCoinDcx =
       rawId.startsWith('COINDCX:') ||
       rawId.startsWith('COINDCX_SPOT:') ||
-      rawId.startsWith('COINDCX_FUTURES:');
+      rawId.startsWith('COINDCX_FUTURES:') ||
+      rawId.startsWith('COINDCX_OPT:');
     const wantsNse =
       rawId.startsWith('FYERS:') ||
       rawId.startsWith('NSE:') ||
@@ -667,17 +667,17 @@ export function createWebBridge(): InsiderviewBridge {
       cleanSym === 'FINNIFTY' ||
       cleanSym === 'MIDCPNIFTY' ||
       cleanSym === 'SENSEX';
-    const isDeribitOption = /^[A-Z0-9_]+-\d{1,2}[A-Z]{3}\d{2}-\d+(?:\.\d+)?-[CP]$/.test(cleanSym);
+    const isCryptoOptionContract = /^[A-Z0-9_]+-\d{1,2}[A-Z]{3}\d{2}-\d+(?:\.\d+)?-[CP]$/.test(cleanSym);
 
-    if (isDeribitOption) {
+    if (isCryptoOptionContract) {
       return makeInst(
-        `DERIBIT:OPTIONS:${cleanSym}`,
+        `COINDCX:OPTIONS:${cleanSym}`,
         cleanSym,
-        `${cleanSym} (Deribit Option)`,
+        `${cleanSym} (CoinDCX Option)`,
         'OPTIONS',
         cleanSym.split('-')[0] || 'BTC',
         'USD',
-        'DERIBIT',
+        'COINDCX',
         'OPTIONS',
         cleanSym,
         0.05,
@@ -1246,20 +1246,109 @@ export function createWebBridge(): InsiderviewBridge {
     orderbook: {
       get: async (params): Promise<OrderBookSnapshotView> => {
         const inst = resolveInstrument(params.instrumentId, params.symbol);
+        const requestedDepth = Math.max(5, Math.min(5_000, Math.floor(params.depth ?? 100)));
+        const aggStep =
+          typeof params.aggregationStep === 'number' && Number.isFinite(params.aggregationStep) && params.aggregationStep > 0
+            ? params.aggregationStep
+            : 0;
+        const provUpper = String(inst.dataProvider || '').toUpperCase();
+        const isBinanceCrypto =
+          !isTestEnv &&
+          typeof fetch === 'function' &&
+          (provUpper === 'BINANCE' || provUpper === 'BINANCE_SPOT' || provUpper === 'BINANCE_FUTURES');
+
+        if (isBinanceCrypto) {
+          const cleanSym = inst.symbol.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+          const limitsToTry = requestedDepth > 1_000 ? [Math.min(5_000, requestedDepth), 1_000, 200] : [Math.min(1_000, requestedDepth), 200];
+          for (const lim of limitsToTry) {
+            const raw = await fetchJsonWithTimeout<{
+              lastUpdateId?: number;
+              bids?: Array<[string, string]>;
+              asks?: Array<[string, string]>;
+            }>(`https://data-api.binance.vision/api/v3/depth?symbol=${encodeURIComponent(cleanSym)}&limit=${lim}`, lim > 1_000 ? 6_000 : 3_500);
+            if (raw && (Array.isArray(raw.bids) || Array.isArray(raw.asks))) {
+              const bucketSide = (
+                rows: Array<[string, string]>,
+                side: 'BID' | 'ASK',
+              ) => {
+                const map = new Map<number, number>();
+                for (let i = 0; i < rows.length; i += 1) {
+                  const p = Number(rows[i][0]);
+                  const q = Number(rows[i][1]);
+                  if (!Number.isFinite(p) || !Number.isFinite(q) || p <= 0 || q <= 0) continue;
+                  const bp =
+                    aggStep > 0
+                      ? Number(
+                          ((side === 'BID' ? Math.floor(p / aggStep) : Math.ceil(p / aggStep)) * aggStep).toFixed(8),
+                        )
+                      : p;
+                  map.set(bp, (map.get(bp) ?? 0) + q);
+                }
+                const sorted = Array.from(map.entries())
+                  .sort((a, b) => (side === 'BID' ? b[0] - a[0] : a[0] - b[0]))
+                  .slice(0, requestedDepth);
+                let cum = 0;
+                return sorted.map(([price, quantity]) => {
+                  cum += quantity;
+                  return { price, quantity, total: cum };
+                });
+              };
+              const bids = bucketSide(Array.isArray(raw.bids) ? raw.bids : [], 'BID');
+              const asks = bucketSide(Array.isArray(raw.asks) ? raw.asks : [], 'ASK');
+              if (bids.length > 0 || asks.length > 0) {
+                const nowMs = Date.now();
+                const bestBid = bids.length > 0 ? bids[0].price : null;
+                const bestAsk = asks.length > 0 ? asks[0].price : null;
+                const spread = bestBid !== null && bestAsk !== null ? Number((bestAsk - bestBid).toFixed(8)) : null;
+                const midpoint = bestBid !== null && bestAsk !== null ? Number(((bestAsk + bestBid) * 0.5).toFixed(8)) : null;
+                const spreadPct = spread !== null && midpoint && midpoint > 0 ? Number(((spread / midpoint) * 100).toFixed(6)) : null;
+                return {
+                  instrumentId: inst.id,
+                  symbol: inst.symbol,
+                  provider: inst.productType === 'FUTURES' ? 'BINANCE_FUTURES' : 'BINANCE_SPOT',
+                  productType: inst.productType || 'SPOT',
+                  tickSize: aggStep > 0 ? aggStep : inst.pipSize || 0.01,
+                  status: 'SYNCHRONIZED',
+                  statusReason: null,
+                  sequence: typeof raw.lastUpdateId === 'number' ? raw.lastUpdateId : null,
+                  exchangeTimestampMs: nowMs,
+                  updatedAtMs: nowMs,
+                  requestedDepth,
+                  supportedMaxDepth: 5_000,
+                  aggregationStep: aggStep,
+                  rawBidCount: Array.isArray(raw.bids) ? raw.bids.length : 0,
+                  rawAskCount: Array.isArray(raw.asks) ? raw.asks.length : 0,
+                  bestBid,
+                  bestAsk,
+                  spread,
+                  spreadPct,
+                  midpoint,
+                  totalBidQty: bids.length > 0 ? bids[bids.length - 1].total : 0,
+                  totalAskQty: asks.length > 0 ? asks[asks.length - 1].total : 0,
+                  bids,
+                  asks,
+                  depthCapability: 'FULL_1000',
+                  metrics: { snapshotCount: 1, updateCount: 1, gapResyncCount: 0, staleEventsCount: 0 },
+                };
+              }
+            }
+          }
+        }
+
         return {
           instrumentId: inst.id,
           symbol: inst.symbol,
           provider: inst.dataProvider,
           productType: inst.productType || 'SPOT',
-          tickSize: inst.pipSize || 0.01,
+          tickSize: aggStep > 0 ? aggStep : inst.pipSize || 0.01,
           status: 'UNAVAILABLE',
           statusReason: 'Level 2 order book stream requires Insiderview Desktop.',
           sequence: null,
           exchangeTimestampMs: null,
           updatedAtMs: null,
-          requestedDepth: params.depth ?? 50,
+          requestedDepth,
           supportedMaxDepth: 0,
-          aggregationStep: params.aggregationStep ?? 0,
+          aggregationStep: aggStep,
           rawBidCount: 0,
           rawAskCount: 0,
           bestBid: null,
@@ -1413,7 +1502,6 @@ export function createWebBridge(): InsiderviewBridge {
         COINDCX: { state: 'CONNECTED', mode: 'CLOUDFLARE_EDGE' },
         EXNESS_API: { state: 'CONNECTED', mode: 'CLOUDFLARE_EDGE' },
         FYERS: { state: 'CONNECTED', mode: 'CLOUDFLARE_EDGE' },
-        DERIBIT: { state: 'CONNECTED', mode: 'CLOUDFLARE_EDGE' },
       }),
     },
 
@@ -2063,7 +2151,8 @@ export function createWebBridge(): InsiderviewBridge {
     options: {
       chain: async (params) => {
         const underlying = String(params?.underlying || 'BTC').trim().toUpperCase();
-        const provider = String(params?.provider || 'DERIBIT').trim().toUpperCase();
+        const rawProv = String(params?.provider || 'COINDCX').trim().toUpperCase();
+        const provider = rawProv === 'NSE' || rawProv === 'FYERS' ? rawProv : 'COINDCX';
         const expiry = String(params?.expiry || '').trim();
         const spot = params?.spotPrice ?? params?.spot_price;
         const workerBase = getWorkerUrl().replace(/\/+$/, '');
@@ -2439,10 +2528,17 @@ export function createWebBridge(): InsiderviewBridge {
     auth: {
       getSession: async () => {
         const cs = sharedCloudSyncClient.getState();
-        if (!cs.token || !cs.user) {
+        if ((!cs.token && !cs.refreshToken) || !cs.user) {
           return { ok: true, authenticated: false, hasRegisteredUsers: true };
         }
-        if (isJwtTokenExpired(cs.token)) {
+        if (!cs.token || isJwtTokenExpired(cs.token)) {
+          if (cs.refreshToken) {
+            const rotated = await sharedCloudSyncClient.refreshSession();
+            const refreshedState = sharedCloudSyncClient.getState();
+            if (rotated && refreshedState.user) {
+              return buildAuthSessionResponse(refreshedState.user, rotated, 'CLOUD_SYNC');
+            }
+          }
           sharedCloudSyncClient.logout();
           return { ok: true, authenticated: false, hasRegisteredUsers: true };
         }
@@ -2542,6 +2638,7 @@ export function createWebBridge(): InsiderviewBridge {
               ok: true,
               status: 'completed',
               cloudToken: poll.token,
+              cloudRefreshToken: sharedCloudSyncClient.getState().refreshToken ?? null,
               cloudUser: poll.user,
               session: buildAuthSessionResponse(poll.user, poll.token, 'GOOGLE', params.rememberMe !== false),
             };

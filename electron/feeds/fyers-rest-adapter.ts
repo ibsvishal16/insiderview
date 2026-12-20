@@ -2560,12 +2560,15 @@ export class FyersRestAdapter implements MarketFeedAdapter {
             (a) => typeof a.price === 'number' && a.price > 0 && typeof a.volume === 'number' && a.volume > 0,
           );
 
+          const effectiveTick = entry.tick_Size && entry.tick_Size > 0 ? entry.tick_Size : tickSize;
           let cumBid = 0;
           const bids: OrderBookLevelDTO[] = rawBids
             .sort((a, b) => (b.price ?? 0) - (a.price ?? 0))
             .map((b) => {
               cumBid += b.volume ?? 0;
-              return { price: b.price!, quantity: b.volume!, total: cumBid };
+              return typeof b.ord === 'number' && Number.isFinite(b.ord) && b.ord >= 0
+                ? { price: b.price!, quantity: b.volume!, total: cumBid, orderCount: Math.trunc(b.ord) }
+                : { price: b.price!, quantity: b.volume!, total: cumBid };
             });
 
           let cumAsk = 0;
@@ -2573,13 +2576,19 @@ export class FyersRestAdapter implements MarketFeedAdapter {
             .sort((a, b) => (a.price ?? 0) - (b.price ?? 0))
             .map((a) => {
               cumAsk += a.volume ?? 0;
-              return { price: a.price!, quantity: a.volume!, total: cumAsk };
+              return typeof a.ord === 'number' && Number.isFinite(a.ord) && a.ord >= 0
+                ? { price: a.price!, quantity: a.volume!, total: cumAsk, orderCount: Math.trunc(a.ord) }
+                : { price: a.price!, quantity: a.volume!, total: cumAsk };
             });
 
           const bestBid = bids[0]?.price ?? null;
           const bestAsk = asks[0]?.price ?? null;
           const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
           const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : entry.ltp ?? null;
+          const windowMinBidIdx =
+            bids.length > 0 && effectiveTick > 0 ? Math.round(bids[bids.length - 1].price / effectiveTick) : 0;
+          const windowMaxAskIdx =
+            asks.length > 0 && effectiveTick > 0 ? Math.round(asks[asks.length - 1].price / effectiveTick) : 0;
 
           if (midpoint !== null) {
             this.lastQuotes.set(target.instrumentId, {
@@ -2595,7 +2604,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
             symbol: target.symbol,
             provider: 'FYERS',
             productType: target.productType,
-            tickSize: entry.tick_Size || tickSize,
+            tickSize: effectiveTick,
             status: bids.length > 0 || asks.length > 0 ? 'SYNCHRONIZED' : 'UNAVAILABLE',
             statusReason:
               bids.length === 0 && asks.length === 0
@@ -2618,6 +2627,9 @@ export class FyersRestAdapter implements MarketFeedAdapter {
             totalAskQty: entry.totalsellqty ?? cumAsk,
             bids,
             asks,
+            depthCapability: 'SHALLOW_5',
+            windowMinBidIdx,
+            windowMaxAskIdx,
             metrics: {
               snapshotCount: 1,
               updateCount: 0,

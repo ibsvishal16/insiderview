@@ -39,7 +39,7 @@ function makeCandles(count: number, opts?: { zeroVolume?: boolean; basePrice?: n
   });
 }
 
-describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings', () => {
+describe('All Remaining Chart Types Audit Fixes & Context-Aware Double-Click Settings', () => {
   beforeEach(() => {
     useAppStore.setState({
       isSettingsModalOpen: false,
@@ -49,21 +49,16 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
     });
   });
 
-  it('transforms all 14 chart types cleanly with strictly ascending timestamps and zero NaN', () => {
+  it('transforms all active chart types cleanly with strictly ascending timestamps and zero NaN', () => {
     const allTypes: ChartType[] = [
       'candlestick',
       'hollow-candles',
-      'bar',
       'line',
-      'area',
-      'baseline',
       'volume-candles',
       'heikin-ashi',
       'renko',
       'line-break',
       'range-bars',
-      'volume-bars',
-      'delta-bars',
       'footprint',
     ];
     const candles = makeCandles(30);
@@ -76,7 +71,7 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
         pipSize: 0.01,
       });
 
-      const isLine = chartType === 'line' || chartType === 'area' || chartType === 'baseline';
+      const isLine = chartType === 'line';
       const data = isLine ? pipe.lineData : pipe.candleData;
       expect(data.length, `Chart type ${chartType} should produce data`).toBeGreaterThan(0);
 
@@ -141,12 +136,9 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
     expect(renkoRes.resolvedAnchor?.anchorPrice).toBeGreaterThan(0);
   });
 
-  it('ChartSettingsModal shows dedicated chart-style controls for Line, Area, Baseline, Bar, Candles, Renko, Range, Volume, and Delta Bars', () => {
+  it('ChartSettingsModal shows dedicated chart-style controls for Line, Candles, Renko, Line Break, and Range', () => {
     const cases: Array<{ chartType: ChartType; section: string; expectedTestId: string }> = [
       { chartType: 'line', section: 'symbol', expectedTestId: 'settings-style-line' },
-      { chartType: 'area', section: 'symbol', expectedTestId: 'settings-style-area' },
-      { chartType: 'baseline', section: 'symbol', expectedTestId: 'settings-style-baseline' },
-      { chartType: 'bar', section: 'symbol', expectedTestId: 'settings-style-bar' },
       { chartType: 'hollow-candles', section: 'symbol', expectedTestId: 'settings-style-hollow-candles' },
       { chartType: 'heikin-ashi', section: 'symbol', expectedTestId: 'settings-style-heikin-ashi' },
       { chartType: 'volume-candles', section: 'symbol', expectedTestId: 'settings-style-volume-candles' },
@@ -154,8 +146,6 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
       { chartType: 'renko', section: 'renko', expectedTestId: 'settings-section-renko' },
       { chartType: 'line-break', section: 'line-break', expectedTestId: 'settings-section-line-break' },
       { chartType: 'range-bars', section: 'range-bars', expectedTestId: 'settings-section-range-bars' },
-      { chartType: 'volume-bars', section: 'volume-bars', expectedTestId: 'settings-section-volume-bars' },
-      { chartType: 'delta-bars', section: 'delta-bars', expectedTestId: 'settings-section-delta-bars' },
     ];
 
     for (const tc of cases) {
@@ -267,13 +257,12 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
     );
   });
 
-  it('supports indicators, live updateCandle, and style applySettings across derived logical-time & Baseline charts', () => {
+  it('supports indicators, live updateCandle, and style applySettings across derived logical-time charts', () => {
     const container = document.createElement('div');
     Object.defineProperty(container, 'clientWidth', { value: 900 });
     Object.defineProperty(container, 'clientHeight', { value: 600 });
     document.body.appendChild(container);
 
-    // Build 400 candles where ancient candle[0] is at 100 while recent 280 candles trade around 500
     const shiftedCandles = makeCandles(400).map((c, idx) =>
       idx < 50
         ? c
@@ -288,13 +277,11 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
 
     const ctrl = new CandlestickChartController({
       container,
-      chartType: 'baseline',
+      chartType: 'line',
     });
 
     try {
-      ctrl.setCandles(shiftedCandles, { chartType: 'baseline' });
-      // Auto baseline price must anchor to visible recent window (~500+), NOT ancient candle[0] (~100)
-      expect((ctrl as any).lastAutoBaselinePrice).toBeGreaterThan(350);
+      ctrl.setCandles(shiftedCandles, { chartType: 'line' });
 
       // Enable EMA indicator and verify derived logical-time chart types compute indicator series cleanly
       ctrl.setIndicators([
@@ -308,7 +295,7 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
         },
       ]);
 
-      for (const derivedType of ['heikin-ashi', 'renko', 'line-break', 'range-bars', 'volume-bars', 'delta-bars'] as const) {
+      for (const derivedType of ['heikin-ashi', 'renko', 'line-break', 'range-bars'] as const) {
         ctrl.setChartType(derivedType);
         expect((ctrl as any).indicatorSeriesMap.size, `Indicator should stay active on ${derivedType}`).toBeGreaterThan(0);
 

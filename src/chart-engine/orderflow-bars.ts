@@ -2636,8 +2636,8 @@ function fmtCompactProgress(v: number): string {
 }
 
 /**
- * Computes ATAS-style live Bar Completion Progress for non-time bars
- * (`volume-bars`, `delta-bars`, `tick-bars`, `range-bars`, `reversal-bars`, `renko`).
+ * Computes live Bar Completion Progress for non-time bars
+ * (`tick-bars`, `range-bars`, `renko`).
  */
 export function computeNonTimeBarProgress(params: {
   chartType: string;
@@ -2648,36 +2648,7 @@ export function computeNonTimeBarProgress(params: {
   renkoBoxSize?: number | null;
   renkoVariant?: 'classic' | 'mean' | 'unirenko';
 }): NonTimeBarProgressInfo | null {
-  const { chartType, lastBar, threshold, secondaryThreshold, livePrice, renkoBoxSize, renkoVariant } = params;
-
-  if (chartType === 'volume-bars' && lastBar && threshold && threshold > 0) {
-    const cur = Math.max(0, lastBar.volume);
-    const pct = Math.min(100, Math.round((cur / threshold) * 100));
-    const rem = Math.max(0, threshold - cur);
-    return {
-      chartType,
-      current: cur,
-      target: threshold,
-      pct,
-      label: `Vol ${fmtCompactProgress(cur)} / ${fmtCompactProgress(threshold)}`,
-      remainingLabel: `${fmtCompactProgress(rem)} left`,
-    };
-  }
-
-  if (chartType === 'delta-bars' && lastBar && threshold && threshold > 0) {
-    const cur = Math.abs(lastBar.delta);
-    const pct = Math.min(100, Math.round((cur / threshold) * 100));
-    const rem = Math.max(0, threshold - cur);
-    const sign = lastBar.delta >= 0 ? '+' : '-';
-    return {
-      chartType,
-      current: cur,
-      target: threshold,
-      pct,
-      label: `Δ ${sign}${fmtCompactProgress(cur)} / ${fmtCompactProgress(threshold)}`,
-      remainingLabel: `${fmtCompactProgress(rem)} Δ left`,
-    };
-  }
+  const { chartType, lastBar, threshold, livePrice, renkoBoxSize, renkoVariant } = params;
 
   if (chartType === 'tick-bars' && lastBar && threshold && threshold > 0) {
     const cur = Math.max(0, Math.round(lastBar.tradeCount));
@@ -2705,32 +2676,6 @@ export function computeNonTimeBarProgress(params: {
       pct,
       label: `Range ${fmtCompactProgress(cur)} / ${fmtCompactProgress(threshold)}`,
       remainingLabel: `${fmtCompactProgress(rem)} left`,
-    };
-  }
-
-  if (chartType === 'reversal-bars' && lastBar && threshold && threshold > 0) {
-    const revTarget = secondaryThreshold && secondaryThreshold > 0 ? secondaryThreshold : threshold * 0.5;
-    const move = Math.max(lastBar.high - lastBar.open, lastBar.open - lastBar.low);
-    const pullback = Math.max(lastBar.high - lastBar.close, lastBar.close - lastBar.low);
-    if (move < threshold) {
-      const pct = Math.min(100, Math.round((move / threshold) * 100));
-      return {
-        chartType,
-        current: move,
-        target: threshold,
-        pct,
-        label: `Move ${fmtCompactProgress(move)} / ${fmtCompactProgress(threshold)}`,
-        remainingLabel: `${fmtCompactProgress(Math.max(0, threshold - move))} to arm`,
-      };
-    }
-    const pct = Math.min(100, Math.round((pullback / revTarget) * 100));
-    return {
-      chartType,
-      current: pullback,
-      target: revTarget,
-      pct,
-      label: `Rev ${fmtCompactProgress(pullback)} / ${fmtCompactProgress(revTarget)}`,
-      remainingLabel: `${fmtCompactProgress(Math.max(0, revTarget - pullback))} to close`,
     };
   }
 

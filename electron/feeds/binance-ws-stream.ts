@@ -172,14 +172,20 @@ export class L2SequenceBook {
   public seedSnapshot(snapshot: OrderBookSnapshotDTO, lastUpdateId: number): void {
     this.bids.clear();
     this.asks.clear();
-    for (const lv of snapshot.bids) {
-      if (lv.price > 0 && lv.quantity > 0) this.bids.set(lv.price, lv.quantity);
-    }
-    for (const lv of snapshot.asks) {
-      if (lv.price > 0 && lv.quantity > 0) this.asks.set(lv.price, lv.quantity);
-    }
     if (Number.isFinite(snapshot.tickSize) && snapshot.tickSize > 0) {
       this.tickSize = snapshot.tickSize;
+    }
+    for (const lv of snapshot.bids) {
+      const pIdx = this.quantizePrice(lv.price);
+      if (pIdx !== null && Number.isFinite(lv.quantity) && lv.quantity > 0) {
+        this.bids.set(pIdx, lv.quantity);
+      }
+    }
+    for (const lv of snapshot.asks) {
+      const pIdx = this.quantizePrice(lv.price);
+      if (pIdx !== null && Number.isFinite(lv.quantity) && lv.quantity > 0) {
+        this.asks.set(pIdx, lv.quantity);
+      }
     }
     this.lastUpdateId = Math.max(0, Math.floor(lastUpdateId));
     this.lastExchangeTimestampMs = snapshot.exchangeTimestampMs ?? Date.now();
@@ -268,52 +274,91 @@ export class L2SequenceBook {
     return 'APPLIED';
   }
 
+  private quantizePrice(price: number): number | null {
+    if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(this.tickSize) || this.tickSize <= 0) {
+      return null;
+    }
+    const idx = Math.round(price / this.tickSize);
+    return Number.isSafeInteger(idx) && idx > 0 && idx <= 2_147_483_647 ? idx : null;
+  }
+
+  private dequantizePrice(priceIdx: number): number {
+    const factor =
+      this.tickSize >= 1 ? 1 : Math.pow(10, Math.min(8, Math.ceil(-Math.log10(this.tickSize)) + 2));
+    return Math.round(priceIdx * this.tickSize * factor) / factor;
+  }
+
   private applyLevels(b: Array<[string, string]>, a: Array<[string, string]>): void {
     for (const [pStr, qStr] of b) {
-      const p = Number(pStr);
+      const pIdx = this.quantizePrice(Number(pStr));
       const q = Number(qStr);
-      if (!Number.isFinite(p) || p <= 0) continue;
+      if (pIdx === null) continue;
       if (!Number.isFinite(q) || q <= 0) {
-        this.bids.delete(p);
+        this.bids.delete(pIdx);
       } else {
-        this.bids.set(p, q);
+        this.bids.set(pIdx, q);
       }
     }
     for (const [pStr, qStr] of a) {
-      const p = Number(pStr);
+      const pIdx = this.quantizePrice(Number(pStr));
       const q = Number(qStr);
-      if (!Number.isFinite(p) || p <= 0) continue;
+      if (pIdx === null) continue;
       if (!Number.isFinite(q) || q <= 0) {
-        this.asks.delete(p);
+        this.asks.delete(pIdx);
       } else {
-        this.asks.set(p, q);
+        this.asks.set(pIdx, q);
       }
     }
-    // Bound in-memory L2 map to prevent unbounded growth in long sessions
-    if (this.bids.size > 400) {
+    // Bound in-memory L2 map to prevent unbounded growth in long sessions (5,000 Spot / 1,000 Futures)
+    const maxLevels = this.productType === 'SPOT' ? 5_000 : 1_000;
+    const pruneThreshold = maxLevels + 500;
+    if (this.bids.size > pruneThreshold) {
       const sorted = Array.from(this.bids.keys()).sort((x, y) => y - x);
-      for (let i = 200; i < sorted.length; i += 1) this.bids.delete(sorted[i]);
+      for (let i = maxLevels; i < sorted.length; i += 1) this.bids.delete(sorted[i]);
     }
-    if (this.asks.size > 400) {
+    if (this.asks.size > pruneThreshold) {
       const sorted = Array.from(this.asks.keys()).sort((x, y) => x - y);
-      for (let i = 200; i < sorted.length; i += 1) this.asks.delete(sorted[i]);
+      for (let i = maxLevels; i < sorted.length; i += 1) this.asks.delete(sorted[i]);
     }
   }
 
-  public toSnapshotDTO(depth = 50, timestampMs = Date.now()): OrderBookSnapshotDTO {
-    const sortedBids = Array.from(this.bids.entries())
+  public getLevelCounts(): { bids: number; asks: number } {
+    return { bids: this.bids.size, asks: this.asks.size };
+  }
+
+  public toAggregatedSnapshotDTO(
+    aggregationStep: number,
+    maxBuckets = 300,
+    timestampMs = Date.now(),
+  ): OrderBookSnapshotDTO {
+    const safeStep = Number.isFinite(aggregationStep) && aggregationStep > 0 ? aggregationStep : this.tickSize;
+    const bidBuckets = new Map<number, number>();
+    for (const [priceIdx, qty] of this.bids.entries()) {
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      const price = this.dequantizePrice(priceIdx);
+      const bucketPrice = Number((Math.floor(price / safeStep) * safeStep).toFixed(8));
+      bidBuckets.set(bucketPrice, (bidBuckets.get(bucketPrice) ?? 0) + qty);
+    }
+    const askBuckets = new Map<number, number>();
+    for (const [priceIdx, qty] of this.asks.entries()) {
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      const price = this.dequantizePrice(priceIdx);
+      const bucketPrice = Number((Math.ceil(price / safeStep) * safeStep).toFixed(8));
+      askBuckets.set(bucketPrice, (askBuckets.get(bucketPrice) ?? 0) + qty);
+    }
+
+    const sortedBids = Array.from(bidBuckets.entries())
       .sort((a, b) => b[0] - a[0])
-      .slice(0, depth);
-    const sortedAsks = Array.from(this.asks.entries())
+      .slice(0, maxBuckets);
+    const sortedAsks = Array.from(askBuckets.entries())
       .sort((a, b) => a[0] - b[0])
-      .slice(0, depth);
+      .slice(0, maxBuckets);
 
     let cumBid = 0;
     const bids: OrderBookLevelDTO[] = sortedBids.map(([price, quantity]) => {
       cumBid += quantity;
       return { price, quantity, total: cumBid };
     });
-
     let cumAsk = 0;
     const asks: OrderBookLevelDTO[] = sortedAsks.map(([price, quantity]) => {
       cumAsk += quantity;
@@ -325,6 +370,75 @@ export class L2SequenceBook {
     const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
     const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) * 0.5 : null;
     const spreadPct = spread !== null && midpoint && midpoint > 0 ? (spread / midpoint) * 100 : null;
+    const windowMinBidIdx =
+      bids.length > 0 ? Math.max(1, Math.round(bids[bids.length - 1].price / safeStep)) : 0;
+    const windowMaxAskIdx =
+      asks.length > 0 ? Math.max(1, Math.round(asks[asks.length - 1].price / safeStep)) : 0;
+
+    return {
+      instrumentId: this.instrumentId,
+      symbol: this.symbol,
+      provider: this.provider,
+      productType: this.productType,
+      tickSize: safeStep,
+      status: this.synced ? 'SYNCHRONIZED' : 'RESYNCING',
+      statusReason: this.synced ? null : 'Awaiting L2 sequence resync snapshot',
+      sequence: this.lastUpdateId > 0 ? this.lastUpdateId : null,
+      exchangeTimestampMs: this.lastExchangeTimestampMs,
+      updatedAtMs: timestampMs,
+      requestedDepth: maxBuckets,
+      supportedMaxDepth: this.productType === 'SPOT' ? 5_000 : 1_000,
+      aggregationStep: safeStep,
+      rawBidCount: this.bids.size,
+      rawAskCount: this.asks.size,
+      bestBid,
+      bestAsk,
+      spread,
+      spreadPct,
+      midpoint,
+      totalBidQty: cumBid,
+      totalAskQty: cumAsk,
+      bids,
+      asks,
+      depthCapability: 'FULL_1000',
+      windowMinBidIdx,
+      windowMaxAskIdx,
+      metrics: {
+        snapshotCount: this.snapshotCount,
+        updateCount: this.updateCount,
+        gapResyncCount: this.gapResyncCount,
+        staleEventsCount: this.staleEventsCount,
+      },
+    };
+  }
+
+  public toSnapshotDTO(depth = 50, timestampMs = Date.now()): OrderBookSnapshotDTO {
+    const sortedBids = Array.from(this.bids.entries())
+      .sort((a, b) => b[0] - a[0])
+      .slice(0, depth);
+    const sortedAsks = Array.from(this.asks.entries())
+      .sort((a, b) => a[0] - b[0])
+      .slice(0, depth);
+
+    let cumBid = 0;
+    const bids: OrderBookLevelDTO[] = sortedBids.map(([priceIdx, quantity]) => {
+      cumBid += quantity;
+      return { price: this.dequantizePrice(priceIdx), quantity, total: cumBid };
+    });
+
+    let cumAsk = 0;
+    const asks: OrderBookLevelDTO[] = sortedAsks.map(([priceIdx, quantity]) => {
+      cumAsk += quantity;
+      return { price: this.dequantizePrice(priceIdx), quantity, total: cumAsk };
+    });
+
+    const bestBid = bids.length > 0 ? bids[0].price : null;
+    const bestAsk = asks.length > 0 ? asks[0].price : null;
+    const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
+    const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) * 0.5 : null;
+    const spreadPct = spread !== null && midpoint && midpoint > 0 ? (spread / midpoint) * 100 : null;
+    const windowMinBidIdx = sortedBids.length > 0 ? sortedBids[sortedBids.length - 1][0] : 0;
+    const windowMaxAskIdx = sortedAsks.length > 0 ? sortedAsks[sortedAsks.length - 1][0] : 0;
 
     return {
       instrumentId: this.instrumentId,
@@ -338,7 +452,7 @@ export class L2SequenceBook {
       exchangeTimestampMs: this.lastExchangeTimestampMs,
       updatedAtMs: timestampMs,
       requestedDepth: depth,
-      supportedMaxDepth: 500,
+      supportedMaxDepth: 1000,
       aggregationStep: 0,
       rawBidCount: this.bids.size,
       rawAskCount: this.asks.size,
@@ -351,6 +465,9 @@ export class L2SequenceBook {
       totalAskQty: cumAsk,
       bids,
       asks,
+      depthCapability: 'FULL_1000',
+      windowMinBidIdx,
+      windowMaxAskIdx,
       metrics: {
         snapshotCount: this.snapshotCount,
         updateCount: this.updateCount,
@@ -544,6 +661,21 @@ export class BinanceWsStreamEngine {
     const book = this.books.get(instrumentId.toUpperCase());
     if (!book) return;
     book.seedSnapshot(snapshot, lastUpdateId);
+  }
+
+  public getAggregatedOrderBook(
+    instrumentId: string,
+    aggregationStep: number,
+    minRawLevelsPerSide = 250,
+    maxBuckets = 300,
+  ): OrderBookSnapshotDTO | null {
+    const book = this.books.get(instrumentId.toUpperCase());
+    if (!book || !book.isSynced()) return null;
+    const counts = book.getLevelCounts();
+    if (counts.bids < minRawLevelsPerSide && counts.asks < minRawLevelsPerSide) {
+      return null;
+    }
+    return book.toAggregatedSnapshotDTO(aggregationStep, maxBuckets);
   }
 
   public forceReconnectAll(): void {

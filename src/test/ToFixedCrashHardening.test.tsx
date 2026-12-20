@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GlobalErrorBoundary } from '../App';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
 import { VolumeBubblesOverlay } from '../components/chart/VolumeBubblesOverlay';
-import { TimeSalesPanel } from '../components/layout/TimeSalesPanel';
 import { SmartStrikePicker } from '../components/scanner/SmartStrikePicker';
 import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
@@ -32,7 +31,6 @@ describe('Undefined.toFixed() Crash Hardening Suite', () => {
     useAppStore.setState({
       instruments: [BTC_SPOT],
       selectedInstrumentId: BTC_SPOT.id,
-      isTimeSalesEnabled: true,
       isReplayActive: false,
       candles: [],
     });
@@ -40,51 +38,6 @@ describe('Undefined.toFixed() Crash Hardening Suite', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it('TimeSalesPanel normalizes storage ticks with qty/side and ignores undefined price/quantity without crashing', async () => {
-    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
-      instrumentId: BTC_SPOT.id,
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      count: 3,
-      trades: [
-        // Raw storage tick format (`qty` instead of `quantity`, `side` instead of `aggressorSide`)
-        {
-          tradeId: 'raw-1',
-          instrumentId: BTC_SPOT.id,
-          symbol: 'BTCUSDT',
-          provider: 'BINANCE',
-          price: 68250.5,
-          qty: 2.25,
-          side: 'BUY',
-          timestampMs: Date.now() - 500,
-        } as unknown as any,
-        // Corrupted tick with undefined price & quantity
-        {
-          tradeId: 'bad-2',
-          instrumentId: BTC_SPOT.id,
-          symbol: 'BTCUSDT',
-          price: undefined,
-          quantity: undefined,
-          aggressorSide: 'SELL',
-          timestampMs: Date.now() - 400,
-        } as unknown as any,
-      ],
-    });
-
-    render(<TimeSalesPanel />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId('timesales-row-0')).toBeInTheDocument();
-    });
-
-    expect(screen.getByTestId('timesales-row-0').textContent).toContain('68250.50');
-    expect(screen.getByTestId('timesales-row-0').textContent).toContain('2.2500');
-    expect(screen.queryByTestId('timesales-row-1')).toBeNull();
   });
 
   it('VolumeBubblesOverlay survives footprint levels with undefined totalVolume and malformed trades without crashing', () => {

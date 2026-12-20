@@ -141,12 +141,11 @@ describe('Footprint Cluster 100% Parity (ATAS + MotiveWave Upgrades)', () => {
     expect(sanitizeFootprintSettings({ styleMode: 'delta-pct' }).styleMode).toBe('delta-pct');
     expect(sanitizeFootprintSettings({ styleMode: 'bid-ask-delta' }).styleMode).toBe('bid-ask-delta');
 
-    // All 4 built-in templates exist
+    // All 3 streamlined built-in templates exist
     expect(FOOTPRINT_PRO_TEMPLATES.map((t) => t.id)).toEqual([
       'atas-classic',
       'pro-profile-bid-ask',
-      'motivewave-delta-pct',
-      'institutional-auction',
+      'volume-delta-pro',
     ]);
 
     // Custom template save -> load -> delete lifecycle + collision-safe non-ASCII & punctuation IDs

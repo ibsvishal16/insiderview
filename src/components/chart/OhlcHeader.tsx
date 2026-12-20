@@ -126,11 +126,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     chartType === 'renko' ||
     chartType === 'line-break' ||
     chartType === 'range-bars' ||
-    chartType === 'volume-bars' ||
-    chartType === 'delta-bars' ||
-    chartType === 'reversal-bars' ||
-    chartType === 'point-and-figure' ||
-    chartType === 'kagi';
+    chartType === 'point-and-figure';
 
   // Compute Renko box size independently of live ticks & crosshair hover so `Box ...` badge stays O(1)
   const effectiveRenkoBoxSize = useMemo(() => {

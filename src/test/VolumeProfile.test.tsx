@@ -19,7 +19,6 @@ import {
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   DEFAULT_FRVP_SETTINGS,
   DEFAULT_SVP_SETTINGS,
-  DEFAULT_PVP_SETTINGS,
   DEFAULT_AVP_SETTINGS,
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
@@ -621,22 +620,18 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
     // 3. SVP (Session Volume Profile)
     expect(DEFAULT_SVP_SETTINGS.pocColor).toBe('#FACC15');
 
-    // 4. PVP (Periodic Volume Profile)
-    expect(DEFAULT_PVP_SETTINGS.pocColor).toBe('#FACC15');
-
-    // 5. AVP (Anchored Volume Profile)
+    // 4. AVP (Anchored Volume Profile)
     expect(DEFAULT_AVP_SETTINGS.pocColor).toBe('#FACC15');
 
-    // 6. ADP (Anchored Delta Profile) & FRDP
+    // 5. ADP (Anchored Delta Profile) & FRDP
     expect(DEFAULT_ADP_SETTINGS.pocColor).toBe('#FACC15');
     expect(DEFAULT_FRDP_SETTINGS.pocColor).toBe('#FACC15');
 
-    // 7. Store state initialization
+    // 6. Store state initialization
     const state = useAppStore.getState();
     expect(state.volumeProfileSettings.pocColor).toBe('#FACC15');
     expect(state.frvpSettings.pocColor).toBe('#FACC15');
     expect(state.svpSettings.pocColor).toBe('#FACC15');
-    expect(state.pvpSettings.pocColor).toBe('#FACC15');
     expect(state.avpSettings.pocColor).toBe('#FACC15');
   });
 });

@@ -7,7 +7,6 @@ import { getSmoothPathD } from '../components/chart/CandlestickChartWorkspace';
 import {
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   DEFAULT_SVP_SETTINGS,
-  DEFAULT_PVP_SETTINGS,
 } from '../types/market';
 
 describe('Indicator & Volume Profile Selection & Deletion', () => {
@@ -43,10 +42,6 @@ describe('Indicator & Volume Profile Selection & Deletion', () => {
       },
       svpSettings: {
         ...DEFAULT_SVP_SETTINGS,
-        enabled: true,
-      },
-      pvpSettings: {
-        ...DEFAULT_PVP_SETTINGS,
         enabled: true,
       },
     });
@@ -86,7 +81,7 @@ describe('Indicator & Volume Profile Selection & Deletion', () => {
     expect(useAppStore.getState().selectedIndicatorId).toBeNull();
   });
 
-  it('selects volume profile and removes it via removeSelectedVolumeProfile for VRVP, SVP, and PVP', () => {
+  it('selects volume profile and removes it via removeSelectedVolumeProfile for VRVP and SVP', () => {
     // VRVP
     useAppStore.getState().setSelectedVolumeProfileId('vrvp');
     expect(useAppStore.getState().selectedVolumeProfileId).toBe('vrvp');
@@ -118,12 +113,6 @@ describe('Indicator & Volume Profile Selection & Deletion', () => {
     useAppStore.getState().setSelectedVolumeProfileId('svp');
     useAppStore.getState().removeSelectedVolumeProfile('svp');
     expect(useAppStore.getState().svpSettings.enabled).toBe(false);
-    expect(useAppStore.getState().selectedVolumeProfileId).toBeNull();
-
-    // PVP
-    useAppStore.getState().setSelectedVolumeProfileId('pvp');
-    useAppStore.getState().removeSelectedVolumeProfile('pvp');
-    expect(useAppStore.getState().pvpSettings.enabled).toBe(false);
     expect(useAppStore.getState().selectedVolumeProfileId).toBeNull();
   });
 

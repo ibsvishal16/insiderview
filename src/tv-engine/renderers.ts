@@ -338,15 +338,18 @@ export function renderMainLayer(params: {
   if (includeStatic) {
     ctx.save();
     const bg = layout.background;
-    if (bg?.type === ColorType.VerticalGradient && bg.topColor && bg.bottomColor) {
+    if (bg?.color === 'transparent') {
+      ctx.clearRect(0, 0, devW, devH);
+    } else if (bg?.type === ColorType.VerticalGradient && bg.topColor && bg.bottomColor) {
       const grad = ctx.createLinearGradient(0, 0, 0, devH);
       grad.addColorStop(0, bg.topColor);
       grad.addColorStop(1, bg.bottomColor);
       ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, devW, devH);
     } else {
       ctx.fillStyle = bg?.color ?? '#0C0E14';
+      ctx.fillRect(0, 0, devW, devH);
     }
-    ctx.fillRect(0, 0, devW, devH);
     ctx.restore();
   }
 
@@ -527,6 +530,22 @@ export function renderMainLayer(params: {
           const yAbs = paneTop + yRel;
           const lineColor = pOpts.color ?? '#2962FF';
 
+          const willDrawRightAxisPill =
+            pOpts.axisLabelVisible !== false &&
+            yRel >= 0 &&
+            yRel <= paneH &&
+            rightScale.options().visible &&
+            scale.id === 'right';
+          const willDrawLeftAxisPill =
+            pOpts.axisLabelVisible !== false &&
+            yRel >= 0 &&
+            yRel <= paneH &&
+            leftScale.options().visible &&
+            (scale.id === 'left' || (scale.id === 'right' && !rightScale.options().visible));
+          const hasAttachedAxisTitleTag =
+            Boolean(pOpts.title && pOpts.title.trim()) &&
+            (willDrawRightAxisPill || willDrawLeftAxisPill);
+
           if (pOpts.lineVisible !== false && yRel >= -2 && yRel <= paneH + 2) {
             ctx.save();
             ctx.strokeStyle = lineColor;
@@ -539,7 +558,10 @@ export function renderMainLayer(params: {
             ctx.lineTo(Math.round((plotLeft + plotWidth) * dpr), py);
             ctx.stroke();
 
-            if (pOpts.title) {
+            // Paint inline text above the line ONLY when no attached axis title tag will be drawn;
+            // otherwise renderPriceAxisColumn already paints a crisp collision-avoiding pill tag
+            // (drawing both caused double overlapping text on OI Resistance / OI Support / Max Pain).
+            if (pOpts.title && !hasAttachedAxisTitleTag) {
               ctx.setLineDash([]);
               ctx.font = `${Math.round(Math.max(10, fontSize - 1) * dpr)}px ${fontFamily}`;
               ctx.fillStyle = lineColor;
@@ -554,7 +576,7 @@ export function renderMainLayer(params: {
             ctx.restore();
           }
 
-          if (pOpts.axisLabelVisible !== false && yRel >= 0 && yRel <= paneH) {
+          if (willDrawRightAxisPill || willDrawLeftAxisPill) {
             const bgCol = pOpts.axisLabelColor ?? lineColor;
             const fgCol = pOpts.axisLabelTextColor ?? getContrastTextColor(bgCol);
             const pill = {
@@ -565,10 +587,8 @@ export function renderMainLayer(params: {
               fg: fgCol,
               priority: 2,
             };
-            if (rightScale.options().visible && scale.id === 'right') axisLabelsRight.push(pill);
-            if (leftScale.options().visible && (scale.id === 'left' || (scale.id === 'right' && !rightScale.options().visible))) {
-              axisLabelsLeft.push(pill);
-            }
+            if (willDrawRightAxisPill) axisLabelsRight.push(pill);
+            if (willDrawLeftAxisPill) axisLabelsLeft.push(pill);
           }
         }
       }
@@ -815,7 +835,7 @@ function renderPriceAxisColumn(params: {
     for (const { y: targetY, pill } of placedPills) {
       if (!pill.title) continue;
       const measuredW = ctx.measureText(pill.title).width / dpr;
-      const tagW = Math.ceil(measuredW + 10);
+      const tagW = Math.ceil(measuredW + 14);
       const tagX = side === 'right' ? x - tagW : x + width;
       drawAxisPill(ctx, tagX, targetY, tagW, pillH, pill.bg, pill.title, pill.fg, font, dpr, side === 'right');
     }

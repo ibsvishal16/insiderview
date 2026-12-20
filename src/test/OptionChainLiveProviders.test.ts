@@ -177,11 +177,11 @@ describe('OptionChainService — NSE/FYERS, Deribit, CoinDCX & Math Accuracy', (
     expect(snap.pcrRatio).toBe(1.4);
   });
 
-  it('fetches Deribit BTC (inverse USD conversion) and SOL (USDC-linear) with single-flight dedup', async () => {
-    let deribitCalls = 0;
+  it('fetches CoinDCX crypto options BTC (inverse USD conversion) and SOL (USDC-linear) with single-flight dedup', async () => {
+    let optionsFeedCalls = 0;
     const fetchMock = vi.fn(async (url: string) => {
-      deribitCalls += 1;
       if (url.includes('currency=BTC')) {
+        optionsFeedCalls += 1;
         return mockJsonResponse({
           result: [
             { instrument_name: 'BTC-26DEC26-60000-C', underlying_price: 60000, estimated_delivery_price: 60000, bid_price: 0.05, ask_price: 0.052, mark_price: 0.051, mark_iv: 54.2, open_interest: 120, volume: 45 },
@@ -190,6 +190,7 @@ describe('OptionChainService — NSE/FYERS, Deribit, CoinDCX & Math Accuracy', (
         });
       }
       if (url.includes('currency=USDC')) {
+        optionsFeedCalls += 1;
         return mockJsonResponse({
           result: [
             { instrument_name: 'SOL_USDC-26DEC26-140-C', underlying_price: 142, estimated_delivery_price: 142, bid_price: 8.5, ask_price: 9.0, mark_price: 8.75, mark_iv: 72.0, open_interest: 500, volume: 80 },
@@ -202,16 +203,18 @@ describe('OptionChainService — NSE/FYERS, Deribit, CoinDCX & Math Accuracy', (
 
     const svc = new OptionChainService({ fetchFn: fetchMock as any, cacheTtlMs: 5000 });
 
-    // Fire 5 concurrent BTC requests -> MUST coalesce into exactly 1 network call!
+    // Fire 5 concurrent BTC requests -> MUST coalesce into exactly 1 options-feed network call!
     const [btc1, btc2, btc3, btc4, btc5] = await Promise.all([
-      svc.getOptionChain({ underlying: 'BTC', provider: 'DERIBIT' }),
-      svc.getOptionChain({ underlying: 'BTC', provider: 'DERIBIT' }),
-      svc.getOptionChain({ underlying: 'BTC', provider: 'DERIBIT' }),
-      svc.getOptionChain({ underlying: 'BTC', provider: 'DERIBIT' }),
-      svc.getOptionChain({ underlying: 'BTC', provider: 'DERIBIT' }),
+      svc.getOptionChain({ underlying: 'BTC', provider: 'COINDCX' }),
+      svc.getOptionChain({ underlying: 'BTC', provider: 'COINDCX' }),
+      svc.getOptionChain({ underlying: 'BTC', provider: 'COINDCX' }),
+      svc.getOptionChain({ underlying: 'BTC', provider: 'COINDCX' }),
+      svc.getOptionChain({ underlying: 'BTC', provider: 'COINDCX' }),
     ]);
 
-    expect(deribitCalls).toBe(1);
+    expect(optionsFeedCalls).toBe(1);
+    expect(btc1.provider).toBe('COINDCX');
+    expect(btc1.exchange).toBe('COINDCX');
     expect(btc1.spotPrice).toBe(60000);
     expect(btc1.strikes[0].call.bid).toBe(3000); // 0.05 BTC * $60,000
     expect(btc1.strikes[0].call.ask).toBe(3120); // 0.052 BTC * $60,000
@@ -220,15 +223,16 @@ describe('OptionChainService — NSE/FYERS, Deribit, CoinDCX & Math Accuracy', (
     expect(btc3.pcrRatio).toBe(btc4.pcrRatio);
 
     // SOL routes automatically to currency=USDC linear quotes (NOT multiplied by spot!)
-    const sol = await svc.getOptionChain({ underlying: 'SOL', provider: 'DERIBIT' });
+    const sol = await svc.getOptionChain({ underlying: 'SOL', provider: 'COINDCX' });
     expect(sol.status).toBe('LIVE');
+    expect(sol.provider).toBe('COINDCX');
     expect(sol.quoteCurrency).toBe('USDC');
     expect(sol.strikes[0].call.bid).toBe(8.5);
     expect(sol.strikes[0].call.ask).toBe(9.0);
     expect(sol.pcrRatio).toBe(1.2);
   });
 
-  it('fetches CoinDCX live underlying spot + 24h change paired with live Deribit option strikes', async () => {
+  it('fetches CoinDCX live underlying spot + 24h change paired with live crypto option strikes', async () => {
     const fetchMock = vi.fn(async (url: string) => {
       if (url.includes('public.coindcx.com')) {
         return mockJsonResponse({
@@ -253,7 +257,7 @@ describe('OptionChainService — NSE/FYERS, Deribit, CoinDCX & Math Accuracy', (
 
     expect(cdx.status).toBe('LIVE');
     expect(cdx.provider).toBe('COINDCX');
-    expect(cdx.exchange).toBe('COINDCX · DERIBIT');
+    expect(cdx.exchange).toBe('COINDCX');
     expect(cdx.spotPrice).toBe(60125.5);
     expect(cdx.spotChange24hPct).toBe(2.35);
     expect(cdx.pcrRatio).toBe(1.2);

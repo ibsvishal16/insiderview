@@ -726,6 +726,8 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
       'right-dock-tab-alerts',
       'chart-layers-dropdown-btn',
       'right-dock-tab-objects',
+      'right-dock-tab-custom-script',
+      'right-dock-tab-ai-assistant',
     ]);
 
     // Resize width -> click active Watchlist tab to collapse -> click Alerts to expand & restore width

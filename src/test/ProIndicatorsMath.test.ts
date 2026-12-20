@@ -1,16 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import {
   calculateSmaPoints,
-  calculateWmaPoints,
-  calculateHmaPoints,
   calculateMacdSeries,
   calculateAtrPoints,
   calculateSupertrendSeries,
-  calculateStochasticSeries,
-  calculateAdxSeries,
-  calculateIchimokuSeries,
-  calculateObvPoints,
-  calculatePivotPoints,
   calculateBollingerBands,
   calculateVwapSeries,
   calculateAnchoredVwapSeries,
@@ -50,44 +43,7 @@ function makeMockCandle(
 }
 
 describe('Pro Indicators Mathematical Engines', () => {
-  // Test 1: WMA
-  describe('WMA (Weighted Moving Average)', () => {
-    it('calculates mathematically exact linearly weighted values', () => {
-      const candles: CanonicalCandle[] = [
-        makeMockCandle(0, 10, 12, 9, 10),
-        makeMockCandle(1, 10, 22, 10, 20),
-        makeMockCandle(2, 20, 35, 18, 30),
-      ];
-      // Period 3: weights are 1, 2, 3. Sum = 6
-      // WMA = (10*1 + 20*2 + 30*3) / 6 = (10 + 40 + 90) / 6 = 140 / 6 = 23.333333333333332
-      const res = calculateWmaPoints(candles, 3);
-      expect(res).toHaveLength(1);
-      expect(res[0].value).toBeCloseTo(23.3333, 3);
-    });
-
-    it('returns empty array when candle count is less than period', () => {
-      const candles = [makeMockCandle(0, 10, 12, 9, 10)];
-      expect(calculateWmaPoints(candles, 5)).toEqual([]);
-    });
-  });
-
-  // Test 2: HMA
-  describe('HMA (Hull Moving Average)', () => {
-    it('produces responsive smoothed series for trending data', () => {
-      const candles: CanonicalCandle[] = [];
-      for (let i = 0; i < 50; i++) {
-        const price = 100 + i * 2;
-        candles.push(makeMockCandle(i, price - 1, price + 2, price - 2, price));
-      }
-      const res = calculateHmaPoints(candles, 16);
-      expect(res.length).toBeGreaterThan(0);
-      // HMA should track upward trend closely without lag
-      const last = res[res.length - 1];
-      expect(last.value).toBeGreaterThan(180);
-    });
-  });
-
-  // Test 3: MACD
+  // Test 1: MACD
   describe('MACD (Moving Average Convergence Divergence)', () => {
     it('generates macd, signal, and histogram correctly aligned', () => {
       const candles: CanonicalCandle[] = [];
@@ -153,106 +109,7 @@ describe('Pro Indicators Mathematical Engines', () => {
     });
   });
 
-  // Test 6: Stochastic Oscillator
-  describe('Stochastic Oscillator', () => {
-    it('produces bounded %K and %D values within [0, 100]', () => {
-      const candles: CanonicalCandle[] = [];
-      for (let i = 0; i < 40; i++) {
-        const p = 50 + Math.sin(i / 3) * 20;
-        candles.push(makeMockCandle(i, p, p + 2, p - 2, p));
-      }
-      const res = calculateStochasticSeries(candles, 14, 3, 3);
-      expect(res.k.length).toBeGreaterThan(0);
-      expect(res.d.length).toBeGreaterThan(0);
-
-      for (const pt of res.k) {
-        expect(pt.value).toBeGreaterThanOrEqual(0);
-        expect(pt.value).toBeLessThanOrEqual(100);
-      }
-    });
-  });
-
-  // Test 7: ADX
-  describe('ADX (Average Directional Index)', () => {
-    it('calculates ADX, +DI, and -DI accurately', () => {
-      const candles: CanonicalCandle[] = [];
-      // Steady strong uptrend
-      for (let i = 0; i < 60; i++) {
-        const p = 100 + i * 3;
-        candles.push(makeMockCandle(i, p - 1, p + 2, p - 2, p));
-      }
-      const res = calculateAdxSeries(candles, 14);
-      expect(res.adx.length).toBeGreaterThan(0);
-      expect(res.plusDi.length).toBeGreaterThan(0);
-      expect(res.minusDi.length).toBeGreaterThan(0);
-
-      // In a strong uptrend, +DI should significantly exceed -DI
-      const lastPlus = res.plusDi[res.plusDi.length - 1];
-      const lastMinus = res.minusDi[res.minusDi.length - 1];
-      expect(lastPlus.value).toBeGreaterThan(lastMinus.value);
-    });
-  });
-
-  // Test 8: Ichimoku Cloud
-  describe('Ichimoku Cloud', () => {
-    it('calculates exact midpoints for Tenkan, Kijun, Span A, and Span B', () => {
-      const candles: CanonicalCandle[] = [];
-      for (let i = 0; i < 70; i++) {
-        const p = 100 + (i % 10);
-        candles.push(makeMockCandle(i, p, p + 5, p - 5, p));
-      }
-      const res = calculateIchimokuSeries(candles, 9, 26, 52);
-      expect(res.tenkan.length).toBeGreaterThan(0);
-      expect(res.kijun.length).toBeGreaterThan(0);
-      expect(res.spanA.length).toBeGreaterThan(0);
-      expect(res.spanB.length).toBeGreaterThan(0);
-    });
-  });
-
-  // Test 9: OBV
-  describe('OBV (On-Balance Volume)', () => {
-    it('accumulates volume on up bars and subtracts on down bars', () => {
-      const candles: CanonicalCandle[] = [
-        makeMockCandle(0, 100, 102, 98, 100, 500),
-        makeMockCandle(1, 100, 105, 99, 104, 1000), // Up bar -> +1000
-        makeMockCandle(2, 104, 106, 101, 102, 400),  // Down bar -> -400
-        makeMockCandle(3, 102, 103, 100, 102, 300),  // Flat bar -> 0
-      ];
-      const res = calculateObvPoints(candles);
-      expect(res).toHaveLength(4);
-      expect(res[0].value).toBe(500);
-      expect(res[1].value).toBe(1500);
-      expect(res[2].value).toBe(1100);
-      expect(res[3].value).toBe(1100);
-    });
-  });
-
-  // Test 10: Floor Pivot Points
-  describe('Floor Pivot Points', () => {
-    it('calculates classic P, R1, S1, R2, S2 derived from previous day range', () => {
-      // Day 0: High = 120, Low = 90, Close = 110
-      // Day 1: Intraday bars
-      const candles: CanonicalCandle[] = [
-        makeMockCandle(0, 100, 120, 90, 110, 1000, 0),
-        makeMockCandle(1, 110, 115, 105, 112, 1000, 1),
-      ];
-      const res = calculatePivotPoints(candles);
-      expect(res.pivot).toHaveLength(2);
-      expect(res.r1).toHaveLength(2);
-      expect(res.s1).toHaveLength(2);
-
-      // On Day 1, previous day stats are H=120, L=90, C=110
-      // P = (120 + 90 + 110) / 3 = 320 / 3 = 106.6667
-      // R1 = 2P - L = 213.3333 - 90 = 123.3333
-      // S1 = 2P - H = 213.3333 - 120 = 93.3333
-      const day1Pivot = res.pivot[1];
-      expect(day1Pivot.value).toBeCloseTo(106.6667, 3);
-      expect(res.r1[1].value).toBeCloseTo(123.3333, 3);
-      expect(res.s1[1].value).toBeCloseTo(93.3333, 3);
-    });
-  });
-
-  // Integration Test: computeIndicatorSeries for all new indicators
+  // Integration Test: computeIndicatorSeries for active indicators
   describe('computeIndicatorSeries Integration', () => {
     const candles: CanonicalCandle[] = [];
     for (let i = 0; i < 80; i++) {
@@ -261,16 +118,16 @@ describe('Pro Indicators Mathematical Engines', () => {
     }
 
     const testIndicators: Array<{ typeId: IndicatorConfig['typeId']; pane: 'overlay' | 'oscillator' }> = [
-      { typeId: 'wma', pane: 'overlay' },
-      { typeId: 'hma', pane: 'overlay' },
+      { typeId: 'sma', pane: 'overlay' },
+      { typeId: 'ema', pane: 'overlay' },
+      { typeId: 'bb', pane: 'overlay' },
+      { typeId: 'vwap', pane: 'overlay' },
+      { typeId: 'rsi', pane: 'oscillator' },
       { typeId: 'macd', pane: 'oscillator' },
       { typeId: 'atr', pane: 'oscillator' },
       { typeId: 'supertrend', pane: 'overlay' },
-      { typeId: 'stoch', pane: 'oscillator' },
-      { typeId: 'adx', pane: 'oscillator' },
-      { typeId: 'ichimoku', pane: 'overlay' },
-      { typeId: 'obv', pane: 'oscillator' },
-      { typeId: 'pivot', pane: 'overlay' },
+      { typeId: 'cvd', pane: 'oscillator' },
+      { typeId: 'pace_of_tape', pane: 'oscillator' },
     ];
 
     testIndicators.forEach(({ typeId, pane }) => {
@@ -342,17 +199,6 @@ describe('Pro Indicators Mathematical Engines', () => {
       expect(emaClose!.lines[0].lineWidth).toBe(4);
       expect(emaClose!.lines[0].lineStyle).toBe('dashed');
       expect(emaClose!.lines[0].data[10].value).not.toBeCloseTo(emaHa!.lines[0].data[10].value, 3);
-
-      const pivotRes = computeIndicatorSeries(candles, {
-        id: 'pivot-1',
-        typeId: 'pivot',
-        name: 'Pivots',
-        enabled: true,
-        color: '#00FFCC',
-        params: {},
-      });
-      expect(pivotRes!.lines[0].color).toBe('#00FFCC');
-      expect(pivotRes!.lines[0].isPrimary).toBe(true);
     });
 
     it('honors timeframe visibility rules and exact ATR/Supertrend boundary when length === period', () => {
@@ -407,7 +253,7 @@ describe('Pro Indicators Mathematical Engines', () => {
       expect(sess.rows.some((r) => r.inVolumeVa)).toBe(true);
     });
 
-    it('executes O(N) BB, WMA, HMA, Stoch, Ichimoku, Pivot, and PoT cleanly on 1500 bars', () => {
+    it('executes O(N) BB and PoT cleanly on 1500 bars', () => {
       const large: CanonicalCandle[] = [];
       for (let i = 0; i < 1500; i++) {
         const p = 50000 + Math.sin(i / 17) * 500 + i * 0.25;
@@ -415,11 +261,6 @@ describe('Pro Indicators Mathematical Engines', () => {
       }
       const t0 = performance.now();
       expect(calculateBollingerBands(large, 200, 2).basis.length).toBe(1301);
-      expect(calculateWmaPoints(large, 200).length).toBe(1301);
-      expect(calculateHmaPoints(large, 100).length).toBeGreaterThan(1000);
-      expect(calculateStochasticSeries(large, 50, 3, 3).k.length).toBeGreaterThan(1400);
-      expect(calculateIchimokuSeries(large, 9, 26, 52).spanB.length).toBe(1449);
-      expect(calculatePivotPoints(large).pivot.length).toBe(1500);
       expect(calculatePaceOfTapeSeries(large, 30).main.length).toBe(1500);
       expect(performance.now() - t0).toBeLessThan(250);
     });
@@ -466,34 +307,7 @@ describe('Pro Indicators Mathematical Engines', () => {
       expect(fullVwapHa.vwap.length).toBe(15);
     });
 
-    it('emits initial Wilder ADX seed at exact bar 2*p - 1, forward-displaces Ichimoku Kumo + Chikou, and eliminates 30d drift', () => {
-      // 1. ADX: 28 bars with period=14 => 27 DM bars => 14 DI/DX points (bars 14..27) => 1 ADX point at bar 27
-      const bars28: CanonicalCandle[] = [];
-      for (let i = 0; i < 28; i++) {
-        const p = 100 + i * 2;
-        bars28.push(makeMockCandle(i, p - 1, p + 2, p - 2, p));
-      }
-      const adx14 = calculateAdxSeries(bars28, 14);
-      expect(adx14.plusDi).toHaveLength(14);
-      expect(adx14.adx).toHaveLength(1);
-      expect(adx14.plusDi[0].time).toBe(Math.floor(bars28[14].openTimeMs / 1000));
-      expect(adx14.adx[0].time).toBe(Math.floor(bars28[27].openTimeMs / 1000));
-
-      // 2. Ichimoku: Leading Span A & B projected forward into future Kumo cloud; Chikou shifted backward
-      const ichiBars: CanonicalCandle[] = [];
-      for (let i = 0; i < 60; i++) {
-        const p = 200 + i;
-        ichiBars.push(makeMockCandle(i, p - 1, p + 3, p - 3, p));
-      }
-      const ichi = calculateIchimokuSeries(ichiBars, 9, 26, 52);
-      const lastCandleSec = Math.floor(ichiBars[59].openTimeMs / 1000);
-      expect(ichi.spanA[ichi.spanA.length - 1].time).toBe(lastCandleSec + 25 * 60);
-      expect(ichi.spanB[ichi.spanB.length - 1].time).toBe(lastCandleSec + 25 * 60);
-      expect(ichi.chikou.length).toBe(60 - 25);
-      expect(ichi.chikou[0].time).toBe(Math.floor(ichiBars[0].openTimeMs / 1000));
-      expect(ichi.chikou[0].value).toBe(ichiBars[25].close);
-
-      // 3. Zero floating-point drift across 10,000 bars in Bollinger Bands, SMA, and WMA
+    it('eliminates floating-point drift across 10,000 bars in Bollinger Bands and SMA', () => {
       const bars10k: CanonicalCandle[] = [];
       for (let i = 0; i < 10_000; i++) {
         const p = i < 5000 ? 90_000 + Math.sin(i) * 4000 : 500;
@@ -501,11 +315,9 @@ describe('Pro Indicators Mathematical Engines', () => {
       }
       const bb10k = calculateBollingerBands(bars10k, 20, 2);
       const sma10k = calculateSmaPoints(bars10k, 20);
-      const wma10k = calculateWmaPoints(bars10k, 20);
       expect(bb10k.basis[bb10k.basis.length - 1].value).toBeCloseTo(500, 9);
       expect(bb10k.upper[bb10k.upper.length - 1].value).toBeCloseTo(500, 9);
       expect(sma10k[sma10k.length - 1].value).toBeCloseTo(500, 9);
-      expect(wma10k[wma10k.length - 1].value).toBeCloseTo(500, 9);
     });
 
     it('preserves real exchange buyVolume/sellVolume in Volume Profile, handles Forex zero-vol TPO, and distinguishes 1M vs 1m', () => {

@@ -1,8 +1,5 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import {
-  AreaSeries,
-  BarSeries,
-  BaselineSeries,
   CandlestickSeries,
   LineSeries,
   PriceScaleMode,
@@ -17,6 +14,7 @@ import { formatBottomAxisTick, formatCrosshairAxisTime } from '../../chart-engin
 import { buildChartSeriesForType, usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
 import { resolveExchangeIanaTimezone } from '../../utils/timezones';
 import { backendClient } from '../../services/backend-client';
+import { isSameInstrumentId } from '../../services/cloudSyncClient';
 import { historicalDataManager } from '../../services/historical-data-manager';
 import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
@@ -38,7 +36,33 @@ export interface SecondaryChartSlotProps {
 
 const QUICK_TIMEFRAMES: Timeframe[] = ['5m', '15m', '1h', '4h', '1D'];
 
-export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
+function normalizeLogicalMapSec(raw: number): number {
+  return raw > 1e11 ? Math.floor(raw / 1000) : raw;
+}
+
+function normalizeLogicalMapMs(raw: number): number {
+  return raw > 1e11 ? raw : raw * 1000;
+}
+
+function resolveSecondarySlotCurrencyPrefix(instrumentId: string, symbol: string): string {
+  const upId = (instrumentId || '').trim().toUpperCase();
+  const upSym = (symbol || '').trim().toUpperCase();
+  if (
+    upId.startsWith('FYERS:') ||
+    upId.startsWith('NSE:') ||
+    upId.startsWith('BSE:') ||
+    upId.startsWith('MCX:') ||
+    upSym.endsWith('INR')
+  ) {
+    return '₹';
+  }
+  if (upId.startsWith('EXNESS:') || upId.startsWith('SWISSQUOTE:') || upId.startsWith('DUKASCOPY:')) {
+    return '';
+  }
+  return '$';
+}
+
+export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(({
   tab,
   isActive,
   slotIndex,
@@ -48,10 +72,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick', Time> | null>(null);
-  const barSeriesRef = useRef<ISeriesApi<'Bar', Time> | null>(null);
   const lineSeriesRef = useRef<ISeriesApi<'Line', Time> | null>(null);
-  const areaSeriesRef = useRef<ISeriesApi<'Area', Time> | null>(null);
-  const baselineSeriesRef = useRef<ISeriesApi<'Baseline', Time> | null>(null);
   const candlesCacheRef = useRef<CanonicalCandle[]>([]);
   const appTheme = useAppStore((s) => s.appTheme);
   const chartSettings = useAppStore((s) => s.chartSettings);
@@ -67,7 +88,6 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
   });
   const isDark = appTheme !== 'light';
   const [lastPrice, setLastPrice] = useState<number | null>(null);
-  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
   const loadingOlderRef = useRef(false);
   const renderedCountRef = useRef(0);
   const renderedTimeSecsRef = useRef<number[]>([]);
@@ -75,15 +95,36 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
   const chartTypeRef = useRef(tab.chartType || 'candlestick');
   chartTypeRef.current = tab.chartType || 'candlestick';
 
+  const matchingDrawings = useMemo(() => {
+    if (drawingsHidden || drawings.length === 0) return [];
+    const targetInst = (tab.instrumentId || tab.symbol).trim().toUpperCase();
+    const targetSym = tab.symbol.trim().toUpperCase();
+    return drawings.filter((d) => {
+      if (d.visible === false || !Array.isArray(d.points) || d.points.length === 0) return false;
+      const dInst = (d.instrumentId || '').trim().toUpperCase();
+      if (!dInst) return false;
+      return (
+        dInst === targetInst ||
+        dInst === targetSym ||
+        isSameInstrumentId(dInst, targetInst) ||
+        dInst.endsWith(`:${targetSym}`)
+      );
+    });
+  }, [drawings, drawingsHidden, tab.instrumentId, tab.symbol]);
+
+  const hasMatchingDrawingsRef = useRef(matchingDrawings.length > 0);
+  hasMatchingDrawingsRef.current = matchingDrawings.length > 0;
+  const pricePrefix = useMemo(
+    () => resolveSecondarySlotCurrencyPrefix(tab.instrumentId, tab.symbol),
+    [tab.instrumentId, tab.symbol],
+  );
+
   const renderSlotData = useCallback(
     (rawList: readonly CanonicalCandle[], fitViewport = false) => {
       const chart = chartRef.current;
       const candleS = seriesRef.current;
-      const barS = barSeriesRef.current;
       const lineS = lineSeriesRef.current;
-      const areaS = areaSeriesRef.current;
-      const baseS = baselineSeriesRef.current;
-      if (!chart || !candleS || !barS || !lineS || !areaS || !baseS || rawList.length === 0) {
+      if (!chart || !candleS || !lineS || rawList.length === 0) {
         return;
       }
       const secondaryLimit = rendererFrameCapController.getProfileBudgets().secondarySlotLimit;
@@ -99,13 +140,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         settings,
       });
 
-      const isLine = ct === 'line' || ct === 'step-line' || ct === 'price-histogram';
-      const isStepLine = ct === 'step-line';
-      const isArea = ct === 'area';
-      const isBase = ct === 'baseline';
-      const isBar = ct === 'bar' || ct === 'hlc-bars';
-      const isHlc = ct === 'hlc-bars';
-      const isCandle = !isLine && !isArea && !isBase && !isBar;
+      const isLine = ct === 'line';
+      const isCandle = !isLine;
 
       const prevRange = !fitViewport ? chart.timeScale().getVisibleLogicalRange() : null;
       const prevTimeSecs = renderedTimeSecsRef.current;
@@ -117,53 +153,14 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       const prevAnchorTime = prevAnchorIdx >= 0 ? prevTimeSecs[prevAnchorIdx] : undefined;
 
       candleS.applyOptions({ visible: isCandle });
-      barS.applyOptions({ visible: isBar, openVisible: isHlc ? false : settings.barOpenVisible !== false });
-      lineS.applyOptions({ visible: isLine, lineType: isStepLine ? 1 : 0 });
-      areaS.applyOptions({ visible: isArea });
-      baseS.applyOptions({ visible: isBase });
+      lineS.applyOptions({ visible: isLine, lineType: 0 });
 
       if (isLine) {
         lineS.setData(pipe.lineData);
         candleS.setData([]);
-        barS.setData([]);
-        areaS.setData([]);
-        baseS.setData([]);
-      } else if (isArea) {
-        areaS.setData(pipe.lineData);
-        candleS.setData([]);
-        barS.setData([]);
-        lineS.setData([]);
-        baseS.setData([]);
-      } else if (isBase) {
-        if (pipe.lineData.length > 0) {
-          let minV = Infinity;
-          let maxV = -Infinity;
-          for (const pt of pipe.lineData) {
-            if (pt.value < minV) minV = pt.value;
-            if (pt.value > maxV) maxV = pt.value;
-          }
-          const mid = Number.isFinite(minV) && Number.isFinite(maxV) ? (minV + maxV) * 0.5 : pipe.lineData[0].value;
-          baseS.applyOptions({
-            baseValue: {
-              type: 'price',
-              price: (settings.baselineBasePrice ?? 0) > 0 ? settings.baselineBasePrice! : mid,
-            },
-          });
-        }
-        baseS.setData(pipe.lineData);
-        candleS.setData([]);
-        barS.setData([]);
-        lineS.setData([]);
-        areaS.setData([]);
-      } else if (isBar) {
-        barS.setData(pipe.candleData);
-        candleS.setData([]);
-        lineS.setData([]);
-        areaS.setData([]);
-        baseS.setData([]);
       } else {
         const visibleCandles =
-          ct === 'point-and-figure' || ct === 'kagi' || ct === 'footprint' || settings.orderflowBarFootprintOverlay
+          ct === 'point-and-figure' || ct === 'footprint' || settings.orderflowBarFootprintOverlay
             ? pipe.candleData.map((bar) => {
                 const up = bar.close >= bar.open;
                 const col = up ? settings.bullishColor : settings.bearishColor;
@@ -171,13 +168,10 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
               })
             : pipe.candleData;
         candleS.setData(visibleCandles);
-        barS.setData([]);
         lineS.setData([]);
-        areaS.setData([]);
-        baseS.setData([]);
       }
 
-      const nextTimeSecs = (isLine || isArea || isBase ? pipe.lineData : pipe.candleData).map((d) =>
+      const nextTimeSecs = (isLine ? pipe.lineData : pipe.candleData).map((d) =>
         Number(d.time),
       );
       renderedTimeSecsRef.current = nextTimeSecs;
@@ -196,7 +190,11 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         // while left-edge older history prepends keep the user's exact candles locked in place.
         let nextAnchorIdx = prevAnchorIdx;
         if (usesLogicalOrderflowTimeMap(ct)) {
-          const prevSourceMs = prevRenkoTimeMap.get(prevAnchorTime);
+          const prevRaw = prevRenkoTimeMap.get(prevAnchorTime);
+          const prevSourceMs =
+            typeof prevRaw === 'number' && Number.isFinite(prevRaw)
+              ? normalizeLogicalMapMs(prevRaw)
+              : undefined;
           if (typeof prevSourceMs === 'number' && Number.isFinite(prevSourceMs)) {
             let lo = 0;
             let hi = nextTimeSecs.length - 1;
@@ -204,7 +202,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
             while (lo <= hi) {
               const mid = (lo + hi) >> 1;
               const tSec = nextTimeSecs[mid];
-              const srcMs = pipe.renkoTimeMap.get(tSec) ?? tSec * 1000;
+              const mapped = pipe.renkoTimeMap.get(tSec);
+              const srcMs = mapped !== undefined ? normalizeLogicalMapMs(mapped) : tSec * 1000;
               if (srcMs >= prevSourceMs) {
                 found = mid;
                 hi = mid - 1;
@@ -314,37 +313,15 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       wickUpColor: '#089981',
       wickDownColor: '#F23645',
     });
-    const barSeries = chart.addSeries(BarSeries, {
-      upColor: '#089981',
-      downColor: '#F23645',
-      visible: false,
-    });
     const lineSeries = chart.addSeries(LineSeries, {
       color: '#2962FF',
-      lineWidth: 2,
-      visible: false,
-    });
-    const areaSeries = chart.addSeries(AreaSeries, {
-      lineColor: '#2962FF',
-      topColor: 'rgba(41, 98, 255, 0.35)',
-      bottomColor: 'rgba(41, 98, 255, 0)',
-      lineWidth: 2,
-      visible: false,
-    });
-    const baselineSeries = chart.addSeries(BaselineSeries, {
-      baseValue: { type: 'price', price: 0 },
-      topLineColor: '#089981',
-      bottomLineColor: '#F23645',
       lineWidth: 2,
       visible: false,
     });
 
     chartRef.current = chart;
     seriesRef.current = series;
-    barSeriesRef.current = barSeries;
     lineSeriesRef.current = lineSeries;
-    areaSeriesRef.current = areaSeries;
-    baselineSeriesRef.current = baselineSeries;
     const panelKey = `secondary-slot-${tab.id}`;
     rendererFrameCapController.registerChartPanel(panelKey, false);
 
@@ -388,22 +365,14 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       const st = useAppStore.getState();
       if (st.multiChartLayout === '1x' || !st.multiChartSync.crosshair) return;
       if (typeof param.time === 'number' && Number.isFinite(param.time)) {
-        // Resolve real Unix timestamp when this pane uses a logical orderflow time map (Renko/Range/Vol/Delta)
-        const realTimeSec = usesLogicalOrderflowTimeMap(chartTypeRef.current)
+        // Resolve real Unix timestamp (seconds) when this pane uses a logical orderflow time map
+        const mappedRaw = usesLogicalOrderflowTimeMap(chartTypeRef.current)
           ? renkoTimeMapRef.current.get(param.time)
           : param.time;
-        if (typeof realTimeSec !== 'number' || !Number.isFinite(realTimeSec)) return;
+        if (typeof mappedRaw !== 'number' || !Number.isFinite(mappedRaw)) return;
+        const realTimeSec = normalizeLogicalMapSec(mappedRaw);
 
-        const activeS =
-          chartTypeRef.current === 'line'
-            ? lineSeries
-            : chartTypeRef.current === 'area'
-              ? areaSeries
-              : chartTypeRef.current === 'baseline'
-                ? baselineSeries
-                : chartTypeRef.current === 'bar'
-                  ? barSeries
-                  : series;
+        const activeS = chartTypeRef.current === 'line' ? lineSeries : series;
         const yPrice =
           param.point && typeof activeS.coordinateToPrice === 'function'
             ? activeS.coordinateToPrice(param.point.y)
@@ -434,25 +403,17 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
           }
           return;
         }
-        const activeS =
-          chartTypeRef.current === 'line'
-            ? lineSeries
-            : chartTypeRef.current === 'area'
-              ? areaSeries
-              : chartTypeRef.current === 'baseline'
-                ? baselineSeries
-                : chartTypeRef.current === 'bar'
-                  ? barSeries
-                  : series;
+        const activeS = chartTypeRef.current === 'line' ? lineSeries : series;
         const sameSymbol = Boolean(ev.symbol && ev.symbol === tab.symbol);
 
-        // Handle logical-time-mapped chart types (Renko / Range / Volume / Delta / Kagi / P&F)
+        // Handle logical-time-mapped chart types (Renko / Range / Volume / Delta)
         if (usesLogicalOrderflowTimeMap(chartTypeRef.current) && renkoTimeMapRef.current.size > 0) {
           let bestKey: number | null = null;
           let bestRealSec = -Infinity;
           let minRealSec = Infinity;
           let maxRealSec = -Infinity;
-          renkoTimeMapRef.current.forEach((realSec, logicalKey) => {
+          renkoTimeMapRef.current.forEach((rawReal, logicalKey) => {
+            const realSec = normalizeLogicalMapSec(rawReal);
             if (realSec < minRealSec) minRealSec = realSec;
             if (realSec > maxRealSec) maxRealSec = realSec;
             if (realSec <= ev.timeSec! && realSec >= bestRealSec) {
@@ -504,11 +465,23 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
     });
 
     // Load older history automatically on zoom-out or scroll-left in secondary multi-chart panes
+    // Coalesce drawing overlay sync via rAF and skip React re-renders completely when no drawings exist!
+    let overlaySyncRaf = 0;
     const onSecondaryRangeChange = (logicalRange: { from: number; to: number } | null) => {
-      if (isMounted) {
-        setOverlayTick((t) => (t + 1) % 1_000_000);
+      if (isMounted && hasMatchingDrawingsRef.current && !overlaySyncRaf) {
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          overlaySyncRaf = window.requestAnimationFrame(() => {
+            overlaySyncRaf = 0;
+            if (isMounted) setOverlayTick((t) => (t + 1) % 1_000_000);
+          });
+        } else {
+          setOverlayTick((t) => (t + 1) % 1_000_000);
+        }
       }
       if (!isMounted || !logicalRange || loadingOlderRef.current || !window.insiderview?.candles) {
+        return;
+      }
+      if (useAppStore.getState().isReplayActive) {
         return;
       }
       const identity = tab.instrumentId || tab.symbol;
@@ -525,7 +498,6 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       });
 
       loadingOlderRef.current = true;
-      setIsLoadingOlder(true);
       void historicalDataManager
         .loadOlderPage({
           instrumentId: tab.instrumentId,
@@ -542,7 +514,6 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         .catch(() => {})
         .finally(() => {
           loadingOlderRef.current = false;
-          if (isMounted) setIsLoadingOlder(false);
         });
     };
     chart.timeScale().subscribeVisibleLogicalRangeChange(onSecondaryRangeChange);
@@ -574,6 +545,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       renkoTimeMapRef.current = new Map();
       candlesCacheRef.current = [];
       rendererFrameCapController.unregisterChartPanel(panelKey);
+      if (overlaySyncRaf) cancelAnimationFrame(overlaySyncRaf);
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       if (ro) ro.disconnect();
       unsubscribeSyncBus();
@@ -582,10 +554,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       chart.remove();
       chartRef.current = null;
       seriesRef.current = null;
-      barSeriesRef.current = null;
       lineSeriesRef.current = null;
-      areaSeriesRef.current = null;
-      baselineSeriesRef.current = null;
     };
   }, [tab.instrumentId, tab.symbol, tab.timeframe, tab.id]);
 
@@ -682,8 +651,26 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         ...(typeof tab.autoScale === 'boolean' ? { autoScale: tab.autoScale } : {}),
       },
     });
-    setOverlayTick((t) => (t + 1) % 1_000_000);
-  }, [isDark, chartSettings.priceScaleMode, chartSettings.logScale, tab.priceScaleMode, tab.autoScale]);
+    seriesRef.current?.applyOptions({
+      upColor: chartSettings.bullishColor || '#089981',
+      downColor: chartSettings.bearishColor || '#F23645',
+      borderUpColor: chartSettings.bullishColor || '#089981',
+      borderDownColor: chartSettings.bearishColor || '#F23645',
+      wickUpColor: chartSettings.bullishColor || '#089981',
+      wickDownColor: chartSettings.bearishColor || '#F23645',
+    });
+    if (hasMatchingDrawingsRef.current) {
+      setOverlayTick((t) => (t + 1) % 1_000_000);
+    }
+  }, [
+    isDark,
+    chartSettings.priceScaleMode,
+    chartSettings.logScale,
+    chartSettings.bullishColor,
+    chartSettings.bearishColor,
+    tab.priceScaleMode,
+    tab.autoScale,
+  ]);
 
   // Live WebSocket streaming listener (throttled state header updates on secondary panels)
   useEffect(() => {
@@ -692,6 +679,9 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
     let pendingCandle: CanonicalCandle | null = null;
 
     const unsubscribe = window.insiderview.stream.onEvent((event) => {
+      // Never inject live future ticks into secondary panes during Bar Replay
+      if (useAppStore.getState().isReplayActive) return;
+
       if (event.type === 'live_candle_update' && event.payload) {
         const payload = event.payload as unknown as {
           instrumentId?: string;
@@ -700,9 +690,12 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
           candle?: CanonicalCandle;
         };
         const targetId = tab.instrumentId || tab.symbol;
-        const pId = payload.instrumentId || payload.symbol;
+        const pId = payload.instrumentId || payload.symbol || '';
+        const matchesInstrument =
+          (pId && isSameInstrumentId(pId, targetId)) ||
+          (!payload.instrumentId && payload.symbol === tab.symbol);
         if (
-          (pId === targetId || payload.symbol === tab.symbol) &&
+          matchesInstrument &&
           isSameTimeframe(payload.timeframe, tab.timeframe) &&
           payload.candle &&
           seriesRef.current
@@ -716,7 +709,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
           rendererFrameCapController.scheduleChartOverlay(panelKey, 'series-live', () => {
             const c = pendingCandle;
             if (!c || !seriesRef.current) return;
-            const ct = tab.chartType || 'candlestick';
+            const ct = chartTypeRef.current;
             const cache = candlesCacheRef.current;
             const matchIdx = cache.findIndex(
               (item) => Math.floor(item.openTimeMs / 1000) === Math.floor(c.openTimeMs / 1000),
@@ -738,18 +731,6 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
             const t = Math.floor(c.openTimeMs / 1000) as Time;
             if (ct === 'line') {
               lineSeriesRef.current?.update({ time: t, value: c.close });
-            } else if (ct === 'area') {
-              areaSeriesRef.current?.update({ time: t, value: c.close });
-            } else if (ct === 'baseline') {
-              baselineSeriesRef.current?.update({ time: t, value: c.close });
-            } else if (ct === 'bar') {
-              barSeriesRef.current?.update({
-                time: t,
-                open: c.open,
-                high: c.high,
-                low: c.low,
-                close: c.close,
-              });
             } else {
               seriesRef.current.update({
                 time: t,
@@ -770,9 +751,12 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
           candles?: CanonicalCandle[];
         };
         const targetId = tab.instrumentId || tab.symbol;
-        const pId = payload.instrumentId || payload.symbol;
+        const pId = payload.instrumentId || payload.symbol || '';
+        const matchesInstrument =
+          (pId && isSameInstrumentId(pId, targetId)) ||
+          (!payload.instrumentId && payload.symbol === tab.symbol);
         if (
-          (pId === targetId || payload.symbol === tab.symbol) &&
+          matchesInstrument &&
           isSameTimeframe(payload.timeframe, tab.timeframe) &&
           Array.isArray(payload.candles) &&
           payload.candles.length > 0 &&
@@ -791,12 +775,19 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
   const handleTimeframeChange = useCallback(
     (e: React.MouseEvent, tf: Timeframe) => {
       e.stopPropagation();
-      // Update only this secondary slot's own tab without mutating the active tab
-      useAppStore.setState((prev) => ({
-        chartTabs: prev.chartTabs.map((t) => (t.id === tab.id ? { ...t, timeframe: tf } : t)),
-      }));
+      const st = useAppStore.getState();
+      if (st.multiChartSync.timeframe) {
+        st.setActiveTimeframe(tf);
+        useAppStore.setState((prev) => ({
+          chartTabs: prev.chartTabs.map((t) => ({ ...t, timeframe: tf })),
+        }));
+      } else {
+        useAppStore.setState((prev) => ({
+          chartTabs: prev.chartTabs.map((t) => (t.id === tab.id ? { ...t, timeframe: tf } : t)),
+        }));
+      }
     },
-    [tab.id]
+    [tab.id],
   );
 
   return (
@@ -861,11 +852,9 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
           </span>
           {typeof lastPrice === 'number' && Number.isFinite(lastPrice) && (
             <span style={{ color: isDark ? '#089981' : '#047857', fontWeight: 600, marginLeft: 4 }}>
-              ${lastPrice.toFixed(2)}
+              {pricePrefix}{lastPrice.toFixed(lastPrice < 10 ? 4 : 2)}
             </span>
           )}
-          {/* Silent TradingView-style left-scroll backfill */}
-          {void isLoadingOlder}
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
@@ -944,11 +933,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
             ct === 'renko' ||
             ct === 'line-break' ||
             ct === 'range-bars' ||
-            ct === 'volume-bars' ||
-            ct === 'delta-bars' ||
-            ct === 'reversal-bars' ||
-            ct === 'point-and-figure' ||
-            ct === 'kagi'
+            ct === 'point-and-figure'
           ) {
             store.setSettingsModalOpen(true, ct);
           } else {
@@ -963,34 +948,13 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
         }}
       >
         {/* Lightweight synced read-only drawings overlay (zero base canvas redraws) */}
-        {!drawingsHidden && (() => {
+        {matchingDrawings.length > 0 && (() => {
           void overlayTick;
           const chart = chartRef.current;
           const ct = tab.chartType || 'candlestick';
-          const activeS =
-            ct === 'line' || ct === 'step-line' || ct === 'price-histogram'
-              ? lineSeriesRef.current
-              : ct === 'area'
-                ? areaSeriesRef.current
-                : ct === 'baseline'
-                  ? baselineSeriesRef.current
-                  : ct === 'bar' || ct === 'hlc-bars'
-                    ? barSeriesRef.current
-                    : seriesRef.current;
+          const activeS = ct === 'line' ? lineSeriesRef.current : seriesRef.current;
           if (!chart || !activeS) return null;
-          const targetInst = (tab.instrumentId || tab.symbol).trim().toUpperCase();
-          const targetSym = tab.symbol.trim().toUpperCase();
-          const matching = drawings.filter((d) => {
-            if (d.visible === false || !Array.isArray(d.points) || d.points.length === 0) return false;
-            const dInst = (d.instrumentId || '').trim().toUpperCase();
-            return (
-              dInst === targetInst ||
-              dInst === targetSym ||
-              dInst.endsWith(`:${targetSym}`) ||
-              targetInst.endsWith(`:${dInst}`)
-            );
-          });
-          if (matching.length === 0) return null;
+          const matching = matchingDrawings;
           const timeSecs = renderedTimeSecsRef.current;
           const ts = chart.timeScale();
           const resolveX = (tSec: number): number | null => {
@@ -1020,13 +984,14 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
                 const lw = Math.max(1, d.lineWidth || 1.5);
                 const dash =
                   d.lineStyle === 'dashed' ? '5 4' : d.lineStyle === 'dotted' ? '2 3' : undefined;
-                if (d.tool === 'hline') {
+                if (d.tool === 'hline' || d.tool === 'hray') {
                   const y = activeS.priceToCoordinate(d.points[0].price);
                   if (y === null || !Number.isFinite(y)) return null;
+                  const xStart = d.tool === 'hray' ? resolveX(d.points[0].timeSec) ?? 0 : 0;
                   return (
                     <line
                       key={d.id}
-                      x1="0"
+                      x1={xStart}
                       x2="100%"
                       y1={y}
                       y2={y}
@@ -1184,4 +1149,4 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       </div>
     </div>
   );
-};
+});

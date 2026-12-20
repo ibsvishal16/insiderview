@@ -404,9 +404,30 @@ const STORAGE_KEY = 'insiderview_cloud_sync_v1';
 const LEGACY_LOCAL_CLOUD_SYNC_URL = 'http://127.0.0.1:8787';
 export const DEFAULT_CLOUD_SYNC_URL = 'https://insiderview-cloud-sync.insiderview-app.workers.dev';
 
+function normalizeCoinDcxTail(tail: string): string {
+  const clean = tail.trim().toUpperCase();
+  // Convert CoinDCX pair format `B-BTC_USDT` -> `BTCUSDT`
+  if (/^B-[A-Z0-9]+_[A-Z0-9]+$/.test(clean)) {
+    return clean.slice(2).replace(/_/g, '');
+  }
+  return clean;
+}
+
+function normalizeFyersIndexTail(tail: string): string {
+  const clean = tail
+    .trim()
+    .toUpperCase()
+    .replace(/-INDEX$/i, '')
+    .replace(/\s+/g, '');
+  if (clean === 'NIFTY' || clean === 'NIFTY50') return 'NIFTY50';
+  if (clean === 'NIFTYBANK' || clean === 'BANKNIFTY') return 'BANKNIFTY';
+  return clean;
+}
+
 /**
  * Canonicalizes provider/product instrument IDs across Desktop, Web and Mobile
- * (e.g. `BINANCE_SPOT:BTCUSDT` <-> `BINANCE:SPOT:BTCUSDT`, `COINDCX_SPOT:ETHUSDT` <-> `COINDCX:SPOT:ETHUSDT`)
+ * (e.g. `BINANCE_SPOT:BTCUSDT` <-> `BINANCE:SPOT:BTCUSDT`, `COINDCX_SPOT:ETHUSDT` <-> `COINDCX:SPOT:ETHUSDT`,
+ * `FYERS:INDEX:NIFTY 50` <-> `NSE:NIFTY50-INDEX`, `EXNESS_API:XAUUSD` <-> `EXNESS:FOREX:XAUUSD`)
  * so drawings, alerts, and watchlists stay 100% synced across all three platforms.
  */
 export function normalizeInstrumentIdForSync(rawId: string): string {
@@ -414,16 +435,128 @@ export function normalizeInstrumentIdForSync(rawId: string): string {
   if (!s) return s;
   if (s.startsWith('BINANCE_SPOT:')) return `BINANCE:SPOT:${s.slice('BINANCE_SPOT:'.length)}`;
   if (s.startsWith('BINANCE_FUTURES:')) return `BINANCE:FUTURES:${s.slice('BINANCE_FUTURES:'.length)}`;
-  if (s.startsWith('COINDCX_SPOT:')) return `COINDCX:SPOT:${s.slice('COINDCX_SPOT:'.length)}`;
-  if (s.startsWith('COINDCX_FUTURES:')) return `COINDCX:FUTURES:${s.slice('COINDCX_FUTURES:'.length)}`;
+  if (s.startsWith('BINANCE:') && s.split(':').length === 2) {
+    return `BINANCE:SPOT:${s.slice('BINANCE:'.length)}`;
+  }
+  if (s.startsWith('COINDCX_SPOT:')) {
+    return `COINDCX:SPOT:${normalizeCoinDcxTail(s.slice('COINDCX_SPOT:'.length))}`;
+  }
+  if (s.startsWith('COINDCX_FUTURES:')) {
+    return `COINDCX:FUTURES:${normalizeCoinDcxTail(s.slice('COINDCX_FUTURES:'.length))}`;
+  }
+  if (s.startsWith('COINDCX:SPOT:')) {
+    return `COINDCX:SPOT:${normalizeCoinDcxTail(s.slice('COINDCX:SPOT:'.length))}`;
+  }
+  if (s.startsWith('COINDCX:FUTURES:')) {
+    return `COINDCX:FUTURES:${normalizeCoinDcxTail(s.slice('COINDCX:FUTURES:'.length))}`;
+  }
+  if (s.startsWith('COINDCX:') && s.split(':').length === 2) {
+    return `COINDCX:SPOT:${normalizeCoinDcxTail(s.slice('COINDCX:'.length))}`;
+  }
   if (s.startsWith('SWISSQUOTE:FOREX:')) return `EXNESS:FOREX:${s.slice('SWISSQUOTE:FOREX:'.length)}`;
+  if (s.startsWith('DUKASCOPY:FOREX:')) return `EXNESS:FOREX:${s.slice('DUKASCOPY:FOREX:'.length)}`;
+  if (s.startsWith('EXNESS_API:')) return `EXNESS:FOREX:${s.slice('EXNESS_API:'.length)}`;
+  if (s.startsWith('EXNESS:') && s.split(':').length === 2) {
+    return `EXNESS:FOREX:${s.slice('EXNESS:'.length)}`;
+  }
+  if (s.startsWith('FYERS:EQUITY:')) {
+    return `FYERS:STOCK:${s.slice('FYERS:EQUITY:'.length).replace(/-EQ$/i, '')}`;
+  }
+  if (s.startsWith('FYERS:STOCK:')) {
+    return `FYERS:STOCK:${s.slice('FYERS:STOCK:'.length).replace(/-EQ$/i, '')}`;
+  }
+  if (s.startsWith('FYERS:INDEX:')) {
+    return `FYERS:INDEX:${normalizeFyersIndexTail(s.slice('FYERS:INDEX:'.length))}`;
+  }
+  if (s.startsWith('FYERS:NSE:') || s.startsWith('NSE:')) {
+    const rest = s.startsWith('FYERS:NSE:') ? s.slice('FYERS:NSE:'.length) : s.slice('NSE:'.length);
+    if (rest.endsWith('-INDEX')) {
+      return `FYERS:INDEX:${normalizeFyersIndexTail(rest)}`;
+    }
+    if (rest.endsWith('-EQ')) {
+      return `FYERS:STOCK:${rest.slice(0, -3)}`;
+    }
+  }
   return s;
 }
 
 export function isSameInstrumentId(a: string, b: string): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
-  return normalizeInstrumentIdForSync(a) === normalizeInstrumentIdForSync(b);
+  const na = normalizeInstrumentIdForSync(a);
+  const nb = normalizeInstrumentIdForSync(b);
+  if (na === nb) return true;
+  // Match legacy 2-part FYERS ID (`FYERS:RELIANCE` or `FYERS:NIFTY50`) against `FYERS:STOCK:*` / `FYERS:INDEX:*`
+  const partsA = na.split(':');
+  const partsB = nb.split(':');
+  if (partsA[0] === 'FYERS' && partsB[0] === 'FYERS') {
+    if (partsA.length === 2 && partsB.length === 3 && (partsB[1] === 'STOCK' || partsB[1] === 'INDEX')) {
+      return (
+        partsA[1] === partsB[2] ||
+        (partsB[1] === 'INDEX' && normalizeFyersIndexTail(partsA[1]) === partsB[2])
+      );
+    }
+    if (partsB.length === 2 && partsA.length === 3 && (partsA[1] === 'STOCK' || partsA[1] === 'INDEX')) {
+      return (
+        partsB[1] === partsA[2] ||
+        (partsA[1] === 'INDEX' && normalizeFyersIndexTail(partsB[1]) === partsA[2])
+      );
+    }
+  }
+  return false;
+}
+
+/**
+ * Matches a persisted/synced drawing's `instrumentId` against the active chart instrument.
+ * Supports exact/canonical provider IDs (`isSameInstrumentId`) as well as Desktop's symbol-only
+ * fallback IDs (`SYM:BTCUSDT` or bare `BTCUSDT`) without leaking Spot drawings onto Futures
+ * when both explicitly declare different products/exchanges.
+ */
+export function matchesInstrumentDrawing(
+  drawingInstrumentId: string | null | undefined,
+  activeInstrumentId: string | null | undefined,
+  activeSymbol?: string | null,
+): boolean {
+  const rawD = String(drawingInstrumentId || '').trim();
+  const rawA = String(activeInstrumentId || '').trim();
+  if (!rawD || !rawA) return false;
+  if (isSameInstrumentId(rawD, rawA)) return true;
+
+  const normD = rawD.toUpperCase();
+  const activeTail = normalizeInstrumentIdForSync(rawA).split(':').pop() || '';
+  const symCandidates = new Set<string>();
+  if (activeTail) {
+    symCandidates.add(activeTail);
+    symCandidates.add(activeTail.replace(/\s+/g, ''));
+  }
+  if (activeSymbol) {
+    const cleanSym = String(activeSymbol).trim().toUpperCase();
+    if (cleanSym) {
+      symCandidates.add(cleanSym);
+      symCandidates.add(cleanSym.replace(/\s+/g, ''));
+      if (rawA.toUpperCase().includes('FYERS') || rawA.toUpperCase().startsWith('NSE:')) {
+        symCandidates.add(normalizeFyersIndexTail(cleanSym));
+      }
+    }
+  }
+
+  // Fallback symbol-only IDs created when instrument metadata wasn't hydrated yet (`SYM:BTCUSDT` or `BTCUSDT`)
+  if (normD.startsWith('SYM:')) {
+    const symTail = normD.slice(4).trim();
+    return (
+      symCandidates.has(symTail) ||
+      symCandidates.has(symTail.replace(/\s+/g, '')) ||
+      symCandidates.has(normalizeFyersIndexTail(symTail))
+    );
+  }
+  if (!normD.includes(':')) {
+    return (
+      symCandidates.has(normD) ||
+      symCandidates.has(normD.replace(/\s+/g, '')) ||
+      symCandidates.has(normalizeFyersIndexTail(normD))
+    );
+  }
+  return false;
 }
 
 function createDeviceId(): string {
@@ -597,27 +730,32 @@ export function buildSyncEntitiesFromSnapshot(
   nowMs = Date.now(),
 ): CloudSyncEntityRecord[] {
   const entities: CloudSyncEntityRecord[] = [];
+  const liveEntityTs = new Map<string, number>();
 
   for (const d of snapshot.drawings) {
     if (!d?.id) continue;
+    const ts = getItemUpdatedMs(d, nowMs);
+    liveEntityTs.set(`drawing::${d.id}`, ts);
     entities.push({
       entityType: 'drawing',
       entityKey: d.id,
       payload: d as unknown as Record<string, unknown>,
       deleted: false,
-      updatedAtMs: getItemUpdatedMs(d, nowMs),
+      updatedAtMs: ts,
       deviceId,
     });
   }
 
   for (const ind of snapshot.indicators) {
     if (!ind?.id) continue;
+    const ts = getItemUpdatedMs(ind, nowMs);
+    liveEntityTs.set(`indicator::${ind.id}`, ts);
     entities.push({
       entityType: 'indicator',
       entityKey: ind.id,
       payload: ind as unknown as Record<string, unknown>,
       deleted: false,
-      updatedAtMs: getItemUpdatedMs(ind, nowMs),
+      updatedAtMs: ts,
       deviceId,
     });
   }
@@ -628,12 +766,14 @@ export function buildSyncEntitiesFromSnapshot(
     const sanitized = { ...(al as unknown as Record<string, unknown>) };
     delete sanitized.telegramBotToken;
     delete sanitized.apiSecret;
+    const ts = getItemUpdatedMs(al, nowMs);
+    liveEntityTs.set(`alert::${al.id}`, ts);
     entities.push({
       entityType: 'alert',
       entityKey: al.id,
       payload: sanitized,
       deleted: false,
-      updatedAtMs: getItemUpdatedMs(al, nowMs),
+      updatedAtMs: ts,
       deviceId,
     });
   }
@@ -647,12 +787,14 @@ export function buildSyncEntitiesFromSnapshot(
       // Never stamp a fresh browser's empty default watchlist with nowMs and overwrite populated cloud watchlists!
       continue;
     }
+    const ts = explicitTs ?? nowMs;
+    liveEntityTs.set(`watchlist::${wl.id}`, ts);
     entities.push({
       entityType: 'watchlist',
       entityKey: wl.id,
       payload: wl as unknown as Record<string, unknown>,
       deleted: false,
-      updatedAtMs: explicitTs ?? nowMs,
+      updatedAtMs: ts,
       deviceId,
     });
   }
@@ -681,13 +823,22 @@ export function buildSyncEntitiesFromSnapshot(
     });
   }
 
-  // Include tombstones for recently deleted items
+  // Include tombstones for recently deleted items, skipping any tombstone superseded by a live item
+  const supersededLiveKeys = new Set<string>();
   for (const [compoundKey, deletedAtMs] of Object.entries(tombstones)) {
     const sep = compoundKey.indexOf('::');
     if (sep <= 0) continue;
     const entityType = compoundKey.slice(0, sep) as SyncEntityType;
     const entityKey = compoundKey.slice(sep + 2);
     if (!entityKey || !Number.isFinite(deletedAtMs)) continue;
+    const liveTs = liveEntityTs.get(compoundKey);
+    if (liveTs !== undefined) {
+      if (liveTs >= deletedAtMs) {
+        // Live entity (e.g. restored via Undo or re-created) supersedes obsolete tombstone
+        continue;
+      }
+      supersededLiveKeys.add(compoundKey);
+    }
     entities.push({
       entityType,
       entityKey,
@@ -696,6 +847,12 @@ export function buildSyncEntitiesFromSnapshot(
       updatedAtMs: deletedAtMs,
       deviceId,
     });
+  }
+
+  if (supersededLiveKeys.size > 0) {
+    return entities.filter(
+      (e) => e.deleted || !supersededLiveKeys.has(`${e.entityType}::${e.entityKey}`),
+    );
   }
 
   return entities;
@@ -759,6 +916,10 @@ export function mergeRemoteEntitiesIntoSnapshot(
 
     // Remote non-deleted item: ignore if local tombstone is strictly newer
     if (localTombTs > rec.updatedAtMs) continue;
+    if (localTombTs > 0 && rec.updatedAtMs >= localTombTs) {
+      // Remote item was resurrected / edited after local tombstone — clear obsolete local tombstone
+      delete tombstones[compoundKey];
+    }
 
     if (rec.entityType === 'drawing') {
       const cur = drawingMap.get(rec.entityKey);
@@ -853,6 +1014,11 @@ export class CloudSyncClient {
   private state: CloudSyncState;
   private persistMode: 'local' | 'session' = 'local';
   private nativeVaultHydrated: boolean;
+  private lastAccountEmail: string | null = null;
+  private readonly syncedEntityLedger = new Map<
+    string,
+    { ts: number; deleted: boolean; payloadSig: string }
+  >();
   private readonly fetchFn: (input: string, init?: RequestInit) => Promise<Response>;
   private readonly listeners = new Set<(state: CloudSyncState) => void>();
 
@@ -862,6 +1028,7 @@ export class CloudSyncClient {
   }) {
     const loaded = loadCloudSyncState();
     this.state = { ...loaded, ...(options?.initialState ?? {}) };
+    this.lastAccountEmail = this.state.user?.email?.trim().toLowerCase() || null;
     this.nativeVaultHydrated = !getNativeKeystoreBridge();
     try {
       const sessionStore = getStorageBackend('session');
@@ -922,6 +1089,7 @@ export class CloudSyncClient {
     if (nextUrl !== this.state.serverUrl) {
       this.rateLimitedUntilMs = 0;
       this.state.lastPushCheckpoint = null;
+      this.syncedEntityLedger.clear();
     }
     this.state.serverUrl = nextUrl;
     this.state.lastSyncError = null;
@@ -933,9 +1101,20 @@ export class CloudSyncClient {
     this.emit(true);
   }
 
+  public hasActiveSession(): boolean {
+    return Boolean(this.state.token || this.state.refreshToken || this.state.user);
+  }
+
+  public getTombstoneTimestamp(entityType: SyncEntityType, entityKey: string): number {
+    if (!entityKey) return 0;
+    return this.state.tombstones[`${entityType}::${entityKey}`] ?? 0;
+  }
+
   public recordLocalDeletion(entityType: SyncEntityType, entityKey: string, deletedAtMs = Date.now()): void {
     if (!entityKey) return;
-    this.state.tombstones[`${entityType}::${entityKey}`] = deletedAtMs;
+    const key = `${entityType}::${entityKey}`;
+    const prevTs = this.state.tombstones[key] ?? 0;
+    this.state.tombstones[key] = Math.max(prevTs, deletedAtMs);
     this.emit(true);
   }
 
@@ -946,12 +1125,55 @@ export class CloudSyncClient {
     const now = Date.now();
     for (const ent of entries) {
       if (!ent?.entityKey) continue;
-      this.state.tombstones[`${ent.entityType}::${ent.entityKey}`] = ent.deletedAtMs ?? now;
+      const key = `${ent.entityType}::${ent.entityKey}`;
+      const ts = ent.deletedAtMs ?? now;
+      const prevTs = this.state.tombstones[key] ?? 0;
+      this.state.tombstones[key] = Math.max(prevTs, ts);
       changed = true;
     }
     if (changed) {
       this.emit(true);
     }
+  }
+
+  public clearLocalDeletion(entityType: SyncEntityType, entityKey: string): boolean {
+    if (!entityKey) return false;
+    const key = `${entityType}::${entityKey}`;
+    if (key in this.state.tombstones) {
+      delete this.state.tombstones[key];
+      this.emit(true);
+      return true;
+    }
+    return false;
+  }
+
+  public clearLocalDeletions(
+    entries: Array<{ entityType: SyncEntityType; entityKey: string }>,
+  ): boolean {
+    let changed = false;
+    for (const ent of entries) {
+      if (!ent?.entityKey) continue;
+      const key = `${ent.entityType}::${ent.entityKey}`;
+      if (key in this.state.tombstones) {
+        delete this.state.tombstones[key];
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.emit(true);
+    }
+    return changed;
+  }
+
+  public hasPendingTombstones(): boolean {
+    for (const [compoundKey, deletedAtMs] of Object.entries(this.state.tombstones)) {
+      if (!Number.isFinite(deletedAtMs)) continue;
+      const acked = this.syncedEntityLedger.get(compoundKey);
+      if (!acked || !acked.deleted || deletedAtMs > acked.ts) {
+        return true;
+      }
+    }
+    return false;
   }
 
   public async checkHealth(): Promise<{ ok: boolean; latencyMs: number; error?: string }> {
@@ -977,7 +1199,7 @@ export class CloudSyncClient {
     user: CloudSyncUser,
     refreshToken?: string | null,
   ): void {
-    const prevEmail = this.state.user?.email?.trim().toLowerCase() || '';
+    const prevEmail = this.state.user?.email?.trim().toLowerCase() || this.lastAccountEmail || '';
     const nextEmail = user.email.trim().toLowerCase();
     const accountChanged = Boolean(prevEmail && prevEmail !== nextEmail);
     if (accountChanged) {
@@ -985,13 +1207,16 @@ export class CloudSyncClient {
       this.state.lastSyncedAtMs = null;
       this.state.refreshToken = null;
       this.state.lastPushCheckpoint = null;
+      this.syncedEntityLedger.clear();
     }
+    this.lastAccountEmail = nextEmail;
+    const sameExistingToken = Boolean(!accountChanged && token && this.state.token === token);
     this.rateLimitedUntilMs = 0;
     this.state.token = token;
     if (refreshToken !== undefined) {
       this.state.refreshToken = refreshToken || null;
-    } else {
-      // Never retain an unrelated previous refresh token when adoptSession omits refreshToken
+    } else if (!sameExistingToken) {
+      // Never retain an unrelated previous refresh token when adoptSession switches to a new token without one
       this.state.refreshToken = null;
     }
     this.state.user = {
@@ -1343,6 +1568,8 @@ export class CloudSyncClient {
   }
 
   private inFlightSyncPromise: Promise<CloudSyncResult> | null = null;
+  private inFlightSyncIsReadOnly = false;
+  private deltaSyncStreak = 0;
   private inFlightRefreshPromise: Promise<string | null> | null = null;
   private rateLimitedUntilMs = 0;
 
@@ -1523,8 +1750,10 @@ export class CloudSyncClient {
     this.state.lastSyncError = null;
     this.state.syncing = false;
     this.state.lastPushCheckpoint = null;
+    this.syncedEntityLedger.clear();
     if (!options?.preserveTombstones) {
       this.state.tombstones = {};
+      this.lastAccountEmail = null;
     }
     try {
       getStorageBackend('session')?.removeItem(STORAGE_KEY);
@@ -1633,6 +1862,12 @@ export class CloudSyncClient {
       );
     }
     if (this.inFlightSyncPromise) {
+      // If a read-only background pull is in flight and the user just made a dirty edit,
+      // wait for the pull to finish and immediately flush the dirty write instead of dropping it!
+      if (this.inFlightSyncIsReadOnly && !opts?.skipPushIfClean) {
+        await this.inFlightSyncPromise.catch(() => undefined);
+        return this.syncNow(localSnapshotOrGetter, opts);
+      }
       return this.inFlightSyncPromise;
     }
     const getSnap =
@@ -1640,6 +1875,7 @@ export class CloudSyncClient {
         ? localSnapshotOrGetter
         : () => localSnapshotOrGetter;
 
+    const isReadOnlySync = Boolean(opts?.skipPushIfClean && !this.hasPendingTombstones());
     let taskRef: Promise<CloudSyncResult> | null = null;
     const task = (async (): Promise<CloudSyncResult> => {
       this.state.syncing = true;
@@ -1658,10 +1894,16 @@ export class CloudSyncClient {
         });
         let currentToken = activeToken;
 
-        const pullSinceMs =
-          opts?.deltaOnly && this.state.lastSyncedAtMs && this.state.lastSyncedAtMs > 5_000
-            ? Math.max(0, this.state.lastSyncedAtMs - 5_000)
-            : 0;
+        // Widen delta pull overlap to 60s to tolerate Windows/Android clock drift, and run a periodic
+        // full reconciliation every 10th delta pull so long-offline device edits are never missed!
+        const forcePeriodicFullPull = Boolean(opts?.deltaOnly) && this.deltaSyncStreak >= 9;
+        const useDeltaSince =
+          Boolean(opts?.deltaOnly) &&
+          !forcePeriodicFullPull &&
+          Boolean(this.state.lastSyncedAtMs && this.state.lastSyncedAtMs > 60_000);
+        const pullSinceMs = useDeltaSince
+          ? Math.max(0, (this.state.lastSyncedAtMs as number) - 60_000)
+          : 0;
 
         const pullRemote = async (): Promise<{ remoteEntities: CloudSyncEntityRecord[]; serverTimeMs: number }> => {
           let pullRes = await this.fetchWithTimeout(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
@@ -1707,13 +1949,54 @@ export class CloudSyncClient {
           };
         };
 
+        const buildEntityPayloadSig = (ent: CloudSyncEntityRecord): string => {
+          if (ent.deleted) return 'DEL';
+          try {
+            return JSON.stringify(ent.payload ?? {});
+          } catch {
+            return String(ent.updatedAtMs);
+          }
+        };
+
+        const recordRemoteInLedger = (entities: readonly CloudSyncEntityRecord[]): void => {
+          for (const rec of entities) {
+            const key = `${rec.entityType}::${rec.entityKey}`;
+            const existing = this.syncedEntityLedger.get(key);
+            if (
+              !existing ||
+              rec.updatedAtMs > existing.ts ||
+              (rec.updatedAtMs === existing.ts && Number(rec.deleted) >= Number(existing.deleted))
+            ) {
+              this.syncedEntityLedger.set(key, {
+                ts: rec.updatedAtMs,
+                deleted: Boolean(rec.deleted),
+                payloadSig: buildEntityPayloadSig(rec),
+              });
+            }
+          }
+        };
+
         const pushEntities = async (entities: CloudSyncEntityRecord[]): Promise<number> => {
           const priorAckMap = this.state.lastPushCheckpoint?.acknowledgedEntityTimestamps ?? {};
           const ackedTimestamps: Record<string, number> = { ...priorAckMap };
           const pendingToPush = entities.filter((ent) => {
             const key = `${ent.entityType}::${ent.entityKey}`;
-            const ackedTs = priorAckMap[key];
-            return ackedTs === undefined || ent.updatedAtMs > ackedTs;
+            const checkpointTs = priorAckMap[key];
+            if (checkpointTs !== undefined && ent.updatedAtMs <= checkpointTs) {
+              return false;
+            }
+            const ledgerEntry = this.syncedEntityLedger.get(key);
+            if (ledgerEntry) {
+              const sig = buildEntityPayloadSig(ent);
+              if (
+                ledgerEntry.ts >= ent.updatedAtMs &&
+                ledgerEntry.deleted === Boolean(ent.deleted) &&
+                ledgerEntry.payloadSig === sig
+              ) {
+                return false;
+              }
+            }
+            return true;
           });
           if (pendingToPush.length === 0) {
             return 0;
@@ -1770,6 +2053,11 @@ export class CloudSyncClient {
                 const k = `${ent.entityType}::${ent.entityKey}`;
                 acknowledgedEntityKeys.push(k);
                 ackedTimestamps[k] = Math.max(ackedTimestamps[k] ?? 0, ent.updatedAtMs);
+                this.syncedEntityLedger.set(k, {
+                  ts: ent.updatedAtMs,
+                  deleted: Boolean(ent.deleted),
+                  payloadSig: buildEntityPayloadSig(ent),
+                });
               }
               committedCount += pushJson.accepted ?? chunk.length;
               committedChunks += 1;
@@ -1826,10 +2114,20 @@ export class CloudSyncClient {
           const pulled = await pullRemote();
           remoteEntities = pulled.remoteEntities;
           serverTimeMs = pulled.serverTimeMs;
+          recordRemoteInLedger(remoteEntities);
 
-          const remoteKeyMap = new Map<string, number>();
+          const remoteKeyMap = new Map<string, { ts: number; deleted: boolean }>();
           for (const rec of remoteEntities) {
-            remoteKeyMap.set(`${rec.entityType}::${rec.entityKey}`, rec.updatedAtMs);
+            const cKey = `${rec.entityType}::${rec.entityKey}`;
+            remoteKeyMap.set(cKey, { ts: rec.updatedAtMs, deleted: Boolean(rec.deleted) });
+            // Seed local tombstone map BEFORE building push candidates so stale local items never
+            // resurrect an entity that was already deleted on another device!
+            if (rec.deleted) {
+              const curTomb = this.state.tombstones[cKey] ?? 0;
+              if (rec.updatedAtMs >= curTomb) {
+                this.state.tombstones[cKey] = rec.updatedAtMs;
+              }
+            }
           }
           const latestSnapAfterPull = getSnap();
           const candidateLocal = buildSyncEntitiesFromSnapshot(
@@ -1839,16 +2137,21 @@ export class CloudSyncClient {
           );
           // Only push local items that are missing on remote OR strictly newer than remote
           const toPush = candidateLocal.filter((ent) => {
-            const remoteTs = remoteKeyMap.get(`${ent.entityType}::${ent.entityKey}`);
-            if (remoteTs === undefined) return true;
-            return ent.updatedAtMs > remoteTs;
+            const cKey = `${ent.entityType}::${ent.entityKey}`;
+            const remoteMeta = remoteKeyMap.get(cKey);
+            if (!remoteMeta) return true;
+            // Never let a non-deleted local item overwrite a remote deletion unless strictly newer
+            if (remoteMeta.deleted && !ent.deleted) {
+              return ent.updatedAtMs > remoteMeta.ts;
+            }
+            return ent.updatedAtMs > remoteMeta.ts;
           });
-          if (toPush.length > 0 && !opts?.skipPushIfClean) {
+          if (toPush.length > 0 && (!opts?.skipPushIfClean || this.hasPendingTombstones())) {
             pushedCount = await pushEntities(toPush);
           }
         } else {
-          // 1. Push local entities & tombstones if dirty (LWW server guard protects newer remote edits)
-          if (!opts?.skipPushIfClean) {
+          // 1. Push local entities & tombstones if dirty or if any explicit tombstone hasn't been acknowledged yet
+          if (!opts?.skipPushIfClean || this.hasPendingTombstones()) {
             const localEntities = buildSyncEntitiesFromSnapshot(
               getSnap(),
               this.state.tombstones,
@@ -1861,6 +2164,7 @@ export class CloudSyncClient {
           const pulled = await pullRemote();
           remoteEntities = pulled.remoteEntities;
           serverTimeMs = pulled.serverTimeMs;
+          recordRemoteInLedger(remoteEntities);
         }
 
         const merged = mergeRemoteEntitiesIntoSnapshot(
@@ -1876,6 +2180,7 @@ export class CloudSyncClient {
         }
 
         const syncedAtMs = serverTimeMs;
+        this.deltaSyncStreak = pullSinceMs > 0 ? this.deltaSyncStreak + 1 : 0;
         this.state.lastSyncedAtMs = syncedAtMs;
         this.state.lastPushCheckpoint = null;
         this.state.lastSyncError = null;
@@ -1896,12 +2201,14 @@ export class CloudSyncClient {
       } finally {
         if (this.inFlightSyncPromise === taskRef) {
           this.inFlightSyncPromise = null;
+          this.inFlightSyncIsReadOnly = false;
         }
       }
     })();
 
     taskRef = task;
     this.inFlightSyncPromise = task;
+    this.inFlightSyncIsReadOnly = isReadOnlySync;
     return task;
   }
 }

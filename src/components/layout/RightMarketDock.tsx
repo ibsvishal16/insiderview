@@ -6,6 +6,7 @@ import {
   Bell,
   Check,
   ChevronLeft,
+  Code2,
   FolderPlus,
   Layers,
   List,
@@ -15,6 +16,7 @@ import {
   Pencil,
   Plus,
   Settings,
+  Sparkles,
   Trash2,
   User as UserIcon,
   X,
@@ -41,7 +43,7 @@ import {
 import { buildQuoteTickerSnapshot } from '../../utils/live-price';
 
 const DOCK_TABS: Array<{
-  id: Exclude<RightDockTab, 'profile' | 'indicators' | 'orderbook' | 'timesales' | 'papertrading' | 'custom_orderbook'>;
+  id: Exclude<RightDockTab, 'profile' | 'indicators' | 'papertrading'>;
   label: string;
   title: string;
   Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
@@ -394,8 +396,6 @@ export const RightMarketDock: React.FC = () => {
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const svpSettings = useAppStore((s) => s.svpSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
-  const pvpSettings = useAppStore((s) => s.pvpSettings);
-  const togglePVP = useAppStore((s) => s.togglePVP);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
@@ -467,6 +467,8 @@ export const RightMarketDock: React.FC = () => {
     top: LAYERS_TOP_SAFE_MARGIN,
     right: WATCHLIST_COLLAPSED_WIDTH + 6,
   });
+  const isCustomScriptOpen = useAppStore((s) => s.isPythonStudioOpen);
+  const isAiAssistantOpen = useAppStore((s) => s.isAiAssistantOpen);
   const layersWrapRef = useRef<HTMLDivElement | null>(null);
   const layersBtnRef = useRef<HTMLButtonElement | null>(null);
   const layersPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -778,6 +780,12 @@ export const RightMarketDock: React.FC = () => {
 
   const handleVerticalTabClick = useCallback(
     (id: Exclude<RightDockTab, 'profile'>) => {
+      if (useAppStore.getState().isPythonStudioOpen) {
+        useAppStore.getState().setPythonStudioOpen(false);
+      }
+      if (useAppStore.getState().isAiAssistantOpen) {
+        useAppStore.getState().setAiAssistantOpen(false);
+      }
       if (workspaceLayout.watchlistCollapsed) {
         setRightDockTab(id);
         setWorkspaceLayout({ watchlistCollapsed: false });
@@ -1916,8 +1924,13 @@ export const RightMarketDock: React.FC = () => {
     </div>
   );
 
-  const effectiveRightDockTab =
-    rightDockTab === 'orderbook' || rightDockTab === 'timesales' ? 'watchlist' : rightDockTab;
+  const effectiveRightDockTab: RightDockTab =
+    rightDockTab === 'alerts' ||
+    rightDockTab === 'objects' ||
+    rightDockTab === 'profile' ||
+    rightDockTab === 'papertrading'
+      ? rightDockTab
+      : 'watchlist';
   const activeTabMeta = DOCK_TABS.find((t) => t.id === effectiveRightDockTab);
 
   const panelTitle =
@@ -2047,7 +2060,6 @@ export const RightMarketDock: React.FC = () => {
                               volumeProfileSettings.enabled,
                               frvpSettings.enabled || activeDrawingTool === 'frvp',
                               svpSettings.enabled,
-                              pvpSettings.enabled,
                               isMarketProfileActive,
                             ].filter(Boolean).length}
                             onHoverEnter={handleFlyoutHoverEnter}
@@ -2287,52 +2299,6 @@ export const RightMarketDock: React.FC = () => {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 openFRVPSettingsModal('svp');
-                              }}
-                              style={{
-                                background: 'none',
-                                border: 'none',
-                                color: '#848E9C',
-                                cursor: 'pointer',
-                                padding: 6,
-                                display: 'flex',
-                                alignItems: 'center',
-                              }}
-                            >
-                              <Settings size={14} />
-                            </button>
-                          </div>
-
-                          {/* Periodic Volume Profile Toggle */}
-                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
-                            <button
-                              type="button"
-                              className={`menu-option-row layer-master-toggle ${pvpSettings.enabled ? 'active' : ''}`}
-                              data-testid="layer-toggle-pvp"
-                              style={{ flex: 1 }}
-                              onClick={() => {
-                                togglePVP();
-                                void backendClient.saveChartSettings();
-                              }}
-                            >
-                              <div className="layer-row-label">
-                                <span
-                                  className="layer-color-dot"
-                                  style={{
-                                    background: pvpSettings.enabled ? '#9C27B0' : '#505664',
-                                    boxShadow: pvpSettings.enabled ? '0 0 6px rgba(156, 39, 176, 0.7)' : 'none',
-                                  }}
-                                />
-                                <span>Periodic Volume Profile</span>
-                              </div>
-                            </button>
-                            <button
-                              type="button"
-                              className="layer-settings-icon-btn"
-                              data-testid="layer-pvp-settings-btn"
-                              title="Periodic Volume Profile Settings"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openFRVPSettingsModal('pvp');
                               }}
                               style={{
                                 background: 'none',
@@ -3076,6 +3042,46 @@ export const RightMarketDock: React.FC = () => {
               </React.Fragment>
             );
           })}
+          <button
+            type="button"
+            data-testid="right-dock-tab-custom-script"
+            className={`right-rail-btn ${isCustomScriptOpen ? 'active' : ''}`}
+            title={isCustomScriptOpen ? 'Close Custom Script' : 'Custom Script'}
+            aria-label="Custom Script"
+            aria-pressed={isCustomScriptOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              const st = useAppStore.getState();
+              const nextOpen = !st.isPythonStudioOpen;
+              if (nextOpen && !workspaceLayout.watchlistCollapsed) {
+                setWorkspaceLayout({ watchlistCollapsed: true });
+              }
+              st.setPythonStudioOpen(nextOpen);
+            }}
+          >
+            <Code2 size={20} strokeWidth={1.85} />
+            <span className="right-rail-label">Script</span>
+          </button>
+          <button
+            type="button"
+            data-testid="right-dock-tab-ai-assistant"
+            className={`right-rail-btn ${isAiAssistantOpen ? 'active' : ''}`}
+            title={isAiAssistantOpen ? 'Close Gemini AI' : 'Gemini AI & Assistant'}
+            aria-label="Gemini AI"
+            aria-pressed={isAiAssistantOpen}
+            onClick={(e) => {
+              e.stopPropagation();
+              const st = useAppStore.getState();
+              const nextOpen = !st.isAiAssistantOpen;
+              if (nextOpen && !workspaceLayout.watchlistCollapsed) {
+                setWorkspaceLayout({ watchlistCollapsed: true });
+              }
+              st.setAiAssistantOpen(nextOpen);
+            }}
+          >
+            <Sparkles size={20} strokeWidth={1.85} />
+            <span className="right-rail-label">AI</span>
+          </button>
         </nav>
       </aside>
       <TradingSessionsSettingsModal

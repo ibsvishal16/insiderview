@@ -155,7 +155,7 @@ describe('Full Insiderview Desktop App Running Natively on Web Browser (TradingV
     expect(vp.rows).toHaveLength(24);
 
     // Offline AI Assistant works natively in browser
-    const aiReply = await bridge.ai!.chat!({ message: 'What is Mansfield RS?', mode: 'normal' });
+    const aiReply = await bridge.ai!.chat!({ message: 'How does Compare Symbol Overlay work?', mode: 'normal' });
     expect(aiReply.ok).toBe(true);
     expect(aiReply.reply.length).toBeGreaterThan(20);
   });

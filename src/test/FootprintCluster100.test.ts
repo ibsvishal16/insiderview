@@ -2,11 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_FOOTPRINT_SETTINGS,
   computeBarCotHighLow,
-  evaluateClusterSearchMatches,
   resolveFootprintAvailabilityState,
   sanitizeFootprintSettings,
 } from '../chart-engine/footprint';
-import type { FootprintCandle, FootprintClusterLevel, FootprintDisplaySettings } from '../types/market';
+import type { FootprintCandle, FootprintClusterLevel } from '../types/market';
 
 const SAMPLE_LEVELS: FootprintClusterLevel[] = [
   // Lower wick (100)
@@ -20,8 +19,8 @@ const SAMPLE_LEVELS: FootprintClusterLevel[] = [
   { priceLevel: 110, bidVolume: 30, askVolume: 120, unclassifiedVolume: 0, delta: 90, totalVolume: 150, tradeCount: 15, unclassifiedTradeCount: 0 },
 ];
 
-describe('ATAS 100% Footprint & Cluster Suite', () => {
-  it('sanitizes all 6 ATAS style modes, proportional scaling, cutoff, whale highlight, and Cluster Search settings', () => {
+describe('Footprint & Cluster Suite', () => {
+  it('sanitizes all 6 style modes, proportional scaling, cutoff, and whale highlight settings', () => {
     const modes = ['bid-ask', 'bid-ask-profile', 'volume-delta', 'volume', 'delta', 'trades'] as const;
     for (const m of modes) {
       const s = sanitizeFootprintSettings({ styleMode: m });
@@ -34,13 +33,6 @@ describe('ATAS 100% Footprint & Cluster Suite', () => {
       minClusterVolumeFilter: 50,
       whaleClusterThreshold: 500,
       whaleClusterColor: '#ffaa00',
-      clusterSearchEnabled: true,
-      clusterSearchMetric: 'delta-pos',
-      clusterSearchMin: 200,
-      clusterSearchMax: 1000,
-      clusterSearchLocation: 'upper-wick',
-      clusterSearchBarDirection: 'bullish',
-      clusterSearchColor: '#38bdf8',
       showClusterHoverInspector: true,
       showBarCotHighLow: true,
     });
@@ -49,18 +41,11 @@ describe('ATAS 100% Footprint & Cluster Suite', () => {
     expect(pro.minClusterVolumeFilter).toBe(50);
     expect(pro.whaleClusterThreshold).toBe(500);
     expect(pro.whaleClusterColor).toBe('#FFAA00');
-    expect(pro.clusterSearchEnabled).toBe(true);
-    expect(pro.clusterSearchMetric).toBe('delta-pos');
-    expect(pro.clusterSearchMin).toBe(200);
-    expect(pro.clusterSearchMax).toBe(1000);
-    expect(pro.clusterSearchLocation).toBe('upper-wick');
-    expect(pro.clusterSearchBarDirection).toBe('bullish');
-    expect(pro.clusterSearchColor).toBe('#38BDF8');
     expect(pro.showClusterHoverInspector).toBe(true);
     expect(pro.showBarCotHighLow).toBe(true);
   });
 
-  it('computes ATAS COT High & COT Low with exact total delta conservation', () => {
+  it('computes COT High & COT Low with exact total delta conservation', () => {
     const cot = computeBarCotHighLow(SAMPLE_LEVELS, 110, 100);
     // Mid = 105: levels >= 105 are 106 (+40), 108 (+340), 110 (+90) => cotHigh = +470
     // levels < 105 are 100 (-180), 102 (+20), 104 (+400) => cotLow = +240
@@ -70,117 +55,13 @@ describe('ATAS 100% Footprint & Cluster Suite', () => {
     expect(cot.cotHigh + cot.cotLow).toBeCloseTo(totalDelta, 6);
   });
 
-  it('evaluates ATAS Cluster Search across volume, signed delta, trades, location, bar direction, and imbalance', () => {
-    const baseSettings: FootprintDisplaySettings = {
-      ...DEFAULT_FOOTPRINT_SETTINGS,
-      clusterSearchEnabled: true,
-    };
-
-    // 1. Upper-wick positive delta >= 300 on bullish bar (open=102, close=106, high=110, low=100)
-    const upperWickPos = evaluateClusterSearchMatches({
-      candleOpenMs: 1_000_000,
-      levels: SAMPLE_LEVELS,
-      effectiveTickStep: 2,
-      open: 102,
-      high: 110,
-      low: 100,
-      close: 106,
-      settings: {
-        ...baseSettings,
-        clusterSearchMetric: 'delta-pos',
-        clusterSearchMin: 300,
-        clusterSearchLocation: 'upper-wick',
-        clusterSearchBarDirection: 'bullish',
-      },
-    });
-    expect(Array.from(upperWickPos.keys())).toEqual([108]);
-    expect(upperWickPos.get(108)?.side).toBe('BUY');
-
-    // 2. Bearish-only filter rejects bullish bar
-    const bearishOnly = evaluateClusterSearchMatches({
-      candleOpenMs: 1_000_000,
-      levels: SAMPLE_LEVELS,
-      effectiveTickStep: 2,
-      open: 102,
-      high: 110,
-      low: 100,
-      close: 106,
-      settings: {
-        ...baseSettings,
-        clusterSearchMetric: 'volume',
-        clusterSearchMin: 100,
-        clusterSearchBarDirection: 'bearish',
-      },
-    });
-    expect(bearishOnly.size).toBe(0);
-
-    // 3. Lower-wick negative delta >= 150
-    const lowerWickNeg = evaluateClusterSearchMatches({
-      candleOpenMs: 1_000_000,
-      levels: SAMPLE_LEVELS,
-      effectiveTickStep: 2,
-      open: 102,
-      high: 110,
-      low: 100,
-      close: 106,
-      settings: {
-        ...baseSettings,
-        clusterSearchMetric: 'delta-neg',
-        clusterSearchMin: 150,
-        clusterSearchLocation: 'lower-wick',
-      },
-    });
-    expect(Array.from(lowerWickNeg.keys())).toEqual([100]);
-    expect(lowerWickNeg.get(100)?.side).toBe('SELL');
-
-    // 4. Trades count >= 100 inside candle body
-    const bodyTrades = evaluateClusterSearchMatches({
-      candleOpenMs: 1_000_000,
-      levels: SAMPLE_LEVELS,
-      effectiveTickStep: 2,
-      open: 102,
-      high: 110,
-      low: 100,
-      close: 106,
-      settings: {
-        ...baseSettings,
-        clusterSearchMetric: 'trades',
-        clusterSearchMin: 100,
-        clusterSearchLocation: 'body',
-      },
-    });
-    expect(Array.from(bodyTrades.keys())).toEqual([104]);
-
-    // 5. Imbalance-only filter
-    const imbOnly = evaluateClusterSearchMatches({
-      candleOpenMs: 1_000_000,
-      levels: SAMPLE_LEVELS,
-      effectiveTickStep: 2,
-      open: 102,
-      high: 110,
-      low: 100,
-      close: 106,
-      settings: {
-        ...baseSettings,
-        clusterSearchMetric: 'imbalance',
-        clusterSearchMin: 400,
-      },
-      imbalanceIndices: { buyIndices: new Set([2, 4]), sellIndices: new Set([0]) },
-    });
-    expect(Array.from(imbOnly.keys())).toEqual([104, 108]);
-  });
-
-  it('normalizes inverted clusterSearchMax < clusterSearchMin, ignores null/blank numerics, and allows HYBRID_SWISS_ECN_INTRABAR on Forex', () => {
+  it('ignores null/blank numerics and allows HYBRID_SWISS_ECN_INTRABAR on Forex', () => {
     const normalized = sanitizeFootprintSettings({
       minClusterVolumeFilter: null as unknown as number,
       whaleClusterThreshold: '' as unknown as number,
-      clusterSearchMin: 500,
-      clusterSearchMax: 200,
     });
     expect(normalized.minClusterVolumeFilter).toBe(DEFAULT_FOOTPRINT_SETTINGS.minClusterVolumeFilter);
     expect(normalized.whaleClusterThreshold).toBe(DEFAULT_FOOTPRINT_SETTINGS.whaleClusterThreshold);
-    expect(normalized.clusterSearchMin).toBe(500);
-    expect(normalized.clusterSearchMax).toBe(500);
 
     const hybridFxCandle: FootprintCandle = {
       instrumentId: 'EXNESS:AUDJPY',

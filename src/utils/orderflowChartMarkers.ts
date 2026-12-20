@@ -3,29 +3,10 @@ import {
   type CanonicalCandle,
   type ChartIcebergMarker,
   type ChartSweepMarker,
-  type ClusterSearchBarDirection,
-  type ClusterSearchLocation,
-  type ClusterSearchMetric,
   type FootprintCandle,
-  type FootprintDisplaySettings,
-  type OrderflowMarkerShape,
   type OrderflowMarkersSettings,
 } from '../types/market';
-import {
-  computeCandleOrderFlowMetrics,
-  evaluateClusterSearchMatches,
-} from '../chart-engine/footprint';
-
-export interface ChartClusterSearchMarker {
-  candleOpenMs: number;
-  timeSec: number;
-  price: number;
-  value: number;
-  side: 'BUY' | 'SELL' | 'NEUTRAL';
-  metric: OrderflowMarkersSettings['clusterSearchMetric'];
-  intensity: number; // 0.25 .. 1.0 normalized within visible set
-  source: 'footprint' | 'ohlc';
-}
+import { computeCandleOrderFlowMetrics } from '../chart-engine/footprint';
 
 export interface ChartAbsorptionMarker {
   candleOpenMs: number;
@@ -80,26 +61,6 @@ export function formatCompactOrderflowQty(value: number): string {
   return `${sign}${abs.toFixed(2).replace(/\.?0+$/, '') || '0'}`;
 }
 
-const VALID_METRICS: readonly ClusterSearchMetric[] = [
-  'volume',
-  'delta-abs',
-  'delta-pos',
-  'delta-neg',
-  'bid',
-  'ask',
-  'trades',
-  'imbalance',
-];
-const VALID_LOCATIONS: readonly ClusterSearchLocation[] = [
-  'any',
-  'upper-wick',
-  'lower-wick',
-  'body',
-  'high-low',
-];
-const VALID_DIRS: readonly ClusterSearchBarDirection[] = ['any', 'bullish', 'bearish'];
-const VALID_SHAPES: readonly OrderflowMarkerShape[] = ['circle', 'square', 'diamond', 'box'];
-
 function clampFinite(val: unknown, fallback: number, min: number, max: number): number {
   const num = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(num)) return fallback;
@@ -119,35 +80,10 @@ export function sanitizeOrderflowMarkersSettings(
 ): OrderflowMarkersSettings {
   const d = DEFAULT_ORDERFLOW_MARKERS_SETTINGS;
   const r = raw ?? {};
-  const minFilter = clampFinite(r.clusterSearchMin, d.clusterSearchMin, 0, 1e12);
-  const maxFilterRaw = clampFinite(r.clusterSearchMax, d.clusterSearchMax, 0, 1e12);
-  const maxFilter = maxFilterRaw > 0 && maxFilterRaw < minFilter ? minFilter : maxFilterRaw;
 
   return {
-    clusterSearchEnabled: typeof r.clusterSearchEnabled === 'boolean' ? r.clusterSearchEnabled : d.clusterSearchEnabled,
-    clusterSearchHidden: typeof r.clusterSearchHidden === 'boolean' ? r.clusterSearchHidden : false,
-    clusterSearchMetric: VALID_METRICS.includes(r.clusterSearchMetric as ClusterSearchMetric)
-      ? (r.clusterSearchMetric as ClusterSearchMetric)
-      : d.clusterSearchMetric,
-    clusterSearchLocation: VALID_LOCATIONS.includes(r.clusterSearchLocation as ClusterSearchLocation)
-      ? (r.clusterSearchLocation as ClusterSearchLocation)
-      : d.clusterSearchLocation,
-    clusterSearchBarDirection: VALID_DIRS.includes(r.clusterSearchBarDirection as ClusterSearchBarDirection)
-      ? (r.clusterSearchBarDirection as ClusterSearchBarDirection)
-      : d.clusterSearchBarDirection,
-    clusterSearchMin: minFilter,
-    clusterSearchMax: maxFilter,
-    clusterSearchShape: VALID_SHAPES.includes(r.clusterSearchShape as OrderflowMarkerShape)
-      ? (r.clusterSearchShape as OrderflowMarkerShape)
-      : d.clusterSearchShape,
-    clusterSearchShowLabels:
-      typeof r.clusterSearchShowLabels === 'boolean' ? r.clusterSearchShowLabels : d.clusterSearchShowLabels,
-    clusterSearchColor: safeColor(r.clusterSearchColor, d.clusterSearchColor),
-    clusterSearchBuyColor: safeColor(r.clusterSearchBuyColor, d.clusterSearchBuyColor),
-    clusterSearchSellColor: safeColor(r.clusterSearchSellColor, d.clusterSearchSellColor),
-
-    dynamicLevelsEnabled: typeof r.dynamicLevelsEnabled === 'boolean' ? r.dynamicLevelsEnabled : d.dynamicLevelsEnabled,
-    dynamicLevelsHidden: typeof r.dynamicLevelsHidden === 'boolean' ? r.dynamicLevelsHidden : false,
+    dynamicLevelsEnabled: false,
+    dynamicLevelsHidden: false,
     dynamicLevelsResetMode: r.dynamicLevelsResetMode === 'visible' ? 'visible' : 'daily',
     dynamicLevelsValueAreaPct: Math.round(
       clampFinite(r.dynamicLevelsValueAreaPct, d.dynamicLevelsValueAreaPct, 50, 90),
@@ -162,11 +98,9 @@ export function sanitizeOrderflowMarkersSettings(
     dynamicLevelsVahColor: safeColor(r.dynamicLevelsVahColor, d.dynamicLevelsVahColor),
     dynamicLevelsValColor: safeColor(r.dynamicLevelsValColor, d.dynamicLevelsValColor),
 
-    absorptionMarkersEnabled:
-      typeof r.absorptionMarkersEnabled === 'boolean' ? r.absorptionMarkersEnabled : d.absorptionMarkersEnabled,
-    absorptionMarkersHidden: typeof r.absorptionMarkersHidden === 'boolean' ? r.absorptionMarkersHidden : false,
-    icebergMarkersEnabled:
-      typeof r.icebergMarkersEnabled === 'boolean' ? r.icebergMarkersEnabled : d.icebergMarkersEnabled,
+    absorptionMarkersEnabled: false,
+    absorptionMarkersHidden: false,
+    icebergMarkersEnabled: false,
     absorptionSupportColor: safeColor(r.absorptionSupportColor, d.absorptionSupportColor),
     absorptionResistanceColor: safeColor(r.absorptionResistanceColor, d.absorptionResistanceColor),
     icebergBuyColor: safeColor(r.icebergBuyColor, d.icebergBuyColor),
@@ -190,195 +124,6 @@ function computeMedian(values: number[]): number {
   const sorted = values.slice().sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) * 0.5;
-}
-
-/**
- * Pure ATAS Standalone Cluster Search Marker Engine.
- * Works with Footprint candles when available (exact price-level cluster hits),
- * and gracefully falls back to high-volume candle anomaly markers when Footprint data is absent.
- */
-export function computeChartClusterSearchMarkers(params: {
-  candles: readonly CanonicalCandle[];
-  footprintMap?: ReadonlyMap<number, FootprintCandle> | null;
-  tickSize: number;
-  settings: OrderflowMarkersSettings;
-  maxMarkers?: number;
-}): ChartClusterSearchMarker[] {
-  const { candles, footprintMap, tickSize, settings, maxMarkers = 240 } = params;
-  if (!settings.clusterSearchEnabled || candles.length === 0) return [];
-
-  const effectiveTick = tickSize > 0 && Number.isFinite(tickSize) ? tickSize : 0.01;
-  const metric = settings.clusterSearchMetric ?? 'volume';
-  const configuredMin = settings.clusterSearchMin ?? 0;
-
-  // Build minimal FootprintDisplaySettings adapter for evaluateClusterSearchMatches
-  const fpSettings = {
-    clusterSearchEnabled: true,
-    clusterSearchMetric: metric,
-    clusterSearchLocation: settings.clusterSearchLocation ?? 'any',
-    clusterSearchBarDirection: settings.clusterSearchBarDirection ?? 'any',
-    clusterSearchMin: configuredMin,
-    clusterSearchMax: settings.clusterSearchMax ?? 0,
-    clusterSearchColor: settings.clusterSearchColor ?? '#38BDF8',
-  } as FootprintDisplaySettings;
-
-  // Match footprint candles by openTimeMs or openSec
-  const fpBySec = new Map<number, FootprintCandle>();
-  if (footprintMap && footprintMap.size > 0) {
-    footprintMap.forEach((fp) => {
-      fpBySec.set(Math.floor(fp.candleOpenMs / 1000), fp);
-    });
-  }
-
-  const matchedBars: Array<{ candle: CanonicalCandle; fp: FootprintCandle }> = [];
-  for (let i = 0; i < candles.length; i += 1) {
-    const c = candles[i];
-    const fp = footprintMap?.get(c.openTimeMs) ?? fpBySec.get(Math.floor(c.openTimeMs / 1000));
-    if (fp && fp.levels && fp.levels.length > 0) {
-      matchedBars.push({ candle: c, fp });
-    }
-  }
-
-  const rawMarkers: ChartClusterSearchMarker[] = [];
-
-  if (matchedBars.length > 0) {
-    // Auto 92nd percentile threshold when clusterSearchMin <= 0
-    let autoMin = 0;
-    if (configuredMin <= 0 && metric !== 'imbalance') {
-      const samples: number[] = [];
-      for (let i = 0; i < matchedBars.length; i += 1) {
-        const { fp } = matchedBars[i];
-        for (let j = 0; j < fp.levels.length; j += 1) {
-          const lv = fp.levels[j];
-          let v = 0;
-          if (metric === 'volume') v = lv.totalVolume;
-          else if (metric === 'delta-abs') v = Math.abs(lv.delta);
-          else if (metric === 'delta-pos') v = lv.delta > 0 ? lv.delta : 0;
-          else if (metric === 'delta-neg') v = lv.delta < 0 ? Math.abs(lv.delta) : 0;
-          else if (metric === 'bid') v = lv.bidVolume;
-          else if (metric === 'ask') v = lv.askVolume;
-          else if (metric === 'trades') v = lv.tradeCount;
-          if (v > 0) samples.push(v);
-        }
-      }
-      if (samples.length > 0) {
-        samples.sort((a, b) => a - b);
-        autoMin = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.92))];
-      }
-    }
-
-    for (let i = 0; i < matchedBars.length; i += 1) {
-      const { candle, fp } = matchedBars[i];
-      const step = fp.tickSize > 0 ? fp.tickSize : effectiveTick;
-      const metrics = computeCandleOrderFlowMetrics(fp, {
-        tickStep: step,
-        imbalanceRatio: 3,
-        imbalanceMinVolume: 0,
-        highlightStackedImbalance: metric === 'imbalance',
-        stackedImbalanceMinLevels: 2,
-        ohlcIsBearish: candle.close < candle.open,
-      });
-
-      const buyIndices = new Set<number>();
-      const sellIndices = new Set<number>();
-      for (let k = 0; k < metrics.levels.length; k += 1) {
-        if (metrics.levels[k].isAskImbalance) buyIndices.add(k);
-        if (metrics.levels[k].isBidImbalance) sellIndices.add(k);
-      }
-
-      const matches = evaluateClusterSearchMatches({
-        candleOpenMs: candle.openTimeMs,
-        levels: metrics.levels,
-        effectiveTickStep: step,
-        open: candle.open,
-        high: candle.high,
-        low: candle.low,
-        close: candle.close,
-        settings: fpSettings,
-        imbalanceIndices: { buyIndices, sellIndices },
-        autoMinThreshold: autoMin,
-      });
-
-      matches.forEach((m) => {
-        rawMarkers.push({
-          candleOpenMs: candle.openTimeMs,
-          timeSec: Math.floor(candle.openTimeMs / 1000),
-          price: m.priceLevel + step * 0.5,
-          value: m.metricValue,
-          side: m.side,
-          metric,
-          intensity: 0.5,
-          source: 'footprint',
-        });
-      });
-    }
-  } else {
-    // Graceful OHLC fallback when Footprint levels are not loaded (e.g., Forex or higher TF history)
-    const vols: number[] = [];
-    for (let i = 0; i < candles.length; i += 1) {
-      if (Number.isFinite(candles[i].volume) && candles[i].volume > 0) {
-        vols.push(candles[i].volume);
-      }
-    }
-    const medVol = computeMedian(vols);
-    const threshold = configuredMin > 0 ? configuredMin : Math.max(1e-9, medVol * 2.2);
-    const maxCap = settings.clusterSearchMax > 0 ? settings.clusterSearchMax : Infinity;
-    const barDir = settings.clusterSearchBarDirection ?? 'any';
-
-    for (let i = 0; i < candles.length; i += 1) {
-      const c = candles[i];
-      if (!Number.isFinite(c.volume) || c.volume < threshold || c.volume > maxCap) continue;
-      const isBull = c.close >= c.open;
-      if (barDir === 'bullish' && !isBull) continue;
-      if (barDir === 'bearish' && isBull) continue;
-      const side: 'BUY' | 'SELL' = isBull ? 'BUY' : 'SELL';
-      if (metric === 'delta-pos' || metric === 'ask') {
-        if (side !== 'BUY') continue;
-      } else if (metric === 'delta-neg' || metric === 'bid') {
-        if (side !== 'SELL') continue;
-      }
-
-      const loc = settings.clusterSearchLocation ?? 'any';
-      let price = (c.open + c.close) * 0.5;
-      if (loc === 'upper-wick') price = (Math.max(c.open, c.close) + c.high) * 0.5;
-      else if (loc === 'lower-wick') price = (Math.min(c.open, c.close) + c.low) * 0.5;
-      else if (loc === 'high-low') price = isBull ? c.low : c.high;
-
-      rawMarkers.push({
-        candleOpenMs: c.openTimeMs,
-        timeSec: Math.floor(c.openTimeMs / 1000),
-        price,
-        value: c.volume,
-        side,
-        metric,
-        intensity: 0.5,
-        source: 'ohlc',
-      });
-    }
-  }
-
-  if (rawMarkers.length === 0) return [];
-
-  // Keep highest-value markers if above maxMarkers cap, then normalize intensity
-  let selected = rawMarkers;
-  if (selected.length > maxMarkers) {
-    selected = selected
-      .slice()
-      .sort((a, b) => b.value - a.value)
-      .slice(0, maxMarkers)
-      .sort((a, b) => a.timeSec - b.timeSec);
-  }
-
-  let maxVal = 0;
-  for (let i = 0; i < selected.length; i += 1) {
-    if (selected[i].value > maxVal) maxVal = selected[i].value;
-  }
-  const invMax = maxVal > 0 ? 1 / maxVal : 1;
-  for (let i = 0; i < selected.length; i += 1) {
-    selected[i].intensity = Math.max(0.28, Math.min(1, selected[i].value * invMax));
-  }
-
-  return selected;
 }
 
 /**

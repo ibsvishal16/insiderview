@@ -228,8 +228,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
         prov === 'BINANCE_FUTURES' ||
         prov === 'COINDCX' ||
         prov === 'COINDCX_SPOT' ||
-        prov === 'COINDCX_FUTURES' ||
-        prov === 'DERIBIT';
+        prov === 'COINDCX_FUTURES';
       return (
         isCryptoProv &&
         (base === clean || sym === `${clean}USDT` || sym === `${clean}USD` || sym === clean)
@@ -237,12 +236,10 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
     });
     const instId = matched?.id || `BINANCE_SPOT:${clean}USDT`;
     const matchedProv = (matched?.dataProvider || '').toUpperCase();
-    const resolvedExchange: 'FYERS' | 'BINANCE' | 'COINDCX' | 'DERIBIT' =
+    const resolvedExchange: 'FYERS' | 'BINANCE' | 'COINDCX' =
       matchedProv.startsWith('COINDCX')
         ? 'COINDCX'
-        : matchedProv === 'DERIBIT'
-          ? 'DERIBIT'
-          : 'BINANCE';
+        : 'BINANCE';
     addChartTab({
       symbol: matched?.symbol || `${clean}USDT`,
       instrumentId: instId,
@@ -261,9 +258,7 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
         ? provUpper === 'FYERS'
           ? 'FYERS'
           : 'NSE'
-        : provUpper === 'COINDCX'
-          ? 'COINDCX'
-          : 'DERIBIT';
+        : 'COINDCX';
     setOptionChainProvider(resolvedProvider);
     setOptionChainUnderlying(item.underlying);
     setOptionChainExpiry(item.selectedExpiry || '');

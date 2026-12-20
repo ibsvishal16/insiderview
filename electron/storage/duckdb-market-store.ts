@@ -643,8 +643,14 @@ export class DuckDbMarketStore {
         best_ask DOUBLE,
         bids_json VARCHAR NOT NULL,
         asks_json VARCHAR NOT NULL,
+        depth_capability VARCHAR,
+        window_min_bid_idx BIGINT,
+        window_max_ask_idx BIGINT,
         PRIMARY KEY (instrument_id, timestamp_ms, sequence_id)
       );
+      ALTER TABLE order_book_snapshots ADD COLUMN IF NOT EXISTS depth_capability VARCHAR;
+      ALTER TABLE order_book_snapshots ADD COLUMN IF NOT EXISTS window_min_bid_idx BIGINT;
+      ALTER TABLE order_book_snapshots ADD COLUMN IF NOT EXISTS window_max_ask_idx BIGINT;
     `);
 
     this.conn = conn;
@@ -1457,7 +1463,8 @@ export class DuckDbMarketStore {
         CREATE TEMP TABLE IF NOT EXISTS stage_order_book_snapshots (
           instrument_id VARCHAR, symbol VARCHAR, provider VARCHAR, product_type VARCHAR,
           timestamp_ms BIGINT, sequence_id BIGINT, tick_size DOUBLE, best_bid DOUBLE,
-          best_ask DOUBLE, bids_json VARCHAR, asks_json VARCHAR
+          best_ask DOUBLE, bids_json VARCHAR, asks_json VARCHAR,
+          depth_capability VARCHAR, window_min_bid_idx BIGINT, window_max_ask_idx BIGINT
         );
         DELETE FROM stage_order_book_snapshots;
       `);
@@ -1481,13 +1488,36 @@ export class DuckDbMarketStore {
           else appender.appendDouble(snapshot.bestAsk);
           appender.appendVarchar(JSON.stringify(snapshot.bids.slice(0, 200)));
           appender.appendVarchar(JSON.stringify(snapshot.asks.slice(0, 200)));
+          if (snapshot.depthCapability) appender.appendVarchar(snapshot.depthCapability);
+          else appender.appendNull();
+          if (typeof snapshot.windowMinBidIdx === 'number' && Number.isFinite(snapshot.windowMinBidIdx) && snapshot.windowMinBidIdx > 0) {
+            appender.appendBigInt(BigInt(Math.trunc(snapshot.windowMinBidIdx)));
+          } else {
+            appender.appendNull();
+          }
+          if (typeof snapshot.windowMaxAskIdx === 'number' && Number.isFinite(snapshot.windowMaxAskIdx) && snapshot.windowMaxAskIdx > 0) {
+            appender.appendBigInt(BigInt(Math.trunc(snapshot.windowMaxAskIdx)));
+          } else {
+            appender.appendNull();
+          }
           appender.endRow();
         }
         appender.flushSync();
       } finally {
         appender.closeSync();
       }
-      await conn.run(`INSERT OR IGNORE INTO order_book_snapshots SELECT * FROM stage_order_book_snapshots;`);
+      await conn.run(`
+        INSERT OR IGNORE INTO order_book_snapshots (
+          instrument_id, symbol, provider, product_type, timestamp_ms, sequence_id,
+          tick_size, best_bid, best_ask, bids_json, asks_json,
+          depth_capability, window_min_bid_idx, window_max_ask_idx
+        )
+        SELECT
+          instrument_id, symbol, provider, product_type, timestamp_ms, sequence_id,
+          tick_size, best_bid, best_ask, bids_json, asks_json,
+          depth_capability, window_min_bid_idx, window_max_ask_idx
+        FROM stage_order_book_snapshots;
+      `);
       await conn.run(`DELETE FROM stage_order_book_snapshots;`);
 
       // Keep the local heatmap cache bounded. A full historical archive can be added separately;
@@ -1507,21 +1537,31 @@ export class DuckDbMarketStore {
     const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 2_000;
     const limit = Math.max(1, Math.min(20_000, rawLimit));
     if (!instrumentId) return [];
+    const effectiveEndMs =
+      typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) &&
+      typeof filter.replayCursorMs === 'number' && Number.isFinite(filter.replayCursorMs)
+        ? Math.min(filter.endTimeMs, filter.replayCursorMs)
+        : typeof filter.replayCursorMs === 'number' && Number.isFinite(filter.replayCursorMs)
+          ? filter.replayCursorMs
+          : typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs)
+            ? filter.endTimeMs
+            : undefined;
     return this.withLock(async (conn) => {
       const clauses = [`instrument_id = '${escapeSqlLiteral(instrumentId)}'`];
       if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs)) {
         clauses.push(`timestamp_ms >= ${Math.trunc(filter.startTimeMs)}`);
       }
-      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs)) {
-        clauses.push(`timestamp_ms <= ${Math.trunc(filter.endTimeMs)}`);
+      if (effectiveEndMs !== undefined) {
+        clauses.push(`timestamp_ms <= ${Math.trunc(effectiveEndMs)}`);
       }
       const rows = (await conn.runAndReadAll(`
         SELECT instrument_id, symbol, provider, product_type, timestamp_ms, sequence_id,
-          tick_size, best_bid, best_ask, bids_json, asks_json
+          tick_size, best_bid, best_ask, bids_json, asks_json,
+          depth_capability, window_min_bid_idx, window_max_ask_idx
         FROM order_book_snapshots WHERE ${clauses.join(' AND ')}
         ORDER BY timestamp_ms DESC, sequence_id DESC LIMIT ${limit};
       `)).getRowObjects();
-      const parseLevels = (value: unknown): Array<{ price: number; quantity: number }> => {
+      const parseLevels = (value: unknown): Array<{ price: number; quantity: number; orderCount?: number }> => {
         try {
           const raw: unknown = JSON.parse(String(value ?? '[]'));
           if (!Array.isArray(raw)) return [];
@@ -1530,27 +1570,51 @@ export class DuckDbMarketStore {
             const level = entry as Record<string, unknown>;
             const price = Number(level.price);
             const quantity = Number(level.quantity);
-            return Number.isFinite(price) && price > 0 && Number.isFinite(quantity) && quantity > 0
-              ? [{ price, quantity }]
-              : [];
+            if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
+              return [];
+            }
+            const ord = Number(level.orderCount);
+            return Number.isFinite(ord) && ord >= 0
+              ? [{ price, quantity, orderCount: Math.trunc(ord) }]
+              : [{ price, quantity }];
           });
         } catch {
           return [];
         }
       };
-      return rows.map((row) => ({
-        instrumentId: String(row.instrument_id),
-        symbol: String(row.symbol),
-        provider: String(row.provider),
-        productType: String(row.product_type),
-        timestampMs: Number(row.timestamp_ms),
-        sequence: Number(row.sequence_id) < 0 ? null : Number(row.sequence_id),
-        tickSize: Number(row.tick_size),
-        bestBid: row.best_bid === null ? null : Number(row.best_bid),
-        bestAsk: row.best_ask === null ? null : Number(row.best_ask),
-        bids: parseLevels(row.bids_json),
-        asks: parseLevels(row.asks_json),
-      })).reverse();
+      return rows.map((row) => {
+        const capRaw = row.depth_capability !== null && row.depth_capability !== undefined
+          ? String(row.depth_capability)
+          : '';
+        const depthCapability: StoredDepthSnapshot['depthCapability'] =
+          capRaw === 'FULL_1000' || capRaw === 'TBT_50' || capRaw === 'SHALLOW_5'
+            ? capRaw
+            : undefined;
+        const winMin =
+          row.window_min_bid_idx !== null && row.window_min_bid_idx !== undefined && Number(row.window_min_bid_idx) > 0
+            ? Number(row.window_min_bid_idx)
+            : undefined;
+        const winMax =
+          row.window_max_ask_idx !== null && row.window_max_ask_idx !== undefined && Number(row.window_max_ask_idx) > 0
+            ? Number(row.window_max_ask_idx)
+            : undefined;
+        return {
+          instrumentId: String(row.instrument_id),
+          symbol: String(row.symbol),
+          provider: String(row.provider),
+          productType: String(row.product_type),
+          timestampMs: Number(row.timestamp_ms),
+          sequence: Number(row.sequence_id) < 0 ? null : Number(row.sequence_id),
+          tickSize: Number(row.tick_size),
+          bestBid: row.best_bid === null ? null : Number(row.best_bid),
+          bestAsk: row.best_ask === null ? null : Number(row.best_ask),
+          bids: parseLevels(row.bids_json),
+          asks: parseLevels(row.asks_json),
+          ...(depthCapability ? { depthCapability } : {}),
+          ...(winMin !== undefined ? { windowMinBidIdx: winMin } : {}),
+          ...(winMax !== undefined ? { windowMaxAskIdx: winMax } : {}),
+        };
+      }).reverse();
     });
   }
 

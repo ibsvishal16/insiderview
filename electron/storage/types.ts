@@ -49,14 +49,19 @@ export interface StoredDepthSnapshot {
   tickSize: number;
   bestBid: number | null;
   bestAsk: number | null;
-  bids: Array<{ price: number; quantity: number }>;
-  asks: Array<{ price: number; quantity: number }>;
+  bids: Array<{ price: number; quantity: number; orderCount?: number }>;
+  asks: Array<{ price: number; quantity: number; orderCount?: number }>;
+  depthCapability?: 'FULL_1000' | 'TBT_50' | 'SHALLOW_5';
+  windowMinBidIdx?: number;
+  windowMaxAskIdx?: number;
 }
 
 export interface DepthSnapshotQueryFilter {
   instrumentId: string;
   startTimeMs?: number;
   endTimeMs?: number;
+  /** Strict Bar Replay cursor cutoff (`timestampMs <= replayCursorMs`) — never leaks future L2 depth. */
+  replayCursorMs?: number;
   limit?: number;
 }
 

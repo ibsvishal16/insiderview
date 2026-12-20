@@ -42,29 +42,13 @@ describe('Chart Types Expansion Engine', () => {
     expect(output.candleData[0].wickColor).toBeDefined();
   });
 
-  it('builds valid bar series data for bar chart type', () => {
-    const output = buildChartSeriesForType({
+  it('builds valid line/point data for line chart type', () => {
+    const lineOutput = buildChartSeriesForType({
       candles,
-      chartType: 'bar',
+      chartType: 'line',
     });
-    expect(output.candleData.length).toBe(candles.length);
-    expect(output.candleData[0].color).toBeDefined();
-  });
-
-  it('builds valid line/point data for area and baseline chart types', () => {
-    const areaOutput = buildChartSeriesForType({
-      candles,
-      chartType: 'area',
-    });
-    expect(areaOutput.lineData.length).toBe(candles.length);
-    expect(areaOutput.candleData.length).toBe(0);
-
-    const baselineOutput = buildChartSeriesForType({
-      candles,
-      chartType: 'baseline',
-    });
-    expect(baselineOutput.lineData.length).toBe(candles.length);
-    expect(baselineOutput.candleData.length).toBe(0);
+    expect(lineOutput.lineData.length).toBe(candles.length);
+    expect(lineOutput.candleData.length).toBe(0);
   });
 
   describe('CandlestickChartController lifecycle with expanded chart types', () => {
@@ -91,10 +75,7 @@ describe('Chart Types Expansion Engine', () => {
     const expandedTypes: ChartType[] = [
       'candlestick',
       'hollow-candles',
-      'bar',
       'line',
-      'area',
-      'baseline',
       'volume-candles',
       'heikin-ashi',
     ];

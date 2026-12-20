@@ -179,27 +179,6 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
       },
     };
   }
-  if (typeId === 'bar_delta') {
-    return {
-      color: '#089981',
-      upColor: '#089981',
-      downColor: '#F23645',
-      lineWidth: 2,
-      lineStyle: 'solid',
-      plotType: 'candles',
-      showLastValue: true,
-      showName: true,
-      params: {},
-      visibility: {
-        seconds: true,
-        minutes: { enabled: true, min: 1, max: 59 },
-        hours: { enabled: true, min: 1, max: 24 },
-        days: { enabled: true, min: 1, max: 366 },
-        weeks: { enabled: true, min: 1, max: 52 },
-        months: { enabled: true, min: 1, max: 12 },
-      },
-    };
-  }
   if (typeId === 'macd') {
     return {
       color: '#2962FF',
@@ -259,44 +238,6 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
       },
     };
   }
-  if (typeId === 'stoch') {
-    return {
-      color: '#8B5CF6',
-      lineWidth: 2,
-      lineStyle: 'solid',
-      plotType: 'line',
-      showLastValue: true,
-      showName: true,
-      params: { kPeriod: 14, dPeriod: 3, smoothK: 3 },
-      visibility: {
-        seconds: true,
-        minutes: { enabled: true, min: 1, max: 59 },
-        hours: { enabled: true, min: 1, max: 24 },
-        days: { enabled: true, min: 1, max: 366 },
-        weeks: { enabled: true, min: 1, max: 52 },
-        months: { enabled: true, min: 1, max: 12 },
-      },
-    };
-  }
-  if (typeId === 'ichimoku') {
-    return {
-      color: '#3B82F6',
-      lineWidth: 1,
-      lineStyle: 'solid',
-      plotType: 'line',
-      showLastValue: true,
-      showName: true,
-      params: { tenkanPeriod: 9, kijunPeriod: 26, senkouBPeriod: 52 },
-      visibility: {
-        seconds: true,
-        minutes: { enabled: true, min: 1, max: 59 },
-        hours: { enabled: true, min: 1, max: 24 },
-        days: { enabled: true, min: 1, max: 366 },
-        weeks: { enabled: true, min: 1, max: 52 },
-        months: { enabled: true, min: 1, max: 12 },
-      },
-    };
-  }
   if (typeId === 'pace_of_tape') {
     return {
       color: '#FACC15',
@@ -324,17 +265,15 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
     source:
       typeId === 'sma' ||
       typeId === 'ema' ||
-      typeId === 'wma' ||
-      typeId === 'hma' ||
       typeId === 'rsi'
         ? 'close'
         : undefined,
     showLastValue: true,
     showName: true,
     params:
-      typeId === 'volume' || typeId === 'bar_statistics' || typeId === 'obv' || typeId === 'pivot'
+      typeId === 'volume'
         ? {}
-        : typeId === 'rsi' || typeId === 'atr' || typeId === 'adx'
+        : typeId === 'rsi' || typeId === 'atr'
           ? { period: 14 }
           : { period: 20 },
     visibility: {
@@ -1162,183 +1101,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                         />
                       </div>
                     </>
-                  ) : draft.typeId === 'stoch' ? (
-                    <>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>%K Length</label>
-                        <input
-                          type="number"
-                          data-testid="indicator-param-k-period"
-                          value={draft.params?.kPeriod ?? 14}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: { ...draft.params, kPeriod: parseInt(e.target.value, 10) || 14 },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>%D Smoothing</label>
-                        <input
-                          type="number"
-                          data-testid="indicator-param-d-period"
-                          value={draft.params?.dPeriod ?? 3}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: { ...draft.params, dPeriod: parseInt(e.target.value, 10) || 3 },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>%K Smoothing</label>
-                        <input
-                          type="number"
-                          data-testid="indicator-param-smooth-k"
-                          value={draft.params?.smoothK ?? 3}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: { ...draft.params, smoothK: parseInt(e.target.value, 10) || 3 },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                    </>
-                  ) : draft.typeId === 'ichimoku' ? (
-                    <>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Tenkan-sen Period</label>
-                        <input
-                          type="number"
-                          data-testid="indicator-param-tenkan"
-                          value={draft.params?.tenkanPeriod ?? 9}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: { ...draft.params, tenkanPeriod: parseInt(e.target.value, 10) || 9 },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Kijun-sen Period</label>
-                        <input
-                          type="number"
-                          data-testid="indicator-param-kijun"
-                          value={draft.params?.kijunPeriod ?? 26}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: { ...draft.params, kijunPeriod: parseInt(e.target.value, 10) || 26 },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Senkou Span B Period</label>
-                        <input
-                          type="number"
-                          data-testid="indicator-param-senkou-b"
-                          value={draft.params?.senkouBPeriod ?? 52}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: { ...draft.params, senkouBPeriod: parseInt(e.target.value, 10) || 52 },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Cloud Displacement</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={200}
-                          data-testid="indicator-param-displacement"
-                          value={draft.params?.displacement ?? draft.params?.kijunPeriod ?? 26}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              params: {
-                                ...draft.params,
-                                displacement: Math.max(1, parseInt(e.target.value, 10) || 26),
-                              },
-                            })
-                          }
-                          style={{
-                            width: 120,
-                            padding: '6px 10px',
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            borderRadius: 4,
-                            color: themeColors.inputText,
-                          }}
-                        />
-                      </div>
-                    </>
-                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'bar_delta' ? (
-                    <div
-                      style={{
-                        fontSize: 12,
-                        color: themeColors.subText,
-                        lineHeight: 1.5,
-                        padding: '6px 0',
-                      }}
-                    >
-                      ATAS-style Per-Bar Delta anchored at 0 with intra-bar Max/Min Delta exhaustion wicks. Customize positive &amp; negative bar colors in the Appearance tab.
-                    </div>
-                  ) : draft.typeId === 'pace_of_tape' ? (
+                  ) : draft.typeId === 'cvd' ? null : draft.typeId === 'pace_of_tape' ? (
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <label style={{ color: themeColors.text, fontWeight: 600 }}>Lookback Window</label>
                       <input
@@ -1367,44 +1130,9 @@ export const IndicatorSettingsModal: React.FC = () => {
                         }}
                       />
                     </div>
-                  ) : draft.typeId === 'pivot' ? (
-                    <>
-                      <div style={{ padding: '4px 0', color: themeColors.subText, fontSize: 13 }}>
-                        Floor Pivot Points (P, R1, S1, R2, S2) derived from previous trading session High, Low, and Close.
-                      </div>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Session Reset Timezone</label>
-                        <select
-                          data-testid="indicator-param-pivot-timezone"
-                          value={draft.resetTimezone ?? 'UTC'}
-                          onChange={(e) => setDraft({ ...draft, resetTimezone: e.target.value })}
-                          style={{
-                            width: 220,
-                            padding: '6px 10px',
-                            borderRadius: 4,
-                            background: themeColors.inputBg,
-                            border: `1px solid ${themeColors.inputBorder}`,
-                            color: themeColors.inputText,
-                            fontSize: 13,
-                          }}
-                        >
-                          {TIMEZONES.map((tz) => (
-                            <option key={tz.id} value={tz.id}>
-                              {tz.id === 'Asia/Kolkata' ? 'NSE / IST (09:15 IST)' : tz.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </>
-                  ) : draft.typeId === 'obv' ||
-                    draft.typeId === 'volume' ||
-                    draft.typeId === 'bar_statistics' ? (
+                  ) : draft.typeId === 'volume' ? (
                     <div style={{ padding: '8px 0', color: themeColors.subText, fontSize: 13 }}>
-                      {draft.typeId === 'obv'
-                        ? 'On-Balance Volume is calculated continuously from candle close prices and trade volumes.'
-                        : draft.typeId === 'volume'
-                          ? 'Volume Histogram plots traded candle volume along the lower margin of the main chart.'
-                          : 'Bar Statistics Matrix displays per-bar Delta, Delta %, Cumulative Delta, and Volume Pace beneath the chart.'}
+                      Volume Histogram plots traded candle volume along the lower margin of the main chart.
                     </div>
                   ) : (
                     <>
@@ -1417,12 +1145,12 @@ export const IndicatorSettingsModal: React.FC = () => {
                           data-testid="indicator-param-period"
                           value={
                             draft.params?.period ??
-                            (draft.typeId === 'rsi' || draft.typeId === 'atr' || draft.typeId === 'adx' ? 14 : 20)
+                            (draft.typeId === 'rsi' || draft.typeId === 'atr' ? 14 : 20)
                           }
                           onChange={(e) => {
                             const parsed = parseInt(e.target.value, 10);
                             const fallbackPeriod =
-                              draft.typeId === 'rsi' || draft.typeId === 'atr' || draft.typeId === 'adx' ? 14 : 20;
+                              draft.typeId === 'rsi' || draft.typeId === 'atr' ? 14 : 20;
                             setDraft({
                               ...draft,
                               params: {
@@ -1443,8 +1171,6 @@ export const IndicatorSettingsModal: React.FC = () => {
                       </div>
                       {(draft.typeId === 'sma' ||
                         draft.typeId === 'ema' ||
-                        draft.typeId === 'wma' ||
-                        draft.typeId === 'hma' ||
                         draft.typeId === 'bb' ||
                         draft.typeId === 'rsi') && (
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1649,7 +1375,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                 </div>
               )}
 
-              {(draft.typeId === 'cvd' && draft.plotType === 'candles') || draft.typeId === 'bar_delta' ? (
+              {draft.typeId === 'cvd' && draft.plotType === 'candles' ? (
                 <div
                   style={{
                     display: 'flex',

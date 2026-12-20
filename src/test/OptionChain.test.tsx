@@ -11,8 +11,8 @@ import type { OptionChainSnapshot } from '../types/market';
 
 const mockOptionChainData: OptionChainSnapshot = {
   underlying: 'BTC',
-  provider: 'DERIBIT',
-  exchange: 'DERIBIT',
+  provider: 'COINDCX',
+  exchange: 'COINDCX',
   spotPrice: 95000,
   spotChange24hPct: 1.8,
   status: 'LIVE',
@@ -279,7 +279,7 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
     expect(useAppStore.getState().optionChainUnderlying).toBe('ETH');
   });
 
-  it('switches provider between Deribit and NSE India (without removed Delta Exchange)', async () => {
+  it('switches provider between CoinDCX and NSE India (without removed Deribit or Delta Exchange)', async () => {
     act(() => {
       useAppStore.setState({ isOptionChainOpen: true });
     });
@@ -291,6 +291,7 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
     });
 
     expect(screen.queryByRole('button', { name: 'Delta Exchange' })).toBeNull();
+    expect(screen.queryByTestId('opt-provider-deribit')).toBeNull();
     const nseBtn = screen.getByTestId('opt-provider-nse');
     await act(async () => {
       fireEvent.click(nseBtn);
@@ -298,28 +299,28 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
 
     expect(useAppStore.getState().optionChainProvider).toBe('NSE');
 
-    const deribitBtn = screen.getByTestId('opt-provider-deribit');
+    const coinDcxBtn = screen.getByTestId('opt-provider-coindcx');
     await act(async () => {
-      fireEvent.click(deribitBtn);
+      fireEvent.click(coinDcxBtn);
     });
 
-    expect(useAppStore.getState().optionChainProvider).toBe('DERIBIT');
+    expect(useAppStore.getState().optionChainProvider).toBe('COINDCX');
   });
 
   it('searches any crypto script (e.g. ADA, DOGE) using the search input', async () => {
     act(() => {
       useAppStore.setState({
         isOptionChainOpen: true,
-        optionChainProvider: 'DERIBIT',
+        optionChainProvider: 'COINDCX',
         instruments: [
           {
-            id: 'DERIBIT:OPTIONS:ADAUSDT',
+            id: 'COINDCX:OPTIONS:ADAUSDT',
             symbol: 'ADAUSDT',
             displayName: 'ADA / USDT',
             assetCategory: 'CRYPTO',
             baseCurrency: 'ADA',
             quoteCurrency: 'USDT',
-            dataProvider: 'DERIBIT',
+            dataProvider: 'COINDCX',
             pipSize: 0.0001,
             pricePrecision: 4,
             isActive: true,
@@ -349,7 +350,7 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
     });
 
     expect(useAppStore.getState().optionChainUnderlying).toBe('ADA');
-    expect(useAppStore.getState().optionChainProvider).toBe('DERIBIT');
+    expect(useAppStore.getState().optionChainProvider).toBe('COINDCX');
   });
 
   it('places a paper trading limit order when clicking a Call or Put LTP button', async () => {
@@ -828,14 +829,14 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
     expect(screen.queryByTestId('layer-toggle-large-order-bubbles')).toBeNull();
   });
 
-  it('renders DELAYED status pill and 8h delay notice for Deribit OI', async () => {
+  it('renders DELAYED status pill and 8h delay notice for crypto OI', async () => {
     vi.mocked(backendClient.fetchOptionChain).mockResolvedValueOnce({
       ...mockOptionChainData,
       status: 'DELAYED',
       oiStatus: 'DELAYED',
       oiDelayHours: 8,
-      provider: 'DERIBIT',
-      exchange: 'DERIBIT',
+      provider: 'COINDCX',
+      exchange: 'COINDCX',
     });
 
     act(() => {
@@ -860,8 +861,8 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
       status: 'DELAYED',
       oiStatus: 'DELAYED',
       oiDelayHours: 8,
-      provider: 'DERIBIT',
-      exchange: 'DERIBIT',
+      provider: 'COINDCX',
+      exchange: 'COINDCX',
       gammaFlipStrike: null,
       estimatedGammaFlipStrike: null,
     });
@@ -882,7 +883,7 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
       expect(screen.getByTestId('options-chain-delayed-badge')).toBeDefined();
     });
 
-    expect(screen.getByTestId('options-chain-delayed-badge').textContent).toContain('DERIBIT · OI DELAYED (8H) · GEX MODELLED');
+    expect(screen.getByTestId('options-chain-delayed-badge').textContent).toContain('COINDCX · OI DELAYED (8H) · GEX MODELLED');
     expect(screen.getByTestId('chart-oi-resistance-level').textContent).toContain('OI RESISTANCE (DELAYED 8H)');
     expect(screen.getByTestId('chart-oi-support-level').textContent).toContain('OI SUPPORT (DELAYED 8H)');
     expect(screen.queryByTestId('chart-gex-gamma-flip-level')).toBeNull();
@@ -1587,7 +1588,7 @@ describe('OI-04: OI Symbol Switch & Response Identity Remediation (DEF-OI-01, DE
       status: 'DELAYED',
       oiStatus: 'DELAYED',
       oiDelayHours: 8,
-      provider: 'DERIBIT',
+      provider: 'COINDCX',
     });
 
     act(() => {
@@ -1608,7 +1609,7 @@ describe('OI-04: OI Symbol Switch & Response Identity Remediation (DEF-OI-01, DE
       expect(screen.getByTestId('options-chain-delayed-badge')).toBeDefined();
     });
 
-    expect(screen.getByTestId('options-chain-delayed-badge').textContent).toContain('DERIBIT · OI DELAYED (8H)');
+    expect(screen.getByTestId('options-chain-delayed-badge').textContent).toContain('COINDCX · OI DELAYED (8H)');
   });
 
   // 11. DEF-OI-03: Modal late response drop
@@ -2633,11 +2634,12 @@ describe('OI-05: Full Options Chain Coverage & Dynamic Discovery', () => {
     expect(candleResp.candles[0].symbol).toBe('BTC-23NOV26-61000-C');
   });
 
-  it('maps option contracts to DERIBIT exchange and renders Option Premium Chart view in OptionChainModal', async () => {
+  it('maps option contracts to COINDCX exchange and renders Option Premium Chart view in OptionChainModal', async () => {
     const { deriveExchangeFromInstrumentId } = await import('../store/useAppStore');
-    expect(deriveExchangeFromInstrumentId('OPTION:BTC-28NOV26-90000-C')).toBe('DERIBIT');
-    expect(deriveExchangeFromInstrumentId(undefined, 'BTC-28NOV26-90000-C')).toBe('DERIBIT');
-    expect(deriveExchangeFromInstrumentId(undefined, 'ETH-28NOV26-3000-P')).toBe('DERIBIT');
+    expect(deriveExchangeFromInstrumentId('COINDCX:OPTIONS:BTC-28NOV26-90000-C')).toBe('COINDCX');
+    expect(deriveExchangeFromInstrumentId('OPTION:BTC-28NOV26-90000-C')).toBe('COINDCX');
+    expect(deriveExchangeFromInstrumentId(undefined, 'BTC-28NOV26-90000-C')).toBe('COINDCX');
+    expect(deriveExchangeFromInstrumentId(undefined, 'ETH-28NOV26-3000-P')).toBe('COINDCX');
 
     // Test Deribit TV candle parser with mock fetch
     const mockDeribitData = {
@@ -2938,11 +2940,11 @@ describe('NSE India Options Chain', () => {
     });
 
     await act(async () => {
-      fireEvent.click(screen.getByTestId('opt-provider-deribit'));
+      fireEvent.click(screen.getByTestId('opt-provider-coindcx'));
     });
 
     await waitFor(() => {
-      expect(useAppStore.getState().optionChainProvider).toBe('DERIBIT');
+      expect(useAppStore.getState().optionChainProvider).toBe('COINDCX');
       expect(useAppStore.getState().optionChainUnderlying).toBe('BTC');
       expect(screen.getByText('Crypto Option Chain')).toBeDefined();
     });
@@ -3227,9 +3229,9 @@ describe('NSE India Options Chain', () => {
       })
     );
 
-    // 2. Crypto Deribit BTC -> 1 Lot = 1 BTC
+    // 2. Crypto CoinDCX BTC -> 1 Lot = 1 BTC
     await act(async () => {
-      fireEvent.click(screen.getByTestId('opt-provider-deribit'));
+      fireEvent.click(screen.getByTestId('opt-provider-coindcx'));
     });
 
     await waitFor(() => {

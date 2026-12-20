@@ -29,7 +29,7 @@ export const ChartWorkspacePlaceholder: React.FC = () => {
         <div className="placeholder-card">
           <div className="placeholder-title">Chart Engine Workspace Slot (Phase 2)</div>
           <p className="placeholder-desc">
-            TradingView Lightweight Charts canvas, Candlestick / Line / Heikin Ashi / Renko
+            Insiderview native canvas, Candlestick / Line / Heikin Ashi / Renko
             calculators, and Order Flow overlay primitives will mount inside this viewport in Phase
             2. Zero synthetic or fabricated candles are generated.
           </p>

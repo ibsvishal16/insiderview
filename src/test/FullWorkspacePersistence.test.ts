@@ -123,7 +123,7 @@ describe('Full Software Persistence (Window Bounds, Workspace Profile, Panels, O
         multiChartLayout: '4x',
         paperBuySellWidgetOpen: false,
       },
-      rightDockTab: 'orderbook',
+      rightDockTab: 'alerts',
       showFavoriteBar: false,
       isCandleVisible: false,
       drawModeLocked: true,
@@ -133,8 +133,6 @@ describe('Full Software Persistence (Window Bounds, Workspace Profile, Panels, O
       bottomTradingMode: 'journal',
       paperBottomPanelHeight: 380,
       paperDefaultQty: 2.5,
-      isOrderBookEnabled: false,
-      isTimeSalesEnabled: false,
       optionChainUnderlying: 'NIFTY',
       optionChainExpiry: '2026-12-31',
       optionChainProvider: 'FYERS',
@@ -155,8 +153,7 @@ describe('Full Software Persistence (Window Bounds, Workspace Profile, Panels, O
     expect(sanitized.paperBottomPanelHeight).toBe(380);
     expect(sanitized.paperDefaultQty).toBe(2.5);
     expect(sanitized.isMarketProfileActive).toBe(true);
-    expect(sanitized.isOrderBookEnabled).toBe(false);
-    expect(sanitized.isTimeSalesEnabled).toBe(false);
+    expect(sanitized.rightDockTab).toBe('alerts');
     expect(sanitized.showFavoriteBar).toBe(false);
     expect(sanitized.isCandleVisible).toBe(false);
     expect(sanitized.isZenMode).toBe(true);
@@ -211,8 +208,7 @@ describe('Full Software Persistence (Window Bounds, Workspace Profile, Panels, O
     expect(restored.paperBottomPanelHeight).toBe(380);
     expect(restored.paperDefaultQty).toBe(2.5);
     expect(restored.isMarketProfileActive).toBe(true);
-    expect(restored.isOrderBookEnabled).toBe(false);
-    expect(restored.isTimeSalesEnabled).toBe(false);
+    expect(restored.rightDockTab).toBe('alerts');
     expect(restored.showFavoriteBar).toBe(false);
     expect(restored.isCandleVisible).toBe(false);
     expect(restored.isZenMode).toBe(true);

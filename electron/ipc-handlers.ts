@@ -400,7 +400,6 @@ export function registerIpcHandlers(
         'EXNESS',
         'EXNESS_API',
         'FYERS',
-        'DERIBIT',
       ];
       const ALLOWED_PRODUCTS = ['SPOT', 'FUTURES', 'FOREX', 'STOCK', 'INDEX', 'OPTIONS'];
 
@@ -991,7 +990,7 @@ export function registerIpcHandlers(
           : 'BTCUSDT';
       const safeDepth =
         typeof params?.depth === 'number' && Number.isFinite(params.depth)
-          ? Math.max(1, Math.min(500, Math.floor(params.depth)))
+          ? Math.max(1, Math.min(5_000, Math.floor(params.depth)))
           : 50;
       const safeAgg =
         typeof params?.aggregationStep === 'number' && Number.isFinite(params.aggregationStep) && params.aggregationStep >= 0
@@ -1028,7 +1027,7 @@ export function registerIpcHandlers(
           : 'BTCUSDT';
       const safeDepth =
         typeof params?.depth === 'number' && Number.isFinite(params.depth)
-          ? Math.max(1, Math.min(500, Math.floor(params.depth)))
+          ? Math.max(1, Math.min(5_000, Math.floor(params.depth)))
           : 50;
       const safeAgg =
         typeof params?.aggregationStep === 'number' && Number.isFinite(params.aggregationStep) && params.aggregationStep >= 0

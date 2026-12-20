@@ -1,20 +1,25 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { AiAssistantModal } from '../components/ai/AiAssistantModal';
+import { AiAssistantModal, resetAiChatSessionCache } from '../components/ai/AiAssistantModal';
 import { PythonStudioModal } from '../components/scripts/PythonStudioModal';
 import { UserProfileMenu } from '../components/layout/UserProfileMenu';
 import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
+import { RightMarketDock } from '../components/layout/RightMarketDock';
+import { StatusBar } from '../components/layout/StatusBar';
 import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
 
 describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    resetAiChatSessionCache();
     useAppStore.setState({
       isAiAssistantOpen: false,
       isPythonStudioOpen: false,
       pythonStudioDraft: null,
+      drawings: [],
       selectedSymbol: 'SOLUSDT',
+      selectedInstrumentId: 'BINANCE:SPOT:SOLUSDT',
       activeTimeframe: '30m',
       activeChartType: 'candlestick',
       candles: [
@@ -35,7 +40,7 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     });
   });
 
-  it('opens Gemini AI Assistant from UserProfileMenu and BottomTradingPanel', async () => {
+  it('opens Gemini AI as a right-side split panel from UserProfileMenu & RightMarketDock and removes old Bottom & StatusBar Assistant buttons', async () => {
     vi.spyOn(backendClient, 'fetchAiConfig').mockResolvedValue({
       hasApiKey: false,
       maskedKey: '',
@@ -48,26 +53,42 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
       <>
         <UserProfileMenu />
         <BottomTradingPanel />
-        <AiAssistantModal />
+        <RightMarketDock />
+        <StatusBar />
+        <AiAssistantModal dockSide="right" />
       </>,
     );
+
+    // Bottom bar Gemini AI pill and StatusBar Assistant pill are cleanly removed
+    expect(screen.queryByTestId('open-ai-assistant-bottom-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-ai-assistant-btn')).not.toBeInTheDocument();
 
     // 1. Open from UserProfileMenu
     fireEvent.click(screen.getByTestId('titlebar-user-badge'));
     const menuAiBtn = await screen.findByTestId('menu-ai-assistant-btn');
     fireEvent.click(menuAiBtn);
     expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
-    expect(await screen.findByTestId('ai-assistant-modal')).toBeInTheDocument();
+    const panel = await screen.findByTestId('ai-assistant-modal');
+    expect(panel).toBeInTheDocument();
+    expect(panel.getAttribute('data-dock-side')).toBe('right');
+    expect(screen.getByTestId('ai-assistant-resizer')).toBeInTheDocument();
+    expect(screen.getByTestId('ai-welcome-hero')).toHaveTextContent(
+      'Hi trader, the charts are always waiting. How can I help?',
+    );
 
-    // Close modal
+    // Close panel
     fireEvent.click(screen.getByTestId('ai-assistant-close-btn'));
     expect(useAppStore.getState().isAiAssistantOpen).toBe(false);
 
-    // 2. Open directly inside BottomTradingPanel when clicking bottom Gemini AI pill
-    fireEvent.click(screen.getByTestId('open-ai-assistant-bottom-btn'));
-    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(true);
-    expect(useAppStore.getState().bottomTradingMode).toBe('ai');
+    // 2. Open from RightMarketDock AI rail button & verify Mark Key Levels plots real chart lines
+    fireEvent.click(screen.getByTestId('right-dock-tab-ai-assistant'));
+    expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
     expect(await screen.findByTestId('ai-assistant-modal')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('ai-mark-key-levels-btn'));
+    expect(useAppStore.getState().drawings).toHaveLength(3);
+    expect(useAppStore.getState().drawings.every((d) => d.tool === 'hline')).toBe(true);
+    expect(screen.getByTestId('ai-messages-list')).toHaveTextContent('Marked 3 Key Levels on SOLUSDT');
   });
 
   it('saves Gemini API key & switches between Normal and Gemini API modes', async () => {
@@ -203,7 +224,7 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(await screen.findByTestId('ai-toast-banner')).toHaveTextContent('Prompt copied! Paste into Gemini Web.');
   });
 
-  it('answers ETH/RTH, Compare, Mansfield RS, Color Linking, SMC, MTF, Position Sizer & Telegram Alerts for FREE in Normal Mode', async () => {
+  it('answers ETH/RTH, Compare, Color Linking, SMC, MTF, Position Sizer & Telegram Alerts for FREE in Normal Mode', async () => {
     const r1 = await backendClient.sendAiChat({
       message: 'eth rth aur compare kya hai',
       mode: 'normal',
@@ -212,7 +233,7 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(r1.ok).toBe(true);
     expect(r1.modeUsed).toBe('normal');
     expect(r1.reply).toContain('Extended Trading Hours');
-    expect(r1.reply).toContain('Mansfield RS');
+    expect(r1.reply).toContain('Compare');
 
     const r2 = await backendClient.sendAiChat({
       message: 'top right unlinked blue green red color kya hai',
@@ -221,10 +242,10 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(r2.reply).toContain('Multi-Window');
 
     const r3 = await backendClient.sendAiChat({
-      message: 'mansfield ka kya kaam hai',
+      message: 'compare benchmark overlay ka kya kaam hai',
       mode: 'normal',
     });
-    expect(r3.reply).toContain('Market Leader');
+    expect(r3.reply).toContain('Rebased Mode');
 
     const r4 = await backendClient.sendAiChat({
       message: 'trendline rsi telegram alert kaise lagaye',
@@ -239,14 +260,14 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(r5.suggestedMode).toBe('backtest');
     expect(r5.suggestedCode).toContain('ta.crossover');
 
-    // Website-style greetings, thanks & typo-tolerant matching ("mansfeild")
+    // Website-style greetings, thanks & typo-tolerant matching ("benchmrk")
     const rHello = await backendClient.sendAiChat({ message: 'hello', mode: 'normal' });
     expect(rHello.reply).toContain('Insiderview Assistant');
     expect(rHello.reply).toContain('How can I help you');
     expect(rHello.followUps && rHello.followUps.length).toBeGreaterThan(2);
 
-    const rTypo = await backendClient.sendAiChat({ message: 'mansfeild kya hai', mode: 'normal' });
-    expect(rTypo.reply).toContain('Mansfield RS');
+    const rTypo = await backendClient.sendAiChat({ message: 'benchmrk overlay kya hai', mode: 'normal' });
+    expect(rTypo.reply).toContain('Compare');
 
     const rThanks = await backendClient.sendAiChat({ message: 'thanks', mode: 'normal' });
     expect(rThanks.reply).toContain("You're welcome");

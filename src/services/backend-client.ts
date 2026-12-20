@@ -11,6 +11,7 @@ import {
 } from '../utils/timeframe';
 import { tickAggregator } from '../chart-engine/tick-aggregator';
 import {
+  buildOptionChartInstrumentId,
   extractPaperOptionDisplay,
   generateOptionCandles,
   getOptionStrikeIv,
@@ -21,11 +22,19 @@ import {
   parseOptionContract,
   recordOptionContractMeta,
   recordOptionStrikeMeta,
+  resolveOptionChartProvider,
 } from './trading/OptionPricingEngine';
 import type { InstrumentTickerSnapshot, OptionPositionMeta } from '../types/market';
 import { mergeCandlePreservingRange } from '../utils/candle-merge';
 import { answerOfflineInsiderviewQuestion } from '../utils/offlineAiKnowledge';
+import { runLocalPythonStrategy } from '../chart-engine/local-python-strategy-engine';
 import { sharedCloudSyncClient } from './cloudSyncClient';
+import {
+  fetchCloudFootprintArchive,
+  fetchCloudWhaleArchive,
+  mirrorFootprintToCloudArchive,
+  mirrorWhalesToCloudArchive,
+} from './cloudTickArchiveClient';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
   sanitizeChartTemplates,
@@ -503,7 +512,9 @@ export class BackendCommunicationClient {
     const isOptionContract = isOptionSymbolLike(params.symbol, identityKey);
 
     if (isOptionContract) {
-      const isIndianOpt = isIndianOptionSymbol(params.symbol, identityKey);
+      const optProvider = resolveOptionChartProvider(params.symbol, identityKey);
+      const isIndianOpt = optProvider === 'FYERS';
+      const isCoinDcxOpt = optProvider === 'COINDCX';
 
       // 1a. For Indian NSE/BSE options, try genuine FYERS historical OHLCV candles first when available
       if (isIndianOpt && window.insiderview?.candles) {
@@ -534,42 +545,14 @@ export class BackendCommunicationClient {
         }
       }
 
-      // 1b. For Crypto options, attempt to fetch genuine real historical option candles from Deribit public API
-      if (!isIndianOpt) {
-        try {
-          const deribitCandles = await this.fetchDeribitOptionCandles(params.symbol, params.timeframe, params.limit ?? 350);
-          if (deribitCandles && deribitCandles.length > 0) {
-            const optResp = {
-              instrumentId: identityKey,
-              symbol: params.symbol.toUpperCase(),
-              timeframe: params.timeframe,
-              count: deribitCandles.length,
-              candles: deribitCandles as any,
-              gaps: [],
-              hasMoreBefore: false,
-            };
-            if (!isRangeQuery && !params.bypassCache) {
-              this.seriesCache.set(key, {
-                candles: optResp.candles,
-                gaps: optResp.gaps,
-                hasMoreBefore: optResp.hasMoreBefore,
-                cachedAtMs: Date.now(),
-              });
-            }
-            return optResp;
-          }
-        } catch (err) {
-          console.warn('[OptionsCandles] Deribit fetch fallback:', err);
-        }
-      }
-
-      // 2. Derive analytical Black-Scholes option premium candles from real underlying spot bars
+      // 2. Derive analytical Black-Scholes option premium candles from real underlying bars
+      //    (For CoinDCX crypto options, strictly prioritize CoinDCX Futures/Spot underlying candles!)
       const parsed = parseOptionContract(params.symbol);
       let underlyingCandles: any[] | undefined = undefined;
 
       if (window.insiderview?.candles) {
         try {
-          const candidateSymbols = isIndianOpt
+          const candidateTargets: Array<{ instrumentId?: string; symbol: string }> = isIndianOpt
             ? Array.from(
                 new Set(
                   [
@@ -578,19 +561,35 @@ export class BackendCommunicationClient {
                     parsed.underlying,
                   ].filter(Boolean) as string[],
                 ),
-              )
-            : ([
-                parsed.underlyingLookupSymbol,
-                parsed.underlying === 'XAUT' ? 'XAUUSDT' : null,
-                parsed.underlying === 'XAUT' ? 'XAUUSD' : null,
-                parsed.underlying === 'XAUT' ? 'XAUTUSDT' : null,
-                `${parsed.underlying}USDT`,
-                parsed.underlying,
-              ].filter(Boolean) as string[]);
+              ).map((symbol) => ({ symbol }))
+            : isCoinDcxOpt
+              ? [
+                  {
+                    instrumentId: `COINDCX_FUTURES:B-${parsed.underlying}_USDT`,
+                    symbol: `B-${parsed.underlying}_USDT`,
+                  },
+                  {
+                    instrumentId: `COINDCX_SPOT:B-${parsed.underlying}_USDT`,
+                    symbol: `B-${parsed.underlying}_USDT`,
+                  },
+                  { symbol: `${parsed.underlying}USDT` },
+                  { symbol: parsed.underlying },
+                ]
+              : (
+                  [
+                    parsed.underlyingLookupSymbol,
+                    parsed.underlying === 'XAUT' ? 'XAUUSDT' : null,
+                    parsed.underlying === 'XAUT' ? 'XAUUSD' : null,
+                    parsed.underlying === 'XAUT' ? 'XAUTUSDT' : null,
+                    `${parsed.underlying}USDT`,
+                    parsed.underlying,
+                  ].filter(Boolean) as string[]
+                ).map((symbol) => ({ symbol }));
 
-          for (const sym of candidateSymbols) {
+          for (const target of candidateTargets) {
             const uResp = await window.insiderview.candles.get({
-              symbol: sym,
+              ...(target.instrumentId ? { instrumentId: target.instrumentId } : {}),
+              symbol: target.symbol,
               timeframe: params.timeframe,
               limit: params.limit ?? 350,
               startTimeMs: params.startTimeMs,
@@ -614,9 +613,10 @@ export class BackendCommunicationClient {
             };
             const targetMs = tfMsMap[params.timeframe];
             if (targetMs) {
-              for (const sym of candidateSymbols) {
+              for (const target of candidateTargets) {
                 const u1h = await window.insiderview.candles.get({
-                  symbol: sym,
+                  ...(target.instrumentId ? { instrumentId: target.instrumentId } : {}),
+                  symbol: target.symbol,
                   timeframe: '1h',
                   limit: 1000,
                 });
@@ -624,7 +624,7 @@ export class BackendCommunicationClient {
                   const useFxNyMultiHour =
                     targetMs > 3_600_000 &&
                     targetMs < 86_400_000 &&
-                    isForexNyInstrument(params.instrumentId || sym);
+                    isForexNyInstrument(params.instrumentId || target.symbol);
                   const groups = new Map<number, any[]>();
                   for (const c of u1h.candles) {
                     const bucket = useFxNyMultiHour
@@ -667,16 +667,18 @@ export class BackendCommunicationClient {
       }
 
       const snapshots = useAppStore.getState().tickerSnapshots;
+      const symUpper = params.symbol.toUpperCase();
       const optSnap =
         snapshots[identityKey] ||
         snapshots[params.symbol] ||
-        snapshots[params.symbol.toUpperCase()] ||
-        snapshots[`OPTION:${params.symbol.toUpperCase()}`];
+        snapshots[symUpper] ||
+        snapshots[`COINDCX:OPTIONS:${symUpper}`] ||
+        snapshots[`OPTION:${symUpper}`];
       const cachedMeta = getOptionStrikeMeta(params.symbol);
       const baseLtp = optSnap?.lastPrice ?? cachedMeta?.ltp;
       const strikeIv = getOptionStrikeIv(params.symbol);
 
-      const optionCandles = generateOptionCandles({
+      const generatedOptionCandles = generateOptionCandles({
         symbol: params.symbol,
         timeframe: params.timeframe,
         limit: params.limit,
@@ -684,10 +686,17 @@ export class BackendCommunicationClient {
         iv: strikeIv,
         underlyingCandles,
       });
+      const optionCandles = isCoinDcxOpt
+        ? generatedOptionCandles.map((c) => ({
+            ...c,
+            instrumentId: identityKey.startsWith('COINDCX:') ? identityKey : `COINDCX:OPTIONS:${symUpper}`,
+            source: underlyingCandles && underlyingCandles.length > 0 ? 'COINDCX_OPTION_DERIVED' : 'COINDCX_OPTION_SYNTHETIC',
+          }))
+        : generatedOptionCandles;
 
       const optResp = {
         instrumentId: identityKey,
-        symbol: params.symbol.toUpperCase(),
+        symbol: symUpper,
         timeframe: params.timeframe,
         count: optionCandles.length,
         candles: optionCandles as any,
@@ -983,6 +992,7 @@ export class BackendCommunicationClient {
   }): Promise<
     AuthSessionResponse & {
       cloudToken?: string;
+      cloudRefreshToken?: string | null;
       cloudUser?: { id: string; email: string; displayName: string };
     }
   > {
@@ -1001,6 +1011,7 @@ export class BackendCommunicationClient {
     ok?: boolean;
     status?: 'pending' | 'completed' | 'error' | 'expired';
     cloudToken?: string;
+    cloudRefreshToken?: string | null;
     cloudUser?: { id: string; email: string; displayName: string };
     session?: AuthSessionResponse;
     error?: string;
@@ -1025,6 +1036,7 @@ export class BackendCommunicationClient {
     AuthSessionResponse & {
       passwordReset?: boolean;
       cloudToken?: string;
+      cloudRefreshToken?: string | null;
       cloudUser?: { id: string; email: string; displayName: string };
     }
   > {
@@ -1087,7 +1099,6 @@ export class BackendCommunicationClient {
       volumeProfileSettings: s.volumeProfileSettings,
       frvpSettings: s.frvpSettings,
       svpSettings: s.svpSettings,
-      pvpSettings: s.pvpSettings,
       avpSettings: s.avpSettings,
       adpSettings: s.adpSettings,
       frdpSettings: s.frdpSettings,
@@ -1099,8 +1110,6 @@ export class BackendCommunicationClient {
       bottomTradingMode: s.bottomTradingMode,
       paperBottomPanelHeight: s.paperBottomPanelHeight,
       paperDefaultQty: s.paperDefaultQty,
-      isOrderBookEnabled: s.isOrderBookEnabled,
-      isTimeSalesEnabled: s.isTimeSalesEnabled,
       optionChainUnderlying: s.optionChainUnderlying,
       optionChainExpiry: s.optionChainExpiry,
       optionChainProvider: s.optionChainProvider,
@@ -1294,39 +1303,93 @@ export class BackendCommunicationClient {
     endTimeMs?: number;
   }): Promise<FootprintQueryResponse> {
     const fallbackId = (params.instrumentId || params.symbol).trim().toUpperCase();
-    if (!window.insiderview?.footprint) {
+    let localRes: FootprintQueryResponse | null = null;
+    if (window.insiderview?.footprint) {
+      localRes = await window.insiderview.footprint.get(params);
+      if (localRes && Array.isArray(localRes.candles) && localRes.candles.length > 0) {
+        mirrorFootprintToCloudArchive(localRes.candles);
+        return localRes;
+      }
+    }
+
+    // Transparent 30-day Cloud Tick Archive fallback for first-time chart opens, Web, or Mobile
+    const cloudArchive = await fetchCloudFootprintArchive({
+      instrumentId: fallbackId,
+      timeframe: params.timeframe,
+      startTimeMs: params.startTimeMs,
+      endTimeMs: params.endTimeMs,
+      limit: params.limit,
+    });
+    if (cloudArchive.candles.length > 0) {
+      const firstBar = cloudArchive.candles[0];
+      const lastBar = cloudArchive.candles[cloudArchive.candles.length - 1];
+      const totalClusters = cloudArchive.candles.reduce((acc, c) => acc + c.levels.length, 0);
       return {
         instrumentId: fallbackId,
         symbol: params.symbol.toUpperCase(),
-        provider: 'UNAVAILABLE',
-        productType: 'SPOT',
+        provider: firstBar.provider || localRes?.provider || 'CLOUD_ARCHIVE',
+        productType: firstBar.productType || localRes?.productType || 'SPOT',
         timeframe: params.timeframe,
-        tickSize: 0.01,
-        count: 0,
-        candles: [],
-        hasData: false,
-        historicalFootprintAvailable: false,
-        aggressorMethod: 'UNAVAILABLE',
-        provenance: 'BRIDGE_UNAVAILABLE',
-        limitation: 'Electron footprint bridge is unavailable.',
+        tickSize: cloudArchive.tickSize,
+        count: cloudArchive.candles.length,
+        candles: cloudArchive.candles,
+        hasData: true,
+        historicalFootprintAvailable: true,
+        aggressorMethod: firstBar.aggressorClassification || 'EXCHANGE_MAKER_FLAG',
+        provenance: 'CLOUD_TICK_ARCHIVE_30D',
+        limitation: '',
         availability: {
           instrumentId: fallbackId,
           timeframe: params.timeframe,
-          hasCapturedFootprint: false,
-          capturedCandleCount: 0,
-          capturedClusterCount: 0,
-          earliestCandleMs: null,
-          latestCandleMs: null,
-          retentionDays: 10,
-          retentionCutoffMs: 0,
-          historicalFootprintAvailable: false,
-          historicalLimitation: 'Footprint requires live executed trades.',
-          requestedRangeHasMissingHistory: true,
+          hasCapturedFootprint: true,
+          capturedCandleCount: cloudArchive.candles.length,
+          capturedClusterCount: totalClusters,
+          earliestCandleMs: firstBar.candleOpenMs,
+          latestCandleMs: lastBar.candleOpenMs,
+          retentionDays: 30,
+          retentionCutoffMs: Date.now() - 30 * 86_400_000,
+          historicalFootprintAvailable: true,
+          historicalLimitation: '',
+          requestedRangeHasMissingHistory: false,
           recordedGaps: [],
         },
       };
     }
-    return window.insiderview.footprint.get(params);
+
+    if (localRes) {
+      return localRes;
+    }
+
+    return {
+      instrumentId: fallbackId,
+      symbol: params.symbol.toUpperCase(),
+      provider: 'UNAVAILABLE',
+      productType: 'SPOT',
+      timeframe: params.timeframe,
+      tickSize: 0.01,
+      count: 0,
+      candles: [],
+      hasData: false,
+      historicalFootprintAvailable: false,
+      aggressorMethod: 'UNAVAILABLE',
+      provenance: 'BRIDGE_UNAVAILABLE',
+      limitation: 'Electron footprint bridge is unavailable.',
+      availability: {
+        instrumentId: fallbackId,
+        timeframe: params.timeframe,
+        hasCapturedFootprint: false,
+        capturedCandleCount: 0,
+        capturedClusterCount: 0,
+        earliestCandleMs: null,
+        latestCandleMs: null,
+        retentionDays: 30,
+        retentionCutoffMs: 0,
+        historicalFootprintAvailable: false,
+        historicalLimitation: 'Footprint requires live executed trades.',
+        requestedRangeHasMissingHistory: true,
+        recordedGaps: [],
+      },
+    };
   }
 
   public async fetchInnerFootprintClusters(params: {
@@ -1578,28 +1641,60 @@ export class BackendCommunicationClient {
       thresholdUsed?: number;
     }>;
   }> {
-    if (!window.insiderview?.storage?.getLargeOrders) {
-      return { count: 0, events: [] };
+    let localEvents: Array<{
+      eventId: string;
+      instrumentId: string;
+      symbol: string;
+      provider: string;
+      timestampMs: number;
+      price: number;
+      qty: number;
+      notionalValue: number;
+      side: 'BUY' | 'SELL';
+      eventType?: string;
+      thresholdUsed?: number;
+    }> = [];
+    let localSource: string | undefined;
+
+    if (window.insiderview?.storage?.getLargeOrders) {
+      const res = (await window.insiderview.storage.getLargeOrders(filter)) as {
+        count?: number;
+        source?: string;
+        events?: typeof localEvents;
+      } | null;
+      localEvents = Array.isArray(res?.events) ? res.events : [];
+      localSource = res?.source;
+      if (localEvents.length > 0) {
+        mirrorWhalesToCloudArchive(localEvents);
+      }
     }
-    const res = (await window.insiderview.storage.getLargeOrders(filter)) as {
-      count?: number;
-      source?: string;
-      events?: Array<{
-        eventId: string;
-        instrumentId: string;
-        symbol: string;
-        provider: string;
-        timestampMs: number;
-        price: number;
-        qty: number;
-        notionalValue: number;
-        side: 'BUY' | 'SELL';
-        eventType?: string;
-        thresholdUsed?: number;
-      }>;
-    } | null;
-    const events = Array.isArray(res?.events) ? res.events : [];
-    return { count: events.length, source: res?.source, events };
+
+    // Transparent 30-day Cloud Tick Archive fallback/merge when local DuckDB is cold (< 3 prints)
+    if (localEvents.length < 3 && filter?.instrumentId) {
+      const cloudEvents = await fetchCloudWhaleArchive({
+        instrumentId: filter.instrumentId,
+        startTimeMs: filter.startTimeMs,
+        endTimeMs: filter.endTimeMs,
+        side: filter.side,
+        minNotionalValue: filter.minNotionalValue,
+        limit: filter.limit ?? 200,
+      });
+      if (cloudEvents.length > 0) {
+        const merged = new Map<string, (typeof localEvents)[number]>();
+        for (const ev of cloudEvents) merged.set(ev.eventId, ev);
+        for (const ev of localEvents) merged.set(ev.eventId, ev);
+        const combined = Array.from(merged.values())
+          .sort((a, b) => b.timestampMs - a.timestampMs)
+          .slice(0, filter.limit ?? 200);
+        return {
+          count: combined.length,
+          source: localEvents.length > 0 ? 'LOCAL+CLOUD_ARCHIVE_30D' : 'CLOUD_TICK_ARCHIVE_30D',
+          events: combined,
+        };
+      }
+    }
+
+    return { count: localEvents.length, source: localSource, events: localEvents };
   }
 
   public async fetchDeribitOptionCandles(symbol: string, timeframe: string, limit = 350): Promise<CanonicalCandle[] | null> {
@@ -1713,6 +1808,7 @@ export class BackendCommunicationClient {
     if (!chain?.strikes || chain.strikes.length === 0) return;
     const batch: Record<string, InstrumentTickerSnapshot> = {};
     const now = chain.updatedAtMs || Date.now();
+    const isCoinDcxChain = String(chain.provider || '').toUpperCase() === 'COINDCX';
     for (const row of chain.strikes) {
       if (row.call && row.call.symbol && row.call.ltp > 0) {
         const snap: InstrumentTickerSnapshot = {
@@ -1726,6 +1822,12 @@ export class BackendCommunicationClient {
         };
         batch[row.call.symbol] = snap;
         batch[`OPTION:${row.call.symbol}`] = { ...snap, instrumentId: `OPTION:${row.call.symbol}` };
+        if (isCoinDcxChain) {
+          batch[`COINDCX:OPTIONS:${row.call.symbol}`] = {
+            ...snap,
+            instrumentId: `COINDCX:OPTIONS:${row.call.symbol}`,
+          };
+        }
         recordOptionStrikeMeta(row.call.symbol, row.call.iv || 50, row.call.ltp);
       }
       if (row.put && row.put.symbol && row.put.ltp > 0) {
@@ -1740,6 +1842,12 @@ export class BackendCommunicationClient {
         };
         batch[row.put.symbol] = snap;
         batch[`OPTION:${row.put.symbol}`] = { ...snap, instrumentId: `OPTION:${row.put.symbol}` };
+        if (isCoinDcxChain) {
+          batch[`COINDCX:OPTIONS:${row.put.symbol}`] = {
+            ...snap,
+            instrumentId: `COINDCX:OPTIONS:${row.put.symbol}`,
+          };
+        }
         recordOptionStrikeMeta(row.put.symbol, row.put.iv || 50, row.put.ltp);
       }
     }
@@ -1787,10 +1895,10 @@ export class BackendCommunicationClient {
     spot_price?: number;
   }): Promise<OptionChainSnapshot> {
     const underlying = (params.underlying || 'BTC').toUpperCase().replace(/(?:USDT|USD)$/i, '');
-    let provider = (params.provider || 'DERIBIT').toUpperCase();
-    // Strictly allow only NSE / FYERS, DERIBIT, and COINDCX
-    if (provider !== 'NSE' && provider !== 'FYERS' && provider !== 'DERIBIT' && provider !== 'COINDCX') {
-      provider = 'DERIBIT';
+    let provider = (params.provider || 'COINDCX').toUpperCase();
+    // Strictly allow ONLY NSE / FYERS and COINDCX
+    if (provider !== 'NSE' && provider !== 'FYERS' && provider !== 'COINDCX') {
+      provider = 'COINDCX';
     }
     const passedSpot = params.spotPrice ?? params.spot_price;
     const dedupKey = `${provider}::${underlying}::${params.expiry || ''}`;
@@ -2005,12 +2113,12 @@ export class BackendCommunicationClient {
         'SBIN',
       ];
       const cryptoUniverse = ['BTC', 'ETH', 'SOL'];
-      const targets: Array<{ sym: string; provider: 'NSE' | 'DERIBIT'; mkt: 'NSE' | 'CRYPTO' }> = [];
+      const targets: Array<{ sym: string; provider: 'NSE' | 'COINDCX'; mkt: 'NSE' | 'CRYPTO' }> = [];
       if (market === 'ALL' || market === 'NSE') {
         for (const sym of nseUniverse) targets.push({ sym, provider: 'NSE', mkt: 'NSE' });
       }
       if (market === 'ALL' || market === 'CRYPTO') {
-        for (const sym of cryptoUniverse) targets.push({ sym, provider: 'DERIBIT', mkt: 'CRYPTO' });
+        for (const sym of cryptoUniverse) targets.push({ sym, provider: 'COINDCX', mkt: 'CRYPTO' });
       }
 
       const settled: Array<import('../types/market').OptionWallScanItem> = [];
@@ -2550,9 +2658,9 @@ export class BackendCommunicationClient {
     allSupported: Record<string, string[]>;
     timestampMs: number;
   }> {
-    let prov = (provider || 'DERIBIT').toUpperCase();
-    if (prov === 'BINANCE') {
-      prov = 'DERIBIT';
+    let prov = (provider || 'COINDCX').toUpperCase();
+    if (prov !== 'NSE' && prov !== 'FYERS') {
+      prov = 'COINDCX';
     }
     if (!this.isWebRuntime()) {
       const port = useAppStore.getState().backendStatus?.port || 64359;
@@ -2567,7 +2675,7 @@ export class BackendCommunicationClient {
       }
     }
 
-    const deribitUnderlyings = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'TRX', 'HYPE'];
+    const coinDcxUnderlyings = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'TRX', 'HYPE'];
     const nseUnderlyings = [
       'NIFTY',
       'BANKNIFTY',
@@ -2588,8 +2696,7 @@ export class BackendCommunicationClient {
       'LT',
     ];
     const allSupported: Record<string, string[]> = {
-      DERIBIT: deribitUnderlyings,
-      BINANCE: deribitUnderlyings,
+      COINDCX: coinDcxUnderlyings,
       NSE: nseUnderlyings,
       FYERS: nseUnderlyings,
       EXNESS: [],
@@ -2665,6 +2772,7 @@ export class BackendCommunicationClient {
   public async openOptionStrikeChart(params: {
     symbol: string;
     instrumentId?: string;
+    exchange?: string;
     currency?: string;
     optionDetails?: OptionPositionMeta | null;
     referenceLtp?: number;
@@ -2697,10 +2805,10 @@ export class BackendCommunicationClient {
       }
     }
 
-    let finalInstrumentId =
-      finalSymbol.startsWith('FYERS:OPTIONS:') || finalSymbol.startsWith('OPTION:')
-        ? finalSymbol
-        : `OPTION:${finalSymbol}`;
+    let finalInstrumentId = buildOptionChartInstrumentId(
+      finalSymbol,
+      isIndian ? 'FYERS' : 'COINDCX',
+    );
     let resolvedInstrument: any | null = null;
 
     if (isIndian) {
@@ -2740,12 +2848,12 @@ export class BackendCommunicationClient {
     const refIv = params.optionDetails?.iv ?? (isIndian ? 16 : 50);
 
     if (!resolvedInstrument) {
-      recordOptionContractMeta(finalSymbol, {
+      recordOptionContractMeta(finalInstrumentId, {
         underlying,
         strike,
         optionType,
         expiryMs,
-        provider: isIndian ? 'FYERS' : 'DERIBIT',
+        provider: isIndian ? 'FYERS' : 'COINDCX',
       });
     }
     recordOptionStrikeMeta(finalSymbol, refIv, refLtp);
@@ -2784,7 +2892,7 @@ export class BackendCommunicationClient {
       title: finalSymbol,
       timeframe: preferredOptionTf,
       chartType: 'candlestick',
-      exchange: isIndian ? 'FYERS' : 'ALL',
+      exchange: isIndian ? 'FYERS' : 'COINDCX',
     });
   }
 
@@ -3205,6 +3313,8 @@ export class BackendCommunicationClient {
       low: number;
       close: number;
       volume: number;
+      buyVolume?: number;
+      sellVolume?: number;
     }>;
     symbol?: string;
     timeframe?: string;
@@ -3217,23 +3327,113 @@ export class BackendCommunicationClient {
     endTimeMs?: number;
     lookbackDays?: number;
   }): Promise<import('../types/market').PythonScriptRunResponse> {
+    const runLocally = async (): Promise<import('../types/market').PythonScriptRunResponse> => {
+      let effectiveCandles = Array.isArray(payload.candles) ? payload.candles : [];
+      if (effectiveCandles.length === 0) {
+        const endMs =
+          typeof payload.endTimeMs === 'number' && Number.isFinite(payload.endTimeMs)
+            ? payload.endTimeMs
+            : Date.now();
+        const lookbackMs =
+          typeof payload.lookbackDays === 'number' && payload.lookbackDays > 0
+            ? payload.lookbackDays * 86_400_000
+            : 30 * 86_400_000;
+        const startMs =
+          typeof payload.startTimeMs === 'number' && Number.isFinite(payload.startTimeMs)
+            ? payload.startTimeMs
+            : endMs - lookbackMs;
+        try {
+          const fetched = await this.fetchCandles({
+            instrumentId: payload.instrumentId || payload.symbol || 'BTCUSDT',
+            symbol: payload.symbol || 'BTCUSDT',
+            timeframe: (payload.timeframe || '1h') as import('../types/market').Timeframe,
+            limit: 2000,
+            startTimeMs: startMs,
+            endTimeMs: endMs,
+          });
+          if (Array.isArray(fetched?.candles) && fetched.candles.length > 0) {
+            effectiveCandles = fetched.candles
+              .filter((c) => c.openTimeMs >= startMs && c.openTimeMs <= endMs)
+              .map((c) => ({
+                openTimeMs: c.openTimeMs,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume,
+                buyVolume: c.buyVolume,
+                sellVolume: c.sellVolume,
+              }));
+            if (effectiveCandles.length === 0) {
+              effectiveCandles = fetched.candles.map((c) => ({
+                openTimeMs: c.openTimeMs,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume,
+                buyVolume: c.buyVolume,
+                sellVolume: c.sellVolume,
+              }));
+            }
+          }
+        } catch {
+          // Fall back to active store candles if history fetch fails
+        }
+        if (effectiveCandles.length === 0) {
+          const storeCandles = useAppStore.getState().candles;
+          if (Array.isArray(storeCandles) && storeCandles.length > 0) {
+            effectiveCandles = storeCandles.map((c) => ({
+              openTimeMs: c.openTimeMs,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              volume: c.volume,
+              buyVolume: c.buyVolume,
+              sellVolume: c.sellVolume,
+            }));
+          }
+        }
+      }
+
+      return runLocalPythonStrategy({
+        code: payload.code,
+        candles: effectiveCandles,
+        symbol: payload.symbol,
+        timeframe: payload.timeframe,
+        mode: payload.mode,
+        initialCapital: payload.initialCapital,
+        feeBps: payload.feeBps,
+        slippageBps: payload.slippageBps,
+      });
+    };
+
     try {
       if (window.insiderview?.scripts?.run) {
         const raw = await window.insiderview.scripts.run(payload);
-        return {
-          ok: Boolean(raw?.ok),
-          error: raw?.error,
-          symbol: raw?.symbol || payload.symbol || 'BTCUSDT',
-          timeframe: raw?.timeframe || payload.timeframe || '1h',
-          candleCount: typeof raw?.candleCount === 'number' ? raw.candleCount : payload.candles.length,
-          elapsedMs: raw?.elapsedMs,
-          startTimeSec: raw?.startTimeSec,
-          endTimeSec: raw?.endTimeSec,
-          plots: Array.isArray(raw?.plots) ? raw.plots : [],
-          markers: Array.isArray(raw?.markers) ? raw.markers : [],
-          logs: Array.isArray(raw?.logs) ? raw.logs : [],
-          backtest: raw?.backtest ?? null,
-        };
+        const statusStr = String((raw as { status?: string } | null)?.status || '').toUpperCase();
+        const isZeroServerDisabled =
+          !raw?.ok &&
+          (statusStr === 'UNAVAILABLE' ||
+            String(raw?.error || '').toLowerCase().includes('zero-server local mode'));
+        if (!isZeroServerDisabled) {
+          return {
+            ok: Boolean(raw?.ok),
+            error: raw?.error,
+            symbol: raw?.symbol || payload.symbol || 'BTCUSDT',
+            timeframe: raw?.timeframe || payload.timeframe || '1h',
+            candleCount: typeof raw?.candleCount === 'number' ? raw.candleCount : payload.candles.length,
+            elapsedMs: raw?.elapsedMs,
+            startTimeSec: raw?.startTimeSec,
+            endTimeSec: raw?.endTimeSec,
+            plots: Array.isArray(raw?.plots) ? raw.plots : [],
+            markers: Array.isArray(raw?.markers) ? raw.markers : [],
+            logs: Array.isArray(raw?.logs) ? raw.logs : [],
+            backtest: raw?.backtest ?? null,
+          };
+        }
+        return await runLocally();
       }
       const res = await fetch(`${this.getBaseApiUrl()}/scripts/run`, {
         method: 'POST',
@@ -3243,30 +3443,9 @@ export class BackendCommunicationClient {
       if (res.ok) {
         return (await res.json()) as import('../types/market').PythonScriptRunResponse;
       }
-      const errText = await res.text().catch(() => '');
-      return {
-        ok: false,
-        error: errText || `HTTP ${res.status}`,
-        symbol: payload.symbol || 'BTCUSDT',
-        timeframe: payload.timeframe || '1h',
-        candleCount: payload.candles.length,
-        plots: [],
-        markers: [],
-        logs: [],
-        backtest: null,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? err.message : String(err),
-        symbol: payload.symbol || 'BTCUSDT',
-        timeframe: payload.timeframe || '1h',
-        candleCount: payload.candles.length,
-        plots: [],
-        markers: [],
-        logs: [],
-        backtest: null,
-      };
+      return await runLocally();
+    } catch {
+      return await runLocally();
     }
   }
 
@@ -3348,12 +3527,17 @@ export class BackendCommunicationClient {
     apiKey?: string;
     model?: string;
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+    imageBase64?: string;
+    imageMimeType?: string;
     chartContext?: {
       symbol?: string;
       timeframe?: string;
       chartType?: string;
       candleCount?: number;
       activeIndicators?: string[];
+      liveSnapshotText?: string;
+      positionsSummary?: string;
+      journalSummary?: string;
     };
   }): Promise<import('../types/market').AiChatResponse> {
     if (payload.mode === 'normal') {
