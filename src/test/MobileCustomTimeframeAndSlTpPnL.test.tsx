@@ -4,6 +4,7 @@ import { CandlestickChartController } from '../chart-engine';
 import { DEFAULT_CHART_SETTINGS } from '../store/useAppStore';
 import {
   MOBILE_CUSTOM_TF_STORAGE_KEY,
+  MOBILE_CUSTOM_UNIT_OPTIONS,
   alignMobileCandleBucketOpenMs,
   formatMobileCandleCountdown,
   loadSavedMobileCustomTimeframes,
@@ -13,7 +14,13 @@ import {
   resolveMobileBaseFetchPlan,
   timeframeToMobileMs,
 } from '../mobile/mobileTimeframeAlign';
-import { fetchMobileOhlcCandles, type MobileSymbolEntry } from '../mobile/mobileMarketFeed';
+import {
+  alignCandleBucketOpenMs,
+  fetchMobileOhlcCandles,
+  type MobileSymbolEntry,
+} from '../mobile/mobileMarketFeed';
+import { captureMobileChartWithLevelsSnapshot } from '../mobile/mobileChartSnapshot';
+import { shareMobileChartSnapshot } from '../mobile/mobileNativeBridge';
 import {
   MobileOrderLinesOverlay,
   estimatePositionTargetPnl,
@@ -632,6 +639,360 @@ describe('Mobile Custom Timeframes & Running Trade SL/TP Projected P&L', () => {
         window.requestAnimationFrame = origRaf;
         controller.dispose();
         container.remove();
+      }
+    });
+  });
+
+  // =========================================================================
+  // PART 3: ANDROID KEYBOARD STABILITY, MONTH (M) CUSTOM TF & CHART SHARE
+  // =========================================================================
+  describe('Part 3: Android Custom TF Keyboard Focus, Month (M) Support & Chart Share with Levels', () => {
+    it('supports Month (M) custom timeframes end-to-end (parser, unit options, base fetch plan & quarterly resampling)', () => {
+      expect(MOBILE_CUSTOM_UNIT_OPTIONS.some((u) => u.unit === 'M')).toBe(true);
+
+      expect(parseMobileCustomTimeframeInput('3', 'M')).toEqual({
+        ok: true,
+        parsed: { canonical: '3M', count: 3, unit: 'M', label: '3 Months' },
+      });
+      expect(parseMobileCustomTimeframeInput('6M', 'm')).toEqual({
+        ok: true,
+        parsed: { canonical: '6M', count: 6, unit: 'M', label: '6 Months' },
+      });
+      expect(parseMobileCustomTimeframeInput('2mo', 'm')).toEqual({
+        ok: true,
+        parsed: { canonical: '2M', count: 2, unit: 'M', label: '2 Months' },
+      });
+      expect(parseMobileCustomTimeframeInput('0', 'M').ok).toBe(false);
+      expect(parseMobileCustomTimeframeInput('61', 'M').ok).toBe(false);
+
+      expect(resolveMobileBaseFetchPlan('3M')).toEqual({ baseTf: '1M', needsResample: true, multiplier: 3 });
+      expect(resolveMobileBaseFetchPlan('6M')).toEqual({ baseTf: '1M', needsResample: true, multiplier: 6 });
+
+      // Calendar alignment for multi-month buckets (Feb 15 -> Jan 1 for 3M; May 20 -> Apr 1 for 3M)
+      expect(alignCandleBucketOpenMs(Date.UTC(2026, 1, 15), '3M')).toBe(Date.UTC(2026, 0, 1));
+      expect(alignCandleBucketOpenMs(Date.UTC(2026, 4, 20), '3M')).toBe(Date.UTC(2026, 3, 1));
+      expect(alignMobileCandleBucketOpenMs(Date.UTC(2026, 4, 20), '3M', BTC_SYMBOL)).toBe(Date.UTC(2026, 3, 1));
+
+      // Resample 6 continuous monthly bars (Jan..Jun 2026) -> 2 quarterly 3M bars
+      const monthlyBars: CanonicalCandle[] = [0, 1, 2, 3, 4, 5].map((m) => ({
+        instrumentId: BTC_SYMBOL.id,
+        symbol: 'BTCUSDT',
+        timeframe: '1M',
+        openTimeMs: Date.UTC(2026, m, 1),
+        open: 100 + m * 10,
+        high: 115 + m * 10,
+        low: 95 + m * 10,
+        close: 110 + m * 10,
+        volume: 50,
+        isComplete: true,
+        source: 'TEST',
+        ingestedAt: '',
+      }));
+
+      const quarterly = resampleMobileCandles(monthlyBars, '3M', BTC_SYMBOL);
+      expect(quarterly).toHaveLength(2);
+      expect(quarterly[0].openTimeMs).toBe(Date.UTC(2026, 0, 1));
+      expect(quarterly[0].open).toBe(100);
+      expect(quarterly[0].high).toBe(135);
+      expect(quarterly[0].low).toBe(95);
+      expect(quarterly[0].close).toBe(130);
+      expect(quarterly[0].volume).toBe(150);
+      expect(quarterly[1].openTimeMs).toBe(Date.UTC(2026, 3, 1));
+      expect(quarterly[1].open).toBe(130);
+      expect(quarterly[1].close).toBe(160);
+    });
+
+    it('keeps mobile custom timeframe input mounted & focused when Android soft keyboard shrinks visualViewport', async () => {
+      const origWidth = window.innerWidth;
+      const origHeight = window.innerHeight;
+      const origVisualViewport = window.visualViewport;
+      const origFetch = globalThis.fetch;
+
+      const vvListeners = new Set<EventListener>();
+      const fakeVv = {
+        width: 390,
+        height: 844,
+        offsetLeft: 0,
+        offsetTop: 0,
+        pageLeft: 0,
+        pageTop: 0,
+        scale: 1,
+        addEventListener: (_type: string, fn: EventListener) => {
+          vvListeners.add(fn);
+        },
+        removeEventListener: (_type: string, fn: EventListener) => {
+          vvListeners.delete(fn);
+        },
+      };
+
+      Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+      Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+      Object.defineProperty(window, 'visualViewport', { value: fakeVv, configurable: true });
+
+      vi.spyOn(sharedCloudSyncClient, 'getState').mockReturnValue({
+        serverUrl: 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
+        token: 'mock.valid.jwt',
+        refreshToken: 'mock-refresh',
+        user: { id: 'u1', email: 'trader@insiderview.in', displayName: 'Trader' },
+        deviceId: 'dev-test-1',
+        autoSyncEnabled: true,
+        syncing: false,
+        lastSyncedAtMs: Date.now(),
+        lastSyncError: null,
+        tombstones: {},
+      } as unknown as ReturnType<typeof sharedCloudSyncClient.getState>);
+      vi.spyOn(sharedCloudSyncClient, 'subscribe').mockReturnValue(() => {});
+      vi.spyOn(sharedCloudSyncClient, 'hydrateFromNativeSecureVault').mockResolvedValue(false);
+      vi.spyOn(sharedCloudSyncClient, 'ensureFreshAccessToken').mockResolvedValue('mock.valid.jwt');
+      vi.spyOn(sharedCloudSyncClient, 'syncNow').mockResolvedValue({
+        ok: true,
+        pushedCount: 0,
+        pulledCount: 0,
+        syncedAtMs: Date.now(),
+        merged: null,
+      } as unknown as Awaited<ReturnType<typeof sharedCloudSyncClient.syncNow>>);
+      globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ ok: true, candles: [], symbols: [] }) })) as unknown as typeof fetch;
+
+      try {
+        const { unmount } = render(<MobileApp />);
+
+        // Open mobile bottom timeframe selector
+        fireEvent.click(screen.getByTestId('mobile-timeframe-btn'));
+        const input = screen.getByTestId('mobile-custom-tf-input') as HTMLInputElement;
+        const unitSel = screen.getByTestId('mobile-custom-tf-unit') as HTMLSelectElement;
+
+        // Verify Month ('M') is available in the unit dropdown
+        const optionValues = Array.from(unitSel.options).map((o) => o.value);
+        expect(optionValues).toContain('M');
+
+        // Focus input and simulate Android adjustResize keyboard opening (-320px viewport drop)
+        act(() => {
+          input.focus();
+          fireEvent.focusIn(input);
+          fakeVv.height = 524;
+          Object.defineProperty(window, 'innerHeight', { value: 524, configurable: true });
+          for (const fn of vvListeners) fn(new Event('resize'));
+          window.dispatchEvent(new Event('resize'));
+        });
+
+        // Bottom tabbar hides for keyboard, BUT timeframe menu + input MUST remain mounted and focused!
+        expect(screen.queryByTestId('mobile-tv-tabbar')).toBeNull();
+        expect(screen.getByTestId('mobile-timeframe-menu')).toBeTruthy();
+        const sameInput = screen.getByTestId('mobile-custom-tf-input') as HTMLInputElement;
+        expect(sameInput).toBe(input);
+        expect(document.activeElement).toBe(input);
+
+        // Add '3M' while keyboard is open
+        fireEvent.change(unitSel, { target: { value: 'M' } });
+        fireEvent.change(input, { target: { value: '3' } });
+        fireEvent.click(screen.getByTestId('mobile-custom-tf-add-btn'));
+
+        // Keyboard closes -> bottom bar restores -> selected timeframe is now 3M
+        act(() => {
+          fakeVv.height = 844;
+          Object.defineProperty(window, 'innerHeight', { value: 844, configurable: true });
+          for (const fn of vvListeners) fn(new Event('resize'));
+        });
+        expect(screen.getByTestId('mobile-timeframe-btn').textContent).toContain('3M');
+
+        // Verify top-of-chart Share button is rendered on Mobile Chart header
+        expect(screen.getByTestId('mobile-header-share-btn')).toBeTruthy();
+
+        unmount();
+      } finally {
+        Object.defineProperty(window, 'innerWidth', { value: origWidth, configurable: true });
+        Object.defineProperty(window, 'innerHeight', { value: origHeight, configurable: true });
+        Object.defineProperty(window, 'visualViewport', { value: origVisualViewport, configurable: true });
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('captures chart snapshot with drawings, open position SL/TP, pending order & alert levels, and routes to Android native share', async () => {
+      const fakeCtx = {
+        scale: vi.fn(),
+        fillRect: vi.fn(),
+        strokeRect: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn(),
+        lineTo: vi.fn(),
+        quadraticCurveTo: vi.fn(),
+        closePath: vi.fn(),
+        stroke: vi.fn(),
+        fill: vi.fn(),
+        fillText: vi.fn(),
+        measureText: vi.fn(() => ({ width: 52 })),
+        save: vi.fn(),
+        restore: vi.fn(),
+        rect: vi.fn(),
+        clip: vi.fn(),
+        drawImage: vi.fn(),
+        setLineDash: vi.fn(),
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+        globalAlpha: 1,
+      };
+      const origCreateEl = document.createElement.bind(document);
+      vi.spyOn(document, 'createElement').mockImplementation(((tagName: string) => {
+        const el = origCreateEl(tagName);
+        if (tagName.toLowerCase() === 'canvas') {
+          Object.defineProperty(el, 'getContext', {
+            value: () => fakeCtx,
+            configurable: true,
+          });
+          Object.defineProperty(el, 'toDataURL', {
+            value: () => 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+            configurable: true,
+          });
+        }
+        return el;
+      }) as typeof document.createElement);
+
+      const mockController = {
+        getPlotAreaBounds: () => ({ left: 0, top: 0, width: 340, height: 420 }),
+        priceToCoordinate: (p: number) => 420 - ((p - 90) / 30) * 420,
+        timeToCoordinate: () => 120,
+      } as unknown as CandlestickChartController;
+
+      const t0 = Date.UTC(2026, 11, 20, 10, 0, 0);
+      const snap = await captureMobileChartWithLevelsSnapshot({
+        chartMainEl: null,
+        chartHostEl: null,
+        controller: mockController,
+        activeSymbol: BTC_SYMBOL,
+        timeframe: '15m',
+        latestBar: {
+          instrumentId: BTC_SYMBOL.id,
+          symbol: 'BTCUSDT',
+          timeframe: '15m',
+          openTimeMs: t0,
+          open: 100,
+          high: 112,
+          low: 96,
+          close: 105,
+          volume: 420,
+          isComplete: false,
+          source: 'TEST',
+          ingestedAt: '',
+        },
+        livePrice: 105,
+        barDeltaPct: 1.85,
+        indicatorLabels: ['EMA 20', 'VWAP'],
+        drawings: [
+          {
+            id: 'd-hline',
+            instrumentId: BTC_SYMBOL.id,
+            tool: 'hline',
+            points: [{ timeSec: Math.floor(t0 / 1000), price: 110 }],
+            color: '#38BDF8',
+            text: 'Resistance 110',
+            createdAtMs: t0,
+          },
+          {
+            id: 'd-fib',
+            instrumentId: BTC_SYMBOL.id,
+            tool: 'fibRetracement',
+            points: [
+              { timeSec: Math.floor((t0 - 3600_000) / 1000), price: 96 },
+              { timeSec: Math.floor(t0 / 1000), price: 112 },
+            ],
+            color: '#A855F7',
+            createdAtMs: t0,
+          },
+        ],
+        openPositions: [
+          {
+            id: 'pos-share-1',
+            accountId: 'binance_usd',
+            currency: 'USD',
+            instrumentId: BTC_SYMBOL.id,
+            symbol: 'BTCUSDT',
+            side: 'LONG',
+            qty: 2,
+            entryPrice: 102,
+            slPrice: 97,
+            tpPrice: 114,
+            pricePrecision: 2,
+            openedAtMs: t0,
+          },
+        ],
+        pendingOrders: [
+          {
+            id: 'ord-share-1',
+            accountId: 'binance_usd',
+            currency: 'USD',
+            instrumentId: BTC_SYMBOL.id,
+            symbol: 'BTCUSDT',
+            side: 'LONG',
+            orderType: 'BUY_LIMIT',
+            qty: 1,
+            limitPrice: 98,
+            pricePrecision: 2,
+            createdAtMs: t0,
+          },
+        ],
+        alerts: [
+          {
+            id: 'al-share-1',
+            instrumentId: BTC_SYMBOL.id,
+            price: 111,
+            status: 'ACTIVE',
+            note: 'Breakout',
+          },
+        ],
+        palette: {
+          bg: '#0B0F19',
+          surface: '#111827',
+          border: '#1F2937',
+          text: '#E2E8F0',
+          textStrong: '#F8FAFC',
+          muted: '#94A3B8',
+          green: '#10B981',
+          red: '#F43F5E',
+          accent: '#2563EB',
+          isLight: false,
+        },
+        nowMs: t0,
+      });
+
+      expect(snap.dataUrl.startsWith('data:image/png;base64,')).toBe(true);
+      expect(snap.fileName).toContain('Insiderview_BTCUSDT_15m_');
+      expect(snap.drawingsRenderedCount).toBe(2);
+      // 2 drawings + 3 position lines (entry, SL, TP) + 1 pending order + 1 active alert = 7 levels
+      expect(snap.levelsRenderedCount).toBe(7);
+
+      // Verify native Android APK share bridge routing (works under FLAG_SECURE)
+      const shareChartImageMock = vi.fn().mockResolvedValue({ ok: true, method: 'android_native_share' });
+      const win = window as unknown as { Capacitor?: unknown };
+      const prevCap = win.Capacitor;
+      win.Capacitor = {
+        isNativePlatform: () => true,
+        Plugins: {
+          InsiderviewNative: {
+            shareChartImage: shareChartImageMock,
+          },
+        },
+      };
+      try {
+        const shareRes = await shareMobileChartSnapshot({
+          dataUrl: snap.dataUrl,
+          fileName: snap.fileName,
+          title: snap.title,
+          text: snap.caption,
+        });
+        expect(shareRes).toEqual({ ok: true, method: 'android_native_share' });
+        expect(shareChartImageMock).toHaveBeenCalledTimes(1);
+        expect(shareChartImageMock).toHaveBeenCalledWith({
+          base64Png: snap.dataUrl,
+          fileName: snap.fileName,
+          title: snap.title,
+          text: snap.caption,
+        });
+      } finally {
+        win.Capacitor = prevCap;
       }
     });
   });

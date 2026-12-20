@@ -145,6 +145,13 @@ export function alignCandleBucketOpenMs(
     const d = new Date(tsMs);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
   }
+  const multiMonthMatch = /^([1-9][0-9]*)M$/.exec(trimmed);
+  if (multiMonthMatch) {
+    const monthCount = Number(multiMonthMatch[1]);
+    const d = new Date(tsMs);
+    const bucketMonth = Math.floor(d.getUTCMonth() / monthCount) * monthCount;
+    return Date.UTC(d.getUTCFullYear(), bucketMonth, 1);
+  }
   if (trimmed === '1W') {
     // Unix epoch 0 is Thursday 00:00 UTC; Jan 5, 1970 00:00 UTC (Monday) is +4 days
     const WEEK_MS = 604_800_000;

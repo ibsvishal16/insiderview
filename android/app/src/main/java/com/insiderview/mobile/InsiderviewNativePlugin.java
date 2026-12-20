@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -86,6 +87,8 @@ public class InsiderviewNativePlugin extends Plugin {
     private static final String ALERT_CHANNEL_NAME = "Price & Indicator Alerts";
     private static final String ALERT_CHANNEL_DESC = "Real-time Insiderview price, trendline, and indicator alert notifications.";
     private static final String UPDATE_CACHE_SUBDIR = "updates";
+    private static final String SHARED_CHARTS_CACHE_SUBDIR = "shared_charts";
+    private static final int MAX_SHARED_CHART_BYTES = 12 * 1024 * 1024; // 12 MB safety cap for PNG snapshot
     private static final long MIN_VALID_APK_BYTES = 512L * 1024L; // 512 KB sanity floor
     private static final long MAX_VALID_APK_BYTES = 150L * 1024L * 1024L; // 150 MB upper bound against cache exhaustion
     private static final int MAX_SHA256SUMS_BYTES = 64 * 1024; // 64 KB max checksum manifest size
@@ -2169,5 +2172,127 @@ public class InsiderviewNativePlugin extends Plugin {
             err.put("errorMessage", "Google Play Integrity is unavailable on this device.");
             call.resolve(err);
         }
+    }
+
+    /**
+     * Shares a user-initiated chart snapshot PNG (including drawn levels & overlays) via Android's
+     * native Share Sheet using a private FileProvider URI — works cleanly even when FLAG_SECURE
+     * screenshot prevention is active, without requesting external storage permissions.
+     */
+    @PluginMethod
+    public void shareChartImage(PluginCall call) {
+        Context ctx = getContext();
+        Activity activity = getActivity();
+        if (ctx == null || activity == null) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", "Android activity unavailable.");
+            call.resolve(err);
+            return;
+        }
+        String rawData = call.getString("base64Png", "");
+        String rawFileName = call.getString("fileName", "insiderview-chart.png");
+        String title = call.getString("title", "Share Chart");
+        String text = call.getString("text", "");
+
+        if (rawData == null || rawData.trim().isEmpty()) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", "Empty chart image payload.");
+            call.resolve(err);
+            return;
+        }
+
+        final String base64Clean = rawData.contains(",")
+            ? rawData.substring(rawData.indexOf(',') + 1).trim()
+            : rawData.trim();
+
+        String sanitizedName = (rawFileName != null ? rawFileName : "insiderview-chart.png")
+            .replaceAll("[^A-Za-z0-9._-]", "_");
+        if (sanitizedName.isEmpty() || sanitizedName.startsWith(".")) {
+            sanitizedName = "insiderview-chart.png";
+        }
+        if (!sanitizedName.toLowerCase(Locale.US).endsWith(".png")) {
+            sanitizedName = sanitizedName + ".png";
+        }
+        final String safeFileName = sanitizedName;
+        final String safeTitle = title != null && !title.trim().isEmpty() ? title.trim() : "Share Chart";
+        final String safeText = text != null ? text.trim() : "";
+
+        updateExecutor.execute(() -> {
+            try {
+                byte[] pngBytes = Base64.decode(base64Clean, Base64.DEFAULT);
+                if (pngBytes == null || pngBytes.length < 64 || pngBytes.length > MAX_SHARED_CHART_BYTES) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("error", "Chart image size is out of valid bounds.");
+                    call.resolve(err);
+                    return;
+                }
+
+                File shareDir = new File(ctx.getCacheDir(), SHARED_CHARTS_CACHE_SUBDIR);
+                if (!shareDir.exists() && !shareDir.mkdirs()) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("error", "Could not initialize chart share cache.");
+                    call.resolve(err);
+                    return;
+                }
+
+                // Prune older shared snapshots (> 60 minutes) to keep cache tidy
+                long cutoffMs = System.currentTimeMillis() - (60L * 60L * 1000L);
+                File[] existing = shareDir.listFiles();
+                if (existing != null) {
+                    for (File f : existing) {
+                        if (f.isFile() && f.lastModified() < cutoffMs) {
+                            //noinspection ResultOfMethodCallIgnored
+                            f.delete();
+                        }
+                    }
+                }
+
+                File outFile = new File(shareDir, safeFileName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(pngBytes);
+                    fos.flush();
+                }
+
+                String authority = ctx.getPackageName() + ".chartshareprovider";
+                Uri contentUri = FileProvider.getUriForFile(ctx, authority, outFile);
+
+                Intent sendIntent = new Intent(Intent.ACTION_SEND);
+                sendIntent.setType("image/png");
+                sendIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+                sendIntent.putExtra(Intent.EXTRA_SUBJECT, safeTitle);
+                if (!safeText.isEmpty()) {
+                    sendIntent.putExtra(Intent.EXTRA_TEXT, safeText);
+                }
+                sendIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                sendIntent.setClipData(ClipData.newRawUri(safeTitle, contentUri));
+
+                Intent chooser = Intent.createChooser(sendIntent, safeTitle);
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+                activity.runOnUiThread(() -> {
+                    try {
+                        activity.startActivity(chooser);
+                        JSObject ok = new JSObject();
+                        ok.put("ok", true);
+                        ok.put("method", "android_native_share");
+                        call.resolve(ok);
+                    } catch (Throwable launchErr) {
+                        JSObject err = new JSObject();
+                        err.put("ok", false);
+                        err.put("error", launchErr.getMessage() != null ? launchErr.getMessage() : "Unable to open Android share sheet.");
+                        call.resolve(err);
+                    }
+                });
+            } catch (Throwable t) {
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("error", t.getMessage() != null ? t.getMessage() : "Failed to prepare chart image.");
+                call.resolve(err);
+            }
+        });
     }
 }

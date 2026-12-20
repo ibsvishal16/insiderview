@@ -21,7 +21,7 @@ import {
 export type MobileMarketAlignKind = 'CRYPTO_UTC' | 'FOREX_NY' | 'NSE_IST';
 
 export const MOBILE_CUSTOM_TF_STORAGE_KEY = 'insiderview_custom_timeframes_v1';
-export const MOBILE_ALLOWED_CUSTOM_UNITS: ReadonlyArray<TimeframeUnit> = ['m', 'h', 'D', 'W'];
+export const MOBILE_ALLOWED_CUSTOM_UNITS: ReadonlyArray<TimeframeUnit> = ['m', 'h', 'D', 'W', 'M'];
 export const MOBILE_CUSTOM_UNIT_OPTIONS = TIMEFRAME_UNIT_OPTIONS.filter((opt) =>
   MOBILE_ALLOWED_CUSTOM_UNITS.includes(opt.unit),
 );
@@ -61,11 +61,11 @@ export function parseMobileCustomTimeframeInput(
 ): { ok: true; parsed: MobileParsedCustomTf } | { ok: false; error: string } {
   const trimmed = String(rawValue || '').trim();
   if (!trimmed) {
-    return { ok: false, error: 'Enter a number (e.g. 10m, 45m, 3h).' };
+    return { ok: false, error: 'Enter a number (e.g. 10m, 45m, 3h, 2M).' };
   }
   // Reject explicit seconds or tick suffixes with clear user guidance
   if (/(?:s|sec|secs|second|seconds|t|tick|ticks)$/i.test(trimmed)) {
-    return { ok: false, error: 'Seconds and tick intervals are not supported on Mobile. Use m, h, D, or W.' };
+    return { ok: false, error: 'Seconds and tick intervals are not supported on Mobile. Use m, h, D, W, or M.' };
   }
   if (/^0+(?:[a-zA-Z]*)$/.test(trimmed) || trimmed.startsWith('-')) {
     return { ok: false, error: 'Interval must be a positive whole number (>= 1).' };
@@ -75,20 +75,20 @@ export function parseMobileCustomTimeframeInput(
     hasExplicitUnit || !fallbackUnit ? trimmed : `${trimmed}${fallbackUnit}`;
   const parsed = parseTimeframeInput(candidateStr);
   if (!parsed) {
-    return { ok: false, error: 'Invalid timeframe. Enter a whole number with m, h, D, or W.' };
+    return { ok: false, error: 'Invalid timeframe. Enter a whole number with m, h, D, W, or M.' };
   }
   if (parsed.unit === 's' || parsed.unit === 'T') {
-    return { ok: false, error: 'Seconds and tick intervals are not supported on Mobile. Use m, h, D, or W.' };
+    return { ok: false, error: 'Seconds and tick intervals are not supported on Mobile. Use m, h, D, W, or M.' };
   }
   if (!MOBILE_ALLOWED_CUSTOM_UNITS.includes(parsed.unit)) {
-    return { ok: false, error: 'Supported custom units on Mobile are m, h, D, and W.' };
+    return { ok: false, error: 'Supported custom units on Mobile are m, h, D, W, and M.' };
   }
   return {
     ok: true,
     parsed: {
       canonical: parsed.canonical as Timeframe,
       count: parsed.count,
-      unit: parsed.unit as 'm' | 'h' | 'D' | 'W',
+      unit: parsed.unit as 'm' | 'h' | 'D' | 'W' | 'M',
       label: parsed.label,
     },
   };

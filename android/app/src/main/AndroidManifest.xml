@@ -58,6 +58,16 @@
 
         </activity>
 
+        <provider
+            android:name=".ChartShareFileProvider"
+            android:authorities="${applicationId}.chartshareprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/chart_share_file_paths" />
+        </provider>
+
         <meta-data
             android:name="com.google.firebase.messaging.default_notification_channel_id"
             android:value="insiderview_price_alerts" />

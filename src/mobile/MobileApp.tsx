@@ -32,6 +32,7 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Share2,
   ShieldCheck,
   SlidersHorizontal,
   Sun,
@@ -264,6 +265,7 @@ import {
   runMobileGoogleOAuthFlow,
   setMobileLandscapeFullscreen,
   setNativeScreenPrivacy,
+  shareMobileChartSnapshot,
   showMobileAlertNotification,
   supportsNativeInAppApkUpdate,
   syncMobileStatusBarTheme,
@@ -272,6 +274,7 @@ import {
   type NativeBiometricStatus,
   type NativeDeviceIntegrityStatus,
 } from './mobileNativeBridge';
+import { captureMobileChartWithLevelsSnapshot } from './mobileChartSnapshot';
 import {
   checkForMobileAppUpdate,
   resolveExpectedApkSha256,
@@ -1090,6 +1093,8 @@ export const MobileApp: React.FC = () => {
   const [symbolSegmentFilter, setSymbolSegmentFilter] = useState<'ALL' | 'FUTURES' | 'SPOT'>('ALL');
   const [symbolPickerLimit, setSymbolPickerLimit] = useState(150);
   const [timeframeDropdownOpen, setTimeframeDropdownOpen] = useState(false);
+  const [sharingChart, setSharingChart] = useState(false);
+  const sharingChartRef = useRef(false);
   const [chartTypeDropdownOpen, setChartTypeDropdownOpen] = useState(false);
   const [indicatorsDropdownOpen, setIndicatorsDropdownOpen] = useState(false);
   const [indicatorCatFilter, setIndicatorCatFilter] = useState<
@@ -5834,6 +5839,8 @@ export const MobileApp: React.FC = () => {
       {/* Touch-Friendly + Custom Timeframe Builder */}
       <div
         data-testid="mobile-custom-tf-section"
+        onPointerDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
         style={{
           paddingTop: 6,
           borderTop: `1px solid ${P.border}`,
@@ -5849,10 +5856,15 @@ export const MobileApp: React.FC = () => {
           <input
             type="text"
             inputMode="numeric"
+            autoComplete="off"
+            autoCorrect="off"
+            spellCheck={false}
             data-testid="mobile-custom-tf-input"
             aria-label="Custom timeframe value"
-            placeholder="e.g. 10"
+            placeholder="e.g. 10, 3M"
             value={customTfInput}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
             onChange={(e) => {
               setCustomTfInput(e.target.value);
               if (customTfError) setCustomTfError(null);
@@ -5881,6 +5893,8 @@ export const MobileApp: React.FC = () => {
             data-testid="mobile-custom-tf-unit"
             aria-label="Custom timeframe unit"
             value={customTfUnit}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
             onChange={(e) => {
               setCustomTfUnit(e.target.value as TimeframeUnit);
               if (customTfError) setCustomTfError(null);
@@ -5897,11 +5911,23 @@ export const MobileApp: React.FC = () => {
               cursor: 'pointer',
             }}
           >
-            {MOBILE_CUSTOM_UNIT_OPTIONS.map((opt) => (
-              <option key={opt.unit} value={opt.unit}>
-                {opt.unit}
-              </option>
-            ))}
+            {MOBILE_CUSTOM_UNIT_OPTIONS.map((opt) => {
+              const shortUnitTag =
+                opt.unit === 'm'
+                  ? 'Min'
+                  : opt.unit === 'h'
+                    ? 'Hr'
+                    : opt.unit === 'D'
+                      ? 'Day'
+                      : opt.unit === 'W'
+                        ? 'Wk'
+                        : 'Mo';
+              return (
+                <option key={opt.unit} value={opt.unit}>
+                  {`${opt.unit} (${shortUnitTag})`}
+                </option>
+              );
+            })}
           </select>
           <button
             type="button"
@@ -6532,6 +6558,105 @@ export const MobileApp: React.FC = () => {
   latestBarCloseRef.current = latestBar?.close;
   const watchlistQuotesRef = useRef(watchlistQuotes);
   watchlistQuotesRef.current = watchlistQuotes;
+
+  const handleShareChart = useCallback(async () => {
+    if (sharingChartRef.current) return;
+    sharingChartRef.current = true;
+    setSharingChart(true);
+    setTimeframeDropdownOpen(false);
+    setChartTypeDropdownOpen(false);
+    triggerMobileHaptic('light', hapticsEnabled);
+
+    try {
+      const enabledIndLabels = indicators
+        .filter((i) => i.enabled)
+        .map((i) => i.name || i.typeId || i.id);
+      const snapshot = await captureMobileChartWithLevelsSnapshot({
+        chartMainEl: chartMainRef.current,
+        chartHostEl: chartHostRef.current,
+        controller: controllerRef.current,
+        activeSymbol,
+        timeframe,
+        latestBar,
+        livePrice: displayPrice,
+        barDeltaPct,
+        indicatorLabels: enabledIndLabels,
+        drawings: drawingsHidden ? [] : drawings,
+        openPositions: isCoinDcxLiveActiveOnChart ? liveCoinDcxChartPositions : paperPositions,
+        pendingOrders: isCoinDcxLiveActiveOnChart ? emptyPendingOrdersRef.current : pendingOrders,
+        draftPlan: draftOrderPlan,
+        alerts,
+        quotes: watchlistQuotes,
+        palette: {
+          bg: P.bg,
+          surface: P.surface,
+          border: P.borderStrong,
+          text: P.text,
+          textStrong: P.textStrong,
+          muted: P.muted,
+          green: P.green,
+          red: P.red,
+          accent: P.accent,
+          isLight,
+        },
+      });
+
+      const res = await shareMobileChartSnapshot({
+        dataUrl: snapshot.dataUrl,
+        fileName: snapshot.fileName,
+        title: snapshot.title,
+        text: snapshot.caption,
+      });
+
+      if (res.ok) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        const lvlNote =
+          snapshot.levelsRenderedCount > 0
+            ? ` (${snapshot.levelsRenderedCount} level${snapshot.levelsRenderedCount === 1 ? '' : 's'} included)`
+            : '';
+        if (res.method === 'download') {
+          showToast(`Chart snapshot saved${lvlNote}.`, 2_800);
+        } else if (res.method === 'web_share') {
+          showToast(`Chart shared${lvlNote}.`, 2_600);
+        }
+      } else if (res.method !== 'cancelled') {
+        showToast(res.error || 'Unable to share chart snapshot right now.', 3_200);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not capture chart snapshot.', 3_200);
+    } finally {
+      sharingChartRef.current = false;
+      setSharingChart(false);
+    }
+  }, [
+    activeSymbol,
+    alerts,
+    barDeltaPct,
+    displayPrice,
+    draftOrderPlan,
+    drawings,
+    drawingsHidden,
+    hapticsEnabled,
+    indicators,
+    isCoinDcxLiveActiveOnChart,
+    isLight,
+    latestBar,
+    liveCoinDcxChartPositions,
+    P.accent,
+    P.bg,
+    P.borderStrong,
+    P.green,
+    P.muted,
+    P.red,
+    P.surface,
+    P.text,
+    P.textStrong,
+    paperPositions,
+    pendingOrders,
+    showToast,
+    timeframe,
+    watchlistQuotes,
+  ]);
 
   useEffect(() => {
     if (!hasOpenOptionPositions) return;
@@ -8125,7 +8250,7 @@ export const MobileApp: React.FC = () => {
                   top: 'calc(100% + 6px)',
                   left: 0,
                   zIndex: 55,
-                  width: 244,
+                  width: 274,
                   padding: 9,
                   borderRadius: 10,
                   backgroundColor: P.surface,
@@ -8333,6 +8458,30 @@ export const MobileApp: React.FC = () => {
 
             <button
               type="button"
+              data-testid="web-share-chart-btn"
+              disabled={sharingChart}
+              onClick={() => void handleShareChart()}
+              title="Share / Download Chart Snapshot with Levels"
+              aria-label="Share Chart"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 28,
+                height: 28,
+                borderRadius: 7,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.text,
+                cursor: sharingChart ? 'wait' : 'pointer',
+                opacity: sharingChart ? 0.6 : 1,
+              }}
+            >
+              <Share2 size={13} />
+            </button>
+
+            <button
+              type="button"
               data-testid="web-theme-toggle-btn"
               onClick={() => setAppTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
               title={`Switch to ${isLight ? 'Dark' : 'Light'} Theme`}
@@ -8456,6 +8605,33 @@ export const MobileApp: React.FC = () => {
                   ? cloudState.user.displayName || 'Synced'
                   : 'Sign In · Sync'}
               </span>
+            </button>
+          )}
+
+          {!isDesktopWeb && mobilePrimaryTab === 'chart' && (
+            <button
+              type="button"
+              data-testid="mobile-header-share-btn"
+              title="Share Chart with Levels"
+              aria-label="Share Chart"
+              disabled={sharingChart}
+              onClick={() => void handleShareChart()}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 34,
+                height: 34,
+                borderRadius: 9,
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.surfaceAlt,
+                color: P.infoIcon,
+                cursor: sharingChart ? 'wait' : 'pointer',
+                opacity: sharingChart ? 0.6 : 1,
+                flexShrink: 0,
+              }}
+            >
+              <Share2 size={14} />
             </button>
           )}
 
@@ -10348,6 +10524,32 @@ export const MobileApp: React.FC = () => {
                     </button>
                     <button
                       type="button"
+                      data-testid="mobile-fullscreen-share-btn"
+                      title="Share Chart with Levels"
+                      aria-label="Share Chart"
+                      disabled={sharingChart}
+                      onClick={() => void handleShareChart()}
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        border: `1px solid ${P.borderStrong}`,
+                        backgroundColor: P.surfaceAlt,
+                        color: P.infoIcon,
+                        fontSize: 11,
+                        fontWeight: 700,
+                        cursor: sharingChart ? 'wait' : 'pointer',
+                        opacity: sharingChart ? 0.6 : 1,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <Share2 size={12} />
+                      Share
+                    </button>
+                    <button
+                      type="button"
                       data-testid="mobile-exit-fullscreen-btn"
                       onClick={handleToggleMobileFullscreen}
                       style={{
@@ -11586,6 +11788,46 @@ export const MobileApp: React.FC = () => {
             </>
           )}
 
+          {/* Hoisted Mobile Timeframe Menu Overlay: kept mounted even while Android soft keyboard is open so custom TF input never blurs/dismisses keypad */}
+          {!isDesktopWeb && !mobileFullscreen && mobilePrimaryTab === 'chart' && timeframeDropdownOpen && (
+            <>
+              <div
+                data-testid="mobile-timeframe-backdrop"
+                onClick={() => setTimeframeDropdownOpen(false)}
+                style={{
+                  position: 'fixed',
+                  inset: 0,
+                  zIndex: 74,
+                  backgroundColor: 'rgba(2, 6, 23, 0.28)',
+                }}
+              />
+              <div
+                data-testid="mobile-timeframe-menu"
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                style={{
+                  position: 'fixed',
+                  bottom: mobileKeyboardOpen
+                    ? '12px'
+                    : 'calc(102px + env(safe-area-inset-bottom, 0px))',
+                  left: 8,
+                  zIndex: 75,
+                  width: 274,
+                  maxWidth: 'calc(100vw - 16px)',
+                  maxHeight: 'calc(100dvh - 24px)',
+                  overflowY: 'auto',
+                  padding: 10,
+                  borderRadius: 12,
+                  backgroundColor: P.surface,
+                  border: `1px solid ${P.borderStrong}`,
+                  boxShadow: '0 -12px 32px rgba(0,0,0,0.52)',
+                }}
+              >
+                {renderTimeframeMenuBody()}
+              </div>
+            </>
+          )}
+
           {/* Mobile Chart Quick Action Strip: Timeframe · Chart Type · Indicators (with VP) · Draw · Objects · Alerts */}
           {!mobileFullscreen && !mobileKeyboardOpen && mobilePrimaryTab === 'chart' && (
             <div
@@ -11599,7 +11841,7 @@ export const MobileApp: React.FC = () => {
                 zIndex: 39,
               }}
             >
-              {/* 1. Bottom Timeframe Selector (opens upward with 1m..12M including 8h, 12h, 12M) */}
+              {/* 1. Bottom Timeframe Selector (opens upward with 1m..12M including 8h, 12h, 12M & custom TF builder) */}
               <div style={{ position: 'relative', display: 'flex' }}>
                 <button
                   type="button"
@@ -11631,33 +11873,6 @@ export const MobileApp: React.FC = () => {
                   <span>{timeframe}</span>
                   <span style={{ fontSize: 8.5, opacity: 0.75 }}>▴</span>
                 </button>
-
-                {timeframeDropdownOpen && (
-                  <>
-                    <div
-                      onClick={() => setTimeframeDropdownOpen(false)}
-                      style={{ position: 'fixed', inset: 0, zIndex: 54 }}
-                    />
-                    <div
-                      data-testid="mobile-timeframe-menu"
-                      style={{
-                        position: 'absolute',
-                        bottom: 'calc(100% + 8px)',
-                        left: 6,
-                        zIndex: 56,
-                        width: 252,
-                        maxWidth: 'calc(100vw - 16px)',
-                        padding: 9,
-                        borderRadius: 11,
-                        backgroundColor: P.surface,
-                        border: `1px solid ${P.borderStrong}`,
-                        boxShadow: '0 -12px 32px rgba(0,0,0,0.5)',
-                      }}
-                    >
-                      {renderTimeframeMenuBody()}
-                    </div>
-                  </>
-                )}
               </div>
 
               {/* 2. Bottom Chart / Candle Type Selector (Moved from Top Bar, opens upward!) */}

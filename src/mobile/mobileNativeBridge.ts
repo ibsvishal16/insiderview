@@ -147,6 +147,16 @@ interface CapacitorWindow extends Window {
           errorCode?: string;
           errorMessage?: string;
         }>;
+        shareChartImage?: (opts: {
+          base64Png: string;
+          fileName?: string;
+          title?: string;
+          text?: string;
+        }) => Promise<{
+          ok: boolean;
+          method?: string;
+          error?: string;
+        }>;
       };
       PushNotifications?: {
         requestPermissions?: () => Promise<{ receive?: string }>;
@@ -1552,4 +1562,123 @@ export async function buildPlayIntegrityAttestationHeaders(
     // Non-fatal on transient network failure; Worker decides fail-closed policy when PLAY_INTEGRITY_ENABLED=true
   }
   return headers;
+}
+
+export interface MobileChartShareResult {
+  ok: boolean;
+  method: 'android_native_share' | 'web_share' | 'download' | 'cancelled' | 'error';
+  error?: string;
+}
+
+function dataUrlToBlob(dataUrl: string): Blob | null {
+  try {
+    const commaIdx = dataUrl.indexOf(',');
+    if (commaIdx < 0) return null;
+    const header = dataUrl.slice(0, commaIdx);
+    const b64 = dataUrl.slice(commaIdx + 1);
+    const mimeMatch = /data:([^;]+);base64/i.exec(header);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/png';
+    const binStr = atob(b64);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i += 1) {
+      bytes[i] = binStr.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shares a rendered chart PNG snapshot (with drawn levels, indicators & order lines):
+ *  1. Inside Android APK: invokes native `InsiderviewNative.shareChartImage` via FileProvider
+ *     (works seamlessly even while `FLAG_SECURE` screenshot prevention is enabled).
+ *  2. On Mobile Chrome / Safari PWA: uses Web Share API Level 2 (`navigator.share({ files })`).
+ *  3. On Desktop / fallback browsers: triggers a clean PNG file download.
+ */
+export async function shareMobileChartSnapshot(opts: {
+  dataUrl: string;
+  fileName: string;
+  title: string;
+  text: string;
+}): Promise<MobileChartShareResult> {
+  const { dataUrl, fileName, title, text } = opts;
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+    return { ok: false, method: 'error', error: 'Invalid chart snapshot image.' };
+  }
+
+  // 1. Native Android Capacitor Bridge (FLAG_SECURE-compatible native Share Sheet)
+  try {
+    const cap = getCap();
+    const nativeShare = cap?.Plugins?.InsiderviewNative?.shareChartImage;
+    if (cap?.isNativePlatform?.() && typeof nativeShare === 'function') {
+      const res = await nativeShare({
+        base64Png: dataUrl,
+        fileName,
+        title,
+        text,
+      });
+      if (res?.ok) {
+        return { ok: true, method: 'android_native_share' };
+      }
+      return {
+        ok: false,
+        method: 'error',
+        error: res?.error || 'Could not open Android share sheet.',
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      method: 'error',
+      error: err instanceof Error ? err.message : 'Native share failed.',
+    };
+  }
+
+  // 2. Web Share API Level 2 (with PNG file attachment)
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      const blob = dataUrlToBlob(dataUrl);
+      if (blob && typeof File !== 'undefined') {
+        const file = new File([blob], fileName, { type: 'image/png' });
+        const canShareFiles =
+          typeof navigator.canShare === 'function' ? navigator.canShare({ files: [file] }) : false;
+        if (canShareFiles) {
+          await navigator.share({
+            files: [file],
+            title,
+            text,
+          });
+          return { ok: true, method: 'web_share' };
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { ok: false, method: 'cancelled' };
+    }
+    // Fall through cleanly to PNG download fallback
+  }
+
+  // 3. Clean Browser PNG Download Fallback
+  try {
+    if (typeof document !== 'undefined') {
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = fileName;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return { ok: true, method: 'download' };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      method: 'error',
+      error: err instanceof Error ? err.message : 'Could not save chart image.',
+    };
+  }
+
+  return { ok: false, method: 'error', error: 'Chart sharing is unavailable in this environment.' };
 }
