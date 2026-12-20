@@ -62,7 +62,8 @@ function inferPrecision(step: number): number {
 
 function roundToPrecision(val: number, prec: number): number {
   const factor = 10 ** Math.max(0, Math.min(8, prec));
-  return Math.round(val * factor) / factor;
+  const rounded = Math.round(val * factor) / factor;
+  return rounded === 0 ? 0 : rounded;
 }
 
 function inferProductType(instrumentId: string, provider: string): string {
@@ -96,20 +97,138 @@ export function chooseAdaptiveLiveTickSize(price: number, baseTick: number, tfMs
 
 export class LiveFootprintAssembler {
   private readonly buckets = new Map<string, ActiveBucketState>();
+  private readonly recentPreviousBuckets = new Map<string, ActiveBucketState>();
   private readonly completedDirtyPayloads: FootprintLiveUpdatePayload[] = [];
   private readonly knownSeriesTickSize = new Map<string, number>();
   private readonly maxSeries: number;
   private readonly maxLevelsPerCandle: number;
+  private readonly maxCompletedQueue: number;
   private onBarCompleted?: ((candle: FootprintCandleDTO) => void) | null = null;
+  private droppedCompletedPayloads = 0;
+  private droppedLateTicks = 0;
+  private appliedLateTicks = 0;
+  private tickSizeCoarsenCount = 0;
+  private lastWarnAtMs = new Map<string, number>();
 
   constructor(options?: {
     maxSeries?: number;
     maxLevelsPerCandle?: number;
+    maxCompletedQueue?: number;
     onBarCompleted?: (candle: FootprintCandleDTO) => void;
   }) {
     this.maxSeries = Math.max(8, options?.maxSeries ?? 64);
     this.maxLevelsPerCandle = Math.max(64, options?.maxLevelsPerCandle ?? 400);
+    this.maxCompletedQueue = Math.max(512, options?.maxCompletedQueue ?? this.maxSeries * 8);
     this.onBarCompleted = options?.onBarCompleted ?? null;
+  }
+
+  private warnRateLimited(contextKey: string, message: string): void {
+    const now = Date.now();
+    const last = this.lastWarnAtMs.get(contextKey) ?? 0;
+    if (now - last < 10_000) return;
+    this.lastWarnAtMs.set(contextKey, now);
+    console.warn(`[LiveFootprintAssembler] ${message}`);
+  }
+
+  private recordSeriesTickSize(key: string, tickSize: number): void {
+    if (!Number.isFinite(tickSize) || tickSize <= 0) return;
+    const maxEntries = Math.max(256, this.maxSeries * 4);
+    if (this.knownSeriesTickSize.has(key)) {
+      this.knownSeriesTickSize.delete(key);
+    } else if (this.knownSeriesTickSize.size >= maxEntries) {
+      const oldest = this.knownSeriesTickSize.keys().next().value;
+      if (oldest !== undefined) this.knownSeriesTickSize.delete(oldest);
+    }
+    this.knownSeriesTickSize.set(key, tickSize);
+  }
+
+  private enqueueCompletedPayload(payload: FootprintLiveUpdatePayload): void {
+    const existingIdx = this.completedDirtyPayloads.findIndex(
+      (p) =>
+        p.instrumentId === payload.instrumentId &&
+        p.timeframe === payload.timeframe &&
+        p.candle.candleOpenMs === payload.candle.candleOpenMs,
+    );
+    if (existingIdx >= 0) {
+      this.completedDirtyPayloads[existingIdx] = payload;
+      return;
+    }
+    if (this.completedDirtyPayloads.length >= this.maxCompletedQueue) {
+      this.completedDirtyPayloads.shift();
+      this.droppedCompletedPayloads += 1;
+      this.warnRateLimited(
+        'completed_queue_overflow',
+        `completedDirtyPayloads cap (${this.maxCompletedQueue}) reached; evicted oldest completed bar (totalDropped=${this.droppedCompletedPayloads})`,
+      );
+    }
+    this.completedDirtyPayloads.push(payload);
+  }
+
+  private shouldPersistCompletedBar(state: ActiveBucketState, tfMs: number): boolean {
+    // Only persist to DuckDB footprint_clusters when capture started near bar open with >=2 trades
+    // so mid-bar partial subscriptions never masquerade as full bar history.
+    const maxStartLagMs = Math.min(15_000, Math.max(2_000, tfMs * 0.05));
+    return state.captureStartMs - state.candleOpenMs <= maxStartLagMs && state.tradeCount >= 2;
+  }
+
+  private applyTickToBucketState(key: string, state: ActiveBucketState, tick: TimeSalesTick): void {
+    let priceLevel = roundToPrecision(
+      Math.floor(tick.price / state.tickSize + 1e-9) * state.tickSize,
+      state.precision,
+    );
+    let lvl = state.levels.get(priceLevel);
+    if (!lvl) {
+      // Auto-coarsen tickSize (2x) if bar hits level cap instead of silently dropping trade volume!
+      if (state.levels.size >= this.maxLevelsPerCandle) {
+        const prevTickSize = state.tickSize;
+        const doubledStep = Number((prevTickSize * 2).toFixed(8));
+        this.rebinBucket(state, doubledStep);
+        this.recordSeriesTickSize(key, state.tickSize);
+        this.tickSizeCoarsenCount += 1;
+        this.warnRateLimited(
+          `coarsen:${key}`,
+          `Coarsened tickSize for ${key} from ${prevTickSize} to ${state.tickSize} after hitting ${this.maxLevelsPerCandle} price levels`,
+        );
+        priceLevel = roundToPrecision(
+          Math.floor(tick.price / state.tickSize + 1e-9) * state.tickSize,
+          state.precision,
+        );
+        lvl = state.levels.get(priceLevel);
+      }
+      if (!lvl) {
+        lvl = {
+          priceLevel,
+          bidVolume: 0,
+          askVolume: 0,
+          unclassifiedVolume: 0,
+          delta: 0,
+          totalVolume: 0,
+          tradeCount: 0,
+          unclassifiedTradeCount: 0,
+        };
+        state.levels.set(priceLevel, lvl);
+      }
+    }
+
+    if (tick.side === 'BUY') {
+      lvl.askVolume += tick.qty;
+      state.totalAskVolume += tick.qty;
+    } else if (tick.side === 'SELL') {
+      lvl.bidVolume += tick.qty;
+      state.totalBidVolume += tick.qty;
+    } else {
+      lvl.unclassifiedVolume += tick.qty;
+      lvl.unclassifiedTradeCount += 1;
+      state.totalUnclassifiedVolume += tick.qty;
+      state.unclassifiedTradeCount += 1;
+    }
+
+    lvl.totalVolume = lvl.bidVolume + lvl.askVolume + lvl.unclassifiedVolume;
+    lvl.delta = lvl.askVolume - lvl.bidVolume;
+    lvl.tradeCount += 1;
+    state.tradeCount += 1;
+    if (tick.timestampMs < state.captureStartMs) state.captureStartMs = tick.timestampMs;
+    if (tick.timestampMs > state.lastTradeMs) state.lastTradeMs = tick.timestampMs;
   }
 
   public setOnBarCompleted(cb: ((candle: FootprintCandleDTO) => void) | null): void {
@@ -120,15 +239,15 @@ export class LiveFootprintAssembler {
   public setSeriesTickSize(instrumentId: string, timeframe: string, tickSize: number): void {
     if (!Number.isFinite(tickSize) || tickSize <= 0) return;
     const key = `${instrumentId.trim().toUpperCase()}::${timeframe.trim()}`;
-    if (this.knownSeriesTickSize.size >= 256 && !this.knownSeriesTickSize.has(key)) {
-      const oldest = this.knownSeriesTickSize.keys().next().value;
-      if (oldest !== undefined) this.knownSeriesTickSize.delete(oldest);
-    }
-    this.knownSeriesTickSize.set(key, tickSize);
+    this.recordSeriesTickSize(key, tickSize);
     const active = this.buckets.get(key);
     if (active && Math.abs(active.tickSize - tickSize) > 1e-12) {
       this.rebinBucket(active, tickSize);
       active.dirty = true;
+    }
+    const prev = this.recentPreviousBuckets.get(key);
+    if (prev && Math.abs(prev.tickSize - tickSize) > 1e-12) {
+      this.rebinBucket(prev, tickSize);
     }
   }
 
@@ -171,23 +290,48 @@ export class LiveFootprintAssembler {
 
       let state = this.buckets.get(key);
       if (state && openMs < state.candleOpenMs) {
+        const recentPrev = this.recentPreviousBuckets.get(key);
+        if (recentPrev && recentPrev.candleOpenMs === openMs) {
+          this.applyTickToBucketState(key, recentPrev, tick);
+          const latePayload = this.toPayload(recentPrev);
+          latePayload.candle.isComplete = true;
+          this.enqueueCompletedPayload(latePayload);
+          this.appliedLateTicks += 1;
+          if (this.shouldPersistCompletedBar(recentPrev, tfMs) && this.onBarCompleted) {
+            try {
+              this.onBarCompleted(latePayload.candle);
+            } catch {
+              // Non-fatal persistence callback isolation
+            }
+          }
+          anyDirty = true;
+        } else {
+          this.droppedLateTicks += 1;
+          this.warnRateLimited(
+            `late_tick_drop:${key}`,
+            `Dropped out-of-order late tick for ${key} (tickOpenMs=${openMs} < activeOpenMs=${state.candleOpenMs}, totalDropped=${this.droppedLateTicks})`,
+          );
+        }
         continue;
       }
 
       if (!state || state.candleOpenMs !== openMs) {
         if (state && state.candleOpenMs < openMs && state.levels.size > 0) {
+          state.dirty = false;
           const completedPayload = this.toPayload(state);
           completedPayload.candle.isComplete = true;
-          if (this.completedDirtyPayloads.length >= 64) {
-            this.completedDirtyPayloads.shift();
-          }
-          this.completedDirtyPayloads.push(completedPayload);
+          this.enqueueCompletedPayload(completedPayload);
 
-          // Persist to DuckDB footprint_clusters ONLY when captured from near bar open (never partial mid-bar tails!)
-          const maxStartLagMs = Math.min(15_000, Math.max(2_000, tfMs * 0.05));
-          const capturedFromOpen =
-            state.captureStartMs - state.candleOpenMs <= maxStartLagMs && state.tradeCount >= 2;
-          if (capturedFromOpen && this.onBarCompleted) {
+          // Retain recently closed bar briefly so minor out-of-order ticks (<1 bar late) still reconcile cleanly.
+          if (this.recentPreviousBuckets.has(key)) {
+            this.recentPreviousBuckets.delete(key);
+          } else if (this.recentPreviousBuckets.size >= this.maxSeries) {
+            const oldestPrev = this.recentPreviousBuckets.keys().next().value;
+            if (oldestPrev !== undefined) this.recentPreviousBuckets.delete(oldestPrev);
+          }
+          this.recentPreviousBuckets.set(key, state);
+
+          if (this.shouldPersistCompletedBar(state, tfMs) && this.onBarCompleted) {
             try {
               this.onBarCompleted(completedPayload.candle);
             } catch {
@@ -227,55 +371,7 @@ export class LiveFootprintAssembler {
         this.buckets.set(key, state);
       }
 
-      let priceLevel = roundToPrecision(
-        Math.floor(tick.price / state.tickSize + 1e-9) * state.tickSize,
-        state.precision,
-      );
-      let lvl = state.levels.get(priceLevel);
-      if (!lvl) {
-        // Auto-coarsen tickSize (2x) if bar hits level cap instead of silently dropping trade volume!
-        if (state.levels.size >= this.maxLevelsPerCandle) {
-          this.rebinBucket(state, Number((state.tickSize * 2).toFixed(8)));
-          priceLevel = roundToPrecision(
-            Math.floor(tick.price / state.tickSize + 1e-9) * state.tickSize,
-            state.precision,
-          );
-          lvl = state.levels.get(priceLevel);
-        }
-        if (!lvl) {
-          lvl = {
-            priceLevel,
-            bidVolume: 0,
-            askVolume: 0,
-            unclassifiedVolume: 0,
-            delta: 0,
-            totalVolume: 0,
-            tradeCount: 0,
-            unclassifiedTradeCount: 0,
-          };
-          state.levels.set(priceLevel, lvl);
-        }
-      }
-
-      if (tick.side === 'BUY') {
-        lvl.askVolume += tick.qty;
-        state.totalAskVolume += tick.qty;
-      } else if (tick.side === 'SELL') {
-        lvl.bidVolume += tick.qty;
-        state.totalBidVolume += tick.qty;
-      } else {
-        lvl.unclassifiedVolume += tick.qty;
-        lvl.unclassifiedTradeCount += 1;
-        state.totalUnclassifiedVolume += tick.qty;
-        state.unclassifiedTradeCount += 1;
-      }
-
-      lvl.totalVolume = lvl.bidVolume + lvl.askVolume + lvl.unclassifiedVolume;
-      lvl.delta = lvl.askVolume - lvl.bidVolume;
-      lvl.tradeCount += 1;
-      state.tradeCount += 1;
-      if (tick.timestampMs < state.captureStartMs) state.captureStartMs = tick.timestampMs;
-      if (tick.timestampMs > state.lastTradeMs) state.lastTradeMs = tick.timestampMs;
+      this.applyTickToBucketState(key, state, tick);
       state.dirty = true;
       anyDirty = true;
     }
@@ -314,10 +410,40 @@ export class LiveFootprintAssembler {
         this.buckets.delete(key);
       }
     }
+    for (const key of this.knownSeriesTickSize.keys()) {
+      if (!activeKeys.has(key)) {
+        this.knownSeriesTickSize.delete(key);
+      }
+    }
+    for (const key of this.recentPreviousBuckets.keys()) {
+      if (!activeKeys.has(key)) {
+        this.recentPreviousBuckets.delete(key);
+      }
+    }
+  }
+
+  public getStats(): {
+    activeBuckets: number;
+    knownTickSizes: number;
+    droppedCompletedPayloads: number;
+    droppedLateTicks: number;
+    appliedLateTicks: number;
+    tickSizeCoarsenCount: number;
+  } {
+    return {
+      activeBuckets: this.buckets.size,
+      knownTickSizes: this.knownSeriesTickSize.size,
+      droppedCompletedPayloads: this.droppedCompletedPayloads,
+      droppedLateTicks: this.droppedLateTicks,
+      appliedLateTicks: this.appliedLateTicks,
+      tickSizeCoarsenCount: this.tickSizeCoarsenCount,
+    };
   }
 
   public clear(): void {
     this.buckets.clear();
+    this.recentPreviousBuckets.clear();
+    this.knownSeriesTickSize.clear();
     this.completedDirtyPayloads.length = 0;
   }
 

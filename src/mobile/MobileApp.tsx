@@ -45,6 +45,7 @@ import {
 } from 'lucide-react';
 import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
+import { mergeCandlePreservingRange } from '../utils/candle-merge';
 import {
   formatDrawingInstrumentBadge,
   getDrawingSummaryText,
@@ -71,15 +72,21 @@ import {
   normalizeAlertSoundType,
 } from '../utils/alert-audio';
 import {
+  MOBILE_CUSTOM_UNIT_OPTIONS,
   alignMobileCandleBucketOpenMs,
   formatMobileCandleCountdown,
   getMobileCandleCloseTimeMs,
   isMobileLiveTickPlausible,
   isMobileMarketOpen,
   isNseMarketOpenIst,
+  loadSavedMobileCustomTimeframes,
+  parseMobileCustomTimeframeInput,
+  persistMobileCustomTimeframes,
   sanitizeAndAlignMobileCandles,
+  sanitizeMobileCustomTimeframes,
   timeframeToMobileMs,
 } from './mobileTimeframeAlign';
+import type { TimeframeUnit } from '../utils/timeframe';
 import {
   AVPToolIcon,
   AVWAPToolIcon,
@@ -151,10 +158,13 @@ import {
 } from '../services/trading/DualPaperAccounts';
 import {
   calculateMobileEntryFeeAndMargin,
+  evaluateMobilePendingOrdersAndPositions,
   evaluateMobilePositionLive,
+  resolveMobileSessionProviderHint,
   resolveOptionExpiryMs,
   resolveOptionUnderlyingSpot,
 } from '../services/trading/MobilePaperBrokerEngine';
+import { getMarketSessionStatus } from '../utils/marketHours';
 import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
 import { MobileCoinDcxConnectModal } from './MobileCoinDcxConnectModal';
 import {
@@ -490,6 +500,7 @@ const MAX_LOADED_CANDLES = 8_000;
 interface LocalMobileWorkspace {
   instrumentId: string;
   timeframe: Timeframe;
+  customTimeframes?: Timeframe[];
   chartType: ChartType;
   theme: WebTheme;
   drawings: ChartDrawingObject[];
@@ -538,6 +549,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
   const fallback: LocalMobileWorkspace = {
     instrumentId: MOBILE_DEFAULT_SYMBOLS[0].id,
     timeframe: '15m',
+    customTimeframes: loadSavedMobileCustomTimeframes(),
     chartType: 'candlestick',
     theme: 'dark',
     drawings: [],
@@ -632,6 +644,7 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     return {
       instrumentId: parsed.instrumentId || fallback.instrumentId,
       timeframe: parsed.timeframe || fallback.timeframe,
+      customTimeframes: loadSavedMobileCustomTimeframes(parsed.customTimeframes),
       chartType: parsed.chartType || fallback.chartType,
       theme: parsed.theme === 'light' || parsed.theme === 'midnight' ? parsed.theme : 'dark',
       drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],
@@ -645,7 +658,9 @@ function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           ? parsed.paperAccountsUpdatedAtMs
           : 0,
       paperPositions: normalizedPositions,
-      pendingOrders: Array.isArray(parsed.pendingOrders) ? parsed.pendingOrders : [],
+      pendingOrders: Array.isArray(parsed.pendingOrders)
+        ? parsed.pendingOrders.map((o: MobilePendingOrder) => ({ ...o, isAmo: Boolean(o.isAmo) }))
+        : [],
       closedTrades: normalizedClosedTrades,
       customOptionSymbols: Array.isArray(parsed.customOptionSymbols) ? parsed.customOptionSymbols.slice(0, 24) : [],
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : fallback.favorites,
@@ -718,7 +733,9 @@ const MobileCandleCountdownBadge: React.FC<{
   red: string;
 }> = memo(({ controller, timeframe, symbol, latestBar, liveQuotePrice, chartType, isOnline, chartHostRef, green, red }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const [, setRangeTick] = useState(0);
+  const badgeRef = useRef<HTMLDivElement | null>(null);
+  const latestCloseRef = useRef<number | null>(liveQuotePrice ?? latestBar?.close ?? null);
+  latestCloseRef.current = liveQuotePrice ?? latestBar?.close ?? null;
 
   useEffect(() => {
     if (!isOnline) return;
@@ -729,12 +746,44 @@ const MobileCandleCountdownBadge: React.FC<{
     return () => window.clearInterval(id);
   }, [isOnline]);
 
+  // Same-frame DOM position sync so countdown pill stays pixel-locked to the right-axis price pill during zoom/pan
   useEffect(() => {
     if (!controller) return;
-    return controller.subscribeVisibleRangeChange(() => {
-      setRangeTick((t) => (t + 1) % 1_000_000);
-    });
-  }, [controller]);
+    const syncDom = () => {
+      const el = badgeRef.current;
+      const closePx = latestCloseRef.current;
+      if (!el || closePx === null || !Number.isFinite(closePx)) return;
+      const bounds = controller.getPlotAreaBounds();
+      const py = controller.priceToCoordinate(closePx);
+      const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
+      const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
+      const plotH = bounds.height || hostH;
+      if (py === null || !Number.isFinite(py) || py < -4 || py > plotH - 6) {
+        el.style.visibility = 'hidden';
+        return;
+      }
+      const rightAxisX = bounds.left + bounds.width;
+      const rightAxisW = Math.max(42, hostW - rightAxisX);
+      const nextTop = Math.min(
+        Math.max(4, bounds.top + plotH - 18),
+        Math.max(4, Math.round(bounds.top + py + 10)),
+      );
+      el.style.visibility = 'visible';
+      el.style.top = `${nextTop}px`;
+      el.style.left = `${rightAxisX + 1}px`;
+      el.style.width = `${Math.max(40, rightAxisW - 2)}px`;
+    };
+    syncDom();
+    const unsubAfterPaint =
+      typeof controller.subscribeAfterPaint === 'function'
+        ? controller.subscribeAfterPaint(syncDom)
+        : () => {};
+    const unsubRange = controller.subscribeVisibleRangeChange(syncDom);
+    return () => {
+      unsubAfterPaint();
+      unsubRange();
+    };
+  }, [controller, chartHostRef]);
 
   if (!isOnline || !latestBar || chartType === 'renko') return null;
   const countdownText = formatMobileCandleCountdown(timeframe, latestBar.openTimeMs, symbol, nowMs, {
@@ -747,9 +796,10 @@ const MobileCandleCountdownBadge: React.FC<{
   const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
   const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
   const plotH = bounds.height || hostH;
-  if (priceY === null || !Number.isFinite(priceY) || priceY < -4 || priceY > plotH - 6) {
+  if (priceY === null || !Number.isFinite(priceY)) {
     return null;
   }
+  const isInitiallyVisible = priceY >= -4 && priceY <= plotH - 6;
   const rightAxisX = bounds.left + bounds.width;
   const rightAxisW = Math.max(42, hostW - rightAxisX);
   const topPx = Math.min(
@@ -759,11 +809,13 @@ const MobileCandleCountdownBadge: React.FC<{
   const badgeBg = latestBar.close >= latestBar.open ? green : red;
   return (
     <div
+      ref={badgeRef}
       data-testid="mobile-candle-countdown"
       title={`Candle closes in ${countdownText} (${timeframe})`}
       style={{
         position: 'absolute',
         top: `${topPx}px`,
+        visibility: isInitiallyVisible ? 'visible' : 'hidden',
         left: `${rightAxisX + 1}px`,
         width: `${Math.max(40, rightAxisW - 2)}px`,
         boxSizing: 'border-box',
@@ -901,6 +953,12 @@ export const MobileApp: React.FC = () => {
   const initial = useMemo(() => loadLocalMobileWorkspace(), []);
   const [selectedInstrumentId, setSelectedInstrumentId] = useState(initial.instrumentId);
   const [timeframe, setTimeframe] = useState<Timeframe>(initial.timeframe);
+  const [customTimeframes, setCustomTimeframes] = useState<Timeframe[]>(
+    () => initial.customTimeframes ?? [],
+  );
+  const [customTfInput, setCustomTfInput] = useState('');
+  const [customTfUnit, setCustomTfUnit] = useState<TimeframeUnit>('m');
+  const [customTfError, setCustomTfError] = useState<string | null>(null);
   const [chartType, setChartType] = useState<ChartType>(initial.chartType);
   const [appTheme, setAppTheme] = useState<WebTheme>(initial.theme);
   const [drawings, setDrawings] = useState<ChartDrawingObject[]>(initial.drawings);
@@ -992,6 +1050,37 @@ export const MobileApp: React.FC = () => {
   const [marketClockTick, setMarketClockTick] = useState(0);
   const [onlineReconnectTick, setOnlineReconnectTick] = useState(0);
   const streamFailStreakRef = useRef(0);
+  const mobileAppIsActiveRef = useRef<boolean>(
+    typeof document !== 'undefined' ? !document.hidden : true,
+  );
+  const foregroundResumeAuthPromiseRef = useRef<Promise<void> | null>(null);
+  const lastForegroundResumeAuthMsRef = useRef<number>(0);
+
+  const coordinateForegroundAuthRefresh = useCallback((): Promise<void> => {
+    if (foregroundResumeAuthPromiseRef.current) {
+      return foregroundResumeAuthPromiseRef.current;
+    }
+    const st = sharedCloudSyncClient.getState();
+    if (!st.user || (!st.refreshToken && !st.token)) {
+      return Promise.resolve();
+    }
+    const now = Date.now();
+    if (now - lastForegroundResumeAuthMsRef.current < 1_500) {
+      return Promise.resolve();
+    }
+    lastForegroundResumeAuthMsRef.current = now;
+    const promise = sharedCloudSyncClient
+      .ensureFreshAccessToken()
+      .then(() => undefined)
+      .catch(() => undefined)
+      .finally(() => {
+        if (foregroundResumeAuthPromiseRef.current === promise) {
+          foregroundResumeAuthPromiseRef.current = null;
+        }
+      });
+    foregroundResumeAuthPromiseRef.current = promise;
+    return promise;
+  }, []);
   const [legend, setLegend] = useState<CrosshairLegendData | null>(null);
 
   const [activeSheet, setActiveSheet] = useState<BottomSheetTab>('none');
@@ -1351,7 +1440,11 @@ export const MobileApp: React.FC = () => {
         return;
       }
       if (isNativeCapacitorApp()) {
-        runBackgroundUpdateCheck(nativeVersionRef.current, true);
+        void coordinateForegroundAuthRefresh().then(() => {
+          if (active && mobileAppIsActiveRef.current) {
+            runBackgroundUpdateCheck(nativeVersionRef.current, true);
+          }
+        });
       }
     });
 
@@ -1616,7 +1709,9 @@ export const MobileApp: React.FC = () => {
   useEffect(() => {
     const LOCK_GRACE_MS = 30_000;
     const stopNative = registerMobileAppStateChange((isActive) => {
+      mobileAppIsActiveRef.current = isActive;
       if (!isActive) {
+        lastForegroundResumeAuthMsRef.current = 0;
         if (backgroundedAtMsRef.current === null) {
           backgroundedAtMsRef.current = Date.now();
         }
@@ -1624,10 +1719,7 @@ export const MobileApp: React.FC = () => {
       }
       const bgAt = backgroundedAtMsRef.current;
       backgroundedAtMsRef.current = null;
-      const st = sharedCloudSyncClient.getState();
-      if (st.refreshToken && st.user) {
-        void sharedCloudSyncClient.ensureFreshAccessToken();
-      }
+      void coordinateForegroundAuthRefresh();
       void getNativeDeviceIntegrityStatus().then((freshIntegrity) => {
         setDeviceIntegrity(freshIntegrity);
       });
@@ -2044,6 +2136,7 @@ export const MobileApp: React.FC = () => {
     () => ({
       instrumentId: selectedInstrumentId,
       timeframe,
+      customTimeframes,
       chartType,
       theme: appTheme,
       drawings,
@@ -2068,6 +2161,7 @@ export const MobileApp: React.FC = () => {
     [
       selectedInstrumentId,
       timeframe,
+      customTimeframes,
       chartType,
       appTheme,
       drawings,
@@ -2429,17 +2523,22 @@ export const MobileApp: React.FC = () => {
     void run();
     const pollMs = isWatchlistVisible ? 5_000 : 25_000;
     const timer = window.setInterval(() => {
-      if (!document.hidden) void run();
+      if (!document.hidden && mobileAppIsActiveRef.current) void run();
     }, pollMs);
     const stopAppState = registerMobileAppStateChange((isActive) => {
-      if (isActive && !cancelled) void run();
+      mobileAppIsActiveRef.current = isActive;
+      if (isActive && !cancelled) {
+        void coordinateForegroundAuthRefresh().then(() => {
+          if (!cancelled && mobileAppIsActiveRef.current) void run();
+        });
+      }
     });
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       stopAppState();
     };
-  }, [isAuthenticated, isDesktopWeb, rightDockOpen, mobilePrimaryTab, buildLiveQuoteTargets, buildVisibleQuoteOptions, buildWatchlistProtectedQuoteKeys, effectiveWorkerUrl]);
+  }, [isAuthenticated, isDesktopWeb, rightDockOpen, mobilePrimaryTab, buildLiveQuoteTargets, buildVisibleQuoteOptions, buildWatchlistProtectedQuoteKeys, effectiveWorkerUrl, coordinateForegroundAuthRefresh]);
 
   // Infinite Left-Scroll Historical Candle Backfill (zero viewport jump!)
   const loadOlderHistory = useCallback(async () => {
@@ -2493,8 +2592,8 @@ export const MobileApp: React.FC = () => {
 
       const ctrl = controllerRef.current;
       const prevRange = ctrl?.getVisibleLogicalRange() ?? null;
-      candlesRef.current = merged;
-      setCandles(merged);
+      candlesRef.current = [...merged];
+      setCandles([...merged]);
       ctrl?.setCandles(merged, {
         pricePrecision: sym.pricePrecision,
         pipSize: sym.pipSize,
@@ -2883,9 +2982,12 @@ export const MobileApp: React.FC = () => {
           if (prev.length === 0) return [bar];
           const last = prev[prev.length - 1];
           if (bar.openTimeMs < last.openTimeMs) return prev;
-          return last.openTimeMs === bar.openTimeMs
-            ? [...prev.slice(0, -1), bar]
-            : [...prev, bar].slice(-MAX_LOADED_CANDLES);
+          if (last.openTimeMs === bar.openTimeMs) {
+            const mergedBar = mergeCandlePreservingRange(last, bar);
+            if (mergedBar === last) return prev;
+            return [...prev.slice(0, -1), mergedBar];
+          }
+          return [...prev, bar].slice(-MAX_LOADED_CANDLES);
         });
         // Run alert side effects strictly OUTSIDE React state updater (StrictMode-pure)
         evaluateActiveAlertsRef.current(bar, candlesRef.current);
@@ -3012,6 +3114,15 @@ export const MobileApp: React.FC = () => {
         if (currLast && !isMobileLiveTickPlausible(currLast.close, liveBar.close, activeSymbol)) {
           return;
         }
+        if (currLast) {
+          if (liveBar.openTimeMs < currLast.openTimeMs) {
+            // Drop stale out-of-order live bar so it never corrupts canvas or candles state
+            return;
+          }
+          if (currLast.openTimeMs === liveBar.openTimeMs && currLast.isComplete && !liveBar.isComplete) {
+            return;
+          }
+        }
         const dir: 'up' | 'down' | 'flat' =
           lastRealPrice === null
             ? 'flat'
@@ -3023,27 +3134,25 @@ export const MobileApp: React.FC = () => {
         lastRealPrice = liveBar.close;
         updateHeaderPriceDom(liveBar.close, dir);
 
-        // Keep candlesRef 100% up-to-date immediately (zero stale reads by next tick!)
+        // Keep candlesRef 100% up-to-date via shallow clone (never mutate React state arrays in place)
+        let mergedLiveBar = liveBar;
         let isRollover = false;
         if (curr.length === 0) {
           candlesRef.current = [liveBar];
           isRollover = true;
         } else {
           const last = curr[curr.length - 1];
-          if (liveBar.openTimeMs < last.openTimeMs) {
-            // Drop stale out-of-order live bar so it never corrupts canvas or candles state
-            return;
-          }
           if (last.openTimeMs === liveBar.openTimeMs) {
-            curr[curr.length - 1] = liveBar;
+            mergedLiveBar = mergeCandlePreservingRange(last, liveBar);
+            candlesRef.current = [...curr.slice(0, -1), mergedLiveBar];
           } else if (liveBar.openTimeMs > last.openTimeMs) {
             candlesRef.current = [...curr, liveBar].slice(-MAX_LOADED_CANDLES);
             isRollover = true;
           }
         }
 
-        scheduleCanvasCandlePaint(liveBar);
-        pendingReactBar = liveBar;
+        scheduleCanvasCandlePaint(mergedLiveBar);
+        pendingReactBar = mergedLiveBar;
         scheduleReactFlush(isRollover);
       },
       {
@@ -3107,11 +3216,11 @@ export const MobileApp: React.FC = () => {
               });
               const healed = sanitizeAndAlignMobileCandles(healedRaw, activeSymbol, timeframe);
               if (healed.length === 0) return;
-              candlesRef.current = healed;
+              candlesRef.current = [...healed];
               const tail = healed[healed.length - 1];
               paintedOpenTimeMs = tail.openTimeMs;
               visualClose = tail.close;
-              setCandles(healed);
+              setCandles([...healed]);
               controllerRef.current?.setCandles(healed, {
                 pricePrecision: activeSymbol.pricePrecision,
                 pipSize: activeSymbol.pipSize,
@@ -3148,8 +3257,8 @@ export const MobileApp: React.FC = () => {
         const rawCached = await cachePromise;
         cachedBars = sanitizeAndAlignMobileCandles(rawCached, activeSymbol, timeframe);
         if (!cancelled && cachedBars.length > 0) {
-          candlesRef.current = cachedBars;
-          setCandles(cachedBars);
+          candlesRef.current = [...cachedBars];
+          setCandles([...cachedBars]);
           controllerRef.current?.setCandles(cachedBars, {
             pricePrecision: activeSymbol.pricePrecision,
             pipSize: activeSymbol.pipSize,
@@ -3223,7 +3332,7 @@ export const MobileApp: React.FC = () => {
           paintedOpenTimeMs = tail.openTimeMs;
           visualClose = tail.close;
         }
-        setCandles(merged);
+        setCandles([...merged]);
         setFeedSource(res.source === 'cloudflare_proxy' ? 'Cloudflare Edge' : 'Binance Live');
         controllerRef.current?.setCandles(merged, {
           pricePrecision: activeSymbol.pricePrecision,
@@ -3534,17 +3643,23 @@ export const MobileApp: React.FC = () => {
     }, 800);
     const handleReturnFocusSync = () => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      if (!mobileAppIsActiveRef.current) return;
       if (Date.now() - lastAutoSyncAttemptMsRef.current < 4_000) return;
-      void runCloudSync().catch(() => {});
+      void coordinateForegroundAuthRefresh().then(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        if (!mobileAppIsActiveRef.current) return;
+        void runCloudSync().catch(() => {});
+      });
     };
     window.addEventListener('focus', handleReturnFocusSync);
     window.addEventListener('online', handleReturnFocusSync);
     document.addEventListener('visibilitychange', handleReturnFocusSync);
     const stopAppState = registerMobileAppStateChange((isActive) => {
+      mobileAppIsActiveRef.current = isActive;
       if (isActive) handleReturnFocusSync();
     });
     const id = window.setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || !mobileAppIsActiveRef.current) return;
       void runCloudSync().catch(() => {});
     }, 15_000);
     return () => {
@@ -3555,7 +3670,7 @@ export const MobileApp: React.FC = () => {
       stopAppState();
       window.clearInterval(id);
     };
-  }, [vaultReady, isAuthenticated, cloudState.token, runCloudSync]);
+  }, [vaultReady, isAuthenticated, cloudState.token, runCloudSync, coordinateForegroundAuthRefresh]);
 
   // Debounced auto-push whenever user locally edits drawings, indicators, alerts, favorites or paper accounts
   useEffect(() => {
@@ -4200,6 +4315,20 @@ export const MobileApp: React.FC = () => {
         return false;
       }
       const nowMs = Date.now();
+      const optSession = getMarketSessionStatus({
+        symbol: payload.underlying,
+        provider: payload.provider === 'NSE' ? 'FYERS' : 'COINDCX',
+        assetCategory: payload.provider === 'NSE' ? 'INDIAN_FNO' : 'CRYPTO_OPTIONS',
+        nowMs,
+      });
+      if (!optSession.isOpen) {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          optSession.reason || `Market is closed (${optSession.sessionLabel}). Market option orders are paused.`,
+          3_800,
+        );
+        return false;
+      }
       const isNse = payload.provider === 'NSE';
       const accountId: PaperAccountId = isNse ? 'nse_inr' : 'coindcx_usd';
       const currency: 'INR' | 'USD' = getPaperAccountCurrency(accountId);
@@ -4401,6 +4530,24 @@ export const MobileApp: React.FC = () => {
     const rawQty = qtyOrLotsOverride !== undefined ? qtyOrLotsOverride : mobileOrderQty || Number(paperQtyInput);
     if (px === null || !Number.isFinite(px) || px <= 0 || !Number.isFinite(rawQty) || rawQty <= 0) return false;
 
+    const nowMs = Date.now();
+    const tradeSession = getMarketSessionStatus({
+      symbol: targetSym.symbol,
+      instrumentId: targetSym.id,
+      provider: targetSym.provider,
+      assetCategory: targetSym.category,
+      nowMs,
+    });
+    if (!tradeSession.isOpen) {
+      triggerMobileHaptic('medium', hapticsEnabled);
+      showToast(
+        tradeSession.reason ||
+          `Market is closed (${tradeSession.sessionLabel}). Use Limit/Stop for AMO or wait for market open.`,
+        3_800,
+      );
+      return false;
+    }
+
     const accountId = resolvePaperAccountIdForInstrument({
       instrumentId: targetSym.id,
       symbol: targetSym.symbol,
@@ -4418,7 +4565,6 @@ export const MobileApp: React.FC = () => {
       : 1;
     const lots = isNse && isOption ? Math.max(1, Math.round(rawQty)) : undefined;
     const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(rawQty)) : rawQty;
-    const nowMs = Date.now();
     const optionMetaWithTiming: SyncedOptionContractMeta | undefined = targetSym.optionMeta
       ? {
           ...targetSym.optionMeta,
@@ -4608,21 +4754,62 @@ export const MobileApp: React.FC = () => {
   useEffect(() => {
     if (!allowCoinDcxRealTrading || !cloudState.token || !coinDcxLiveStatus?.connected) return;
     if (mobilePrimaryTab !== 'trade' || !coinDcxLiveTabVisible) return;
-    void refreshCoinDcxLiveAccount();
-    const timer = setInterval(() => {
-      if (typeof document !== 'undefined' && document.hidden) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const isForeground = () =>
+      mobileAppIsActiveRef.current && (typeof document === 'undefined' || !document.hidden);
+    const stopTimer = () => {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (cancelled || timer !== null || !isForeground()) return;
+      timer = setInterval(() => {
+        if (!cancelled && isForeground()) {
+          void refreshCoinDcxLiveAccount();
+        }
+      }, 7_000);
+    };
+    if (isForeground()) {
       void refreshCoinDcxLiveAccount();
-    }, 7_000);
+      startTimer();
+    }
     const onVisibility = () => {
-      if (typeof document !== 'undefined' && !document.hidden) {
-        void refreshCoinDcxLiveAccount();
+      if (cancelled) return;
+      if (isForeground()) {
+        startTimer();
+        void coordinateForegroundAuthRefresh().then(() => {
+          if (!cancelled && isForeground()) {
+            void refreshCoinDcxLiveAccount();
+          }
+        });
+      } else {
+        stopTimer();
       }
     };
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibility);
     }
+    const stopAppState = registerMobileAppStateChange((isActive) => {
+      mobileAppIsActiveRef.current = isActive;
+      if (cancelled) return;
+      if (isActive) {
+        startTimer();
+        void coordinateForegroundAuthRefresh().then(() => {
+          if (!cancelled && isForeground()) {
+            void refreshCoinDcxLiveAccount();
+          }
+        });
+      } else {
+        stopTimer();
+      }
+    });
     return () => {
-      clearInterval(timer);
+      cancelled = true;
+      stopTimer();
+      stopAppState();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibility);
       }
@@ -4634,6 +4821,7 @@ export const MobileApp: React.FC = () => {
     mobilePrimaryTab,
     coinDcxLiveTabVisible,
     refreshCoinDcxLiveAccount,
+    coordinateForegroundAuthRefresh,
   ]);
 
   const activeCoinDcxInstrumentType = useMemo(
@@ -4948,6 +5136,22 @@ export const MobileApp: React.FC = () => {
           );
           void refreshCoinDcxLiveAccount();
           scheduleCoinDcxFollowUpRefresh();
+        } else if (res.ambiguous || res.code === 'AMBIGUOUS_TIMEOUT') {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          setPendingCoinDcxConfirm(null);
+          showToast(
+            res.error || 'Broker response timed out — verifying order book before retrying',
+            5_500,
+          );
+          void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
+        } else if (res.reauthRequired || res.code === 'AUTH_EXPIRED') {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          setPendingCoinDcxConfirm(null);
+          showToast(
+            res.error || 'Session expired — please re-authenticate before placing orders.',
+            4_800,
+          );
         } else {
           triggerMobileHaptic('medium', hapticsEnabled);
           showToast(`CoinDCX Order Failed: ${res.error || 'Rejected by exchange'}`, 4_500);
@@ -5002,6 +5206,14 @@ export const MobileApp: React.FC = () => {
           showToast(res.message || 'CoinDCX position exit submitted.', 3_200);
           void refreshCoinDcxLiveAccount();
           scheduleCoinDcxFollowUpRefresh();
+        } else if (res.ambiguous || res.code === 'AMBIGUOUS_TIMEOUT') {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(res.error || 'Broker response timed out — verifying order book before retrying', 5_000);
+          void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
+        } else if (res.reauthRequired || res.code === 'AUTH_EXPIRED') {
+          triggerMobileHaptic('medium', hapticsEnabled);
+          showToast(res.error || 'Session expired — please re-authenticate before trading.', 4_800);
         } else {
           showToast(`Exit failed: ${res.error || 'Unknown error'}`, 3_800);
         }
@@ -5063,6 +5275,16 @@ export const MobileApp: React.FC = () => {
           scheduleCoinDcxFollowUpRefresh();
           return true;
         }
+        if (res.ambiguous || res.code === 'AMBIGUOUS_TIMEOUT') {
+          showToast(res.error || 'Broker response timed out — verifying order book before retrying', 5_000);
+          void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
+          return false;
+        }
+        if (res.reauthRequired || res.code === 'AUTH_EXPIRED') {
+          showToast(res.error || 'Session expired — please re-authenticate before trading.', 4_800);
+          return false;
+        }
         showToast(`TP/SL failed: ${res.error || 'Rejected by CoinDCX'}`, 4_200);
         return false;
       } catch (err) {
@@ -5118,6 +5340,12 @@ export const MobileApp: React.FC = () => {
           showToast(res.message || 'CoinDCX order cancelled.', 2_800);
           void refreshCoinDcxLiveAccount();
           scheduleCoinDcxFollowUpRefresh();
+        } else if (res.ambiguous || res.code === 'AMBIGUOUS_TIMEOUT') {
+          showToast(res.error || 'Broker response timed out — verifying order book before retrying', 5_000);
+          void refreshCoinDcxLiveAccount();
+          scheduleCoinDcxFollowUpRefresh();
+        } else if (res.reauthRequired || res.code === 'AUTH_EXPIRED') {
+          showToast(res.error || 'Session expired — please re-authenticate before trading.', 4_800);
         } else {
           showToast(`Cancel failed: ${res.error || 'Unknown error'}`, 3_500);
         }
@@ -5230,7 +5458,27 @@ export const MobileApp: React.FC = () => {
     }
 
     const tick = activeSymbol.pipSize > 0 ? activeSymbol.pipSize : Math.pow(10, -activeSymbol.pricePrecision);
-    const isEffectivelyMarket = plan.orderMode === 'MARKET' || Math.abs(plan.entryPrice - livePx) <= tick * 1.5;
+    const draftNowMs = Date.now();
+    const draftSession = getMarketSessionStatus({
+      symbol: activeSymbol.symbol,
+      instrumentId: activeSymbol.id,
+      provider: activeSymbol.provider,
+      assetCategory: activeSymbol.category,
+      nowMs: draftNowMs,
+    });
+    const isEffectivelyMarket =
+      plan.orderMode === 'MARKET' ||
+      (draftSession.isOpen && Math.abs(plan.entryPrice - livePx) <= tick * 1.5);
+
+    if (!draftSession.isOpen && isEffectivelyMarket && !(isCoinDcxLiveActiveOnChart && activeCoinDcxLiveMarket)) {
+      triggerMobileHaptic('medium', hapticsEnabled);
+      showToast(
+        draftSession.reason ||
+          `Market is closed (${draftSession.sessionLabel}). Use Limit/Stop for AMO or wait for market open.`,
+        3_800,
+      );
+      return;
+    }
 
     if (isCoinDcxLiveActiveOnChart && activeCoinDcxLiveMarket) {
       if (!isEffectivelyMarket) {
@@ -5286,7 +5534,8 @@ export const MobileApp: React.FC = () => {
     const lots = isNse && isOption ? Math.max(1, Math.round(mobileOrderQty)) : undefined;
     const totalQty = isNse && isOption ? lots! * lotSize : isNse ? Math.max(1, Math.round(mobileOrderQty)) : mobileOrderQty;
     const orderType = resolvePendingOrderType(plan.side, plan.entryPrice, livePx);
-    const nowMs = Date.now();
+    const nowMs = draftNowMs;
+    const isAmoOrder = !draftSession.isOpen;
     const pending: MobilePendingOrder = {
       id: `ord_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       accountId,
@@ -5305,6 +5554,7 @@ export const MobileApp: React.FC = () => {
       leverage: isActiveCoinDcxFuturesChart ? activeCoinDcxScriptPref.leverage : undefined,
       pricePrecision: activeSymbol.pricePrecision,
       createdAtMs: nowMs,
+      isAmo: isAmoOrder,
       optionMeta: activeSymbol.optionMeta,
     };
     triggerMobileHaptic('success', hapticsEnabled);
@@ -5312,7 +5562,9 @@ export const MobileApp: React.FC = () => {
     setPendingOrders((prev) => [pending, ...prev]);
     setDraftOrderPlan(null);
     showToast(
-      `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${formatPendingOrderTypeLabel(orderType)} ${formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)} @ ${plan.entryPrice.toFixed(activeSymbol.pricePrecision)} placed`,
+      isAmoOrder
+        ? 'AMO queued — will activate when market opens'
+        : `${PAPER_ACCOUNT_META[accountId].shortLabel} · ${formatPendingOrderTypeLabel(orderType)} ${formatMobileOrderLotSummary(mobileOrderQty, activeOrderSizing)} @ ${plan.entryPrice.toFixed(activeSymbol.pricePrecision)} placed`,
       3_800,
     );
   };
@@ -5434,6 +5686,314 @@ export const MobileApp: React.FC = () => {
     [hapticsEnabled, showToast],
   );
 
+  const handleAddCustomTimeframe = useCallback(() => {
+    const res = parseMobileCustomTimeframeInput(customTfInput, customTfUnit);
+    if (!res.ok) {
+      setCustomTfError(res.error);
+      triggerMobileHaptic('medium', hapticsEnabled);
+      return;
+    }
+    const canonical = res.parsed.canonical;
+    setCustomTfError(null);
+    setCustomTfInput('');
+    if (!MOBILE_TIMEFRAMES.includes(canonical)) {
+      setCustomTimeframes((prev) => {
+        const next = sanitizeMobileCustomTimeframes([...prev, canonical]);
+        persistMobileCustomTimeframes(next);
+        return next;
+      });
+    }
+    triggerMobileHaptic('light', hapticsEnabled);
+    setTimeframe(canonical);
+    setTimeframeDropdownOpen(false);
+  }, [customTfInput, customTfUnit, hapticsEnabled]);
+
+  const handleRemoveCustomTimeframe = useCallback(
+    (tfToRemove: Timeframe) => {
+      triggerMobileHaptic('light', hapticsEnabled);
+      setCustomTimeframes((prev) => {
+        const next = prev.filter((item) => item !== tfToRemove);
+        persistMobileCustomTimeframes(next);
+        return next;
+      });
+      setTimeframe((cur) => (cur === tfToRemove ? '15m' : cur));
+    },
+    [hapticsEnabled],
+  );
+
+  const renderTimeframeMenuBody = () => (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div
+        style={{
+          display: 'grid',
+          gridTemplateColumns: 'repeat(3, 1fr)',
+          gap: 5,
+        }}
+      >
+        {MOBILE_TIMEFRAMES.map((tf) => {
+          const active = timeframe === tf;
+          return (
+            <button
+              key={tf}
+              type="button"
+              data-testid={`mobile-tf-opt-${tf}`}
+              onClick={() => {
+                triggerMobileHaptic('light', hapticsEnabled);
+                setTimeframe(tf);
+                setTimeframeDropdownOpen(false);
+              }}
+              style={{
+                padding: '7px 4px',
+                borderRadius: 7,
+                border: `1px solid ${active ? P.accent : P.border}`,
+                backgroundColor: active ? P.accent : P.surfaceAlt,
+                color: active ? '#FFFFFF' : P.text,
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              {tf}
+            </button>
+          );
+        })}
+      </div>
+
+      {customTimeframes.length > 0 && (
+        <div
+          data-testid="mobile-custom-tf-chips"
+          style={{
+            display: 'flex',
+            flexWrap: 'wrap',
+            gap: 5,
+            paddingTop: 6,
+            borderTop: `1px solid ${P.border}`,
+          }}
+        >
+          {customTimeframes.map((tf) => {
+            const active = timeframe === tf;
+            return (
+              <div
+                key={tf}
+                data-testid={`mobile-custom-tf-chip-${tf}`}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  borderRadius: 7,
+                  border: `1px solid ${active ? P.accent : P.borderStrong}`,
+                  backgroundColor: active ? P.accent : P.surfaceAlt,
+                  overflow: 'hidden',
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid={`mobile-tf-opt-${tf}`}
+                  onClick={() => {
+                    triggerMobileHaptic('light', hapticsEnabled);
+                    setTimeframe(tf);
+                    setTimeframeDropdownOpen(false);
+                  }}
+                  style={{
+                    padding: '5px 7px',
+                    border: 'none',
+                    backgroundColor: 'transparent',
+                    color: active ? '#FFFFFF' : P.text,
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {tf}
+                </button>
+                <button
+                  type="button"
+                  data-testid={`mobile-custom-tf-remove-${tf}`}
+                  aria-label={`Remove custom timeframe ${tf}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleRemoveCustomTimeframe(tf);
+                  }}
+                  style={{
+                    padding: '5px 5px 5px 2px',
+                    border: 'none',
+                    backgroundColor: 'transparent',
+                    color: active ? 'rgba(255,255,255,0.85)' : P.muted,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Touch-Friendly + Custom Timeframe Builder */}
+      <div
+        data-testid="mobile-custom-tf-section"
+        style={{
+          paddingTop: 6,
+          borderTop: `1px solid ${P.border}`,
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 5,
+        }}
+      >
+        <div style={{ fontSize: 10, fontWeight: 700, color: P.muted, letterSpacing: '0.03em' }}>
+          + CUSTOM TIMEFRAME
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          <input
+            type="text"
+            inputMode="numeric"
+            data-testid="mobile-custom-tf-input"
+            aria-label="Custom timeframe value"
+            placeholder="e.g. 10"
+            value={customTfInput}
+            onChange={(e) => {
+              setCustomTfInput(e.target.value);
+              if (customTfError) setCustomTfError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                handleAddCustomTimeframe();
+              }
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 32,
+              padding: '0 8px',
+              borderRadius: 7,
+              border: `1px solid ${customTfError ? P.red : P.borderStrong}`,
+              backgroundColor: P.inputBg,
+              color: P.textStrong,
+              fontSize: 12,
+              fontWeight: 700,
+              outline: 'none',
+            }}
+          />
+          <select
+            data-testid="mobile-custom-tf-unit"
+            aria-label="Custom timeframe unit"
+            value={customTfUnit}
+            onChange={(e) => {
+              setCustomTfUnit(e.target.value as TimeframeUnit);
+              if (customTfError) setCustomTfError(null);
+            }}
+            style={{
+              height: 32,
+              padding: '0 6px',
+              borderRadius: 7,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.surfaceAlt,
+              color: P.textStrong,
+              fontSize: 11.5,
+              fontWeight: 700,
+              cursor: 'pointer',
+            }}
+          >
+            {MOBILE_CUSTOM_UNIT_OPTIONS.map((opt) => (
+              <option key={opt.unit} value={opt.unit}>
+                {opt.unit}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            data-testid="mobile-custom-tf-add-btn"
+            onClick={handleAddCustomTimeframe}
+            style={{
+              height: 32,
+              padding: '0 10px',
+              borderRadius: 7,
+              border: 'none',
+              backgroundColor: P.accent,
+              color: '#FFFFFF',
+              fontSize: 11.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+              flexShrink: 0,
+            }}
+          >
+            Add
+          </button>
+        </div>
+        {customTfError && (
+          <div
+            data-testid="mobile-custom-tf-error"
+            role="alert"
+            style={{ fontSize: 10.5, fontWeight: 600, color: P.red, lineHeight: 1.3 }}
+          >
+            {customTfError}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+
+  // Project active CoinDCX LIVE Futures positions matching the current chart symbol onto
+  // MobileOrderLinesOverlay so live running trades also show interactive SL/TP lines + live projected P&L!
+  const liveCoinDcxChartPositions = useMemo<WebPaperPosition[]>(() => {
+    if (!isCoinDcxLiveActiveOnChart || !coinDcxLiveAccount?.positions?.length) {
+      return emptyPaperPositionsRef.current;
+    }
+    const targetNorm = activeSymbol.symbol.replace(/^COINDCX_(?:FUTURES|SPOT):/i, '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+    const matched: WebPaperPosition[] = [];
+    for (const lp of coinDcxLiveAccount.positions) {
+      const lpNorm = String(lp.symbol || lp.pair || '')
+        .replace(/^B-/i, '')
+        .replace(/[^A-Z0-9]/gi, '')
+        .toUpperCase();
+      if (!lpNorm || lpNorm !== targetNorm) continue;
+      const isUsdtMargin = String(lp.marginCurrency || '').toUpperCase() === 'USDT';
+      matched.push({
+        id: lp.id,
+        accountId: isUsdtMargin ? 'binance_usd' : 'coindcx_usd',
+        currency: isUsdtMargin ? 'USD' : 'INR',
+        instrumentId: activeSymbol.id,
+        symbol: activeSymbol.symbol,
+        side: lp.side,
+        qty: Math.abs(lp.quantity),
+        entryPrice: lp.avgPrice,
+        slPrice: lp.stopLossTrigger ?? null,
+        tpPrice: lp.takeProfitTrigger ?? null,
+        pricePrecision: activeSymbol.pricePrecision,
+        openedAtMs: lp.updatedAtMs || Date.now(),
+      });
+    }
+    return matched.length > 0 ? matched : emptyPaperPositionsRef.current;
+  }, [isCoinDcxLiveActiveOnChart, coinDcxLiveAccount?.positions, activeSymbol]);
+
+  const handleChartUpdatePositionSlTp = useCallback(
+    (posId: string, patch: { slPrice?: number | null; tpPrice?: number | null }) => {
+      if (isCoinDcxLiveActiveOnChart) {
+        const livePos = coinDcxLiveAccount?.positions?.find((p) => p.id === posId);
+        if (!livePos) return;
+        const nextSl = patch.slPrice !== undefined ? patch.slPrice : livePos.stopLossTrigger ?? null;
+        const nextTp = patch.tpPrice !== undefined ? patch.tpPrice : livePos.takeProfitTrigger ?? null;
+        void handleUpdateCoinDcxPositionTpSl({
+          positionId: livePos.id,
+          pair: livePos.pair,
+          slPrice: nextSl,
+          tpPrice: nextTp,
+        });
+        return;
+      }
+      handleUpdatePositionSlTp(posId, patch);
+    },
+    [
+      isCoinDcxLiveActiveOnChart,
+      coinDcxLiveAccount?.positions,
+      handleUpdateCoinDcxPositionTpSl,
+      handleUpdatePositionSlTp,
+    ],
+  );
+
   // Race-condition guards so rapid 120Hz/WS ticks can NEVER double-close a position or double-fill a pending order
   const closingPositionIdsRef = useRef<Set<string>>(new Set());
   const fillingPendingOrderIdsRef = useRef<Set<string>>(new Set());
@@ -5445,9 +6005,28 @@ export const MobileApp: React.FC = () => {
   ) => {
     if (closingPositionIdsRef.current.has(pos.id)) return;
     if (!paperPositionsRef.current.some((p) => p.id === pos.id)) return;
+    const nowMs = Date.now();
+    const closeHint = resolveMobileSessionProviderHint(pos.accountId);
+    const closeSession = getMarketSessionStatus({
+      symbol: pos.symbol,
+      instrumentId: pos.instrumentId,
+      provider: closeHint.provider,
+      assetCategory: closeHint.assetCategory,
+      nowMs,
+    });
+    if (!closeSession.isOpen) {
+      if (reason === 'CLOSE_MARKET') {
+        triggerMobileHaptic('medium', hapticsEnabled);
+        showToast(
+          closeSession.reason ||
+            `Market is closed (${closeSession.sessionLabel}). Position cannot be closed at market outside trading hours.`,
+          3_800,
+        );
+      }
+      return;
+    }
     closingPositionIdsRef.current.add(pos.id);
     triggerMobileHaptic('medium', hapticsEnabled);
-    const nowMs = Date.now();
     const evalRes = evaluateMobilePositionLive(pos, {
       activeSymbolId: activeSymbolRef.current.id,
       // Always pass the ACTIVE chart's live price (never pos's exitPriceOverride!) so FX & underlying spot snapshots stay accurate
@@ -6037,6 +6616,17 @@ export const MobileApp: React.FC = () => {
   const handleClosePaperPositionRef = useRef(handleClosePaperPosition);
   handleClosePaperPositionRef.current = handleClosePaperPosition;
 
+  const handleChartClosePosition = useCallback(
+    (pos: WebPaperPosition) => {
+      if (isCoinDcxLiveActiveOnChart) {
+        void handleExitCoinDcxPosition(pos.id);
+        return;
+      }
+      handleClosePaperPositionRef.current(pos);
+    },
+    [isCoinDcxLiveActiveOnChart, handleExitCoinDcxPosition],
+  );
+
   useEffect(() => {
     const activePx = liveQuotePrice ?? latestBar?.close ?? null;
     const activeId = activeSymbol.id;
@@ -6051,30 +6641,28 @@ export const MobileApp: React.FC = () => {
       if (!openPendingIds.has(id)) fillingPendingOrderIdsRef.current.delete(id);
     }
 
-    // 1. Check Pending Limit / Stop Orders for fill
-    const currentPending = pendingOrdersRef.current;
-    if (currentPending.length > 0) {
-      const triggeredOrders: Array<{ ord: MobilePendingOrder; fillPx: number }> = [];
-      for (const ord of currentPending) {
-        if (fillingPendingOrderIdsRef.current.has(ord.id)) continue;
-        const px = isSameInstrumentId(ord.instrumentId, activeId)
-          ? activePx
-          : findQuotePriceByInstrumentId(watchlistQuotes, ord.instrumentId);
-        if (px === null || !Number.isFinite(px) || px <= 0) continue;
-        const hit =
-          (ord.orderType === 'BUY_LIMIT' && px <= ord.limitPrice) ||
-          (ord.orderType === 'BUY_STOP' && px >= ord.limitPrice) ||
-          (ord.orderType === 'SELL_LIMIT' && px >= ord.limitPrice) ||
-          (ord.orderType === 'SELL_STOP' && px <= ord.limitPrice);
-        if (hit) {
-          fillingPendingOrderIdsRef.current.add(ord.id);
-          triggeredOrders.push({ ord, fillPx: ord.limitPrice });
-        }
+    const resolveEvalLivePrice = (instrumentId: string): number | null =>
+      isSameInstrumentId(instrumentId, activeId)
+        ? activePx
+        : findQuotePriceByInstrumentId(watchlistQuotes, instrumentId);
+    const evalOutcome = evaluateMobilePendingOrdersAndPositions({
+      pendingOrders: pendingOrdersRef.current,
+      positions: paperPositionsRef.current,
+      resolveLivePrice: resolveEvalLivePrice,
+      nowMs: Date.now(),
+      skipPendingIds: fillingPendingOrderIdsRef.current,
+      skipPositionIds: closingPositionIdsRef.current,
+    });
+
+    // 1. Check Pending Limit / Stop / AMO Orders for fill (only when session is open)
+    if (evalOutcome.triggeredOrders.length > 0) {
+      const triggeredOrders = evalOutcome.triggeredOrders;
+      for (const { ord } of triggeredOrders) {
+        fillingPendingOrderIdsRef.current.add(ord.id);
       }
-      if (triggeredOrders.length > 0) {
-        const triggeredIds = new Set(triggeredOrders.map((t) => t.ord.id));
-        setPendingOrders((prev) => prev.filter((o) => !triggeredIds.has(o.id)));
-        for (const { ord, fillPx } of triggeredOrders) {
+      const triggeredIds = new Set(triggeredOrders.map((t) => t.ord.id));
+      setPendingOrders((prev) => prev.filter((o) => !triggeredIds.has(o.id)));
+      for (const { ord, fillPx } of triggeredOrders) {
           const symEntry =
             customOptionSymbols.find((s) => isSameInstrumentId(s.id, ord.instrumentId)) ??
             mobileCatalogRef.current.find((s) => isSameInstrumentId(s.id, ord.instrumentId)) ?? {
@@ -6125,37 +6713,12 @@ export const MobileApp: React.FC = () => {
               4_000,
             );
           }
-        }
       }
     }
 
-    // 2. Check Open Positions for Stop Loss / Take Profit auto-exit
-    const currentPositions = paperPositionsRef.current;
-    if (currentPositions.length > 0) {
-      for (const pos of currentPositions) {
-        if (closingPositionIdsRef.current.has(pos.id)) continue;
-        const hasSl = typeof pos.slPrice === 'number' && Number.isFinite(pos.slPrice) && pos.slPrice > 0;
-        const hasTp = typeof pos.tpPrice === 'number' && Number.isFinite(pos.tpPrice) && pos.tpPrice > 0;
-        if (!hasSl && !hasTp) continue;
-        const px = isSameInstrumentId(pos.instrumentId, activeId)
-          ? activePx
-          : findQuotePriceByInstrumentId(watchlistQuotes, pos.instrumentId);
-        if (px === null || !Number.isFinite(px) || px <= 0) continue;
-
-        if (pos.side === 'LONG') {
-          if (hasSl && px <= pos.slPrice!) {
-            handleClosePaperPositionRef.current(pos, 'SL', pos.slPrice!);
-          } else if (hasTp && px >= pos.tpPrice!) {
-            handleClosePaperPositionRef.current(pos, 'TP', pos.tpPrice!);
-          }
-        } else {
-          if (hasSl && px >= pos.slPrice!) {
-            handleClosePaperPositionRef.current(pos, 'SL', pos.slPrice!);
-          } else if (hasTp && px <= pos.tpPrice!) {
-            handleClosePaperPositionRef.current(pos, 'TP', pos.tpPrice!);
-          }
-        }
-      }
+    // 2. Check Open Positions for Stop Loss / Take Profit auto-exit (only when session is open)
+    for (const hit of evalOutcome.triggeredSlTp) {
+      handleClosePaperPositionRef.current(hit.pos, hit.reason, hit.exitPrice);
     }
   }, [liveQuotePrice, latestBar?.close, watchlistQuotes, activeSymbol.id, customOptionSymbols, paperPositions.length, pendingOrders.length, showToast]);
 
@@ -7562,44 +8125,15 @@ export const MobileApp: React.FC = () => {
                   top: 'calc(100% + 6px)',
                   left: 0,
                   zIndex: 55,
-                  width: 210,
-                  padding: 8,
+                  width: 244,
+                  padding: 9,
                   borderRadius: 10,
                   backgroundColor: P.surface,
                   border: `1px solid ${P.borderStrong}`,
                   boxShadow: '0 14px 36px rgba(0,0,0,0.48)',
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(3, 1fr)',
-                  gap: 5,
                 }}
               >
-                {MOBILE_TIMEFRAMES.map((tf) => {
-                  const active = timeframe === tf;
-                  return (
-                    <button
-                      key={tf}
-                      type="button"
-                      data-testid={`mobile-tf-opt-${tf}`}
-                      onClick={() => {
-                        triggerMobileHaptic('light', hapticsEnabled);
-                        setTimeframe(tf);
-                        setTimeframeDropdownOpen(false);
-                      }}
-                      style={{
-                        padding: '7px 4px',
-                        borderRadius: 7,
-                        border: `1px solid ${active ? P.accent : P.border}`,
-                        backgroundColor: active ? P.accent : P.surfaceAlt,
-                        color: active ? '#FFFFFF' : P.text,
-                        fontSize: 12,
-                        fontWeight: 700,
-                        cursor: 'pointer',
-                      }}
-                    >
-                      {tf}
-                    </button>
-                  );
-                })}
+                {renderTimeframeMenuBody()}
               </div>
             </>
           )}
@@ -9708,7 +10242,9 @@ export const MobileApp: React.FC = () => {
                       scrollbarWidth: 'none',
                     }}
                   >
-                    {(['1m', '5m', '15m', '1h', '4h', '8h', '12h', '1D', '12M'] as const).map((tf) => (
+                    {(['1m', '5m', '15m', '1h', '4h', '8h', '12h', '1D', '12M', ...customTimeframes] as const)
+                      .filter((tf, idx, arr) => arr.indexOf(tf) === idx)
+                      .map((tf) => (
                       <button
                         key={tf}
                         type="button"
@@ -9990,9 +10526,9 @@ export const MobileApp: React.FC = () => {
               pendingOrders={isCoinDcxLiveActiveOnChart ? emptyPendingOrdersRef.current : pendingOrders}
               onUpdatePendingOrder={handleUpdatePendingOrder}
               onCancelPendingOrder={handleCancelPendingOrder}
-              openPositions={isCoinDcxLiveActiveOnChart ? emptyPaperPositionsRef.current : paperPositions}
-              onUpdatePositionSlTp={handleUpdatePositionSlTp}
-              onClosePosition={handleClosePaperPosition}
+              openPositions={isCoinDcxLiveActiveOnChart ? liveCoinDcxChartPositions : paperPositions}
+              onUpdatePositionSlTp={handleChartUpdatePositionSlTp}
+              onClosePosition={handleChartClosePosition}
               activeFuturesLeverage={isActiveCoinDcxFuturesChart ? activeCoinDcxScriptPref.leverage : null}
               activeFuturesMarginMode={isCoinDcxLiveActiveOnChart ? activeCoinDcxScriptPref.marginMode : 'isolated'}
               onOpenFuturesLeveragePicker={
@@ -11109,44 +11645,16 @@ export const MobileApp: React.FC = () => {
                         bottom: 'calc(100% + 8px)',
                         left: 6,
                         zIndex: 56,
-                        width: 220,
-                        padding: 8,
+                        width: 252,
+                        maxWidth: 'calc(100vw - 16px)',
+                        padding: 9,
                         borderRadius: 11,
                         backgroundColor: P.surface,
                         border: `1px solid ${P.borderStrong}`,
                         boxShadow: '0 -12px 32px rgba(0,0,0,0.5)',
-                        display: 'grid',
-                        gridTemplateColumns: 'repeat(3, 1fr)',
-                        gap: 5,
                       }}
                     >
-                      {MOBILE_TIMEFRAMES.map((tf) => {
-                        const active = timeframe === tf;
-                        return (
-                          <button
-                            key={tf}
-                            type="button"
-                            data-testid={`mobile-tf-opt-${tf}`}
-                            onClick={() => {
-                              triggerMobileHaptic('light', hapticsEnabled);
-                              setTimeframe(tf);
-                              setTimeframeDropdownOpen(false);
-                            }}
-                            style={{
-                              padding: '7px 4px',
-                              borderRadius: 7,
-                              border: `1px solid ${active ? P.accent : P.border}`,
-                              backgroundColor: active ? P.accent : P.surfaceAlt,
-                              color: active ? '#FFFFFF' : P.text,
-                              fontSize: 12,
-                              fontWeight: 700,
-                              cursor: 'pointer',
-                            }}
-                          >
-                            {tf}
-                          </button>
-                        );
-                      })}
+                      {renderTimeframeMenuBody()}
                     </div>
                   </>
                 )}

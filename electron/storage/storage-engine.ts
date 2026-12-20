@@ -67,6 +67,8 @@ export interface StorageEngineOptions {
   enableBootBackup?: boolean;
 }
 
+type PendingBufferKind = 'candles' | 'ticks' | 'largeOrders' | 'depthSnapshots';
+
 export class StorageEngine {
   public readonly baseDir: string;
   public readonly hotCache: MarketHotCache;
@@ -84,6 +86,20 @@ export class StorageEngine {
   private pendingLargeOrders: LargeOrderEvent[] = [];
   private pendingDepthSnapshots: StoredDepthSnapshot[] = [];
 
+  private droppedWriteBufferCounts: Record<PendingBufferKind, number> = {
+    candles: 0,
+    ticks: 0,
+    largeOrders: 0,
+    depthSnapshots: 0,
+  };
+  private lastBufferDropWarnAtMs: Record<PendingBufferKind, number> = {
+    candles: 0,
+    ticks: 0,
+    largeOrders: 0,
+    depthSnapshots: 0,
+  };
+  private lastAsyncErrorLogAtMs = new Map<string, number>();
+
   private flushTimer: NodeJS.Timeout | null = null;
   private checkpointTimer: NodeJS.Timeout | null = null;
   private maintenanceTimer: NodeJS.Timeout | null = null;
@@ -91,8 +107,10 @@ export class StorageEngine {
   private flushInFlight: Promise<void> | null = null;
   private checkpointInFlight: Promise<void> | null = null;
   private maintenanceInFlight: Promise<void> | null = null;
+  private stopInFlight: Promise<void> | null = null;
   private flushesCompleted = 0;
   private started = false;
+  private stopping = false;
   private cachedSizeSummary: StorageDiskSizeSummary | null = null;
 
   constructor(options: StorageEngineOptions) {
@@ -122,7 +140,10 @@ export class StorageEngine {
   }
 
   public async start(): Promise<void> {
-    if (this.started) return;
+    if (this.stopInFlight) {
+      await this.stopInFlight;
+    }
+    if (this.started || this.stopping) return;
     this.appStore.open();
     if (this.enableBootBackup && this.appStore.shouldAllowBootBackup()) {
       const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
@@ -132,7 +153,7 @@ export class StorageEngine {
         // Defer synchronous VACUUM INTO + integrity_check backup so app launch & login screen render instantly
         this.bootBackupTimer = setTimeout(() => {
           this.bootBackupTimer = null;
-          if (!this.started) return;
+          if (!this.isStarted()) return;
           try {
             if (this.appStore.shouldAllowBootBackup()) {
               this.appStore.createVerifiedBackup(3);
@@ -209,7 +230,7 @@ export class StorageEngine {
     }
 
     // One-time automatic purge of off-grid non-Monday 1W bars, unmerged Sunday Forex 1D rows,
-    // and mixed Dukascopy/Binance rows on BTCUSD/ETHUSD (eliminates artificial desktop chart gaps)
+    // and mixed Dukascopy rows on BTCUSD/ETHUSD (eliminates artificial desktop chart gaps)
     try {
       const migContinuity = this.appStore.getSetting('migration_clean_candle_continuity_v1');
       if (!migContinuity.value || migContinuity.value.done !== true) {
@@ -224,11 +245,29 @@ export class StorageEngine {
       // Non-fatal — retry on next startup
     }
 
+    // One-time automatic purge of stale UTC-aligned Forex multi-hour (`2h/4h/6h/8h/12h`) rows
+    // (including commodity/energy/index CFDs such as USOIL/USTEC/XNGUSD) so legacy UTC bars
+    // never mix with DST-aware NY 17:00 rollover bars.
+    try {
+      const migForexNyMultiHour = this.appStore.getSetting('migration_clean_forex_ny_multihour_v2');
+      if (!migForexNyMultiHour.value || migForexNyMultiHour.value.done !== true) {
+        await this.marketStore.purgeMisalignedForexMultiHourCandles();
+        this.appStore.saveSetting(
+          'migration_clean_forex_ny_multihour_v2',
+          { done: true, at: new Date().toISOString() },
+          'system',
+        );
+      }
+    } catch {
+      // Non-fatal — retry on next startup
+    }
+
     this.started = true;
 
     this.flushTimer = setInterval(() => {
-      void this.flushWriteBuffer().catch(() => {
-        // Re-queued safely inside flushWriteBuffer
+      if (!this.isStarted()) return;
+      void this.flushWriteBuffer().catch((err) => {
+        this.logAsyncError('periodic flushWriteBuffer', err);
       });
     }, this.flushIntervalMs);
     if (typeof (this.flushTimer as { unref?: () => void }).unref === 'function') {
@@ -237,8 +276,11 @@ export class StorageEngine {
 
     // Periodic passive WAL checkpoint every 5 minutes so .wal files never grow unbounded in long sessions
     this.checkpointTimer = setInterval(() => {
+      if (!this.isStarted()) return;
       this.appStore.checkpointPassive();
-      void this.checkpointAndCommitTickJournal().catch(() => {});
+      void this.checkpointAndCommitTickJournal().catch((err) => {
+        this.logAsyncError('periodic checkpointAndCommitTickJournal', err);
+      });
     }, 300_000);
     if (typeof (this.checkpointTimer as { unref?: () => void }).unref === 'function') {
       (this.checkpointTimer as { unref: () => void }).unref();
@@ -246,7 +288,10 @@ export class StorageEngine {
 
     // Periodic 30-minute cold-tier maintenance: roll old ticks to daily ZSTD Parquet & enforce disk quota
     this.maintenanceTimer = setInterval(() => {
-      void this.runPeriodicMaintenance().catch(() => {});
+      if (!this.isStarted()) return;
+      void this.runPeriodicMaintenance().catch((err) => {
+        this.logAsyncError('periodic maintenance', err);
+      });
     }, 30 * 60_000);
     if (typeof (this.maintenanceTimer as { unref?: () => void }).unref === 'function') {
       (this.maintenanceTimer as { unref: () => void }).unref();
@@ -254,44 +299,160 @@ export class StorageEngine {
   }
 
   public isStarted(): boolean {
-    return this.started;
+    return this.started && !this.stopping;
+  }
+
+  public getDroppedWriteBufferCounts(): Record<PendingBufferKind, number> & { total: number } {
+    const { candles, ticks, largeOrders, depthSnapshots } = this.droppedWriteBufferCounts;
+    return {
+      candles,
+      ticks,
+      largeOrders,
+      depthSnapshots,
+      total: candles + ticks + largeOrders + depthSnapshots,
+    };
+  }
+
+  private logAsyncError(context: string, err: unknown): void {
+    const now = Date.now();
+    const lastAt = this.lastAsyncErrorLogAtMs.get(context) ?? 0;
+    const isShutdown = context.startsWith('shutdown ');
+    if (!isShutdown && now - lastAt < 5_000) return;
+    this.lastAsyncErrorLogAtMs.set(context, now);
+    const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+    console.warn(`[StorageEngine] ${context} failed: ${msg}`);
+  }
+
+  private recordBufferDrop(
+    kind: PendingBufferKind,
+    droppedCount: number,
+    reason: 'ingest_overflow' | 'flush_retry_overflow',
+  ): void {
+    if (droppedCount <= 0) return;
+    this.droppedWriteBufferCounts[kind] += droppedCount;
+    const now = Date.now();
+    if (now - this.lastBufferDropWarnAtMs[kind] >= 10_000) {
+      this.lastBufferDropWarnAtMs[kind] = now;
+      console.warn(
+        `[StorageEngine] Dropped ${droppedCount} ${kind} record(s) due to ${reason} (cap=${this.maxPendingBufferSize}, totalDropped=${this.droppedWriteBufferCounts[kind]})`,
+      );
+    }
+  }
+
+  private capPendingBuffer<T>(kind: PendingBufferKind, buf: T[]): void {
+    const overflow = buf.length - this.maxPendingBufferSize;
+    if (overflow <= 0) return;
+    buf.splice(0, overflow);
+    this.recordBufferDrop(kind, overflow, 'ingest_overflow');
+  }
+
+  private requeueFailedBatch<T>(kind: PendingBufferKind, failedBatch: T[], currentPending: T[]): T[] {
+    if (failedBatch.length === 0) return currentPending;
+    const total = failedBatch.length + currentPending.length;
+    if (total <= this.maxPendingBufferSize) {
+      return [...failedBatch, ...currentPending];
+    }
+    const dropped = total - this.maxPendingBufferSize;
+    this.recordBufferDrop(kind, dropped, 'flush_retry_overflow');
+    // Prioritize the failed batch over newer overflow when capping so retry order is preserved without truncating failedBatch first.
+    if (failedBatch.length >= this.maxPendingBufferSize) {
+      return failedBatch.slice(-this.maxPendingBufferSize);
+    }
+    const remainingCapacity = this.maxPendingBufferSize - failedBatch.length;
+    const retainedPending = remainingCapacity > 0 ? currentPending.slice(-remainingCapacity) : [];
+    return [...failedBatch, ...retainedPending];
   }
 
   public async stop(): Promise<void> {
-    // Flip started=false immediately so late ingest* calls cannot queue writes or re-open DuckDB during shutdown
-    this.started = false;
-    if (this.flushTimer) {
-      clearInterval(this.flushTimer);
-      this.flushTimer = null;
+    if (this.stopInFlight) {
+      await this.stopInFlight;
+      return;
     }
-    if (this.checkpointTimer) {
-      clearInterval(this.checkpointTimer);
-      this.checkpointTimer = null;
-    }
-    if (this.maintenanceTimer) {
-      clearInterval(this.maintenanceTimer);
-      this.maintenanceTimer = null;
-    }
-    if (this.bootBackupTimer) {
-      clearTimeout(this.bootBackupTimer);
-      this.bootBackupTimer = null;
-    }
-    try {
-      if (this.maintenanceInFlight) {
-        await this.maintenanceInFlight;
+
+    const doStop = async () => {
+      // Gate new ingest, new timers, and new maintenance immediately while allowing any in-flight maintenance pass to complete cleanly
+      this.stopping = true;
+      if (this.flushTimer) {
+        clearInterval(this.flushTimer);
+        this.flushTimer = null;
       }
-      if (this.checkpointInFlight) {
-        await this.checkpointInFlight;
+      if (this.checkpointTimer) {
+        clearInterval(this.checkpointTimer);
+        this.checkpointTimer = null;
       }
-      await this.flushWriteBuffer();
-      await this.checkpointAndCommitTickJournal(true);
-    } catch {
-      // Best-effort final flush & journal commit before shutdown
-    }
-    await this.tickJournal.flushPendingAsync({ fsync: true, maxPasses: 1 });
-    await this.marketStore.close();
-    this.appStore.close();
-    this.cachedSizeSummary = null;
+      if (this.maintenanceTimer) {
+        clearInterval(this.maintenanceTimer);
+        this.maintenanceTimer = null;
+      }
+      if (this.bootBackupTimer) {
+        clearTimeout(this.bootBackupTimer);
+        this.bootBackupTimer = null;
+      }
+
+      try {
+        if (this.maintenanceInFlight) {
+          try {
+            await this.maintenanceInFlight;
+          } catch (err) {
+            this.logAsyncError('shutdown await maintenanceInFlight', err);
+          }
+        }
+        // Only clear started AFTER maintenanceInFlight finishes so rollover/quota enforcement isn't aborted mid-run
+        this.started = false;
+
+        if (this.checkpointInFlight) {
+          try {
+            await this.checkpointInFlight;
+          } catch (err) {
+            this.logAsyncError('shutdown await checkpointInFlight', err);
+          }
+        }
+
+        try {
+          await this.flushWriteBuffer();
+        } catch (err) {
+          this.logAsyncError('shutdown flushWriteBuffer', err);
+        }
+
+        if (typeof this.tickJournal.flushPendingAsync === 'function') {
+          try {
+            await this.tickJournal.flushPendingAsync({ fsync: true, maxPasses: 1 });
+          } catch (err) {
+            this.logAsyncError('shutdown tickJournal.flushPendingAsync', err);
+          }
+        }
+
+        try {
+          await this.checkpointAndCommitTickJournal(true);
+        } catch (err) {
+          this.logAsyncError('shutdown checkpointAndCommitTickJournal', err);
+        }
+
+        try {
+          await this.marketStore.close();
+        } catch (err) {
+          this.logAsyncError('shutdown marketStore.close', err);
+        }
+
+        try {
+          this.appStore.close();
+        } catch (err) {
+          this.logAsyncError('shutdown appStore.close', err);
+        }
+      } finally {
+        this.started = false;
+        this.stopping = false;
+        this.cachedSizeSummary = null;
+      }
+    };
+
+    const run = doStop().finally(() => {
+      if (this.stopInFlight === run) {
+        this.stopInFlight = null;
+      }
+    });
+    this.stopInFlight = run;
+    await run;
   }
 
   /**
@@ -300,7 +461,7 @@ export class StorageEngine {
    * ticks arriving during async DuckDB I/O land in a fresh active segment and are never deleted.
    */
   public async checkpointAndCommitTickJournal(allowDuringShutdown = false): Promise<void> {
-    if (!this.started && !allowDuringShutdown) return;
+    if (!allowDuringShutdown && !this.isStarted()) return;
     if (this.checkpointInFlight) {
       await this.checkpointInFlight;
       return;
@@ -324,7 +485,7 @@ export class StorageEngine {
    * DuckDB in chunks without bloating the live crash-WAL journal or hitting the 25k live buffer cap.
    */
   public async persistHistoricalTicksBulk(ticks: readonly TimeSalesTick[]): Promise<void> {
-    if (!this.started || ticks.length === 0) return;
+    if (!this.isStarted() || ticks.length === 0) return;
     const chunkSize = 5_000;
     for (let i = 0; i < ticks.length; i += chunkSize) {
       const slice = ticks.slice(i, i + chunkSize);
@@ -342,16 +503,16 @@ export class StorageEngine {
   // ---------------------------------------------------------------------------
 
   public ingestCandles(candles: readonly StoredCandle[]): void {
-    if (!this.started || candles.length === 0) return;
+    if (!this.isStarted() || candles.length === 0) return;
     this.hotCache.upsertCandlesBatch(candles);
     for (const c of candles) {
       this.pendingCandles.push(c);
     }
-    if (this.pendingCandles.length > this.maxPendingBufferSize) {
-      this.pendingCandles.splice(0, this.pendingCandles.length - this.maxPendingBufferSize);
-    }
+    this.capPendingBuffer('candles', this.pendingCandles);
     if (this.pendingCandles.length >= this.maxBatchSize) {
-      void this.flushWriteBuffer().catch(() => {});
+      void this.flushWriteBuffer().catch((err) => {
+        this.logAsyncError('threshold candle flush', err);
+      });
     }
   }
 
@@ -359,7 +520,7 @@ export class StorageEngine {
     ticks: readonly TimeSalesTick[],
     options?: { autoDetectLargeOrderThreshold?: number; skipJournal?: boolean },
   ): void {
-    if (!this.started || ticks.length === 0) return;
+    if (!this.isStarted() || ticks.length === 0) return;
     this.hotCache.pushTicksBatch(ticks);
     const threshold = options?.autoDetectLargeOrderThreshold;
 
@@ -400,33 +561,31 @@ export class StorageEngine {
       this.tickJournal.appendTicks(normalizedBatch);
     }
 
-    if (this.pendingTicks.length > this.maxPendingBufferSize) {
-      this.pendingTicks.splice(0, this.pendingTicks.length - this.maxPendingBufferSize);
-    }
-    if (this.pendingLargeOrders.length > this.maxPendingBufferSize) {
-      this.pendingLargeOrders.splice(0, this.pendingLargeOrders.length - this.maxPendingBufferSize);
-    }
+    this.capPendingBuffer('ticks', this.pendingTicks);
+    this.capPendingBuffer('largeOrders', this.pendingLargeOrders);
     if (this.pendingTicks.length >= this.maxBatchSize) {
-      void this.flushWriteBuffer().catch(() => {});
+      void this.flushWriteBuffer().catch((err) => {
+        this.logAsyncError('threshold tick flush', err);
+      });
     }
   }
 
   public ingestLargeOrders(events: readonly LargeOrderEvent[]): void {
-    if (!this.started || events.length === 0) return;
+    if (!this.isStarted() || events.length === 0) return;
     this.hotCache.pushLargeOrdersBatch(events);
     for (const ev of events) {
       this.pendingLargeOrders.push(ev);
     }
-    if (this.pendingLargeOrders.length > this.maxPendingBufferSize) {
-      this.pendingLargeOrders.splice(0, this.pendingLargeOrders.length - this.maxPendingBufferSize);
-    }
+    this.capPendingBuffer('largeOrders', this.pendingLargeOrders);
     if (this.pendingLargeOrders.length >= this.maxBatchSize) {
-      void this.flushWriteBuffer().catch(() => {});
+      void this.flushWriteBuffer().catch((err) => {
+        this.logAsyncError('threshold large-order flush', err);
+      });
     }
   }
 
   public ingestDepthSnapshot(snapshot: StoredDepthSnapshot): void {
-    if (!this.started || !snapshot.instrumentId || !Number.isFinite(snapshot.timestampMs)) return;
+    if (!this.isStarted() || !snapshot.instrumentId || !Number.isFinite(snapshot.timestampMs)) return;
     const cleanLevels = (levels: StoredDepthSnapshot['bids']) => levels
       .slice(0, 200)
       .filter((level) => Number.isFinite(level.price) && level.price > 0 && Number.isFinite(level.quantity) && level.quantity > 0)
@@ -443,16 +602,16 @@ export class StorageEngine {
     };
     if (normalized.bids.length === 0 && normalized.asks.length === 0) return;
     this.pendingDepthSnapshots.push(normalized);
-    if (this.pendingDepthSnapshots.length > this.maxPendingBufferSize) {
-      this.pendingDepthSnapshots.splice(0, this.pendingDepthSnapshots.length - this.maxPendingBufferSize);
-    }
+    this.capPendingBuffer('depthSnapshots', this.pendingDepthSnapshots);
     if (this.pendingDepthSnapshots.length >= this.maxBatchSize) {
-      void this.flushWriteBuffer().catch(() => {});
+      void this.flushWriteBuffer().catch((err) => {
+        this.logAsyncError('threshold depth-snapshot flush', err);
+      });
     }
   }
 
   public async getDepthSnapshots(filter: DepthSnapshotQueryFilter): Promise<StoredDepthSnapshot[]> {
-    if (!this.started) return [];
+    if (!this.isStarted()) return [];
     if (this.pendingDepthSnapshots.length > 0) await this.flushWriteBuffer();
     return this.marketStore.queryDepthSnapshots(filter);
   }
@@ -482,43 +641,57 @@ export class StorageEngine {
       const largeOrdersBatch = this.pendingLargeOrders.splice(0, this.pendingLargeOrders.length);
       const depthSnapshotsBatch = this.pendingDepthSnapshots.splice(0, this.pendingDepthSnapshots.length);
 
-      let candlesFlushed = false;
-      let ticksFlushed = false;
-      let largeFlushed = false;
-      let depthFlushed = false;
-      try {
-        if (candlesBatch.length > 0) {
+      const errors: unknown[] = [];
+
+      if (candlesBatch.length > 0) {
+        try {
           await this.marketStore.upsertCandlesBatch(candlesBatch);
+        } catch (err) {
+          this.pendingCandles = this.requeueFailedBatch('candles', candlesBatch, this.pendingCandles);
+          errors.push(err);
         }
-        candlesFlushed = true;
-        if (ticksBatch.length > 0) {
-          await this.marketStore.insertTimeSalesBatch(ticksBatch);
-        }
-        ticksFlushed = true;
-        if (largeOrdersBatch.length > 0) {
-          await this.marketStore.insertLargeOrdersBatch(largeOrdersBatch);
-        }
-        largeFlushed = true;
-        if (depthSnapshotsBatch.length > 0) {
-          await this.marketStore.insertDepthSnapshotsBatch(depthSnapshotsBatch);
-        }
-        depthFlushed = true;
-        this.flushesCompleted += 1;
-      } catch (err) {
-        if (!candlesFlushed && candlesBatch.length > 0) {
-          this.pendingCandles = [...candlesBatch, ...this.pendingCandles].slice(-this.maxPendingBufferSize);
-        }
-        if (!ticksFlushed && ticksBatch.length > 0) {
-          this.pendingTicks = [...ticksBatch, ...this.pendingTicks].slice(-this.maxPendingBufferSize);
-        }
-        if (!largeFlushed && largeOrdersBatch.length > 0) {
-          this.pendingLargeOrders = [...largeOrdersBatch, ...this.pendingLargeOrders].slice(-this.maxPendingBufferSize);
-        }
-        if (!depthFlushed && depthSnapshotsBatch.length > 0) {
-          this.pendingDepthSnapshots = [...depthSnapshotsBatch, ...this.pendingDepthSnapshots].slice(-this.maxPendingBufferSize);
-        }
-        throw err;
       }
+
+      if (ticksBatch.length > 0) {
+        try {
+          await this.marketStore.insertTimeSalesBatch(ticksBatch);
+        } catch (err) {
+          this.pendingTicks = this.requeueFailedBatch('ticks', ticksBatch, this.pendingTicks);
+          errors.push(err);
+        }
+      }
+
+      if (largeOrdersBatch.length > 0) {
+        try {
+          await this.marketStore.insertLargeOrdersBatch(largeOrdersBatch);
+        } catch (err) {
+          this.pendingLargeOrders = this.requeueFailedBatch('largeOrders', largeOrdersBatch, this.pendingLargeOrders);
+          errors.push(err);
+        }
+      }
+
+      if (depthSnapshotsBatch.length > 0) {
+        try {
+          await this.marketStore.insertDepthSnapshotsBatch(depthSnapshotsBatch);
+        } catch (err) {
+          this.pendingDepthSnapshots = this.requeueFailedBatch(
+            'depthSnapshots',
+            depthSnapshotsBatch,
+            this.pendingDepthSnapshots,
+          );
+          errors.push(err);
+        }
+      }
+
+      if (errors.length > 0) {
+        if (errors.length === 1) throw errors[0];
+        throw new AggregateError(
+          errors,
+          errors.map((e) => (e instanceof Error ? e.message : String(e))).join('; '),
+        );
+      }
+
+      this.flushesCompleted += 1;
     };
 
     const run = doFlush().finally(() => {
@@ -534,6 +707,41 @@ export class StorageEngine {
   // Read Path (Tier 1 Ring-Buffer -> Tier 3 DuckDB + Parquet + 1m Resampler)
   // ---------------------------------------------------------------------------
 
+  private mergeMatchingPendingCandles(
+    rows: StoredCandle[],
+    filter: CandleQueryFilter,
+  ): StoredCandle[] {
+    if (this.pendingCandles.length === 0) return rows;
+    const normInst = filter.instrumentId.trim().toUpperCase();
+    const cleanTf = filter.timeframe.trim();
+    const startMs = typeof filter.startTimeMs === 'number' ? filter.startTimeMs : -Infinity;
+    const endMs = typeof filter.endTimeMs === 'number' ? filter.endTimeMs : Infinity;
+    const matching = this.pendingCandles.filter(
+      (c) =>
+        c.instrumentId === normInst &&
+        c.timeframe === cleanTf &&
+        c.openTimeMs >= startMs &&
+        c.openTimeMs <= endMs,
+    );
+    if (matching.length === 0) return rows;
+
+    const byTs = new Map<number, StoredCandle>();
+    for (const r of rows) byTs.set(r.openTimeMs, r);
+    for (const c of matching) {
+      const prev = byTs.get(c.openTimeMs);
+      if (
+        !prev ||
+        ((c.isComplete || !prev.isComplete) &&
+          (c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)))
+      ) {
+        byTs.set(c.openTimeMs, c);
+      }
+    }
+    const merged = Array.from(byTs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+    const limit = filter.limit ?? 500;
+    return merged.length > limit ? merged.slice(merged.length - limit) : merged;
+  }
+
   public async getCandles(filter: CandleQueryFilter): Promise<{
     candles: StoredCandle[];
     source: 'ring_buffer' | 'duckdb' | 'duckdb_resampled';
@@ -542,6 +750,8 @@ export class StorageEngine {
       (!filter.startTimeMs || filter.startTimeMs <= 0) &&
       (!filter.endTimeMs || filter.endTimeMs <= 0);
     const limit = filter.limit ?? 500;
+    const normInst = filter.instrumentId.trim().toUpperCase();
+    const cleanTf = filter.timeframe.trim();
 
     if (isUnboundedRecent && this.hotCache.hasCandleSeries(filter.instrumentId, filter.timeframe)) {
       const cached = this.hotCache.getRecentCandles(filter.instrumentId, filter.timeframe, limit);
@@ -553,7 +763,7 @@ export class StorageEngine {
         // WITHOUT forcing a synchronous write flush, and merge if historical bars exist.
         let historicalRows = await this.marketStore.queryCandles(filter);
         let histSource: 'duckdb' | 'duckdb_resampled' = 'duckdb';
-        if (historicalRows.length === 0 && filter.timeframe !== '1m' && filter.timeframe !== '1h') {
+        if (historicalRows.length === 0 && cleanTf !== '1m' && cleanTf !== '1h') {
           const from1h = await this.marketStore.resampleCandlesFrom1h(filter);
           if (from1h.length > 0) {
             historicalRows = from1h;
@@ -575,7 +785,7 @@ export class StorageEngine {
         const merged = this.hotCache.getRecentCandles(filter.instrumentId, filter.timeframe, limit) ?? historicalRows;
         return { candles: merged, source: histSource };
       }
-    } else if (!isUnboundedRecent && this.pendingCandles.length === 0) {
+    } else if (!isUnboundedRecent) {
       const ramSlice = this.hotCache.getCandlesInRange(
         filter.instrumentId,
         filter.timeframe,
@@ -588,29 +798,35 @@ export class StorageEngine {
       }
     }
 
-    if (this.pendingCandles.length > 0) {
-      await this.flushWriteBuffer();
-    }
-
-    let rows = await this.marketStore.queryCandles(filter);
+    // Read DuckDB directly without stalling on unrelated pending write flushes;
+    // merge any un-flushed matching candles for this series cleanly in memory.
+    let rows = this.mergeMatchingPendingCandles(await this.marketStore.queryCandles(filter), filter);
     let source: 'duckdb' | 'duckdb_resampled' = 'duckdb';
 
     // Automatic DuckDB vectorized resampling fallback from 1h (multi-hour) or 1m (sub-hour) bars
-    if (rows.length === 0 && filter.timeframe !== '1m' && filter.timeframe !== '1h') {
-      const from1h = await this.marketStore.resampleCandlesFrom1h(filter);
-      if (from1h.length > 0) {
-        rows = from1h;
-        source = 'duckdb_resampled';
+    if (rows.length === 0 && cleanTf !== '1m') {
+      const hasPendingSourceForResample = this.pendingCandles.some(
+        (c) => c.instrumentId === normInst && (c.timeframe === '1h' || c.timeframe === '1m'),
+      );
+      if (hasPendingSourceForResample) {
+        await this.flushWriteBuffer();
+      }
+      if (cleanTf !== '1h') {
+        const from1h = await this.marketStore.resampleCandlesFrom1h(filter);
+        if (from1h.length > 0) {
+          rows = from1h;
+          source = 'duckdb_resampled';
+        } else {
+          rows = await this.marketStore.resampleCandlesFrom1m(filter);
+          if (rows.length > 0) {
+            source = 'duckdb_resampled';
+          }
+        }
       } else {
         rows = await this.marketStore.resampleCandlesFrom1m(filter);
         if (rows.length > 0) {
           source = 'duckdb_resampled';
         }
-      }
-    } else if (rows.length === 0 && filter.timeframe === '1h') {
-      rows = await this.marketStore.resampleCandlesFrom1m(filter);
-      if (rows.length > 0) {
-        source = 'duckdb_resampled';
       }
     }
 
@@ -735,18 +951,18 @@ export class StorageEngine {
   }
 
   public async upsertFootprintClusters(clusters: readonly StoredFootprintCluster[]): Promise<number> {
-    if (!this.started || clusters.length === 0) return 0;
+    if (!this.isStarted() || clusters.length === 0) return 0;
     this.cachedSizeSummary = null;
     return this.marketStore.upsertFootprintClustersBatch(clusters);
   }
 
   public async getFootprintClusters(filter: FootprintClusterQueryFilter): Promise<StoredFootprintCluster[]> {
-    if (!this.started) return [];
+    if (!this.isStarted()) return [];
     return this.marketStore.queryFootprintClusters(filter);
   }
 
   public async clearFootprintClusters(instrumentId?: string): Promise<number> {
-    if (!this.started) return 0;
+    if (!this.isStarted()) return 0;
     this.cachedSizeSummary = null;
     return this.marketStore.clearFootprintClusters(instrumentId);
   }
@@ -757,7 +973,7 @@ export class StorageEngine {
     evictedQuotaFiles: number;
     totalBytesAfter: number;
   }> {
-    if (!this.started) {
+    if (!this.isStarted()) {
       return { exportedFiles: 0, prunedRows: 0, evictedQuotaFiles: 0, totalBytesAfter: 0 };
     }
     await this.flushWriteBuffer();
@@ -813,7 +1029,7 @@ export class StorageEngine {
       typeof overrideMaxBytes === 'number' && Number.isFinite(overrideMaxBytes) && overrideMaxBytes > 0
         ? Math.trunc(overrideMaxBytes)
         : Math.trunc(this.getStorageQuotaGb() * BYTES_PER_GB);
-    if (!this.started) {
+    if (!this.started || (this.stopping && !this.maintenanceInFlight)) {
       return {
         enforced: false,
         quotaBytes,
@@ -838,7 +1054,7 @@ export class StorageEngine {
     largeOrderDays?: number;
     coldTickParquetDays?: number;
   }) {
-    if (!this.started) {
+    if (!this.started || (this.stopping && !this.maintenanceInFlight)) {
       return {
         prunedCandles: 0,
         prunedFootprintClusters: 0,
@@ -853,8 +1069,8 @@ export class StorageEngine {
   }
 
   public async runPeriodicMaintenance(): Promise<void> {
-    if (!this.started) return;
     if (this.maintenanceInFlight) return this.maintenanceInFlight;
+    if (!this.isStarted()) return;
     this.maintenanceInFlight = (async () => {
       try {
         await this.flushWriteBuffer();
@@ -884,7 +1100,7 @@ export class StorageEngine {
       quotaBytes > 0 ? Math.round((summary.totalBytes / quotaBytes) * 1000) / 10 : 0;
     const integrity = this.appStore.getIntegrityStatus();
     const journalStats = this.tickJournal.getStats();
-    const symbols = this.started ? await this.marketStore.getSymbolStorageInventory(limit) : [];
+    const symbols = this.isStarted() ? await this.marketStore.getSymbolStorageInventory(limit) : [];
     return {
       summary,
       quotaGb,
@@ -924,7 +1140,7 @@ export class StorageEngine {
     this.hotCache.clearInstrument(normInst);
     // Also remove from pending crash-recovery WAL so a crash after purge never resurrects deleted ticks
     await this.tickJournal.purgeInstrumentAsync(normInst);
-    if (!this.started) {
+    if (!this.isStarted()) {
       return {
         instrumentId: normInst,
         deletedCandleRows: 0,
@@ -938,6 +1154,36 @@ export class StorageEngine {
     const result = await this.marketStore.purgeInstrumentCache(normInst);
     this.cachedSizeSummary = null;
     return result;
+  }
+
+  public async purgeMisalignedSeriesCandles(
+    instrumentId: string,
+    timeframe: string,
+    openTimesMs: readonly number[],
+  ): Promise<number> {
+    const normInst = instrumentId.trim().toUpperCase();
+    const cleanTf = timeframe.trim();
+    if (!normInst || !cleanTf || openTimesMs.length === 0) return 0;
+
+    // Immediately evict misaligned bars in RAM/pending queue without wiping valid cached bars
+    // or forcing the read path to wait on an in-flight DuckDB flush.
+    const badSet = new Set(openTimesMs.map((t) => Math.trunc(t)));
+    this.pendingCandles = this.pendingCandles.filter(
+      (c) =>
+        !(
+          c.instrumentId.trim().toUpperCase() === normInst &&
+          c.timeframe.trim() === cleanTf &&
+          badSet.has(Math.trunc(c.openTimeMs))
+        ),
+    );
+    this.hotCache.removeCandleOpenTimes(normInst, cleanTf, openTimesMs);
+    if (!this.isStarted()) return 0;
+    if (this.flushInFlight) {
+      await this.flushInFlight.catch(() => {});
+    }
+    const deleted = await this.marketStore.purgeCandlesByOpenTimes(normInst, cleanTf, openTimesMs);
+    this.cachedSizeSummary = null;
+    return deleted;
   }
 
   public createVerifiedWorkspaceBackup(maxBackups = 5): WorkspaceBackupResult {

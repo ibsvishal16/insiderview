@@ -2048,6 +2048,22 @@ export const MobileTradeAlertsScreen: React.FC<{
                               ? `${ord.qty}L`
                               : ord.qty}
                         </span>
+                        {ord.isAmo && (
+                          <span
+                            data-testid={`mobile-order-amo-badge-${ord.id}`}
+                            style={{
+                              fontSize: 9,
+                              fontWeight: 800,
+                              padding: '2px 5px',
+                              borderRadius: 4,
+                              backgroundColor: 'rgba(245, 158, 11, 0.18)',
+                              color: '#FBBF24',
+                              border: '1px solid rgba(245, 158, 11, 0.4)',
+                            }}
+                          >
+                            AMO
+                          </span>
+                        )}
                       </div>
                       <div style={{ fontSize: 11, color: P.muted, fontVariantNumeric: 'tabular-nums' }}>
                         Entry <b style={{ color: P.textStrong }}>{formatCompactPrice(ord.limitPrice, ord.pricePrecision)}</b>

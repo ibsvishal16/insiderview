@@ -29,6 +29,17 @@ type LoginMethod = 'password' | 'otp';
 
 const EMAIL_PATTERN = /^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$/;
 
+function formatCloudAuthError(err: unknown, fallback: string, serverUrl?: string): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (/^(failed to fetch|fetch failed|load failed|networkerror|network request failed)/i.test(trimmed)) {
+    const suffix = serverUrl ? ` (${serverUrl})` : '';
+    return `Cannot reach Cloud Auth server${suffix}. Check your internet connection or firewall/CORS settings.`;
+  }
+  return trimmed;
+}
+
 function evaluatePasswordStrength(password: string): {
   valid: boolean;
   score: number;
@@ -289,10 +300,7 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
         // Ignore query parse errors
       }
     }
-    const url = sharedCloudSyncClient.getState().serverUrl;
-    if (url.startsWith('https://')) {
-      void fetch(`${url}/api/health`, { method: 'GET' }).catch(() => {});
-    }
+    void sharedCloudSyncClient.prewarmHealth();
   }, []);
 
   useEffect(() => {
@@ -540,7 +548,13 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
       if (typed?.code === 'GOOGLE_OAUTH_NOT_CONFIGURED') {
         setInfoNotice(typed.message);
       } else {
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to start Google Sign-In.');
+        setErrorMessage(
+          formatCloudAuthError(
+            err,
+            'Unable to start Google Sign-In.',
+            sharedCloudSyncClient.getState().serverUrl,
+          ),
+        );
       }
     } finally {
       if (typeof window !== 'undefined') {
@@ -578,7 +592,13 @@ export const AuthScreen: React.FC<{ initialMode?: AuthMode }> = ({
         setOtpRequested(true);
         setInfoNotice(typed.message);
       } else {
-        setErrorMessage(err instanceof Error ? err.message : 'Unable to send verification code.');
+        setErrorMessage(
+          formatCloudAuthError(
+            err,
+            'Unable to send verification code.',
+            sharedCloudSyncClient.getState().serverUrl,
+          ),
+        );
       }
     } finally {
       setIsOtpSending(false);

@@ -299,6 +299,10 @@ export interface ChartOptions {
         mouseWheel?: boolean;
         pinch?: boolean;
       };
+  kineticScroll?: {
+    touch?: boolean;
+    mouse?: boolean;
+  };
 }
 
 export interface MouseEventParams<TTime = Time> {
@@ -327,6 +331,14 @@ export interface ResolvedTimeScaleOptions extends TimeScaleOptions {
   maxBarSpacing: number;
 }
 
+export interface ChartRenderStats {
+  baseRedrawCount: number;
+  mainRedrawCount: number;
+  topRedrawCount: number;
+  lastFrameMs: number;
+  lastLodColumns: number;
+}
+
 export interface ITimeScaleApi<TTime = Time> {
   applyOptions(options: Partial<TimeScaleOptions>): void;
   options(): Readonly<ResolvedTimeScaleOptions>;
@@ -337,6 +349,7 @@ export interface ITimeScaleApi<TTime = Time> {
   getVisibleRange(): IRange<TTime> | null;
   setVisibleRange(range: IRange<TTime>): void;
   fitContent(): void;
+  resetDefaultRightEdge?(defaultVisibleBars?: number, rightOffsetBars?: number): void;
   scrollToPosition(position: number, animated?: boolean): void;
   scrollToRealTime(): void;
   scrollPosition(): number;
@@ -345,6 +358,8 @@ export interface ITimeScaleApi<TTime = Time> {
   coordinateToTime(x: number): TTime | null;
   logicalToCoordinate(logical: number): number | null;
   coordinateToLogical(x: number): number | null;
+  panByPixels?(deltaX: number): number;
+  zoomAroundCoordinate?(factor: number, anchorX: number): void;
   subscribeVisibleLogicalRangeChange(handler: (range: LogicalRange | null) => void): void;
   unsubscribeVisibleLogicalRangeChange(handler: (range: LogicalRange | null) => void): void;
   subscribeVisibleTimeRangeChange(handler: (range: IRange<TTime> | null) => void): void;
@@ -422,6 +437,8 @@ export interface IChartApi {
   setCrosshairPosition(price: number, horizontalPosition: Time, seriesApi: ISeriesApi<SeriesType, Time>): void;
   takeScreenshot(addTopLayer?: boolean, includeCrosshair?: boolean): HTMLCanvasElement;
   registerRenderHook?(hook: ChartRenderHook): () => void;
-  requestRepaint?(main?: boolean, top?: boolean): void;
+  requestRepaint?(main?: boolean, top?: boolean, base?: boolean): void;
+  getRenderStats?(): ChartRenderStats;
+  cancelKineticPan?(): void;
   remove(): void;
 }

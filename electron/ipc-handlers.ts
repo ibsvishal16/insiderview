@@ -14,7 +14,7 @@ import {
   focusDesktopWindow,
   openOAuthBrowserWindow,
 } from './oauth-browser';
-import { applySecurityPolicy } from './security';
+import { applySecurityPolicy, getPinnedWorkerOrigins } from './security';
 
 export class IpcSecurityError extends Error {
   constructor(message: string) {
@@ -132,6 +132,88 @@ function sanitizeTimeframeParam(raw: unknown, fallback = '1h'): string {
   return trimmed;
 }
 
+const TRUSTED_CLOUD_HOSTS = new Set<string>([
+  'app.insiderview.in',
+  'insiderview.in',
+  'insiderview-web.pages.dev',
+  'insiderview.pages.dev',
+]);
+
+const ALLOWED_ORDER_PRODUCT_TYPES = new Set<'INTRADAY' | 'CNC' | 'MARGIN' | 'BO' | 'CO'>([
+  'INTRADAY',
+  'CNC',
+  'MARGIN',
+  'BO',
+  'CO',
+]);
+
+function isTrustedCloudHostname(hostname: string, parsedOrigin: string): boolean {
+  if (getPinnedWorkerOrigins().includes(parsedOrigin)) {
+    return true;
+  }
+  const lower = hostname.toLowerCase();
+  if (TRUSTED_CLOUD_HOSTS.has(lower)) {
+    return true;
+  }
+  return (
+    lower.endsWith('.insiderview.in') ||
+    lower.endsWith('.insiderview-web.pages.dev') ||
+    lower.endsWith('.insiderview.pages.dev')
+  );
+}
+
+const CLOUD_FETCH_ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
+const CLOUD_FETCH_ALLOWED_HEADERS = new Set([
+  'content-type',
+  'accept',
+  'authorization',
+  'x-device-id',
+  'x-client-platform',
+  'x-integrity-token',
+  'x-integrity-nonce',
+]);
+
+function validateTrustedCloudUrl(
+  rawUrl: unknown,
+  options: { required: boolean; label: string },
+): string | undefined {
+  if (rawUrl === undefined || rawUrl === null || (typeof rawUrl === 'string' && rawUrl.trim() === '')) {
+    if (options.required) {
+      throw new IpcSecurityError(`Invalid ${options.label}: URL is required.`);
+    }
+    return undefined;
+  }
+  if (typeof rawUrl !== 'string') {
+    throw new IpcSecurityError(`Invalid ${options.label}: must be a string URL.`);
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed.length > 512) {
+    throw new IpcSecurityError(`Invalid ${options.label}: URL exceeds maximum length.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new IpcSecurityError(`Invalid ${options.label}: malformed URL.`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new IpcSecurityError(`Invalid ${options.label}: embedded credentials are forbidden.`);
+  }
+  const isDevLoopback =
+    app?.isPackaged !== true &&
+    parsed.protocol === 'http:' &&
+    (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+  const isTrustedHttps =
+    parsed.protocol === 'https:' && isTrustedCloudHostname(parsed.hostname, parsed.origin);
+
+  if (!isTrustedHttps && !isDevLoopback) {
+    throw new IpcSecurityError(
+      `Blocked untrusted ${options.label} '${parsed.origin}': only pinned HTTPS InsiderView/Worker origins are allowed.`,
+    );
+  }
+  return parsed.origin;
+}
+
 /**
  * Registers strictly validated IPC handlers.
  * The permanent backend session token never leaves the Main Process.
@@ -194,7 +276,10 @@ export function registerIpcHandlers(
         }>;
       },
     ) => {
-      const safeUrl = typeof params?.workerUrl === 'string' ? params.workerUrl.trim().slice(0, 300) : '';
+      const safeUrl = validateTrustedCloudUrl(params?.workerUrl, {
+        required: true,
+        label: 'workerUrl',
+      })!;
       const rawTargets = Array.isArray(params?.targets) ? params.targets.slice(0, 25) : [];
       const safeTargets = rawTargets
         .filter((t) => t && typeof t.symbol === 'string' && typeof t.provider === 'string')
@@ -203,7 +288,7 @@ export function registerIpcHandlers(
           provider: String(t.provider).trim().toUpperCase().slice(0, 40),
           symbol: String(t.symbol).trim().toUpperCase().slice(0, 40),
           productType: String(t.productType || 'SPOT').trim().toUpperCase().slice(0, 24),
-          timeframe: String(t.timeframe || '15m').trim().slice(0, 12),
+          timeframe: sanitizeTimeframeParam(t.timeframe, '15m'),
         }));
       return supervisor.archiveCloudHotBuffer({
         workerUrl: safeUrl,
@@ -591,6 +676,9 @@ export function registerIpcHandlers(
         endTimeMs?: number;
         autoBackfill?: boolean;
         forceRefresh?: boolean;
+        staleWhileRevalidate?: boolean;
+        priority?: 'high' | 'low';
+        ownerId?: string;
       },
     ) => {
       const safeInstrumentId =
@@ -606,6 +694,11 @@ export function registerIpcHandlers(
         typeof params?.limit === 'number' && Number.isFinite(params.limit)
           ? Math.max(1, Math.min(50_000, Math.floor(params.limit)))
           : 500;
+      const safeOwnerId =
+        typeof params?.ownerId === 'string'
+          ? params.ownerId.replace(/[^A-Za-z0-9:._-]/g, '').slice(0, 64)
+          : undefined;
+      const safePriority = params?.priority === 'low' ? 'low' : undefined;
 
       return await supervisor.getCandles({
         instrumentId: safeInstrumentId,
@@ -616,7 +709,26 @@ export function registerIpcHandlers(
         endTimeMs: typeof params?.endTimeMs === 'number' ? params.endTimeMs : undefined,
         autoBackfill: typeof params?.autoBackfill === 'boolean' ? params.autoBackfill : true,
         forceRefresh: Boolean(params?.forceRefresh),
+        ...(typeof params?.staleWhileRevalidate === 'boolean'
+          ? { staleWhileRevalidate: params.staleWhileRevalidate }
+          : {}),
+        ...(safePriority ? { priority: safePriority } : {}),
+        ...(safeOwnerId ? { ownerId: safeOwnerId } : {}),
       });
+    },
+  );
+
+  handleSecure(
+    'candles:cancel',
+    async (_event, params: { ownerId?: string }) => {
+      const safeOwnerId =
+        typeof params?.ownerId === 'string'
+          ? params.ownerId.replace(/[^A-Za-z0-9:._-]/g, '').slice(0, 64)
+          : '';
+      if (safeOwnerId) {
+        supervisor.cancelPendingCandleLoads(safeOwnerId);
+      }
+      return { ok: true };
     },
   );
 
@@ -1307,10 +1419,10 @@ export function registerIpcHandlers(
         typeof params?.password === 'string' ? params.password.slice(0, 128) : '';
       const safeRemember =
         params?.rememberMe === undefined ? true : Boolean(params?.rememberMe);
-      const safeServerUrl =
-        typeof params?.serverUrl === 'string' && params.serverUrl.trim()
-          ? params.serverUrl.trim().slice(0, 240)
-          : undefined;
+      const safeServerUrl = validateTrustedCloudUrl(params?.serverUrl, {
+        required: false,
+        label: 'serverUrl',
+      });
       return await supervisor.loginUserAccount({
         email: safeEmail,
         password: safePassword,
@@ -1341,10 +1453,10 @@ export function registerIpcHandlers(
         typeof params?.password === 'string' ? params.password.slice(0, 128) : '';
       const safeConfirm =
         typeof params?.confirmPassword === 'string' ? params.confirmPassword.slice(0, 128) : '';
-      const safeServerUrl =
-        typeof params?.serverUrl === 'string' && params.serverUrl.trim()
-          ? params.serverUrl.trim().slice(0, 240)
-          : undefined;
+      const safeServerUrl = validateTrustedCloudUrl(params?.serverUrl, {
+        required: false,
+        label: 'serverUrl',
+      });
       return await supervisor.registerUserAccount({
         fullName: safeName,
         email: safeEmail,
@@ -1374,8 +1486,10 @@ export function registerIpcHandlers(
     ) => {
       const safeToken =
         typeof params?.cloudToken === 'string' ? params.cloudToken.trim().slice(0, 2048) : '';
-      const safeUrl =
-        typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      const safeUrl = validateTrustedCloudUrl(params?.serverUrl, {
+        required: false,
+        label: 'serverUrl',
+      });
       const safeProvider =
         params?.provider === 'GOOGLE' || params?.provider === 'EMAIL_OTP'
           ? params.provider
@@ -1397,7 +1511,10 @@ export function registerIpcHandlers(
     ) => {
       const safeEmail = typeof params?.email === 'string' ? params.email.trim().slice(0, 160) : '';
       const safeCode = typeof params?.code === 'string' ? params.code.replace(/\D/g, '').slice(0, 6) : '';
-      const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      const safeUrl = validateTrustedCloudUrl(params?.serverUrl, {
+        required: false,
+        label: 'serverUrl',
+      });
       return await supervisor.verifyEmailOtpAndLogin({
         email: safeEmail,
         code: safeCode,
@@ -1414,7 +1531,10 @@ export function registerIpcHandlers(
       params: { state: string; serverUrl?: string; rememberMe?: boolean },
     ) => {
       const safeState = typeof params?.state === 'string' ? params.state.trim().slice(0, 1024) : '';
-      const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      const safeUrl = validateTrustedCloudUrl(params?.serverUrl, {
+        required: false,
+        label: 'serverUrl',
+      });
       const result = await supervisor.pollGoogleOAuthAndLogin({
         state: safeState,
         serverUrl: safeUrl,
@@ -1443,7 +1563,10 @@ export function registerIpcHandlers(
       const safeEmail = typeof params?.email === 'string' ? params.email.trim().slice(0, 160) : '';
       const safeCode = typeof params?.code === 'string' ? params.code.replace(/\D/g, '').slice(0, 6) : '';
       const safePassword = typeof params?.newPassword === 'string' ? params.newPassword.slice(0, 128) : '';
-      const safeUrl = typeof params?.serverUrl === 'string' ? params.serverUrl.trim().slice(0, 300) : undefined;
+      const safeUrl = validateTrustedCloudUrl(params?.serverUrl, {
+        required: false,
+        label: 'serverUrl',
+      });
       return await supervisor.resetPasswordWithEmailOtp({
         email: safeEmail,
         code: safeCode,
@@ -1469,6 +1592,106 @@ export function registerIpcHandlers(
       return await supervisor.importLegacyWorkspaceForUser(
         typeof params?.importValues === 'boolean' ? params.importValues : true,
       );
+    },
+  );
+
+  handleSecure(
+    'auth:cloud-fetch',
+    async (
+      _event,
+      params: {
+        url: string;
+        method?: string;
+        headers?: Record<string, string>;
+        body?: string;
+        timeoutMs?: number;
+      },
+    ) => {
+      const rawUrl = typeof params?.url === 'string' ? params.url.trim() : '';
+      if (!rawUrl || rawUrl.length > 2048) {
+        throw new IpcSecurityError('Invalid cloudUrl: URL is required and must be <= 2048 chars.');
+      }
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new IpcSecurityError('Invalid cloudUrl: malformed URL.');
+      }
+      if (parsed.username || parsed.password) {
+        throw new IpcSecurityError('Invalid cloudUrl: embedded credentials are forbidden.');
+      }
+      validateTrustedCloudUrl(parsed.origin, { required: true, label: 'cloudUrl' });
+      if (!parsed.pathname.startsWith('/api/')) {
+        throw new IpcSecurityError(
+          `Blocked cloudFetch path '${parsed.pathname}': only /api/* endpoints are allowed.`,
+        );
+      }
+
+      const method = String(params?.method || 'GET').trim().toUpperCase();
+      if (!CLOUD_FETCH_ALLOWED_METHODS.has(method)) {
+        throw new IpcSecurityError(`Unsupported HTTP method '${method}' for auth:cloud-fetch.`);
+      }
+
+      const cleanHeaders: Record<string, string> = {};
+      if (params?.headers && typeof params.headers === 'object') {
+        for (const [k, v] of Object.entries(params.headers)) {
+          const lower = k.trim().toLowerCase();
+          if (!CLOUD_FETCH_ALLOWED_HEADERS.has(lower)) continue;
+          if (typeof v === 'string' && v.length <= 8192) {
+            cleanHeaders[lower] = v;
+          }
+        }
+      }
+      if (!cleanHeaders['accept']) {
+        cleanHeaders['accept'] = 'application/json';
+      }
+      if (!cleanHeaders['x-client-platform']) {
+        cleanHeaders['x-client-platform'] = 'desktop';
+      }
+
+      const hasBody = method !== 'GET' && typeof params?.body === 'string';
+      if (hasBody && (params.body as string).length > 4 * 1024 * 1024) {
+        throw new IpcSecurityError('Cloud request payload exceeds 4 MiB limit.');
+      }
+
+      const rawTimeout = Number(params?.timeoutMs);
+      const timeoutMs = Number.isFinite(rawTimeout)
+        ? Math.min(30_000, Math.max(1_000, Math.round(rawTimeout)))
+        : 15_000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        const res = await fetch(parsed.toString(), {
+          method,
+          headers: cleanHeaders,
+          ...(hasBody ? { body: params.body } : {}),
+          signal: controller.signal,
+        });
+        const responseHeaders: Record<string, string> = {};
+        res.headers.forEach((value, key) => {
+          responseHeaders[key.toLowerCase()] = value;
+        });
+        const bodyText = await res.text();
+        return {
+          ok: true as const,
+          status: res.status,
+          statusText: res.statusText,
+          headers: responseHeaders,
+          bodyText,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const timedOut = controller.signal.aborted || /abort|timed?\s*out/i.test(message);
+        return {
+          ok: false as const,
+          timedOut,
+          error: timedOut
+            ? `Cloud request timed out after ${Math.round(timeoutMs / 1_000)}s`
+            : message || 'Network request failed in Electron main process.',
+        };
+      } finally {
+        clearTimeout(timer);
+      }
     },
   );
 
@@ -2019,23 +2242,70 @@ export function registerIpcHandlers(
     'storage:ingest-candles',
     async (_event, candles: Array<Record<string, unknown>>) => {
       if (!Array.isArray(candles)) return { ingested: 0 };
-      const clean = candles.slice(0, 5000).map((c) => ({
-        instrumentId: String(c.instrumentId ?? c.symbol ?? '').toUpperCase(),
-        symbol: String(c.symbol ?? c.instrumentId ?? '').toUpperCase(),
-        provider: String(c.provider ?? 'LOCAL'),
-        productType: String(c.productType ?? 'SPOT'),
-        timeframe: String(c.timeframe ?? '1m'),
-        openTimeMs: Number(c.openTimeMs ?? 0),
-        open: Number(c.open ?? 0),
-        high: Number(c.high ?? 0),
-        low: Number(c.low ?? 0),
-        close: Number(c.close ?? 0),
-        volume: Number(c.volume ?? 0),
-        isComplete: Boolean(c.isComplete ?? true),
-        source: String(c.source ?? 'local'),
-        updatedAtMs: Number(c.updatedAtMs ?? Date.now()),
-      }));
-      supervisor.ingestMarketCandles(clean);
+      const clean: Array<{
+        instrumentId: string;
+        symbol: string;
+        provider: string;
+        productType: string;
+        timeframe: string;
+        openTimeMs: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        volume: number;
+        isComplete: boolean;
+        source: string;
+        updatedAtMs: number;
+      }> = [];
+      const nowMs = Date.now();
+      for (const c of candles.slice(0, 5000)) {
+        if (!c || typeof c !== 'object') continue;
+        const instrumentId = String(c.instrumentId ?? c.symbol ?? '').trim().toUpperCase().slice(0, 120);
+        const symbol = String(c.symbol ?? c.instrumentId ?? '').trim().toUpperCase().slice(0, 64);
+        if (!instrumentId || !symbol) continue;
+
+        const openTimeMs = Number(c.openTimeMs);
+        const open = Number(c.open);
+        const high = Number(c.high);
+        const low = Number(c.low);
+        const close = Number(c.close);
+        const volume = c.volume === undefined || c.volume === null ? 0 : Number(c.volume);
+        if (
+          !Number.isFinite(openTimeMs) || openTimeMs <= 0 ||
+          !Number.isFinite(open) || open <= 0 ||
+          !Number.isFinite(high) || high <= 0 ||
+          !Number.isFinite(low) || low <= 0 ||
+          !Number.isFinite(close) || close <= 0 ||
+          high < Math.max(open, close, low) ||
+          low > Math.min(open, close, high) ||
+          !Number.isFinite(volume) || volume < 0
+        ) {
+          continue;
+        }
+        const rawUpdatedAt = Number(c.updatedAtMs);
+        const updatedAtMs =
+          Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? Math.trunc(rawUpdatedAt) : nowMs;
+        clean.push({
+          instrumentId,
+          symbol,
+          provider: String(c.provider ?? 'LOCAL').trim().toUpperCase().slice(0, 40) || 'LOCAL',
+          productType: String(c.productType ?? 'SPOT').trim().toUpperCase().slice(0, 24) || 'SPOT',
+          timeframe: sanitizeTimeframeParam(c.timeframe ?? '1m', '1m'),
+          openTimeMs: Math.trunc(openTimeMs),
+          open,
+          high,
+          low,
+          close,
+          volume,
+          isComplete: Boolean(c.isComplete ?? true),
+          source: String(c.source ?? 'local').trim().slice(0, 64) || 'local',
+          updatedAtMs,
+        });
+      }
+      if (clean.length > 0) {
+        supervisor.ingestMarketCandles(clean);
+      }
       return { ingested: clean.length };
     },
   );
@@ -2048,36 +2318,63 @@ export function registerIpcHandlers(
     ) => {
       const ticks = Array.isArray(params?.ticks) ? params.ticks.slice(0, 5000) : [];
       const feedMgr = supervisor.getFeedManager();
-      const clean = ticks.map((t) => {
-        const price = Number(t.price ?? 0);
-        const qty = Number(t.qty ?? 0);
-        const rawInst = String(t.instrumentId ?? t.symbol ?? '').trim().toUpperCase();
-        const rawSym = String(t.symbol ?? t.instrumentId ?? '').trim().toUpperCase();
+      const clean: Array<{
+        tradeId: string;
+        instrumentId: string;
+        symbol: string;
+        provider: string;
+        timestampMs: number;
+        price: number;
+        qty: number;
+        quoteValue: number;
+        side: 'BUY' | 'SELL';
+        isBuyerMaker: boolean;
+      }> = [];
+      const nowMs = Date.now();
+      for (const t of ticks) {
+        if (!t || typeof t !== 'object') continue;
+        const price = Number(t.price);
+        const qty = Number(t.qty);
+        const timestampMs =
+          t.timestampMs === undefined || t.timestampMs === null ? nowMs : Number(t.timestampMs);
+        if (
+          !Number.isFinite(price) || price <= 0 ||
+          !Number.isFinite(qty) || qty < 0 ||
+          !Number.isFinite(timestampMs) || timestampMs <= 0
+        ) {
+          continue;
+        }
+        const rawInst = String(t.instrumentId ?? t.symbol ?? '').trim().toUpperCase().slice(0, 120);
+        const rawSym = String(t.symbol ?? t.instrumentId ?? '').trim().toUpperCase().slice(0, 64);
+        if (!rawInst || !rawSym) continue;
         const canonicalInst = feedMgr
           ? feedMgr.resolveCanonicalInstrumentId(rawInst, rawSym)
           : rawInst;
         const rawQuote = Number(t.quoteValue);
-        const safeQuote = Number.isFinite(rawQuote) && rawQuote > 0 ? rawQuote : price * qty;
-        return {
-          tradeId: String(t.tradeId ?? `${Date.now()}-${Math.random()}`),
+        const safeQuote =
+          Number.isFinite(rawQuote) && rawQuote > 0 ? rawQuote : price * qty;
+        clean.push({
+          tradeId: String(t.tradeId ?? `${nowMs}-${Math.random()}`).slice(0, 120),
           instrumentId: canonicalInst,
           symbol: rawSym,
-          provider: String(t.provider ?? 'LOCAL'),
-          timestampMs: Number(t.timestampMs ?? Date.now()),
+          provider: String(t.provider ?? 'LOCAL').trim().toUpperCase().slice(0, 40) || 'LOCAL',
+          timestampMs: Math.trunc(timestampMs),
           price,
           qty,
           quoteValue: safeQuote,
           side: (t.side === 'SELL' ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
           isBuyerMaker: Boolean(t.isBuyerMaker),
-        };
-      });
+        });
+      }
       const safeThreshold =
         typeof params?.largeOrderThreshold === 'number' &&
         Number.isFinite(params.largeOrderThreshold) &&
         params.largeOrderThreshold > 0
           ? params.largeOrderThreshold
           : undefined;
-      supervisor.ingestMarketTimeSales(clean, safeThreshold);
+      if (clean.length > 0) {
+        supervisor.ingestMarketTimeSales(clean, safeThreshold);
+      }
       return { ingested: clean.length };
     },
   );
@@ -2152,21 +2449,93 @@ export function registerIpcHandlers(
         price?: number;
         stopLoss?: number | null;
         takeProfit?: number | null;
+        productType?: string;
+        clientOrderId?: string;
+        allowDuplicateTap?: boolean;
       },
     ) => {
       const broker = parseTradingBroker(params?.broker);
+      const symbol = typeof params?.symbol === 'string' ? params.symbol.trim().slice(0, 64) : '';
+      if (!symbol) {
+        throw new Error('Order symbol is required.');
+      }
+      const qty = Number(params?.qty);
+      if (!Number.isFinite(qty) || qty <= 0) {
+        throw new Error('Order quantity must be a finite number greater than 0.');
+      }
+      const orderType: 'MARKET' | 'LIMIT' | 'STOP' =
+        params?.orderType === 'LIMIT' || params?.orderType === 'STOP' ? params.orderType : 'MARKET';
+      let safePrice: number | undefined;
+      if (params?.price !== undefined && params?.price !== null) {
+        if (typeof params.price !== 'number' || !Number.isFinite(params.price) || params.price <= 0) {
+          throw new Error('Order price must be a finite number greater than 0.');
+        }
+        safePrice = params.price;
+      } else if (orderType === 'LIMIT' || orderType === 'STOP') {
+        throw new Error(`${orderType} order requires a finite price greater than 0.`);
+      }
+
+      let safeStopLoss: number | null = null;
+      if (params?.stopLoss !== undefined && params?.stopLoss !== null) {
+        if (typeof params.stopLoss !== 'number' || !Number.isFinite(params.stopLoss) || params.stopLoss <= 0) {
+          throw new Error('Order stopLoss must be a finite number greater than 0.');
+        }
+        safeStopLoss = params.stopLoss;
+      }
+
+      let safeTakeProfit: number | null = null;
+      if (params?.takeProfit !== undefined && params?.takeProfit !== null) {
+        if (typeof params.takeProfit !== 'number' || !Number.isFinite(params.takeProfit) || params.takeProfit <= 0) {
+          throw new Error('Order takeProfit must be a finite number greater than 0.');
+        }
+        safeTakeProfit = params.takeProfit;
+      }
+
+      let safeProductType: 'INTRADAY' | 'CNC' | 'MARGIN' | 'BO' | 'CO' | undefined;
+      if (
+        params?.productType !== undefined &&
+        params?.productType !== null &&
+        String(params.productType).trim() !== ''
+      ) {
+        const upProd = String(params.productType).trim().toUpperCase() as
+          | 'INTRADAY'
+          | 'CNC'
+          | 'MARGIN'
+          | 'BO'
+          | 'CO';
+        if (!ALLOWED_ORDER_PRODUCT_TYPES.has(upProd)) {
+          throw new Error(`Unsupported productType: ${String(params.productType)}`);
+        }
+        safeProductType = upProd;
+      }
+
+      const safeClientOrderId =
+        typeof params?.clientOrderId === 'string' && params.clientOrderId.trim().length > 0
+          ? params.clientOrderId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36)
+          : undefined;
+
       return getTradingBrokerManager().placeOrder({
         broker,
-        symbol: String(params?.symbol || ''),
-        instrumentId: params?.instrumentId ? String(params.instrumentId) : undefined,
+        symbol,
+        instrumentId: params?.instrumentId ? String(params.instrumentId).trim().slice(0, 120) : undefined,
         side: params?.side === 'SELL' ? 'SELL' : 'BUY',
-        orderType:
-          params?.orderType === 'LIMIT' || params?.orderType === 'STOP' ? params.orderType : 'MARKET',
-        qty: Number(params?.qty || 0),
-        price: typeof params?.price === 'number' ? params.price : undefined,
-        stopLoss: typeof params?.stopLoss === 'number' ? params.stopLoss : null,
-        takeProfit: typeof params?.takeProfit === 'number' ? params.takeProfit : null,
+        orderType,
+        qty,
+        price: safePrice,
+        stopLoss: safeStopLoss,
+        takeProfit: safeTakeProfit,
+        ...(safeProductType ? { productType: safeProductType } : {}),
+        ...(safeClientOrderId ? { clientOrderId: safeClientOrderId } : {}),
+        ...(params?.allowDuplicateTap === true ? { allowDuplicateTap: true } : {}),
       });
+    },
+  );
+
+  handleSecure(
+    'trading-broker:get-open-orders',
+    async (_event, params: { broker: string }) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().fetchOpenOrders(broker);
     },
   );
 

@@ -78,6 +78,7 @@ export const LeftDrawingBar: React.FC = () => {
   const favoriteDrawingTools = useAppStore((s) => s.favoriteDrawingTools);
   const showFavoriteBar = useAppStore((s) => s.showFavoriteBar);
   const magnetEnabled = useAppStore((s) => s.magnetEnabled);
+  const magnetMode = useAppStore((s) => s.magnetMode);
   const drawingsLocked = useAppStore((s) => s.drawingsLocked);
   const drawingsHidden = useAppStore((s) => s.drawingsHidden);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
@@ -139,6 +140,7 @@ export const LeftDrawingBar: React.FC = () => {
   const toggleFavoriteDrawingTool = useAppStore((s) => s.toggleFavoriteDrawingTool);
   const toggleShowFavoriteBar = useAppStore((s) => s.toggleShowFavoriteBar);
   const toggleMagnet = useAppStore((s) => s.toggleMagnet);
+  const setMagnetMode = useAppStore((s) => s.setMagnetMode);
   const toggleDrawingsLocked = useAppStore((s) => s.toggleDrawingsLocked);
   const toggleDrawingsHidden = useAppStore((s) => s.toggleDrawingsHidden);
   const clearDrawings = useAppStore((s) => s.clearDrawings);
@@ -639,16 +641,25 @@ export const LeftDrawingBar: React.FC = () => {
       {/* DIVIDER 2 */}
       <div className="tool-sep" />
 
-      {/* 11. Magnet Mode */}
+      {/* 11. Magnet Mode (Click: toggle on/off; Right-Click: switch Weak / Strong OHLC Magnet) */}
       <div className="tool-btn-wrap">
         <button
           type="button"
           className={`tool-icon-btn ${magnetEnabled ? 'active' : ''}`}
           data-testid="drawing-toggle-magnet"
-          title={magnetEnabled ? 'Magnet: Enabled (Snap to OHLC)' : 'Magnet: Disabled'}
+          data-magnet-mode={magnetEnabled ? (magnetMode === 'strong' ? 'strong' : 'weak') : 'off'}
+          title={
+            magnetEnabled
+              ? `Magnet: ${magnetMode === 'strong' ? 'Strong' : 'Weak'} (Snap to OHLC · Right-click to switch Weak/Strong · Hold Ctrl to bypass)`
+              : 'Magnet: Disabled (Hold Ctrl while drawing for temporary OHLC snap)'
+          }
           aria-label="Toggle Magnet Snap"
           aria-pressed={magnetEnabled}
           onClick={toggleMagnet}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setMagnetMode(magnetMode === 'strong' ? 'weak' : 'strong');
+          }}
         >
           <MagnetToolIcon size={ICON_SIZE} strokeWidth={STROKE_WIDTH} />
         </button>

@@ -11,6 +11,8 @@ import {
   getNominalTimeframeDurationSec,
   isCandleSeriesContinuous,
   isForexMarketClosedAt,
+  isSecondsTimeframe,
+  isTickTimeframe,
   parseTimeframeInput,
 } from '../utils/timeframe';
 import { backendClient } from './backend-client';
@@ -125,6 +127,51 @@ function mergeDataGaps(existing: readonly DataGap[], incoming: readonly DataGap[
  * to `maxActiveCandles` with LRU eviction across series, visible-range protection,
  * live-candle protection, and automatic backward pagination/prefetch.
  */
+const ADJACENT_TIMEFRAME_MAP: Record<string, readonly Timeframe[]> = {
+  '1m': ['5m', '15m'],
+  '3m': ['5m', '15m'],
+  '5m': ['15m', '1h'],
+  '15m': ['1h', '4h'],
+  '30m': ['15m', '1h'],
+  '1h': ['15m', '4h'],
+  '2h': ['1h', '4h'],
+  '4h': ['1h', '1D'],
+  '6h': ['1h', '1D'],
+  '8h': ['1h', '1D'],
+  '12h': ['1h', '1D'],
+  '1d': ['4h', '1W'],
+  '1w': ['1D', '1M'],
+  '1mo': ['1D', '1W'],
+};
+
+export function getAdjacentTimeframes(timeframe: string): Timeframe[] {
+  const raw = String(timeframe || '').trim();
+  if (!raw || isSecondsTimeframe(raw) || isTickTimeframe(raw)) {
+    return [];
+  }
+  const parsed = parseTimeframeInput(raw);
+  const canonical = parsed?.canonical ?? raw;
+  const lookupKey = canonical === '1M' ? '1mo' : canonical.toLowerCase();
+  const mapped = ADJACENT_TIMEFRAME_MAP[lookupKey];
+  if (!mapped) return [];
+  return mapped.filter((tf) => tf !== canonical);
+}
+
+function detectRateLimitCooldownMs(message: string | null | undefined): number | null {
+  if (!message) return null;
+  if (!/(?:\b429\b|too many requests|rate[- ]?limit|cooling down|paused until)/i.test(message)) {
+    return null;
+  }
+  const secMatch = /(\d+)\s*s(?:\s+remaining|\b)/i.exec(message);
+  if (secMatch) {
+    const sec = Number(secMatch[1]);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.max(5_000, Math.min(180_000, sec * 1_000));
+    }
+  }
+  return 45_000;
+}
+
 export class HistoricalDataManager {
   private readonly config: HistoricalDataManagerConfig;
   private readonly seriesMap = new Map<string, HistoricalSeriesWindow>();
@@ -132,7 +179,13 @@ export class HistoricalDataManager {
   private readonly inFlightInitialLoads = new Map<string, Promise<HistoricalPageResult>>();
   private readonly inFlightCandleLoads = new Map<string, Promise<HistoricalPageResult>>();
   private readonly inFlightFootprintLoads = new Map<string, Promise<FootprintCandle[]>>();
+  private readonly initialLoadSeq = new Map<string, number>();
   private readonly pendingLiveUpdates = new Map<string, { candle: CanonicalCandle; completed?: CanonicalCandle; receivedAtMs: number }>();
+  private readonly providerRateLimitUntilMs = new Map<string, number>();
+  private idlePrewarmTimer: ReturnType<typeof setTimeout> | null = null;
+  private idlePrewarmAbort: AbortController | null = null;
+  private idlePrewarmVisibilityCleanup: (() => void) | null = null;
+  private idlePrewarmSeq = 0;
   private totalEvictedCandles = 0;
   private totalPaginationRequests = 0;
 
@@ -167,6 +220,29 @@ export class HistoricalDataManager {
   ): HistoricalSeriesWindow | null {
     const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
     return this.seriesMap.get(key) ?? null;
+  }
+
+  /**
+   * Stale-While-Revalidate non-destructive read for instant timeframe switching.
+   * Returns continuous cached candles even if older than 60s so UI renders in 0ms
+   * while MarketFeedManager refreshes the tail in the background.
+   */
+  public peekSwrSeriesWindow(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+  ): HistoricalSeriesWindow | null {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    const entry = this.seriesMap.get(key);
+    if (!entry || entry.candles.length === 0) return null;
+    const isContinuous = isCandleSeriesContinuous(
+      entry.candles,
+      timeframe,
+      instrumentIdOrSymbol,
+      entry.gaps,
+    );
+    if (!isContinuous) return null;
+    this.touchSeries(key, entry);
+    return entry;
   }
 
   public getSeriesWindow(
@@ -233,12 +309,179 @@ export class HistoricalDataManager {
   }
 
   public clear(): void {
+    this.cancelIdlePrewarm();
     this.seriesMap.clear();
     this.footprintMap.clear();
     this.inFlightInitialLoads.clear();
     this.inFlightCandleLoads.clear();
     this.inFlightFootprintLoads.clear();
+    this.initialLoadSeq.clear();
     this.pendingLiveUpdates.clear();
+    this.providerRateLimitUntilMs.clear();
+  }
+
+  public markRateLimitCooldown(instrumentIdOrSymbol?: string, durationMs = 45_000): void {
+    const providerKey = this.extractProviderTag(instrumentIdOrSymbol) || '__GLOBAL__';
+    const until = Date.now() + Math.max(1_000, durationMs);
+    this.providerRateLimitUntilMs.set(providerKey, Math.max(this.providerRateLimitUntilMs.get(providerKey) ?? 0, until));
+  }
+
+  public isRateLimitCooldownActive(instrumentIdOrSymbol?: string, nowMs = Date.now()): boolean {
+    const globalUntil = this.providerRateLimitUntilMs.get('__GLOBAL__') ?? 0;
+    if (globalUntil > nowMs) return true;
+    const providerKey = this.extractProviderTag(instrumentIdOrSymbol);
+    if (providerKey) {
+      return (this.providerRateLimitUntilMs.get(providerKey) ?? 0) > nowMs;
+    }
+    for (const until of this.providerRateLimitUntilMs.values()) {
+      if (until > nowMs) return true;
+    }
+    return false;
+  }
+
+  public clearRateLimitCooldown(instrumentIdOrSymbol?: string): void {
+    if (!instrumentIdOrSymbol) {
+      this.providerRateLimitUntilMs.clear();
+      return;
+    }
+    const providerKey = this.extractProviderTag(instrumentIdOrSymbol);
+    if (providerKey) {
+      this.providerRateLimitUntilMs.delete(providerKey);
+    }
+    this.providerRateLimitUntilMs.delete('__GLOBAL__');
+  }
+
+  public isIdlePrewarmPending(): boolean {
+    return this.idlePrewarmTimer !== null || (this.idlePrewarmAbort !== null && !this.idlePrewarmAbort.signal.aborted);
+  }
+
+  public cancelIdlePrewarm(): void {
+    this.idlePrewarmSeq += 1;
+    if (this.idlePrewarmTimer !== null) {
+      clearTimeout(this.idlePrewarmTimer);
+      this.idlePrewarmTimer = null;
+    }
+    if (this.idlePrewarmVisibilityCleanup) {
+      this.idlePrewarmVisibilityCleanup();
+      this.idlePrewarmVisibilityCleanup = null;
+    }
+    if (this.idlePrewarmAbort) {
+      this.idlePrewarmAbort.abort();
+      this.idlePrewarmAbort = null;
+    }
+  }
+
+  /**
+   * Gently pre-warms 1-2 adjacent timeframes after the active chart stays idle (~2.5s),
+   * canceling immediately on symbol/timeframe switch, Replay mode, hidden tabs, or 429 cooldowns.
+   */
+  public scheduleIdleAdjacentPrewarm(params: {
+    instrumentId?: string;
+    symbol: string;
+    timeframe: Timeframe;
+    limit?: number;
+    delayMs?: number;
+    isReplayActive?: () => boolean;
+    isRateLimitActive?: () => boolean;
+  }): () => void {
+    this.cancelIdlePrewarm();
+
+    const adjacent = getAdjacentTimeframes(params.timeframe);
+    if (adjacent.length === 0) {
+      return () => {};
+    }
+    const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
+    if (!identity) {
+      return () => {};
+    }
+
+    const mySeq = this.idlePrewarmSeq;
+    const abortCtrl = new AbortController();
+    this.idlePrewarmAbort = abortCtrl;
+    const waitMs = Math.max(0, params.delayMs ?? 2_500);
+
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const onVisibilityChange = () => {
+        if (document.hidden && this.idlePrewarmSeq === mySeq) {
+          this.cancelIdlePrewarm();
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibilityChange);
+      this.idlePrewarmVisibilityCleanup = () => {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      };
+    }
+
+    const shouldSkip = (): boolean => {
+      if (abortCtrl.signal.aborted || this.idlePrewarmSeq !== mySeq) return true;
+      if (typeof document !== 'undefined' && document.hidden) return true;
+      if (params.isReplayActive?.()) return true;
+      if (params.isRateLimitActive?.()) return true;
+      // Skip if ANY upstream feed is in HTTP 429 rate-limit cooldown
+      if (this.isRateLimitCooldownActive()) return true;
+      return false;
+    };
+
+    const run = async () => {
+      this.idlePrewarmTimer = null;
+      if (shouldSkip() || this.inFlightInitialLoads.size > 0) {
+        if (this.idlePrewarmSeq === mySeq) this.cancelIdlePrewarm();
+        return;
+      }
+      const targets = adjacent.slice(0, 2);
+      for (let i = 0; i < targets.length; i += 1) {
+        const adjTf = targets[i];
+        if (shouldSkip()) break;
+        if (this.getSeriesWindow(identity, adjTf)) {
+          continue;
+        }
+        try {
+          await this.loadInitialWindow({
+            instrumentId: params.instrumentId,
+            symbol: params.symbol,
+            timeframe: adjTf,
+            limit: params.limit,
+            staleWhileRevalidate: true,
+            priority: 'low',
+            signal: abortCtrl.signal,
+          });
+        } catch {
+          // Gentle pre-warm never surfaces errors to active UI
+        }
+        if (i + 1 < targets.length && !shouldSkip()) {
+          await new Promise<void>((resolve) => {
+            const onAbort = () => {
+              clearTimeout(gapTimer);
+              resolve();
+            };
+            const gapTimer = setTimeout(() => {
+              abortCtrl.signal.removeEventListener('abort', onAbort);
+              resolve();
+            }, 250);
+            abortCtrl.signal.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+      }
+      if (this.idlePrewarmAbort === abortCtrl) {
+        this.idlePrewarmAbort = null;
+      }
+      if (this.idlePrewarmSeq === mySeq && this.idlePrewarmVisibilityCleanup) {
+        this.idlePrewarmVisibilityCleanup();
+        this.idlePrewarmVisibilityCleanup = null;
+      }
+    };
+
+    this.idlePrewarmTimer = setTimeout(() => {
+      void run();
+    }, waitMs);
+
+    return () => {
+      if (this.idlePrewarmSeq === mySeq) {
+        this.cancelIdlePrewarm();
+      } else {
+        abortCtrl.abort();
+      }
+    };
   }
 
   private touchSeries(key: string, entry: HistoricalSeriesWindow): void {
@@ -340,9 +583,30 @@ export class HistoricalDataManager {
     timeframe: Timeframe;
     limit?: number;
     bypassCache?: boolean;
+    staleWhileRevalidate?: boolean;
+    priority?: 'high' | 'low';
+    ownerId?: string;
+    signal?: AbortSignal;
   }): Promise<HistoricalPageResult> {
+    if (params.priority !== 'low') {
+      this.cancelIdlePrewarm();
+    }
     const identity = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.makeSeriesKey(identity, params.timeframe);
+    if (params.signal?.aborted) {
+      const current = this.seriesMap.get(key);
+      return {
+        candles: current?.candles ?? [],
+        gaps: current?.gaps ?? [],
+        coverage: current?.coverage ?? null,
+        hasMoreBefore: current?.hasMoreBefore ?? false,
+        hasMoreAfter: current?.hasMoreAfter ?? false,
+        addedCount: 0,
+        evictedCount: 0,
+        fetchDurationMs: 0,
+        error: current?.lastError ?? null,
+      };
+    }
 
     // Ensure higher timeframes (including custom multi-day/week/month) load deep historical windows immediately
     const parsedTf = parseTimeframeInput(params.timeframe);
@@ -362,7 +626,6 @@ export class HistoricalDataManager {
 
     // Instant Cache-First Return: If the series window is already in memory and satisfies any requested limit,
     // return it immediately (0ms latency), allowing chart and timeframe to switch instantaneously!
-    let evictedStaleOrShort = false;
     if (!params.bypassCache) {
       const existing = this.seriesMap.get(key);
       if (existing && existing.candles.length > 0) {
@@ -418,14 +681,16 @@ export class HistoricalDataManager {
             error: existing.lastError,
           };
         } else {
-          // Stale or gapped series: invalidate from seriesMap so fresh data is retrieved!
-          this.seriesMap.delete(key);
-          evictedStaleOrShort = true;
+          // Stale or gapped series: invalidate from seriesMap only when gapped/undersized;
+          // if simply stale (> 60s), keep for SWR display and revalidate via backendClient/feedManager.
+          if (!isContinuous) {
+            this.seriesMap.delete(key);
+          }
         }
       }
     }
 
-    const effectiveBypassCache = Boolean(params.bypassCache || evictedStaleOrShort);
+    const effectiveBypassCache = Boolean(params.bypassCache);
     const inflightInitKey = `${key}::${targetLimit}`;
     if (!effectiveBypassCache) {
       const existingLoad = this.inFlightInitialLoads.get(inflightInitKey);
@@ -434,21 +699,95 @@ export class HistoricalDataManager {
       }
     }
 
+    const reqSeq = (this.initialLoadSeq.get(key) ?? 0) + 1;
+    this.initialLoadSeq.set(key, reqSeq);
+
     const executeLoad = async (): Promise<HistoricalPageResult> => {
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const loadStartedAtMs = Date.now();
 
-      const resp = await backendClient.fetchCandles({
-        instrumentId: params.instrumentId,
-        symbol: params.symbol,
-        timeframe: params.timeframe,
-        limit: targetLimit,
-        bypassCache: effectiveBypassCache,
-        autoBackfill: true,
-      });
+      if (params.priority === 'low' && this.isRateLimitCooldownActive(identity)) {
+        const current = this.seriesMap.get(key);
+        return {
+          candles: current?.candles ?? [],
+          gaps: current?.gaps ?? [],
+          coverage: current?.coverage ?? null,
+          hasMoreBefore: current?.hasMoreBefore ?? false,
+          hasMoreAfter: current?.hasMoreAfter ?? false,
+          addedCount: 0,
+          evictedCount: 0,
+          fetchDurationMs: 0,
+          error: null,
+        };
+      }
+
+      let resp: Awaited<ReturnType<typeof backendClient.fetchCandles>>;
+      try {
+        resp = await backendClient.fetchCandles({
+          instrumentId: params.instrumentId,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          limit: targetLimit,
+          bypassCache: effectiveBypassCache,
+          autoBackfill: true,
+          ...(params.staleWhileRevalidate !== undefined
+            ? { staleWhileRevalidate: params.staleWhileRevalidate }
+            : {}),
+          ...(params.priority ? { priority: params.priority } : {}),
+          ...(params.ownerId ? { ownerId: params.ownerId } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const cooldownMs = detectRateLimitCooldownMs(msg);
+        if (cooldownMs !== null) {
+          this.markRateLimitCooldown(identity, cooldownMs);
+        }
+        if (
+          params.signal?.aborted ||
+          this.initialLoadSeq.get(key) !== reqSeq ||
+          /AbortError|superseded/i.test(msg)
+        ) {
+          const current = this.seriesMap.get(key);
+          return {
+            candles: current?.candles ?? [],
+            gaps: current?.gaps ?? [],
+            coverage: current?.coverage ?? null,
+            hasMoreBefore: current?.hasMoreBefore ?? false,
+            hasMoreAfter: current?.hasMoreAfter ?? false,
+            addedCount: 0,
+            evictedCount: 0,
+            fetchDurationMs:
+              (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0,
+            error: current?.lastError ?? null,
+          };
+        }
+        throw err;
+      }
+
+      const respCooldownMs = detectRateLimitCooldownMs(resp.error);
+      if (respCooldownMs !== null) {
+        this.markRateLimitCooldown(identity, respCooldownMs);
+      }
 
       const fetchDurationMs =
         (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+
+      // Discard stale or aborted responses overtaken by a newer loadInitialWindow or switch.
+      if (params.signal?.aborted || this.initialLoadSeq.get(key) !== reqSeq) {
+        const current = this.seriesMap.get(key);
+        return {
+          candles: current?.candles ?? [],
+          gaps: current?.gaps ?? [],
+          coverage: current?.coverage ?? null,
+          hasMoreBefore: current?.hasMoreBefore ?? false,
+          hasMoreAfter: current?.hasMoreAfter ?? false,
+          addedCount: 0,
+          evictedCount: 0,
+          fetchDurationMs,
+          error: current?.lastError ?? null,
+        };
+      }
+
       let sorted = mergeSortedCandles([], resp.candles ?? []);
       const pending = this.pendingLiveUpdates.get(key);
       if (
@@ -502,13 +841,26 @@ export class HistoricalDataManager {
       };
     };
 
-    if (params.bypassCache) {
-      return executeLoad();
-    }
+    let onAbort: (() => void) | undefined;
     const promise = executeLoad().finally(() => {
-      this.inFlightInitialLoads.delete(inflightInitKey);
+      if (onAbort && params.signal) {
+        params.signal.removeEventListener('abort', onAbort);
+      }
+      if (this.inFlightInitialLoads.get(inflightInitKey) === promise) {
+        this.inFlightInitialLoads.delete(inflightInitKey);
+      }
     });
-    this.inFlightInitialLoads.set(inflightInitKey, promise);
+    if (!params.bypassCache) {
+      this.inFlightInitialLoads.set(inflightInitKey, promise);
+      if (params.signal) {
+        onAbort = () => {
+          if (this.inFlightInitialLoads.get(inflightInitKey) === promise) {
+            this.inFlightInitialLoads.delete(inflightInitKey);
+          }
+        };
+        params.signal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
     return promise;
   }
 
@@ -724,6 +1076,132 @@ export class HistoricalDataManager {
     };
   }
 
+  private extractProviderTag(raw?: string | null): string | null {
+    const upper = (raw ?? '').trim().toUpperCase();
+    if (!upper) return null;
+    if (upper.includes(':')) {
+      const head = upper.split(':')[0] ?? '';
+      return head.split('_')[0] || head || null;
+    }
+    const knownProviders = [
+      'BINANCE',
+      'COINDCX',
+      'FYERS',
+      'EXNESS',
+      'DUKASCOPY',
+      'DELTA',
+      'BYBIT',
+      'OANDA',
+      'OKX',
+      'UPSTOX',
+      'ZERODHA',
+      'KITE',
+    ];
+    for (const p of knownProviders) {
+      if (upper === p || upper.startsWith(`${p}_`)) {
+        return p;
+      }
+    }
+    return null;
+  }
+
+  private resolveIncomingProvider(
+    instrumentIdOrSymbol: string,
+    candle?: Pick<CanonicalCandle, 'instrumentId' | 'provider' | 'productType' | 'source'> | null,
+  ): string | null {
+    return (
+      this.extractProviderTag(instrumentIdOrSymbol.includes(':') ? instrumentIdOrSymbol : null) ??
+      this.extractProviderTag(candle?.instrumentId) ??
+      this.extractProviderTag(candle?.provider) ??
+      this.extractProviderTag(candle?.source)
+    );
+  }
+
+  private resolveEntryProvider(entry: HistoricalSeriesWindow): string | null {
+    const sample =
+      entry.liveCandle ??
+      (entry.candles.length > 0 ? entry.candles[entry.candles.length - 1] : null);
+    return (
+      this.extractProviderTag(entry.instrumentId.includes(':') ? entry.instrumentId : null) ??
+      this.extractProviderTag(sample?.instrumentId) ??
+      this.extractProviderTag(sample?.provider) ??
+      this.extractProviderTag(sample?.source)
+    );
+  }
+
+  private hasProviderConflict(
+    instrumentIdOrSymbol: string,
+    candle: Pick<CanonicalCandle, 'instrumentId' | 'provider' | 'productType' | 'source'> | null | undefined,
+    entry: HistoricalSeriesWindow,
+  ): boolean {
+    const sample =
+      entry.liveCandle ??
+      (entry.candles.length > 0 ? entry.candles[entry.candles.length - 1] : null);
+    const incomingInst = (candle?.instrumentId ?? (instrumentIdOrSymbol.includes(':') ? instrumentIdOrSymbol : '')).trim().toUpperCase();
+    const entryInst = (entry.instrumentId.includes(':') ? entry.instrumentId : (sample?.instrumentId ?? '')).trim().toUpperCase();
+    if (incomingInst.includes(':') && entryInst.includes(':') && incomingInst !== entryInst) {
+      return true;
+    }
+    const incomingProd = candle?.productType?.trim().toUpperCase();
+    const entryProd = sample?.productType?.trim().toUpperCase();
+    if (incomingProd && entryProd && incomingProd !== entryProd) {
+      return true;
+    }
+    const incomingProvider = this.resolveIncomingProvider(instrumentIdOrSymbol, candle);
+    const entryProvider = this.resolveEntryProvider(entry);
+    if (incomingProvider && entryProvider && incomingProvider !== entryProvider) {
+      return true;
+    }
+    return false;
+  }
+
+  private findCompatibleSeriesEntry(
+    instrumentIdOrSymbol: string,
+    timeframe: string,
+    candle?: Pick<CanonicalCandle, 'instrumentId' | 'provider' | 'productType' | 'source'> | null,
+  ): HistoricalSeriesWindow | undefined {
+    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    const exact = this.seriesMap.get(key);
+    if (exact) {
+      return this.hasProviderConflict(instrumentIdOrSymbol, candle, exact) ? undefined : exact;
+    }
+
+    const candleInstId = candle?.instrumentId?.trim().toUpperCase();
+    if (candleInstId && candleInstId.includes(':')) {
+      const qualified = this.seriesMap.get(this.makeSeriesKey(candleInstId, timeframe));
+      if (qualified && !this.hasProviderConflict(instrumentIdOrSymbol, candle, qualified)) {
+        return qualified;
+      }
+    }
+
+    // Qualified ID (e.g. 'BINANCE:SPOT:BTCUSDT') may match a series initially loaded under
+    // its bare symbol ('BTCUSDT::1m') only if provider/product metadata matches without conflict;
+    // it never falls back to another provider's composite key.
+    if (instrumentIdOrSymbol.includes(':') || (candleInstId && candleInstId.includes(':'))) {
+      const refId = instrumentIdOrSymbol.includes(':') ? instrumentIdOrSymbol : (candleInstId as string);
+      const parts = refId.split(':');
+      const bareEntry = this.seriesMap.get(this.makeSeriesKey(parts[parts.length - 1], timeframe));
+      if (bareEntry && !this.hasProviderConflict(instrumentIdOrSymbol, candle, bareEntry)) {
+        return bareEntry;
+      }
+      return undefined;
+    }
+
+    // Bare symbol lookup (e.g. 'BTCUSDT'): allow matching a single unambiguous series entry
+    // only when provider metadata agrees (or is neutral) and no competing provider matches.
+    const upperBare = instrumentIdOrSymbol.trim().toUpperCase();
+    const tfSuffix = `::${timeframe}`;
+    const matches: HistoricalSeriesWindow[] = [];
+    for (const [k, v] of this.seriesMap.entries()) {
+      if (!k.endsWith(tfSuffix)) continue;
+      const prefix = k.slice(0, -tfSuffix.length);
+      if (prefix !== upperBare && !prefix.endsWith(`:${upperBare}`)) continue;
+      if (this.hasProviderConflict(instrumentIdOrSymbol, candle, v)) continue;
+      matches.push(v);
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
   /**
    * Apply a live WebSocket candle update without overwriting older paginated history
    * and without evicting the live candle.
@@ -740,39 +1218,21 @@ export class HistoricalDataManager {
     appliedCandle?: CanonicalCandle | null;
     appliedCompletedCandle?: CanonicalCandle | null;
   } {
-    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
-    if (this.pendingLiveUpdates.has(key)) {
-      this.pendingLiveUpdates.delete(key);
+    const entry = this.findCompatibleSeriesEntry(instrumentIdOrSymbol, timeframe, candle);
+    const pendingKey = entry?.key ?? this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    if (this.pendingLiveUpdates.has(pendingKey)) {
+      this.pendingLiveUpdates.delete(pendingKey);
     } else if (this.pendingLiveUpdates.size >= Math.max(32, this.config.maxCachedSeries * 4)) {
       const oldestPending = this.pendingLiveUpdates.keys().next().value;
       if (oldestPending !== undefined) {
         this.pendingLiveUpdates.delete(oldestPending);
       }
     }
-    this.pendingLiveUpdates.set(key, {
+    this.pendingLiveUpdates.set(pendingKey, {
       candle,
       completed: completedCandle,
       receivedAtMs: Date.now(),
     });
-    let entry = this.seriesMap.get(key);
-    if (!entry) {
-      if (instrumentIdOrSymbol.includes(':')) {
-        const parts = instrumentIdOrSymbol.split(':');
-        const altKey = this.makeSeriesKey(parts[parts.length - 1], timeframe);
-        entry = this.seriesMap.get(altKey);
-      } else {
-        const tfSuffix = `::${timeframe.trim()}`;
-        for (const [k, v] of this.seriesMap.entries()) {
-          if (k.endsWith(tfSuffix)) {
-            const prefix = k.slice(0, -tfSuffix.length);
-            if (prefix === instrumentIdOrSymbol.toUpperCase() || prefix.endsWith(`:${instrumentIdOrSymbol.toUpperCase()}`)) {
-              entry = v;
-              break;
-            }
-          }
-        }
-      }
-    }
     if (!entry) {
       return {
         updatedWindow: false,
@@ -803,7 +1263,7 @@ export class HistoricalDataManager {
       : null;
     entry.liveCandle = mergedLive;
     this.enforceWindowBudget(entry, visibleRange);
-    this.touchSeries(key, entry);
+    this.touchSeries(entry.key, entry);
     return {
       updatedWindow: true,
       candles: entry.candles,
@@ -821,22 +1281,31 @@ export class HistoricalDataManager {
     if (!reconciled || reconciled.length === 0) {
       return { updatedWindow: false, candles: null };
     }
-    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
-    let entry = this.seriesMap.get(key);
-    if (!entry && instrumentIdOrSymbol.includes(':')) {
-      const parts = instrumentIdOrSymbol.split(':');
-      entry = this.seriesMap.get(this.makeSeriesKey(parts[parts.length - 1], timeframe));
+    let reconciledTail = reconciled[reconciled.length - 1];
+    for (const c of reconciled) {
+      if (c.openTimeMs >= reconciledTail.openTimeMs) {
+        reconciledTail = c;
+      }
     }
+    const entry = this.findCompatibleSeriesEntry(instrumentIdOrSymbol, timeframe, reconciledTail);
     if (!entry) {
       return { updatedWindow: false, candles: null };
     }
-    entry.liveCandle = reconciled[reconciled.length - 1];
     if (entry.hasMoreAfter) {
       return { updatedWindow: false, candles: null };
     }
     entry.candles = mergeSortedCandles(entry.candles, reconciled);
+    if (
+      reconciledTail &&
+      (!entry.liveCandle || reconciledTail.openTimeMs >= entry.liveCandle.openTimeMs)
+    ) {
+      entry.liveCandle =
+        entry.liveCandle && entry.liveCandle.openTimeMs === reconciledTail.openTimeMs
+          ? mergeCandlePreservingRange(entry.liveCandle, reconciledTail)
+          : reconciledTail;
+    }
     this.enforceWindowBudget(entry, visibleRange);
-    this.touchSeries(key, entry);
+    this.touchSeries(entry.key, entry);
     return { updatedWindow: true, candles: entry.candles };
   }
 

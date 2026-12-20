@@ -103,7 +103,11 @@ export function parseTimeframeInput(raw: string): ParsedTimeframe | null {
 
   const bareDigits = /^([1-9][0-9]{0,5})$/.exec(trimmed);
   if (bareDigits) {
-    return buildCanonicalTimeframe(Number(bareDigits[1]), 'm');
+    const mins = Number(bareDigits[1]);
+    if (mins >= 60 && mins % 60 === 0 && mins / 60 <= MAX_BY_UNIT.h) {
+      return buildCanonicalTimeframe(mins / 60, 'h');
+    }
+    return buildCanonicalTimeframe(mins, 'm');
   }
 
   const withNumber = /^([1-9][0-9]{0,5})([A-Za-z]+)$/.exec(trimmed);
@@ -279,14 +283,170 @@ function padTwo(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
+export interface CandleCountdownMarketContext {
+  symbol?: string | null;
+  provider?: string | null;
+  instrumentId?: string | null;
+  assetCategory?: string | null;
+}
+
+const CRYPTO_247_BASES = new Set([
+  'BTC', 'ETH', 'SOL', 'XRP', 'BNB', 'LTC', 'DOGE', 'ADA', 'AVAX', 'LINK', 'DOT',
+  'MATIC', 'POL', 'BCH', 'XLM', 'UNI', 'ATOM', 'TRX', 'TON', 'NEAR', 'SUI', 'APT',
+  'ARB', 'OP', 'SHIB', 'PEPE', 'AAVE', 'FIL', 'ETC', 'ICP',
+]);
+
+const KNOWN_FX_FIAT_OR_METAL_CODES = new Set([
+  'USD', 'EUR', 'GBP', 'JPY', 'CHF', 'AUD', 'NZD', 'CAD',
+  'CNH', 'CNY', 'HKD', 'SGD', 'SEK', 'NOK', 'DKK', 'MXN',
+  'ZAR', 'TRY', 'PLN', 'HUF', 'CZK', 'ILS', 'THB',
+  'XAU', 'XAG', 'XPT', 'XPD',
+]);
+
+const KNOWN_CFD_FOREX_SYMBOLS = new Set([
+  'USOIL', 'UKOIL', 'BRENT', 'BRENTUSD', 'WTI', 'WTIUSD', 'XTIUSD', 'XBRUSD', 'NGAS', 'XNGUSD',
+  'US30', 'US500', 'USTEC', 'SPX500', 'NAS100', 'US100', 'GER40', 'DE40', 'UK100', 'JP225',
+  'FRA40', 'AUS200', 'HK50', 'ESP35', 'EU50', 'EUSTX50', 'USDX', 'DXY',
+]);
+
+const FOREX_NY_PROVIDERS = new Set(['EXNESS_API', 'EXNESS', 'SWISSQUOTE', 'DUKASCOPY', 'FOREX', 'OANDA']);
+
+function extractNormalizedBareForexSymbol(symbolOrId: string): string {
+  const upper = String(symbolOrId || '').trim().toUpperCase();
+  const bare = upper.includes(':') ? upper.split(':').pop() ?? upper : upper;
+  return bare.replace(/[^A-Z0-9]/g, '').replace(/[MCZ]$/, '');
+}
+
+function isCrypto247IdentityOrSymbol(raw: string): boolean {
+  const upper = String(raw || '').trim().toUpperCase();
+  if (
+    upper.startsWith('BINANCE:') ||
+    upper.startsWith('COINDCX:') ||
+    upper.startsWith('BYBIT:') ||
+    upper.startsWith('OKX:') ||
+    upper.startsWith('KUCOIN:') ||
+    upper.startsWith('DERIBIT:') ||
+    upper.includes(':CRYPTO:')
+  ) {
+    return true;
+  }
+  const bare = extractNormalizedBareForexSymbol(upper);
+  if (bare.endsWith('USDT') || bare.endsWith('USDC') || bare.endsWith('BUSD') || bare.endsWith('INR')) {
+    return true;
+  }
+  if (bare.endsWith('USD') && bare.length > 3 && CRYPTO_247_BASES.has(bare.slice(0, -3))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns `true` for Forex / Metals / Energy / Index CFD instruments following DST-aware
+ * NY 17:00 rollover scheduling (`22:00 UTC` EST / `21:00 UTC` EDT), excluding 24/7 crypto & Indian markets.
+ */
+export function isForexNyInstrument(
+  ctxOrId?: CandleCountdownMarketContext | string | null,
+): boolean {
+  if (!ctxOrId) return false;
+  const ctx: CandleCountdownMarketContext =
+    typeof ctxOrId === 'string' ? { instrumentId: ctxOrId, symbol: ctxOrId } : ctxOrId;
+  const instUpper = String(ctx.instrumentId || '').trim().toUpperCase();
+  const symUpper = String(ctx.symbol || '').trim().toUpperCase();
+  const provUpper = String(ctx.provider || '').trim().toUpperCase();
+  const catUpper = String(ctx.assetCategory || '').trim().toUpperCase();
+
+  if (
+    instUpper.startsWith('FYERS:') ||
+    instUpper.startsWith('NSE:') ||
+    instUpper.startsWith('BSE:') ||
+    instUpper.startsWith('MCX:') ||
+    provUpper === 'FYERS'
+  ) {
+    return false;
+  }
+  if (catUpper === 'CRYPTO' || isCrypto247IdentityOrSymbol(instUpper) || isCrypto247IdentityOrSymbol(symUpper)) {
+    return false;
+  }
+  if (
+    FOREX_NY_PROVIDERS.has(provUpper) ||
+    catUpper === 'FOREX' ||
+    catUpper === 'METALS' ||
+    catUpper === 'COMMODITY' ||
+    catUpper === 'ENERGY'
+  ) {
+    return true;
+  }
+  if (
+    instUpper.startsWith('EXNESS:') ||
+    instUpper.startsWith('SWISSQUOTE:') ||
+    instUpper.startsWith('DUKASCOPY:') ||
+    instUpper.startsWith('FOREX:') ||
+    instUpper.startsWith('OANDA:') ||
+    instUpper.includes(':FOREX:') ||
+    instUpper.includes(':METALS:') ||
+    instUpper.includes(':COMMODITY:') ||
+    instUpper.includes(':CFD:')
+  ) {
+    return true;
+  }
+  const bare = extractNormalizedBareForexSymbol(symUpper || instUpper);
+  if (KNOWN_CFD_FOREX_SYMBOLS.has(bare)) return true;
+  if (bare.length === 6) {
+    return KNOWN_FX_FIAT_OR_METAL_CODES.has(bare.slice(0, 3)) && KNOWN_FX_FIAT_OR_METAL_CODES.has(bare.slice(3, 6));
+  }
+  return false;
+}
+
+export function getForexNyTradingDayStartMs(tsMs: number): number {
+  const dt = new Date(tsMs);
+  const todayMidUtcMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  const todayRolloverHour = getUsDstNyRolloverUtcHour(todayMidUtcMs + 12 * 3_600_000);
+  const todayRolloverMs = todayMidUtcMs + todayRolloverHour * 3_600_000;
+  if (tsMs >= todayRolloverMs) {
+    return todayRolloverMs;
+  }
+  const prevMidUtcMs = todayMidUtcMs - 86_400_000;
+  const prevRolloverHour = getUsDstNyRolloverUtcHour(prevMidUtcMs + 12 * 3_600_000);
+  return prevMidUtcMs + prevRolloverHour * 3_600_000;
+}
+
+export function alignForexMultiHourBucketOpenMs(tsMs: number, tfMs: number): number {
+  if (!Number.isFinite(tsMs) || tfMs <= 3_600_000 || tfMs >= 86_400_000) {
+    return Math.floor(tsMs / Math.max(1, tfMs)) * Math.max(1, tfMs);
+  }
+  const nyStartMs = getForexNyTradingDayStartMs(tsMs);
+  const offset = Math.max(0, tsMs - nyStartMs);
+  return nyStartMs + Math.floor(offset / tfMs) * tfMs;
+}
+
+export function getForexMultiHourBucketCloseMs(tsMs: number, tfMs: number): number {
+  const bucketOpenMs = alignForexMultiHourBucketOpenMs(tsMs, tfMs);
+  if (tfMs > 3_600_000 && tfMs < 86_400_000 && 86_400_000 % tfMs !== 0) {
+    const nyStartMs = getForexNyTradingDayStartMs(bucketOpenMs);
+    const nextMidUtcMs = Date.UTC(
+      new Date(nyStartMs).getUTCFullYear(),
+      new Date(nyStartMs).getUTCMonth(),
+      new Date(nyStartMs).getUTCDate() + 1,
+    );
+    const nextRolloverHour = getUsDstNyRolloverUtcHour(nextMidUtcMs + 12 * 3_600_000);
+    const nextRolloverMs = nextMidUtcMs + nextRolloverHour * 3_600_000;
+    if (nextRolloverMs > bucketOpenMs && bucketOpenMs + tfMs > nextRolloverMs) {
+      return nextRolloverMs;
+    }
+  }
+  return bucketOpenMs + Math.max(1, tfMs);
+}
+
 /**
  * Computes formatted time remaining until the active candle closes.
- * Matches TradingView price scale countdown format (MM:SS for <1h, HH:MM:SS for >=1h).
+ * Matches TradingView price scale countdown format (MM:SS for <1h, HH:MM:SS for >=1h),
+ * using NY 17:00 DST-aware rollover buckets for Forex/CFD multi-hour and daily charts.
  */
 export function formatCandleCloseCountdown(
   timeframe: string,
   latestCandleOpenTimeMs: number | null,
   nowMs: number = Date.now(),
+  marketContext?: CandleCountdownMarketContext | string | null,
 ): string | null {
   const parsed = parseTimeframeInput(timeframe);
   if (!parsed) return null;
@@ -294,6 +454,7 @@ export function formatCandleCloseCountdown(
     return `${parsed.count} T`;
   }
 
+  const isForexNy = isForexNyInstrument(marketContext);
   let nextCloseMs: number;
   if (parsed.unit === 'M') {
     const baseDate =
@@ -309,6 +470,22 @@ export function formatCandleCloseCountdown(
   } else {
     const intervalMs = parsed.count * UNIT_DURATION_SEC[parsed.unit] * 1000;
     if (
+      isForexNy &&
+      parsed.unit === 'h' &&
+      intervalMs > 3_600_000 &&
+      intervalMs < 86_400_000 &&
+      intervalMs % 3_600_000 === 0
+    ) {
+      nextCloseMs = getForexMultiHourBucketCloseMs(nowMs, intervalMs);
+    } else if (isForexNy && parsed.unit === 'D' && parsed.count === 1) {
+      const currentStartMs = getForexNyTradingDayStartMs(nowMs);
+      const nextMidUtcMs = Date.UTC(
+        new Date(currentStartMs).getUTCFullYear(),
+        new Date(currentStartMs).getUTCMonth(),
+        new Date(currentStartMs).getUTCDate() + 1,
+      );
+      nextCloseMs = nextMidUtcMs + getUsDstNyRolloverUtcHour(nextMidUtcMs + 12 * 3_600_000) * 3_600_000;
+    } else if (
       latestCandleOpenTimeMs !== null &&
       Number.isFinite(latestCandleOpenTimeMs) &&
       latestCandleOpenTimeMs > 0 &&
@@ -383,7 +560,7 @@ function extractBareSymbol(identityKey: string): string {
   return parts[parts.length - 1] || upper;
 }
 
-function getUsDstNyRolloverUtcHour(tsMs: number): 21 | 22 {
+export function getUsDstNyRolloverUtcHour(tsMs: number): 21 | 22 {
   const dt = new Date(tsMs);
   const year = dt.getUTCFullYear();
   const marchFirstDow = new Date(Date.UTC(year, 2, 1)).getUTCDay();
@@ -403,6 +580,14 @@ export function isForexMarketClosedAt(nowMs: number, latestCandleMs: number, ide
   const latestDt = new Date(latestCandleMs);
   const dow = nowDt.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
   const hr = nowDt.getUTCHours();
+  const nyOffsetMs = (rolloverHour === 21 ? -4 : -5) * 3_600_000;
+  const nyDt = new Date(nowMs + nyOffsetMs);
+  const nyMm = nyDt.getUTCMonth() + 1;
+  const nyDd = nyDt.getUTCDate();
+  const isForexHoliday = (nyMm === 12 && nyDd === 25) || (nyMm === 1 && nyDd === 1);
+  if (isForexHoliday) {
+    return nowMs - latestCandleMs <= 108 * 3_600_000;
+  }
   const inWeekend = (dow === 5 && hr >= rolloverHour) || dow === 6 || (dow === 0 && hr < rolloverHour);
   if (!inWeekend) return false;
   const isFridayBar = latestDt.getUTCDay() === 5;

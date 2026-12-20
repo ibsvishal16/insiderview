@@ -1055,7 +1055,9 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({
       });
       showTradeNotice(
         result.ok
-          ? `${orderType} ${orderSide} @ ${price} routed to ${result.routedTo}.`
+          ? result.isAmo && result.message
+            ? result.message
+            : `${orderType} ${orderSide} @ ${price} routed to ${result.routedTo}.`
           : result.reason || 'Order was blocked.',
       );
     },
@@ -1106,7 +1108,11 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({
     const reverseEntryRef =
       (reverseSide === 'BUY' ? orderbook?.bestAsk : orderbook?.bestBid) ?? exitPrice;
     const reverseQty = activePosition.qty;
-    closePaperPosition(activePosition.id, exitPrice, 'CLOSE_MARKET');
+    const closeRes = closePaperPosition(activePosition.id, exitPrice, 'CLOSE_MARKET');
+    if (closeRes && !closeRes.ok) {
+      showTradeNotice(closeRes.reason || 'Market is closed — position cannot be reversed now.');
+      return;
+    }
     const pipSize = activeInstrument?.pipSize || (targetSymbol.includes('BTC') ? 0.5 : 0.01);
     const stopLoss =
       isBracketEnabled && slTicks > 0
@@ -1150,7 +1156,10 @@ const OrderBookPanelComponent: React.FC<OrderBookPanelProps> = ({
       orderbook?.midpoint ||
       (activePosition.side === 'BUY' ? orderbook?.bestBid : orderbook?.bestAsk) ||
       activePosition.entryPrice;
-    closePaperPosition(activePosition.id, exitPrice, 'CLOSE_MARKET');
+    const closeRes = closePaperPosition(activePosition.id, exitPrice, 'CLOSE_MARKET');
+    if (closeRes && !closeRes.ok) {
+      showTradeNotice(closeRes.reason || 'Market is closed — position cannot be closed now.');
+    }
   }, [activePosition, orderbook, closePaperPosition]);
 
   const handleCancelAll = useCallback(() => {

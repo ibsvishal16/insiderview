@@ -4,7 +4,12 @@ import {
   ColumnarSeriesStore,
   LineSeries,
   PriceScaleMode,
+  TimeScaleModel,
+  aggregateCandlesByPixelColumn,
   createChart,
+  snapCssPixel,
+  snapDeviceStrokeCenterPx,
+  type CandlestickData,
   type UTCTimestamp,
 } from '../tv-engine';
 
@@ -137,6 +142,200 @@ describe('Insiderview Native TV-Style Chart Engine (src/tv-engine)', () => {
       unsubHook();
       chart.removeSeries(rsi);
       expect(chart.panes()).toHaveLength(1);
+      chart.remove();
+    } finally {
+      container.remove();
+    }
+  });
+
+  it('separates static base canvas from crosshair top layer across pointer moves and tail ticks', async () => {
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const rect = {
+      left: 0,
+      top: 0,
+      right: 1000,
+      bottom: 600,
+      width: 1000,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    };
+    container.getBoundingClientRect = () => rect as DOMRect;
+    try {
+      const chart = createChart(container, { width: 1000, height: 600 });
+      container.querySelectorAll('canvas').forEach((c) => {
+        c.getBoundingClientRect = () => rect as DOMRect;
+      });
+      const candles = chart.addSeries(CandlestickSeries, {});
+      const baseSec = 1_700_000_000;
+      const data: CandlestickData[] = Array.from({ length: 400 }, (_, i) => ({
+        time: (baseSec + i * 3600) as UTCTimestamp,
+        open: 100 + Math.sin(i / 10) * 5,
+        high: 108 + Math.sin(i / 10) * 5,
+        low: 95 + Math.sin(i / 10) * 5,
+        close: 101 + Math.sin(i / 10) * 5,
+      }));
+      candles.setData(data);
+
+      const beforeSpy = vi.fn();
+      const afterSpy = vi.fn();
+      const topSpy = vi.fn();
+      chart.registerRenderHook!({
+        id: 'layer-isolation-spy',
+        paneIndex: 0,
+        beforeCandles: beforeSpy,
+        afterCandles: afterSpy,
+        topLayer: topSpy,
+      });
+
+      chart.resize(1000, 600, true);
+      const settledStats = chart.getRenderStats!();
+      const settledBaseCount = settledStats.baseRedrawCount;
+      const settledMainCount = settledStats.mainRedrawCount;
+      const settledBeforeCalls = beforeSpy.mock.calls.length;
+      const settledAfterCalls = afterSpy.mock.calls.length;
+
+      // Crosshair move events update ONLY topLayer — static base & main candle layers must not redraw
+      const targetCanvas =
+        container.querySelectorAll('canvas')[container.querySelectorAll('canvas').length - 1] ?? container;
+      for (let i = 0; i < 10; i += 1) {
+        targetCanvas.dispatchEvent(
+          new MouseEvent('mousemove', {
+            bubbles: true,
+            clientX: 180 + i * 25,
+            clientY: 220 + (i % 4) * 18,
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      const afterCrosshairStats = chart.getRenderStats!();
+      expect(afterCrosshairStats.baseRedrawCount).toBe(settledBaseCount);
+      expect(afterCrosshairStats.mainRedrawCount).toBe(settledMainCount);
+      expect(afterCrosshairStats.topRedrawCount).toBeGreaterThan(settledStats.topRedrawCount);
+      expect(beforeSpy).toHaveBeenCalledTimes(settledBeforeCalls);
+      expect(afterSpy).toHaveBeenCalledTimes(settledAfterCalls);
+      expect(topSpy.mock.calls.length).toBeGreaterThan(1);
+
+      // Tail-only live tick update inside existing Y range reuses cached baseCanvas
+      const last = data[data.length - 1];
+      candles.update({
+        ...last,
+        close: last.close + 0.15,
+        high: Math.max(last.high, last.close + 0.15),
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      const afterTickStats = chart.getRenderStats!();
+      expect(afterTickStats.baseRedrawCount).toBe(settledBaseCount);
+      expect(afterTickStats.mainRedrawCount).toBeGreaterThan(settledMainCount);
+
+      chart.remove();
+    } finally {
+      container.remove();
+    }
+  });
+
+  it('aggregates zoomed-out 5,000 candles into pixel columns while preserving exact min/max/polarity', () => {
+    const store = new ColumnarSeriesStore('Candlestick');
+    const N = 5_000;
+    const baseSec = 1_700_000_000;
+    const bars: CandlestickData[] = new Array(N);
+    let expectedGlobalMax = -Infinity;
+    let expectedGlobalMin = Infinity;
+    for (let i = 0; i < N; i += 1) {
+      const mid = 500 + Math.sin(i / 45) * 40;
+      const spikeHigh = i === 1234 ? 999 : mid + 3;
+      const spikeLow = i === 3456 ? 111 : mid - 2.5;
+      expectedGlobalMax = Math.max(expectedGlobalMax, spikeHigh);
+      expectedGlobalMin = Math.min(expectedGlobalMin, spikeLow);
+      bars[i] = {
+        time: (baseSec + i * 60) as UTCTimestamp,
+        open: mid - 0.5,
+        high: spikeHigh,
+        low: spikeLow,
+        close: mid + (i % 2 === 0 ? 1.2 : -1.4),
+      };
+    }
+    store.setData(bars);
+
+    const plotWidth = 800;
+    const ts = new TimeScaleModel({ barSpacing: 0.15, rightOffset: 0 }, () => {});
+    ts.setMasterTimes(store.times);
+    ts.setPlotWidth(plotWidth);
+    const columns = aggregateCandlesByPixelColumn({
+      sStart: 0,
+      sEnd: N - 1,
+      times: store.times,
+      opens: store.opens,
+      highs: store.highs,
+      lows: store.lows,
+      closes: store.closes,
+      plotLeft: 0,
+      plotWidth,
+      barSpacing: 0.15,
+      directMapped: true,
+      rightEdgeLogical: N - 1,
+      timeScale: ts,
+    });
+
+    expect(columns.length).toBeGreaterThan(0);
+    expect(columns.length).toBeLessThanOrEqual(plotWidth);
+    const lodMax = Math.max(...columns.map((c) => c.maxHigh));
+    const lodMin = Math.min(...columns.map((c) => c.minLow));
+    expect(lodMax).toBe(expectedGlobalMax);
+    expect(lodMin).toBe(expectedGlobalMin);
+    expect(columns[0].firstOpen).toBe(bars[0].open);
+    expect(columns[columns.length - 1].lastClose).toBe(bars[N - 1].close);
+  });
+
+  it('snaps strokes cleanly onto physical pixel boundaries across HiDPI scales and anchors zoom accurately', () => {
+    for (const dpr of [1, 1.25, 1.5, 2]) {
+      expect(Number.isInteger(Math.round(snapCssPixel(123.4, dpr) * dpr))).toBe(true);
+      const physicalLineWidth = Math.max(1, Math.round(dpr));
+      const centerPx = snapDeviceStrokeCenterPx(247.37, dpr, physicalLineWidth);
+      const topEdgePx = centerPx - physicalLineWidth / 2;
+      const bottomEdgePx = centerPx + physicalLineWidth / 2;
+      expect(Math.abs(topEdgePx - Math.round(topEdgePx))).toBeLessThan(1e-6);
+      expect(Math.abs(bottomEdgePx - Math.round(bottomEdgePx))).toBeLessThan(1e-6);
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    try {
+      const chart = createChart(container, { width: 1000, height: 600 });
+      const candles = chart.addSeries(CandlestickSeries, {});
+      const baseSec = 1_700_000_000;
+      candles.setData(
+        Array.from({ length: 600 }, (_, i) => ({
+          time: (baseSec + i * 3600) as UTCTimestamp,
+          open: 100 + i * 0.1,
+          high: 102 + i * 0.1,
+          low: 99 + i * 0.1,
+          close: 101 + i * 0.1,
+        })),
+      );
+
+      const ts = chart.timeScale() as unknown as {
+        coordinateToLogical(x: number): number | null;
+        zoomAroundCoordinate(factor: number, x: number): void;
+        resetDefaultRightEdge(bars?: number, offset?: number): void;
+        scrollPosition(): number;
+      };
+      const anchorX = 320;
+      const logicalBefore = ts.coordinateToLogical(anchorX)!;
+      ts.zoomAroundCoordinate(1.65, anchorX);
+      const logicalAfterZoomIn = ts.coordinateToLogical(anchorX)!;
+      expect(Math.abs(logicalAfterZoomIn - logicalBefore)).toBeLessThan(0.02);
+
+      ts.zoomAroundCoordinate(0.45, anchorX);
+      const logicalAfterZoomOut = ts.coordinateToLogical(anchorX)!;
+      expect(Math.abs(logicalAfterZoomOut - logicalBefore)).toBeLessThan(0.02);
+
+      ts.resetDefaultRightEdge(280, 12);
+      expect(ts.scrollPosition()).toBe(12);
       chart.remove();
     } finally {
       container.remove();

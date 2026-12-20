@@ -10,6 +10,11 @@
  */
 
 import type { CanonicalCandle, ProductType, Timeframe } from '../types/market';
+import {
+  alignForexMultiHourBucketOpenMs,
+  isForexNyInstrument,
+  type CandleCountdownMarketContext,
+} from '../utils/timeframe';
 import { generateOptionCandles } from '../services/trading/OptionPricingEngine';
 import {
   buildMobileOptionInstrumentId,
@@ -25,7 +30,10 @@ import {
   isForexWeekendClosedUtcForAlign,
   isMobileLiveTickPlausible,
   isNseMarketOpenIst,
+  resampleMobileCandles,
+  resolveMobileBaseFetchPlan,
   sanitizeAndAlignMobileCandles,
+  timeframeToMobileMs,
 } from './mobileTimeframeAlign';
 import { registerMobileAppStateChange } from './mobileNativeBridge';
 
@@ -120,42 +128,37 @@ const BINANCE_TF_MAP: Record<string, string> = {
 };
 
 export function timeframeToMs(tf: Timeframe): number {
-  switch (tf) {
-    case '1m': return 60_000;
-    case '3m': return 180_000;
-    case '5m': return 300_000;
-    case '15m': return 900_000;
-    case '30m': return 1_800_000;
-    case '1h': return 3_600_000;
-    case '2h': return 7_200_000;
-    case '4h': return 14_400_000;
-    case '6h': return 21_600_000;
-    case '8h': return 28_800_000;
-    case '12h': return 43_200_000;
-    case '1D': return 86_400_000;
-    case '1W': return 604_800_000;
-    case '1M': return 2_592_000_000;
-    case '12M': return 31_536_000_000;
-    default: return 3_600_000;
-  }
+  return timeframeToMobileMs(tf);
 }
 
-export function alignCandleBucketOpenMs(tsMs: number, timeframe: Timeframe): number {
-  if (timeframe === '12M') {
+export function alignCandleBucketOpenMs(
+  tsMs: number,
+  timeframe: Timeframe,
+  marketContext?: CandleCountdownMarketContext | string | null,
+): number {
+  const trimmed = String(timeframe || '1h').trim();
+  if (trimmed === '12M') {
     const d = new Date(tsMs);
     return Date.UTC(d.getUTCFullYear(), 0, 1);
   }
-  if (timeframe === '1M') {
+  if (trimmed === '1M') {
     const d = new Date(tsMs);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
   }
-  if (timeframe === '1W') {
+  if (trimmed === '1W') {
     // Unix epoch 0 is Thursday 00:00 UTC; Jan 5, 1970 00:00 UTC (Monday) is +4 days
     const WEEK_MS = 604_800_000;
     const MON_OFFSET_MS = 4 * 86_400_000;
     return Math.floor((tsMs - MON_OFFSET_MS) / WEEK_MS) * WEEK_MS + MON_OFFSET_MS;
   }
   const tfMs = timeframeToMs(timeframe);
+  if (tfMs > 3_600_000 && tfMs < 86_400_000 && tfMs % 3_600_000 === 0 && isForexNyInstrument(marketContext)) {
+    return alignForexMultiHourBucketOpenMs(tsMs, tfMs);
+  }
+  if (trimmed.endsWith('W')) {
+    const MON_OFFSET_MS = 4 * 86_400_000;
+    return Math.floor((tsMs - MON_OFFSET_MS) / tfMs) * tfMs + MON_OFFSET_MS;
+  }
   return Math.floor(tsMs / tfMs) * tfMs;
 }
 
@@ -201,6 +204,30 @@ export async function fetchMobileOhlcCandles(
     typeof endTimeMs === 'number' && Number.isFinite(endTimeMs) && endTimeMs > 0
       ? Math.floor(endTimeMs)
       : undefined;
+
+  // Custom Mobile timeframes (e.g. 2m, 7m, 10m, 45m, 3h, 2D, 2W):
+  // Fetch the coarsest clean native base interval (works across Worker proxy AND direct Binance fallback)
+  // and resample locally with exact Crypto UTC / Forex NY 17:00 / NSE 09:15 IST alignment.
+  const customPlan = resolveMobileBaseFetchPlan(timeframe);
+  if (customPlan.needsResample) {
+    const scaledLimit = Math.min(
+      1_000,
+      Math.max(limit, Math.ceil(limit * customPlan.multiplier) + customPlan.multiplier),
+    );
+    const baseRes = await fetchMobileOhlcCandles(
+      entry,
+      customPlan.baseTf,
+      cloudWorkerUrl,
+      scaledLimit,
+      fetchFn,
+      safeEndTimeMs,
+      signal,
+    );
+    return {
+      source: baseRes.source,
+      candles: resampleMobileCandles(baseRes.candles, timeframe, entry).slice(-limit),
+    };
+  }
 
   // 0. Option Strike Chart (`NSE_OPT:...` & `COINDCX_OPT:...`):
   //    Fetch real underlying OHLC bars + live Option Chain LTP/IV and derive continuous option strike candles.
@@ -1176,12 +1203,13 @@ export function subscribeMobileLiveCandle(
       optAbort = ac;
       const timeoutId = typeof window !== 'undefined' ? window.setTimeout(() => ac.abort(), 8_000) : null;
       try {
+        const optHeaders: Record<string, string> = { Accept: 'application/json' };
+        const optTok = typeof callbacks?.authToken === 'string' ? callbacks.authToken.trim() : '';
+        if (optTok) optHeaders.Authorization = `Bearer ${optTok}`;
+
         // Fast 1-symbol live FYERS quote when canonical FYERS option symbol is known
         const fyersSym = !isCoinDcxOpt ? entry.optionMeta?.fyersContractSymbol : undefined;
         if (fyersSym) {
-          const optHeaders: Record<string, string> = { Accept: 'application/json' };
-          const optTok = typeof callbacks?.authToken === 'string' ? callbacks.authToken.trim() : '';
-          if (optTok) optHeaders.Authorization = `Bearer ${optTok}`;
           const qRes = await fetch(
             `${cleanWorker}/api/market/quote?provider=FYERS&symbol=${encodeURIComponent(fyersSym)}&live=1`,
             { headers: optHeaders, signal: ac.signal },
@@ -1212,7 +1240,7 @@ export function subscribeMobileLiveCandle(
         const qs = new URLSearchParams({ underlying, provider: optProvider, live: '1' });
         if (expiry) qs.set('expiry', expiry);
         const res = await fetch(`${cleanWorker}/api/options/chain?${qs.toString()}`, {
-          headers: { Accept: 'application/json' },
+          headers: optHeaders,
           cache: 'no-store',
           signal: ac.signal,
         });
@@ -1254,35 +1282,51 @@ export function subscribeMobileLiveCandle(
       }
     };
 
-    if (isCoinDcxOpt) {
-      connectDeribitWs();
-    }
-    void pollOptionLtp();
-    if (typeof window !== 'undefined') {
+    const stopOptionPollTimer = () => {
+      if (optPollTimer !== null && typeof window !== 'undefined') {
+        window.clearInterval(optPollTimer);
+        optPollTimer = null;
+      }
+    };
+
+    const startOptionPollTimer = () => {
+      if (closed || !appIsActive || optPollTimer !== null || typeof window === 'undefined') return;
       optPollTimer = window.setInterval(() => {
         void pollOptionLtp();
       }, 1_500);
+    };
+
+    if (appIsActive) {
+      if (isCoinDcxOpt) {
+        connectDeribitWs();
+      }
+      void pollOptionLtp();
+      startOptionPollTimer();
     }
 
     const unsubOptState = registerMobileAppStateChange((isActive) => {
+      if (closed) return;
       appIsActive = isActive;
       if (isActive) {
         if (isCoinDcxOpt && (!deribitWs || deribitWs.readyState !== WebSocket.OPEN)) {
           connectDeribitWs();
         }
         void pollOptionLtp();
+        startOptionPollTimer();
       } else {
+        stopOptionPollTimer();
+        optAbort?.abort();
+        optAbort = null;
         closeDeribitWs();
       }
     });
 
     return () => {
       closed = true;
+      stopOptionPollTimer();
       closeDeribitWs();
       optAbort?.abort();
-      if (optPollTimer !== null && typeof window !== 'undefined') {
-        window.clearInterval(optPollTimer);
-      }
+      optAbort = null;
       unsubOptState();
     };
   }
@@ -1290,6 +1334,7 @@ export function subscribeMobileLiveCandle(
   // --- Edge Live Fallback / Primary Forex Stream: SSE (/api/market/stream) + Uncached Quote Poller ---
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
+  let sseRolloverListener: ((ev: Event) => void) | null = null;
   let sseReconnectTimer: number | null = null;
   let sseErrorStreak = 0;
 
@@ -1326,6 +1371,10 @@ export function subscribeMobileLiveCandle(
     }
     if (sseSource) {
       try {
+        if (sseRolloverListener) {
+          sseSource.removeEventListener('rollover', sseRolloverListener);
+          sseRolloverListener = null;
+        }
         sseSource.onopen = null;
         sseSource.onmessage = null;
         sseSource.onerror = null;
@@ -1335,6 +1384,7 @@ export function subscribeMobileLiveCandle(
       }
       sseSource = null;
     }
+    sseRolloverListener = null;
   };
 
   const startWorkerQuotePoller = () => {
@@ -1448,14 +1498,17 @@ export function subscribeMobileLiveCandle(
           // Ignore non-JSON SSE keepalives
         }
       };
-      es.addEventListener('rollover', () => {
+      const onRollover = () => {
         if (closed || sseSource !== es) return;
         stopWorkerSseStream();
+        if (!appIsActive || typeof window === 'undefined') return;
         sseReconnectTimer = window.setTimeout(() => {
           sseReconnectTimer = null;
-          if (!closed) startWorkerSseOrPoller();
+          if (!closed && appIsActive) startWorkerSseOrPoller();
         }, 120);
-      });
+      };
+      sseRolloverListener = onRollover;
+      es.addEventListener('rollover', onRollover);
       es.onerror = () => {
         if (closed || sseSource !== es) return;
         stopWorkerSseStream();
@@ -1463,10 +1516,11 @@ export function subscribeMobileLiveCandle(
         if (sseErrorStreak >= 2) {
           startWorkerQuotePoller();
         }
+        if (!appIsActive || typeof window === 'undefined') return;
         const retryDelay = Math.min(8_000, 450 * Math.pow(2, Math.min(sseErrorStreak - 1, 4)));
         sseReconnectTimer = window.setTimeout(() => {
           sseReconnectTimer = null;
-          if (!closed) startWorkerSseOrPoller();
+          if (!closed && appIsActive) startWorkerSseOrPoller();
         }, retryDelay);
       };
     } catch {
@@ -1502,7 +1556,8 @@ export function subscribeMobileLiveCandle(
   }
 
   if (wsCandidates.length > 0) {
-    const iv = BINANCE_TF_MAP[timeframe] ?? '1h';
+    const wsBasePlan = resolveMobileBaseFetchPlan(timeframe);
+    const iv = BINANCE_TF_MAP[wsBasePlan.baseTf] ?? '1m';
     const symLower = effectiveCryptoSym.toLowerCase();
     const coinDcxPair = inferCoinDcxChannelPair(entry.symbol, entry.providerPair);
     const coinDcxChannel =
@@ -1518,8 +1573,17 @@ export function subscribeMobileLiveCandle(
     let receivedTickOnCurrent = false;
     let lastMsgMs = Date.now();
 
+    const clearReconnectTimer = () => {
+      if (typeof window === 'undefined') return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
     const clearTimers = () => {
       if (typeof window === 'undefined') return;
+      clearReconnectTimer();
       if (connectWatchdogTimer !== null) {
         window.clearTimeout(connectWatchdogTimer);
         connectWatchdogTimer = null;
@@ -1576,7 +1640,7 @@ export function subscribeMobileLiveCandle(
         rotateCandidate && attempt <= wsCandidates.length
           ? 350
           : Math.min(12_000, 1_200 * Math.pow(2, Math.min(attempt - 1, 5)));
-      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      clearReconnectTimer();
       reconnectTimer = window.setTimeout(() => {
         reconnectTimer = null;
         connectWs();
@@ -1584,6 +1648,7 @@ export function subscribeMobileLiveCandle(
     };
 
     const connectWs = () => {
+      clearReconnectTimer();
       if (closed || !appIsActive) return;
       closeCurrentSocket();
       receivedTickOnCurrent = false;
@@ -1776,6 +1841,7 @@ export function subscribeMobileLiveCandle(
                 const isSameBar = prevSame.openTimeMs === openTimeMs;
                 const kVolRaw = Number(k.v ?? 0);
                 const kVol = Number.isFinite(kVolRaw) && kVolRaw >= 0 ? kVolRaw : 0;
+                const customCloseBoundary = getMobileCandleCloseTimeMs(openTimeMs, timeframe, entry);
                 onCandleUpdate({
                   instrumentId: entry.id,
                   symbol: entry.symbol,
@@ -1787,8 +1853,18 @@ export function subscribeMobileLiveCandle(
                   high: isSameBar ? Math.max(kHigh, prevSame.high) : kHigh,
                   low: isSameBar ? Math.min(kLow, prevSame.low) : kLow,
                   close,
-                  volume: kVol > 0 ? kVol : isSameBar ? prevSame.volume : 0,
-                  isComplete: Boolean(k.x),
+                  volume: wsBasePlan.needsResample
+                    ? isSameBar
+                      ? Math.max(prevSame.volume, kVol)
+                      : kVol
+                    : kVol > 0
+                      ? kVol
+                      : isSameBar
+                        ? prevSame.volume
+                        : 0,
+                  isComplete: wsBasePlan.needsResample
+                    ? customCloseBoundary <= nowMs && Boolean(k.x)
+                    : Boolean(k.x),
                   source: 'binance_ws',
                   ingestedAt: new Date(nowMs).toISOString(),
                 });
@@ -1930,6 +2006,7 @@ export function subscribeMobileLiveCandle(
 
     const onOnline = () => {
       if (closed || !appIsActive) return;
+      clearReconnectTimer();
       if (!ws || ws.readyState !== WebSocket.OPEN || Date.now() - lastMsgMs > 3_000) {
         attempt = 0;
         connectWs();
@@ -1937,10 +2014,7 @@ export function subscribeMobileLiveCandle(
     };
     const onOffline = () => {
       if (closed) return;
-      if (reconnectTimer !== null && typeof window !== 'undefined') {
-        window.clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      clearReconnectTimer();
       closeCurrentSocket();
       stopAllEdgeFallbacks();
     };
@@ -1952,13 +2026,11 @@ export function subscribeMobileLiveCandle(
       if (closed) return;
       appIsActive = isActive;
       if (!isActive) {
-        if (reconnectTimer !== null && typeof window !== 'undefined') {
-          window.clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
+        clearReconnectTimer();
         closeCurrentSocket();
         stopAllEdgeFallbacks();
       } else {
+        clearReconnectTimer();
         attempt = 0;
         if (!ws || ws.readyState !== WebSocket.OPEN) {
           connectWs();
@@ -1977,7 +2049,7 @@ export function subscribeMobileLiveCandle(
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onOnline);
         window.removeEventListener('offline', onOffline);
-        if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+        clearReconnectTimer();
       }
     };
   }

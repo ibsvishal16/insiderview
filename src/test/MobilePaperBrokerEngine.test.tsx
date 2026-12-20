@@ -145,7 +145,7 @@ describe('MobilePaperBrokerEngine — Real Broker P&L, Charges & Continuous Blac
     expect(bnEval.totalFees).toBeLessThan(125);
     expect(bnEval.netPnl).toBeCloseTo(3000 - bnEval.totalFees, 2);
 
-    // CoinDCX INR Option: Buy 1 @ ₹1,000 -> Exit @ ₹1,200 => +₹200 gross minus CoinDCX 0.05% + 18% GST (0.059% per leg)
+    // CoinDCX USD-quoted Option converted to INR wallet: Buy 1 @ $1,000 => 0.05% + 18% GST = $0.59 * 84.5 = ₹49.86 entry fee
     const cdxEntry = calculateMobileEntryFeeAndMargin({
       accountId: 'coindcx_usd',
       instrumentId: 'COINDCX_OPT:BTC:22DEC2026:95000:CE',
@@ -169,8 +169,8 @@ describe('MobilePaperBrokerEngine — Real Broker P&L, Charges & Continuous Blac
       },
     });
     expect(cdxEntry.accountCurrency).toBe('INR');
-    // 0.05% of 1000 = 0.50; + 18% GST (0.09) = ₹0.59 entry fee
-    expect(cdxEntry.entryFee).toBeCloseTo(0.59, 2);
+    // 0.059% of $1,000 = $0.59 -> converted to INR @ 84.5 = ₹49.86 entry fee
+    expect(cdxEntry.entryFee).toBeCloseTo(49.86, 2);
   });
 
   it('computes accurate CoinDCX INR charges on 0.01 BTC for Futures Taker (0.05%+GST), Futures Limit Maker (0.02%+GST), Short Futures, and Pro Spot (0.10%+GST)', () => {

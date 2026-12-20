@@ -419,10 +419,12 @@ describe('Realistic Exchange-Aware Paper Trading Engine', () => {
           paperTradeHistory: [],
         });
 
+        const openFxNowMs = Date.UTC(2026, 10, 27, 7, 30, 0); // Fri 07:30 UTC (Forex open)
         useAppStore.getState().placePaperOrder({
           side: 'BUY',
           type: 'MARKET',
           qty: 0.1, // 0.10 standard lot = 10,000 USD base
+          nowMs: openFxNowMs,
         });
       });
 
@@ -432,15 +434,16 @@ describe('Realistic Exchange-Aware Paper Trading Engine', () => {
       expect(storeState.paperPositions[0].unrealizedPnl).toBeCloseTo(-0.35, 2);
 
       // Move +1.00 JPY (150.00 -> 151.00): 0.1 lot -> 10,000 JPY / 151 = $66.225 USD - $0.35 fee
+      const fxTickNowMs = Date.UTC(2026, 10, 27, 7, 35, 0);
       act(() => {
-        useAppStore.getState().evaluatePaperOrdersAndPositions(151.0, Date.now(), 'EXNESS_API:FOREX:USDJPY');
+        useAppStore.getState().evaluatePaperOrdersAndPositions(151.0, fxTickNowMs, 'EXNESS_API:FOREX:USDJPY');
       });
       storeState = useAppStore.getState();
       expect(storeState.paperPositions[0].unrealizedPnl).toBeCloseTo(10000 / 151.0 - 0.35, 2);
 
       const fxPosId = storeState.paperPositions[0].id;
       act(() => {
-        useAppStore.getState().closePaperPosition(fxPosId, 151.0);
+        useAppStore.getState().closePaperPosition(fxPosId, 151.0, 'CLOSE_MARKET', fxTickNowMs);
       });
       storeState = useAppStore.getState();
       expect(storeState.paperTradeHistory[0].realizedPnl).toBeCloseTo(10000 / 151.0 - 0.7, 2);

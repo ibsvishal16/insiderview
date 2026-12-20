@@ -65,6 +65,7 @@ export interface MobilePendingOrder {
   leverage?: number;
   pricePrecision: number;
   createdAtMs: number;
+  isAmo?: boolean;
   optionMeta?: SyncedOptionContractMeta;
 }
 
@@ -301,6 +302,59 @@ export function computeDefaultOrderPlan(
   };
 }
 
+export function formatProjectedPnlBadge(amount: number, currency: 'INR' | 'USD'): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const normalized = Math.abs(safe) < 0.005 ? 0 : safe;
+  return formatPaperCurrency(normalized, currency, true);
+}
+
+/**
+ * Computes exact broker-aware projected P&L for an already-open (running) position
+ * or placed pending order at a candidate SL or TP price using the shared MobilePaperBrokerEngine
+ * contract/lot multiplier and USD/INR currency conversion rules.
+ *
+ * Returns `projectedPnl` (exact price-move P&L = 0 cleanly at breakeven `targetPrice === entryPrice`,
+ * positive when a trailing SL is locked in profit) alongside fee-adjusted `netPnl`.
+ */
+export function estimatePositionTargetPnl(params: {
+  position: MobilePaperPositionLike;
+  targetPrice: number;
+  quotes: Record<string, WatchlistQuoteItem>;
+}): { projectedPnl: number; netPnl: number; currency: 'INR' | 'USD' } {
+  const { position, targetPrice, quotes } = params;
+  const fallbackCurrency: 'INR' | 'USD' =
+    position.currency === 'INR' || position.accountId === 'nse_inr' || position.accountId === 'coindcx_usd'
+      ? 'INR'
+      : 'USD';
+  if (
+    !position ||
+    !Number.isFinite(position.entryPrice) ||
+    position.entryPrice <= 0 ||
+    !Number.isFinite(targetPrice) ||
+    targetPrice <= 0 ||
+    !Number.isFinite(position.qty) ||
+    position.qty <= 0
+  ) {
+    return { projectedPnl: 0, netPnl: 0, currency: fallbackCurrency };
+  }
+
+  // Evaluate pure target-price P&L (omit optionMeta so Black-Scholes doesn't overwrite targetPrice)
+  const evalPos: MobilePaperPositionLike = {
+    ...position,
+    optionMeta: undefined,
+  };
+  const evalRes = evaluateMobilePositionLive(evalPos, {
+    activeSymbolId: position.instrumentId,
+    activeLivePrice: targetPrice,
+    exitPriceOverride: targetPrice,
+    quotes,
+    nowMs: Date.now(),
+  });
+  const projectedPnl = Math.abs(evalRes.grossPnl) < 0.005 ? 0 : evalRes.grossPnl;
+  const netPnl = Math.abs(evalRes.netPnl) < 0.005 ? 0 : evalRes.netPnl;
+  return { projectedPnl, netPnl, currency: evalRes.accountCurrency };
+}
+
 /**
  * Estimates real-broker Net P&L at a candidate SL or TP price before placing the order.
  */
@@ -460,18 +514,23 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
           return;
         }
         if (repaintRafRef.current !== null) return;
-        repaintRafRef.current = window.requestAnimationFrame(() => {
+        let completedSync = false;
+        const rafId = window.requestAnimationFrame(() => {
+          completedSync = true;
           repaintRafRef.current = null;
           const sig = controller.getViewportSyncSignature?.() ?? '';
           if (sig && sig === lastViewportSigRef.current) return;
           lastViewportSigRef.current = sig;
           setRenderTick((t) => (t + 1) % 1_000_000);
         });
+        if (!completedSync) {
+          repaintRafRef.current = rafId;
+        }
       };
       const unsubPaint = controller.subscribeAfterPaint(schedule);
-      const unsubRange = !controller.hasAfterPaintSupport?.()
-        ? controller.subscribeVisibleRangeChange(schedule)
-        : () => {};
+      // Always subscribe to visibleRangeChange as well so Log / % / Auto price-scale toggles
+      // immediately re-project order & SL/TP lines even before the next canvas paint frame.
+      const unsubRange = controller.subscribeVisibleRangeChange(schedule);
       return () => {
         unsubPaint();
         unsubRange();
@@ -1297,6 +1356,20 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
           leftContent: (
             <>
               <span style={{ color: col }}>{formatPendingOrderTypeLabel(ord.orderType)}</span>
+              {ord.isAmo && (
+                <span
+                  style={{
+                    fontSize: 9,
+                    fontWeight: 800,
+                    padding: '1px 4px',
+                    borderRadius: 3,
+                    backgroundColor: 'rgba(245, 158, 11, 0.2)',
+                    color: '#FBBF24',
+                  }}
+                >
+                  AMO
+                </span>
+              )}
               <span style={{ color: '#CBD5E1' }}>{ordLotLabel}</span>
             </>
           ),
@@ -1324,21 +1397,64 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
         }),
       );
 
+      const pendingAsPos: MobilePaperPositionLike = {
+        id: ord.id,
+        accountId: ord.accountId,
+        currency: ord.currency,
+        instrumentId: ord.instrumentId,
+        symbol: ord.symbol,
+        side: ord.side,
+        qty: ord.qty,
+        lots: ord.lots,
+        lotSize: ord.lotSize,
+        entryPrice: ord.limitPrice,
+        openedAtMs: ord.createdAtMs,
+        pricePrecision: ord.pricePrecision,
+      };
       if (typeof ord.slPrice === 'number' && Number.isFinite(ord.slPrice) && ord.slPrice > 0) {
+        const pendingSlPnl = estimatePositionTargetPnl({
+          position: pendingAsPos,
+          targetPrice: ord.slPrice,
+          quotes,
+        });
+        const slPnlCol =
+          pendingSlPnl.projectedPnl > 0
+            ? '#34D399'
+            : pendingSlPnl.projectedPnl < 0
+              ? '#FECACA'
+              : '#CBD5E1';
         elements.push(
           renderHorizontalLine({
             keyId: `pending-sl-${ord.id}`,
             testId: `mobile-pending-sl-line-${ord.id}`,
             price: ord.slPrice,
-            color: '#EF4444',
+            color: pendingSlPnl.projectedPnl > 0 ? '#10B981' : '#EF4444',
             dashed: true,
             dragTarget: { kind: 'pending', orderId: ord.id, field: 'sl' },
             isDragging: activeDragKey === `pending-sl-${ord.id}`,
-            leftContent: <span style={{ color: '#FCA5A5' }}>SL ({ordLotLabel})</span>,
+            leftContent: (
+              <>
+                <span style={{ color: pendingSlPnl.projectedPnl > 0 ? '#34D399' : '#FCA5A5' }}>SL</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums', color: slPnlCol }}>
+                  ({formatProjectedPnlBadge(pendingSlPnl.projectedPnl, pendingSlPnl.currency)})
+                </span>
+              </>
+            ),
           }),
         );
       }
       if (typeof ord.tpPrice === 'number' && Number.isFinite(ord.tpPrice) && ord.tpPrice > 0) {
+        const pendingTpPnl = estimatePositionTargetPnl({
+          position: pendingAsPos,
+          targetPrice: ord.tpPrice,
+          quotes,
+        });
+        const tpPnlCol =
+          pendingTpPnl.projectedPnl > 0
+            ? '#A7F3D0'
+            : pendingTpPnl.projectedPnl < 0
+              ? '#FECACA'
+              : '#CBD5E1';
         elements.push(
           renderHorizontalLine({
             keyId: `pending-tp-${ord.id}`,
@@ -1348,7 +1464,14 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
             dashed: true,
             dragTarget: { kind: 'pending', orderId: ord.id, field: 'tp' },
             isDragging: activeDragKey === `pending-tp-${ord.id}`,
-            leftContent: <span style={{ color: '#34D399' }}>TP ({ordLotLabel})</span>,
+            leftContent: (
+              <>
+                <span style={{ color: '#34D399' }}>TP</span>
+                <span style={{ fontVariantNumeric: 'tabular-nums', color: tpPnlCol }}>
+                  ({formatProjectedPnlBadge(pendingTpPnl.projectedPnl, pendingTpPnl.currency)})
+                </span>
+              </>
+            ),
           }),
         );
       }
@@ -1473,17 +1596,66 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
         }),
       );
 
-      if (typeof pos.slPrice === 'number' && Number.isFinite(pos.slPrice) && pos.slPrice > 0) {
+      const hasValidSl = typeof pos.slPrice === 'number' && Number.isFinite(pos.slPrice) && pos.slPrice > 0;
+      const hasValidTp = typeof pos.tpPrice === 'number' && Number.isFinite(pos.tpPrice) && pos.tpPrice > 0;
+      const posSlPreview = hasValidSl
+        ? estimatePositionTargetPnl({
+            position: pos,
+            targetPrice: pos.slPrice!,
+            quotes,
+          })
+        : null;
+      const posTpPreview = hasValidTp
+        ? estimatePositionTargetPnl({
+            position: pos,
+            targetPrice: pos.tpPrice!,
+            quotes,
+          })
+        : null;
+      const posRrRatio =
+        hasValidSl &&
+        hasValidTp &&
+        Math.abs(pos.entryPrice - pos.slPrice!) > 1e-9
+          ? Math.abs(pos.tpPrice! - pos.entryPrice) / Math.abs(pos.entryPrice - pos.slPrice!)
+          : null;
+
+      if (hasValidSl && posSlPreview) {
+        const isTrailingProfit = posSlPreview.projectedPnl > 0;
+        const isBreakeven = posSlPreview.projectedPnl === 0;
+        const slColor = isTrailingProfit ? '#10B981' : isBreakeven ? '#94A3B8' : '#EF4444';
+        const slTextColor = isTrailingProfit ? '#34D399' : isBreakeven ? '#CBD5E1' : '#FCA5A5';
+        const slPnlTextColor = isTrailingProfit ? '#A7F3D0' : isBreakeven ? '#CBD5E1' : '#FECACA';
+        const slPnlStr = formatProjectedPnlBadge(posSlPreview.projectedPnl, posSlPreview.currency);
+        const isDraggingSl = activeDragKey === `pos-sl-${pos.id}`;
         elements.push(
           renderHorizontalLine({
             keyId: `pos-sl-${pos.id}`,
             testId: `mobile-open-pos-sl-${pos.id}`,
-            price: pos.slPrice,
-            color: '#EF4444',
+            price: pos.slPrice!,
+            color: slColor,
             dashed: true,
             dragTarget: { kind: 'position', posId: pos.id, field: 'sl' },
-            isDragging: activeDragKey === `pos-sl-${pos.id}`,
-            leftContent: <span style={{ color: '#FCA5A5' }}>SL · {posLotLabel}</span>,
+            isDragging: isDraggingSl,
+            leftContent: (
+              <>
+                <span style={{ color: slTextColor }}>SL</span>
+                <span
+                  data-testid={`mobile-open-pos-sl-pnl-${pos.id}`}
+                  data-pnl-sign={isTrailingProfit ? 'profit' : isBreakeven ? 'breakeven' : 'loss'}
+                  style={{
+                    fontVariantNumeric: 'tabular-nums',
+                    color: slPnlTextColor,
+                  }}
+                >
+                  ({slPnlStr})
+                </span>
+                {!isNarrowPlot && posRrRatio !== null && isDraggingSl && (
+                  <span style={{ color: '#94A3B8', fontSize: 9 }}>
+                    {posRrRatio.toFixed(1)}R
+                  </span>
+                )}
+              </>
+            ),
             rightContent: (
               <button
                 type="button"
@@ -1493,9 +1665,9 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
                   width: 18,
                   height: 18,
                   borderRadius: 4,
-                  border: '1px solid rgba(239,68,68,0.5)',
+                  border: `1px solid ${isTrailingProfit ? 'rgba(16,185,129,0.5)' : 'rgba(239,68,68,0.5)'}`,
                   backgroundColor: 'rgba(11,15,25,0.9)',
-                  color: '#FCA5A5',
+                  color: slTextColor,
                   display: 'grid',
                   placeItems: 'center',
                   cursor: 'pointer',
@@ -1508,17 +1680,40 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
         );
       }
 
-      if (typeof pos.tpPrice === 'number' && Number.isFinite(pos.tpPrice) && pos.tpPrice > 0) {
+      if (hasValidTp && posTpPreview) {
+        const isTpProfit = posTpPreview.projectedPnl > 0;
+        const isTpBreakeven = posTpPreview.projectedPnl === 0;
+        const tpPnlTextColor = isTpProfit ? '#A7F3D0' : isTpBreakeven ? '#CBD5E1' : '#FECACA';
+        const tpPnlStr = formatProjectedPnlBadge(posTpPreview.projectedPnl, posTpPreview.currency);
         elements.push(
           renderHorizontalLine({
             keyId: `pos-tp-${pos.id}`,
             testId: `mobile-open-pos-tp-${pos.id}`,
-            price: pos.tpPrice,
+            price: pos.tpPrice!,
             color: '#10B981',
             dashed: true,
             dragTarget: { kind: 'position', posId: pos.id, field: 'tp' },
             isDragging: activeDragKey === `pos-tp-${pos.id}`,
-            leftContent: <span style={{ color: '#34D399' }}>TP · {posLotLabel}</span>,
+            leftContent: (
+              <>
+                <span style={{ color: '#34D399' }}>TP</span>
+                <span
+                  data-testid={`mobile-open-pos-tp-pnl-${pos.id}`}
+                  data-pnl-sign={isTpProfit ? 'profit' : isTpBreakeven ? 'breakeven' : 'loss'}
+                  style={{
+                    fontVariantNumeric: 'tabular-nums',
+                    color: tpPnlTextColor,
+                  }}
+                >
+                  ({tpPnlStr})
+                </span>
+                {posRrRatio !== null && (
+                  <span style={{ color: '#94A3B8', fontSize: 9 }}>
+                    {posRrRatio.toFixed(1)}R
+                  </span>
+                )}
+              </>
+            ),
             rightContent: (
               <button
                 type="button"
@@ -1541,6 +1736,58 @@ export const MobileOrderLinesOverlay: React.FC<MobileOrderLinesOverlayProps> = m
             ),
           }),
         );
+      }
+
+      // Live 60-FPS floating drag HUD when dragging a running position's SL or TP line
+      if (
+        activeDragState?.target.kind === 'position' &&
+        activeDragState.target.posId === pos.id &&
+        activeDragState.price !== null
+      ) {
+        const isSlDrag = activeDragState.target.field === 'sl';
+        const dragPreview = isSlDrag ? posSlPreview : posTpPreview;
+        if (dragPreview) {
+          const dragPnl = dragPreview.projectedPnl;
+          const dragPnlStr = formatProjectedPnlBadge(dragPnl, dragPreview.currency);
+          const dragColor = dragPnl > 0 ? '#10B981' : dragPnl < 0 ? '#EF4444' : '#94A3B8';
+          const dragTextColor = dragPnl > 0 ? '#34D399' : dragPnl < 0 ? '#FCA5A5' : '#CBD5E1';
+          elements.push(
+            <div
+              key={`pos-drag-hud-${pos.id}`}
+              data-testid="mobile-drag-pnl-hud"
+              style={{
+                position: 'absolute',
+                left: bounds.left + Math.round(bounds.width * 0.5),
+                top: bounds.top + 8,
+                transform: 'translateX(-50%)',
+                zIndex: 30,
+                pointerEvents: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '4px 10px',
+                borderRadius: 999,
+                backgroundColor: 'rgba(11, 15, 25, 0.96)',
+                border: `1.2px solid ${dragColor}`,
+                boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+                fontSize: 11,
+                fontWeight: 800,
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <span style={{ color: '#F8FAFC' }}>
+                {isSlDrag ? 'SL' : 'TP'} · {activeDragState.price.toFixed(prec)}
+              </span>
+              <span style={{ color: dragTextColor }}>{dragPnlStr}</span>
+              {posRrRatio !== null && (
+                <span style={{ color: '#94A3B8', fontSize: 10 }}>
+                  R:R {posRrRatio.toFixed(1)}
+                </span>
+              )}
+            </div>,
+          );
+        }
       }
     }
 

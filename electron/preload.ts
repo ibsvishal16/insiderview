@@ -241,8 +241,13 @@ const insiderviewBridge = Object.freeze({
       price?: number;
       stopLoss?: number | null;
       takeProfit?: number | null;
+      productType?: string;
+      clientOrderId?: string;
+      allowDuplicateTap?: boolean;
     }): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('trading-broker:place-order', params),
+    getOpenOrders: (broker: 'FYERS' | 'EXNESS' | 'COINDCX'): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:get-open-orders', { broker }),
     cancelOrder: (
       broker: 'FYERS' | 'EXNESS' | 'COINDCX',
       brokerOrderId: string,
@@ -268,7 +273,11 @@ const insiderviewBridge = Object.freeze({
       endTimeMs?: number;
       autoBackfill?: boolean;
       forceRefresh?: boolean;
+      staleWhileRevalidate?: boolean;
+      priority?: 'high' | 'low';
+      ownerId?: string;
     }) => ipcRenderer.invoke('candles:get', params),
+    cancel: (ownerId: string) => ipcRenderer.invoke('candles:cancel', { ownerId }),
   }),
   footprint: Object.freeze({
     get: (params: {
@@ -477,19 +486,6 @@ const insiderviewBridge = Object.freeze({
         }
       };
     },
-    dispatchStreamEvent: (event: {
-      type: string;
-      seq?: number;
-      timestampMs?: number;
-      payload: Record<string, unknown>;
-    }) => {
-      ipcRenderer.emit('stream:event', {} as Electron.IpcRendererEvent, {
-        type: event.type,
-        seq: event.seq ?? 0,
-        timestampMs: event.timestampMs ?? Date.now(),
-        payload: event.payload,
-      });
-    },
   }),
   settings: Object.freeze({
     get: (key: string) => ipcRenderer.invoke('settings:get', key),
@@ -538,6 +534,13 @@ const insiderviewBridge = Object.freeze({
       ipcRenderer.invoke('auth:open-external-oauth', url),
     importLegacyWorkspace: (importValues: boolean) =>
       ipcRenderer.invoke('auth:import-legacy-workspace', { importValues }),
+    cloudFetch: (params: {
+      url: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+    }) => ipcRenderer.invoke('auth:cloud-fetch', params),
   }),
   workspace: Object.freeze({
     getAll: () => ipcRenderer.invoke('workspace:get'),

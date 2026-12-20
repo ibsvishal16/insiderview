@@ -2,7 +2,7 @@
  * Series Model, Price Lines, and Series Markers Plugin for Insiderview Chart Engine.
  */
 
-import { ColumnarSeriesStore } from './columnar-store';
+import { ColumnarSeriesStore, normalizeTimeToSec } from './columnar-store';
 import type { PriceScaleModel } from './price-scale';
 import {
   LineStyle,
@@ -52,16 +52,24 @@ export class SeriesModel<T extends SeriesType = SeriesType> implements ISeriesAp
   private seriesMarkers: SeriesMarker<Time>[] = [];
   private paneIdx: number;
   private readonly resolvePriceScale: (scaleId: string, paneIdx: number) => PriceScaleModel;
-  private readonly onDataMutated: (series: SeriesModel<SeriesType>, wasLiveAppend: boolean) => void;
-  private readonly onVisualChange: () => void;
+  private readonly onDataMutated: (
+    series: SeriesModel<SeriesType>,
+    wasLiveAppend: boolean,
+    wasTailOnlyUpdate?: boolean,
+  ) => void;
+  private readonly onVisualChange: (tailOnly?: boolean) => void;
 
   constructor(
     kind: T,
     options: Partial<SeriesOptionsCommon>,
     paneIdx: number,
     resolvePriceScale: (scaleId: string, paneIdx: number) => PriceScaleModel,
-    onDataMutated: (series: SeriesModel<SeriesType>, wasLiveAppend: boolean) => void,
-    onVisualChange: () => void,
+    onDataMutated: (
+      series: SeriesModel<SeriesType>,
+      wasLiveAppend: boolean,
+      wasTailOnlyUpdate?: boolean,
+    ) => void,
+    onVisualChange: (tailOnly?: boolean) => void,
   ) {
     this.kind = kind;
     this.store = new ColumnarSeriesStore(kind);
@@ -136,13 +144,27 @@ export class SeriesModel<T extends SeriesType = SeriesType> implements ISeriesAp
   }
 
   public setData(data: readonly SeriesDataItemTypeMap<Time>[T][]): void {
-    this.store.setData(data);
+    this.store.setData(Array.isArray(data) ? data : []);
     this.onDataMutated(this as SeriesModel<SeriesType>, false);
   }
 
   public update(bar: SeriesDataItemTypeMap<Time>[T]): void {
-    const appended = this.store.update(bar);
-    this.onDataMutated(this as SeriesModel<SeriesType>, appended);
+    if (!bar) return;
+    const prevLength = this.store.length;
+    const prevLastTime = prevLength > 0 ? this.store.times[prevLength - 1] : NaN;
+    const barTimeSec = normalizeTimeToSec((bar as { time: Time }).time);
+    const wasTailAppend = this.store.update(bar);
+    const wasTailOnlyUpdate =
+      !wasTailAppend &&
+      this.store.length === prevLength &&
+      prevLength > 0 &&
+      Number.isFinite(barTimeSec) &&
+      barTimeSec === prevLastTime;
+    // Out-of-order historical inserts also mutate store.length without shifting the live right edge;
+    // ensure master times rebuild cleanly while reserving `wasLiveAppend` strictly for tail appends.
+    if (wasTailAppend || this.store.length !== prevLength || this.store.length > 0) {
+      this.onDataMutated(this as SeriesModel<SeriesType>, wasTailAppend, wasTailOnlyUpdate);
+    }
   }
 
   public data(): readonly SeriesDataItemTypeMap<Time>[T][] {
@@ -152,6 +174,19 @@ export class SeriesModel<T extends SeriesType = SeriesType> implements ISeriesAp
   public applyOptions(options: Partial<SeriesOptionsCommon>): void {
     if (!options) return;
     const prevScaleId = this.opts.priceScaleId;
+    let tailOnly = true;
+    for (const k of Object.keys(options)) {
+      if (
+        k !== 'priceLineColor' &&
+        k !== 'priceLineVisible' &&
+        k !== 'priceLineWidth' &&
+        k !== 'priceLineStyle' &&
+        k !== 'lastValueVisible'
+      ) {
+        tailOnly = false;
+        break;
+      }
+    }
     this.opts = {
       ...this.opts,
       ...options,
@@ -169,9 +204,9 @@ export class SeriesModel<T extends SeriesType = SeriesType> implements ISeriesAp
       scale.applyOptions({ scaleMargins: options.scaleMargins });
     }
     if (prevScaleId !== this.opts.priceScaleId) {
-      this.onDataMutated(this as SeriesModel<SeriesType>, false);
+      this.onDataMutated(this as SeriesModel<SeriesType>, false, false);
     } else {
-      this.onVisualChange();
+      this.onVisualChange(tailOnly);
     }
   }
 

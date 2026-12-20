@@ -259,10 +259,25 @@ export function resolveCoinDcxMaxNotionalForLeverage(
   tiers: CoinDcxLeverageTierEntry[],
   leverage: number,
 ): number | null {
-  if (!tiers.length || leverage < 1) return null;
-  if (leverage === 1) return tiers[0].maxNotionalQuote;
-  const match = tiers.find((t) => t.leverage >= leverage);
-  return match ? match.maxNotionalQuote : tiers[tiers.length - 1].maxNotionalQuote;
+  if (!tiers.length || !Number.isFinite(leverage) || leverage < 1) return null;
+  const sorted = [...tiers]
+    .filter((t) => Number.isFinite(t.leverage) && t.leverage >= 1 && Number.isFinite(t.maxNotionalQuote) && t.maxNotionalQuote > 0)
+    .sort((a, b) => a.leverage - b.leverage);
+  if (sorted.length === 0) return null;
+
+  const exact = sorted.find((t) => Math.abs(t.leverage - leverage) < 1e-9);
+  if (exact) return exact.maxNotionalQuote;
+
+  const highest = sorted[sorted.length - 1];
+  if (leverage > highest.leverage) {
+    // Requested leverage exceeds the script's highest dynamic leverage tier
+    return 0;
+  }
+
+  // CoinDCX leverage tiers define max position notional allowed *up to* each tier's leverage:
+  // pick the tightest covering tier (`t.leverage >= leverage`) so intermediate requests never exceed bracket caps.
+  const coveringTier = sorted.find((t) => t.leverage >= leverage);
+  return coveringTier ? coveringTier.maxNotionalQuote : highest.maxNotionalQuote;
 }
 
 export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcxOrderAuditResult {
@@ -419,11 +434,11 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
 
   if (!isFutures && (quantizedSl !== null || quantizedTp !== null)) {
     warnings.push(
-      'CoinDCX Spot API does not attach automatic SL/TP on entry orders. Manage SL/TP manually or use CoinDCX Futures.',
+      'CoinDCX Spot API does not attach automatic SL/TP on entry orders (attached Spot brackets are omitted on Worker or rejected on Desktop direct Spot execution — manage Spot exits manually or use CoinDCX Futures).',
     );
   } else if (isFutures && orderType === 'LIMIT' && (quantizedSl !== null || quantizedTp !== null)) {
-    warnings.push(
-      'CoinDCX Futures LIMIT orders cannot attach TP/SL before fill — set TP/SL from Trade → Live Positions once filled.',
+    blockingErrors.push(
+      'CoinDCX Futures LIMIT orders do not support attached stopLoss/takeProfit brackets; clear SL/TP or use MARKET order to avoid unhedged execution.',
     );
   }
   if (isFutures && quantizedPrice > 0) {
@@ -464,11 +479,15 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     ((side === 'BUY' && quantizedPrice >= liveRefForFee) || (side === 'SELL' && quantizedPrice <= liveRefForFee));
   const feeRatePct = orderType === 'LIMIT' && !isMarketableLimit ? spec.makerFeePct : spec.takerFeePct;
   const estEntryFeeWallet = notionalWallet * (feeRatePct / 100);
-  // Indian Section 194S 1% VDA TDS applies on INR Spot SELL and BOTH sides of Crypto-to-Crypto (USDT) Spot trades
+  // Indian Section 194S 1% VDA TDS applies on INR Spot SELL and BOTH sides of Crypto-to-Crypto (USDT) Spot trades.
+  // On INR Spot SELL, TDS is deducted from INR sell proceeds; on Crypto-to-Crypto Spot BUY, it is required from the quote wallet.
   const isSpotTdsApplicable = !isFutures && (side === 'SELL' || spec.quoteCurrency.toUpperCase() !== 'INR');
   const estSpotSellTdsWallet = isSpotTdsApplicable ? Math.max(0, notionalWallet - estEntryFeeWallet) * 0.01 : 0;
+  const isQuoteWalletTds = !isFutures && side === 'BUY' && isSpotTdsApplicable;
   const totalRequiredWallet =
-    isFutures || side === 'BUY' ? initialMarginWallet + estEntryFeeWallet : 0;
+    isFutures || side === 'BUY'
+      ? initialMarginWallet + estEntryFeeWallet + (isQuoteWalletTds ? estSpotSellTdsWallet : 0)
+      : 0;
 
   // Balance sufficiency guard when live wallet balance is known
   if (isFutures || side === 'BUY') {
@@ -504,20 +523,29 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     const minNotionalWallet = minValidQty * quantizedPrice * fxRateApplied;
     const minMargin = isFutures ? minNotionalWallet / effectiveLeverage : minNotionalWallet;
     const minFee = minNotionalWallet * (feeRatePct / 100);
-    minOrderPayWallet = Math.ceil((minMargin + minFee) * 100 - 1e-9) / 100;
+    const minTds = isQuoteWalletTds ? Math.max(0, minNotionalWallet - minFee) * 0.01 : 0;
+    minOrderPayWallet = Math.ceil((minMargin + minFee + minTds) * 100 - 1e-9) / 100;
   }
 
   // Isolated Liquidation Price estimate using CoinDCX progressive tiered `dynamic_safety_margin_details`
+  // plus entry/exit fee buffer and exchange `liquidationFeePct` so high-leverage liq distance is never overstated
   const effectiveSafetyMarginPct = isFutures
     ? resolveCoinDcxEffectiveSafetyMarginPct(spec, notionalQuote)
     : 0;
   let estLiquidationPrice: number | null = null;
   if (isFutures && marginMode === 'isolated' && quantizedPrice > 0 && effectiveLeverage >= 1) {
     const mmr = Math.max(0.0025, Math.min(0.2, effectiveSafetyMarginPct / 100));
-    const netBuffer = 1 / effectiveLeverage - mmr;
+    const entryExitFeeRate =
+      Math.max(0, (Number(feeRatePct) || 0) + (Number(spec.takerFeePct) || 0)) / 100;
+    const liqFeeRate =
+      Number.isFinite(spec.liquidationFeePct) && spec.liquidationFeePct > 0
+        ? Math.min(0.1, spec.liquidationFeePct / 100)
+        : 0;
+    const netBuffer = 1 / effectiveLeverage - mmr - entryExitFeeRate - liqFeeRate;
     if (netBuffer <= 0) {
+      const totalDrainPct = (mmr + entryExitFeeRate + liqFeeRate) * 100;
       warnings.push(
-        `At ${effectiveLeverage}x, initial margin (${(100 / effectiveLeverage).toFixed(2)}%) is at/below maintenance margin (${effectiveSafetyMarginPct.toFixed(2)}%) — immediate liquidation risk.`,
+        `At ${effectiveLeverage}x, initial margin (${(100 / effectiveLeverage).toFixed(2)}%) is at/below maintenance + liquidation/fee buffer (${totalDrainPct.toFixed(2)}%) — immediate liquidation risk.`,
       );
     } else {
       const rawLiq =
@@ -570,8 +598,8 @@ export function computeCoinDcxOrderAudit(input: CoinDcxOrderAuditInput): CoinDcx
     warnings,
     quantizedQty,
     quantizedPrice,
-    quantizedSl,
-    quantizedTp,
+    quantizedSl: isFutures ? quantizedSl : null,
+    quantizedTp: isFutures ? quantizedTp : null,
     effectiveLeverage,
     maxLeverageAllowed,
     pairMaxLeverage,

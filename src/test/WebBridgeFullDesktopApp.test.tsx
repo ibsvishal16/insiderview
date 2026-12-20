@@ -367,7 +367,7 @@ describe('Full Insiderview Desktop App Running Natively on Web Browser (TradingV
       ownerId: 'primary-chart',
     });
     expect(sub1.ok).toBe(true);
-    expect(sub1.streamState).toBe('CONNECTED');
+    expect(sub1.streamState).toBe('CONNECTING');
     expect(sub1.channelName).toBe('BTCUSDT@kline_15m');
 
     await window.insiderview.stream!.subscribe({

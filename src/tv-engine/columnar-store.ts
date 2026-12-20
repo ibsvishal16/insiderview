@@ -93,12 +93,17 @@ export class ColumnarSeriesStore {
     const ohlc = this.isOhlc();
     let outIdx = 0;
     let lastTime = -Infinity;
+    let needsSort = false;
 
     for (let i = 0; i < n; i += 1) {
       const raw = items[i];
       if (!raw) continue;
       const t = normalizeTimeToSec(raw.time);
       if (!Number.isFinite(t)) continue;
+      if (t < lastTime) {
+        needsSort = true;
+        break;
+      }
 
       if (ohlc) {
         const c = raw as CandlestickData<Time>;
@@ -114,51 +119,62 @@ export class ColumnarSeriesStore {
         const targetIdx = t === lastTime && outIdx > 0 ? outIdx - 1 : outIdx;
         if (targetIdx === outIdx) outIdx += 1;
         lastTime = t;
-
-        this.times[targetIdx] = t;
-        this.opens[targetIdx] = c.open;
-        this.highs[targetIdx] = c.high;
-        this.lows[targetIdx] = c.low;
-        this.closes[targetIdx] = c.close;
-        if (
-          c.color !== undefined ||
-          c.borderColor !== undefined ||
-          c.wickColor !== undefined ||
-          c.widthScale !== undefined
-        ) {
-          this.styles.set(targetIdx, {
-            color: c.color,
-            borderColor: c.borderColor,
-            wickColor: c.wickColor,
-            widthScale: c.widthScale,
-          });
-        } else if (this.styles.has(targetIdx)) {
-          this.styles.delete(targetIdx);
-        }
+        this.writeAt(targetIdx, t, c);
       } else {
         const pt = raw as LineData<Time> | HistogramData<Time>;
         if (!Number.isFinite(pt.value)) continue;
         const targetIdx = t === lastTime && outIdx > 0 ? outIdx - 1 : outIdx;
         if (targetIdx === outIdx) outIdx += 1;
         lastTime = t;
-
-        this.times[targetIdx] = t;
-        this.closes[targetIdx] = pt.value;
-        if (pt.color !== undefined) {
-          this.styles.set(targetIdx, { color: pt.color });
-        } else if (this.styles.has(targetIdx)) {
-          this.styles.delete(targetIdx);
-        }
+        this.writeAt(targetIdx, t, pt);
       }
     }
 
-    this.length = outIdx;
+    if (!needsSort) {
+      this.length = outIdx;
+      return;
+    }
+
+    // Fallback when input timestamps are out of ascending order: deduplicate and sort ascending
+    this.styles.clear();
+    const deduped = new Map<number, CandlestickData<Time> | LineData<Time> | HistogramData<Time>>();
+    for (let i = 0; i < n; i += 1) {
+      const raw = items[i];
+      if (!raw) continue;
+      const t = normalizeTimeToSec(raw.time);
+      if (!Number.isFinite(t)) continue;
+      if (ohlc) {
+        const c = raw as CandlestickData<Time>;
+        if (
+          !Number.isFinite(c.open) ||
+          !Number.isFinite(c.high) ||
+          !Number.isFinite(c.low) ||
+          !Number.isFinite(c.close)
+        ) {
+          continue;
+        }
+        deduped.set(t, c);
+      } else {
+        const pt = raw as LineData<Time> | HistogramData<Time>;
+        if (!Number.isFinite(pt.value)) continue;
+        deduped.set(t, pt);
+      }
+    }
+
+    const sortedEntries = Array.from(deduped.entries()).sort((a, b) => a[0] - b[0]);
+    this.ensureCapacity(sortedEntries.length);
+    for (let i = 0; i < sortedEntries.length; i += 1) {
+      this.writeAt(i, sortedEntries[i][0], sortedEntries[i][1]);
+    }
+    this.length = sortedEntries.length;
   }
 
   /**
-   * O(1) live tail update or append. Returns `true` if a new timestamp was appended.
+   * O(1) live tail update or append; inserts out-of-order timestamps at sorted position.
+   * Returns `true` only when a new bar was appended at the right tail.
    */
   public update(item: CandlestickData<Time> | LineData<Time> | HistogramData<Time>): boolean {
+    if (!item) return false;
     const t = normalizeTimeToSec(item.time);
     if (!Number.isFinite(t)) return false;
 
@@ -188,16 +204,42 @@ export class ColumnarSeriesStore {
         return false;
       }
       if (t < lastT) {
-        // Check if updating an existing historical timestamp
-        const existingIdx = this.indexOfTime(t);
-        if (existingIdx >= 0) {
-          this.writeAt(existingIdx, t, item);
+        const insertIdx = this.lowerBound(t);
+        if (insertIdx < this.length && this.times[insertIdx] === t) {
+          this.writeAt(insertIdx, t, item);
+          return false;
         }
+        // Out-of-order new bar: shift tail elements right and insert at sorted position
+        const prevLen = this.length;
+        this.ensureCapacity(prevLen + 1);
+        this.times.copyWithin(insertIdx + 1, insertIdx, prevLen);
+        this.closes.copyWithin(insertIdx + 1, insertIdx, prevLen);
+        if (ohlc) {
+          this.opens.copyWithin(insertIdx + 1, insertIdx, prevLen);
+          this.highs.copyWithin(insertIdx + 1, insertIdx, prevLen);
+          this.lows.copyWithin(insertIdx + 1, insertIdx, prevLen);
+        }
+        if (this.styles.size > 0) {
+          const shifted: Array<[number, BarStyleOverride]> = [];
+          for (const [idx, style] of this.styles.entries()) {
+            if (idx >= insertIdx) {
+              shifted.push([idx, style]);
+            }
+          }
+          for (const [idx] of shifted) {
+            this.styles.delete(idx);
+          }
+          for (const [idx, style] of shifted) {
+            this.styles.set(idx + 1, style);
+          }
+        }
+        this.length = prevLen + 1;
+        this.writeAt(insertIdx, t, item);
         return false;
       }
     }
 
-    // Append new bar
+    // Append new bar at tail
     this.ensureCapacity(this.length + 1);
     const idx = this.length;
     this.length += 1;

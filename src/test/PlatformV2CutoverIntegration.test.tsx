@@ -94,47 +94,53 @@ describe('Renderer VITE_USE_PLATFORM_V2 flag, V2 wiring & legacy fallback', () =
     expect(isPlatformV2Enabled()).toBe(false);
     expect(v2Bridge.isActive()).toBe(false);
 
-    useAppStore.setState({
-      selectedSymbol: 'EURUSD',
-      selectedInstrumentId: 'EXNESS:FOREX:EURUSD',
-      paperOrders: [],
-      paperPositions: [],
-      isPaperBuySellWidgetOpen: true,
-      streamState: 'CONNECTED',
-      connectionState: 'CONNECTED',
-      v2FeedStatus: { status: 'STALE FEED', tone: 'amber', updatedAtMs: 1 },
-      candles: [
-        {
-          symbol: 'EURUSD',
-          instrumentId: 'EXNESS:FOREX:EURUSD',
-          timeframe: '1m',
-          openTimeMs: 1700000000000,
-          open: 1.085,
-          high: 1.086,
-          low: 1.084,
-          close: 1.0855,
-          volume: 100,
-          isComplete: true,
-          source: 'rest',
-          ingestedAt: new Date().toISOString(),
-        },
-      ],
-    });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-12-18T10:00:00Z')); // Fri open Forex session
+    try {
+      useAppStore.setState({
+        selectedSymbol: 'EURUSD',
+        selectedInstrumentId: 'EXNESS:FOREX:EURUSD',
+        paperOrders: [],
+        paperPositions: [],
+        isPaperBuySellWidgetOpen: true,
+        streamState: 'CONNECTED',
+        connectionState: 'CONNECTED',
+        v2FeedStatus: { status: 'STALE FEED', tone: 'amber', updatedAtMs: 1 },
+        candles: [
+          {
+            symbol: 'EURUSD',
+            instrumentId: 'EXNESS:FOREX:EURUSD',
+            timeframe: '1m',
+            openTimeMs: 1700000000000,
+            open: 1.085,
+            high: 1.086,
+            low: 1.084,
+            close: 1.0855,
+            volume: 100,
+            isComplete: true,
+            source: 'rest',
+            ingestedAt: new Date().toISOString(),
+          },
+        ],
+      });
 
-    render(
-      <>
-        <StatusBar />
-        <ChartBuySellWidget />
-      </>,
-    );
+      render(
+        <>
+          <StatusBar />
+          <ChartBuySellWidget />
+        </>,
+      );
 
-    // StatusBar ignores v2FeedStatus and shows compact live stream badge + System diagnostics button
-    expect(screen.getByTestId('live-stream-status')).toHaveTextContent(/LIVE/i);
-    expect(screen.getByTestId('statusbar-diagnostics-btn')).toHaveTextContent('System');
+      // StatusBar ignores v2FeedStatus and shows compact live stream badge + System diagnostics button
+      expect(screen.getByTestId('live-stream-status')).toHaveTextContent(/LIVE/i);
+      expect(screen.getByTestId('statusbar-diagnostics-btn')).toHaveTextContent('System');
 
-    // Legacy BUY still executes cleanly synchronously without v2Bridge
-    fireEvent.click(screen.getByTestId('chart-widget-buy-btn'));
-    expect(useAppStore.getState().paperPositions.length).toBeGreaterThanOrEqual(1);
+      // Legacy BUY still executes cleanly synchronously without v2Bridge
+      fireEvent.click(screen.getByTestId('chart-widget-buy-btn'));
+      expect(useAppStore.getState().paperPositions.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('wires StatusBar live V2 badge and RightMarketDock Forex Liquidity vs Crypto Exchange Book', async () => {
@@ -188,13 +194,16 @@ describe('Renderer VITE_USE_PLATFORM_V2 flag, V2 wiring & legacy fallback', () =
       });
       expect(v2Bridge.isActive()).toBe(true);
 
+      const fxPanelVm = v2Bridge.adaptRightPanel('EXNESS:CADJPY');
+      expect(fxPanelVm.mode).toBe('FOREX_LIQUIDITY');
+
       useAppStore.setState({
         selectedSymbol: 'CADJPY',
         selectedInstrumentId: 'EXNESS:CADJPY',
         connectionState: 'CONNECTED',
         v2FeedStatus: { status: 'LIVE REST', tone: 'green', updatedAtMs: Date.now() },
-        v2RightPanel: v2Bridge.adaptRightPanel('EXNESS:CADJPY'),
-        rightDockTab: 'orderbook',
+        v2RightPanel: fxPanelVm,
+        rightDockTab: 'watchlist',
         workspaceLayout: {
           ...useAppStore.getState().workspaceLayout,
           watchlistCollapsed: false,
@@ -210,16 +219,17 @@ describe('Renderer VITE_USE_PLATFORM_V2 flag, V2 wiring & legacy fallback', () =
 
       await waitFor(() => {
         expect(screen.getByTestId('live-stream-status')).toHaveTextContent('LIVE REST');
-        expect(screen.getByTestId('v2-forex-liquidity-panel')).toBeInTheDocument();
+        expect(screen.getByTestId('right-dock-tab-watchlist')).toBeInTheDocument();
       });
 
-      // Switch to BINANCE:BTCUSDT -> RightPanel flips away from Forex Liquidity to OrderBookPanel
+      // Switch to BINANCE:BTCUSDT -> RightPanel VM flips away from Forex Liquidity to Crypto Exchange OrderBook
       const cryptoVm = await v2Bridge.switchChart('BINANCE:BTCUSDT', '1h');
+      expect(cryptoVm?.mode).not.toBe('FOREX_LIQUIDITY');
       useAppStore.setState({
         selectedSymbol: 'BTCUSDT',
         selectedInstrumentId: 'BINANCE:BTCUSDT',
         v2RightPanel: cryptoVm,
-        rightDockTab: 'orderbook',
+        rightDockTab: 'watchlist',
       });
       rerender(
         <>

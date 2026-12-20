@@ -232,7 +232,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     // Double-click opens the Tool Customization modal (and NEVER deletes the drawing!)
     fireEvent.doubleClick(shapeEl);
     expect(useAppStore.getState().drawings).toHaveLength(1);
-    expect(screen.getByTestId('drawing-tool-settings-modal')).toBeInTheDocument();
+    expect(await screen.findByTestId('drawing-tool-settings-modal')).toBeInTheDocument();
     expect(screen.getByTestId('drawing-settings-title')).toHaveTextContent('Trend Line');
 
     unmount();

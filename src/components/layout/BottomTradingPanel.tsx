@@ -182,6 +182,8 @@ export const BottomTradingPanel: React.FC = () => {
   const placePaperOrder = useAppStore((s) => s.placePaperOrder);
   const closePaperPosition = useAppStore((s) => s.closePaperPosition);
   const cancelPaperOrder = useAppStore((s) => s.cancelPaperOrder);
+  const paperOrderNotice = useAppStore((s) => s.paperOrderNotice);
+  const dismissPaperOrderNotice = useAppStore((s) => s.dismissPaperOrderNotice);
   const resetPaperAccount = useAppStore((s) => s.resetPaperAccount);
   const setPaperAccountBalance = useAppStore((s) => s.setPaperAccountBalance);
 
@@ -201,6 +203,7 @@ export const BottomTradingPanel: React.FC = () => {
   const [enableTp, setEnableTp] = useState(false);
   const [tpPrice, setTpPrice] = useState<string>('');
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
+  const [orderNoticeKind, setOrderNoticeKind] = useState<'error' | 'info' | 'success'>('success');
 
   // Resize State
   const isDraggingRef = useRef(false);
@@ -359,7 +362,7 @@ export const BottomTradingPanel: React.FC = () => {
     if (qty <= 0) return;
 
     let targetPrice = currentPrice;
-    if (orderType === 'LIMIT' || orderType === 'STOP') {
+    if (orderType === 'LIMIT' || orderType === 'STOP' || orderType === 'STOP_LIMIT') {
       const parsed = parseFloat(customPrice);
       if (Number.isFinite(parsed) && parsed > 0) {
         targetPrice = parsed;
@@ -377,7 +380,7 @@ export const BottomTradingPanel: React.FC = () => {
             activeInst?.dataProvider,
           ),
           side,
-          orderType,
+          orderType: orderType === 'STOP_LIMIT' ? 'STOP' : orderType,
           lotSize: qty,
           contractSize: spec.contractMultiplier || undefined,
           entryReferencePrice: targetPrice,
@@ -387,17 +390,40 @@ export const BottomTradingPanel: React.FC = () => {
           pipSize: spec.pipSize,
         })
         .catch(() => {});
-    } else {
-      placePaperOrder({
-        side,
-        type: orderType,
-        price: targetPrice,
-        qty,
-        stopLoss: Number.isFinite(slVal) ? slVal : null,
-        takeProfit: Number.isFinite(tpVal) ? tpVal : null,
-      });
+      setOrderNoticeKind('success');
+      setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
+      setTimeout(() => setOrderNotice(null), 3500);
+      if (orderType === 'MARKET') {
+        setActiveTab('positions');
+      } else {
+        setActiveTab('orders');
+      }
+      return;
     }
 
+    const res = placePaperOrder({
+      side,
+      type: orderType,
+      price: targetPrice,
+      qty,
+      stopLoss: Number.isFinite(slVal) ? slVal : null,
+      takeProfit: Number.isFinite(tpVal) ? tpVal : null,
+    });
+    if (res && !res.ok) {
+      setOrderNoticeKind('error');
+      setOrderNotice(res.reason || 'Order was rejected.');
+      setTimeout(() => setOrderNotice(null), 4500);
+      return;
+    }
+    if (res?.isAmo) {
+      setOrderNoticeKind('info');
+      setOrderNotice(res.message || 'AMO queued — will activate when market opens');
+      setTimeout(() => setOrderNotice(null), 4500);
+      setActiveTab('orders');
+      return;
+    }
+
+    setOrderNoticeKind('success');
     setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
     setTimeout(() => setOrderNotice(null), 3500);
 
@@ -1596,22 +1622,40 @@ export const BottomTradingPanel: React.FC = () => {
           );
         })}
 
-        {orderNotice && (
-          <span
-            style={{
-              marginLeft: 'auto',
-              color: '#22c55e',
-              fontSize: '11px',
-              fontWeight: 600,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 4,
-            }}
-          >
-            <CheckCircle2 size={13} />
-            {orderNotice}
-          </span>
-        )}
+        {(() => {
+          const activeNotice = orderNotice
+            ? { kind: orderNoticeKind, text: orderNotice }
+            : paperOrderNotice;
+          if (!activeNotice) return null;
+          const noticeColor =
+            activeNotice.kind === 'error'
+              ? '#f23645'
+              : activeNotice.kind === 'info'
+                ? '#f59e0b'
+                : '#22c55e';
+          return (
+            <span
+              data-testid="bottom-paper-order-notice"
+              onClick={() => {
+                setOrderNotice(null);
+                dismissPaperOrderNotice();
+              }}
+              style={{
+                marginLeft: 'auto',
+                color: noticeColor,
+                fontSize: '11px',
+                fontWeight: 600,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 4,
+                cursor: 'pointer',
+              }}
+            >
+              <CheckCircle2 size={13} />
+              {activeNotice.text}
+            </span>
+          );
+        })()}
       </div>
 
       {/* D. Main Content Area */}
@@ -1809,7 +1853,14 @@ export const BottomTradingPanel: React.FC = () => {
                             type="button"
                             data-testid={`bottom-close-pos-btn-${pos.id}`}
                             title="Close Order"
-                            onClick={() => closePaperPosition(pos.id)}
+                            onClick={() => {
+                              const closeRes = closePaperPosition(pos.id);
+                              if (closeRes && !closeRes.ok && closeRes.reason) {
+                                setOrderNoticeKind('error');
+                                setOrderNotice(closeRes.reason);
+                                setTimeout(() => setOrderNotice(null), 4500);
+                              }
+                            }}
                             style={{
                               background: 'rgba(242, 54, 69, 0.15)',
                               border: '1px solid #f23645',
@@ -1948,6 +1999,24 @@ export const BottomTradingPanel: React.FC = () => {
                         >
                           {ord.status}
                         </span>
+                        {ord.isAmo && (
+                          <span
+                            data-testid={`bottom-order-amo-badge-${ord.id}`}
+                            title="After Market Order — queued until market opens"
+                            style={{
+                              marginLeft: 5,
+                              background: 'rgba(245, 158, 11, 0.18)',
+                              color: '#f59e0b',
+                              border: '1px solid rgba(245, 158, 11, 0.4)',
+                              padding: '1px 5px',
+                              borderRadius: '3px',
+                              fontSize: '9.5px',
+                              fontWeight: 700,
+                            }}
+                          >
+                            AMO
+                          </span>
+                        )}
                       </td>
                       <td style={{ padding: '7px 12px', textAlign: 'right' }}>
                         <button
@@ -2153,7 +2222,7 @@ export const BottomTradingPanel: React.FC = () => {
                 </div>
 
                 <div style={{ display: 'flex', gap: '4px' }}>
-                  {(['MARKET', 'LIMIT', 'STOP'] as PaperOrderType[]).map((t) => (
+                  {(['MARKET', 'LIMIT', 'STOP', 'STOP_LIMIT'] as PaperOrderType[]).map((t) => (
                     <button
                       key={t}
                       type="button"
@@ -2169,9 +2238,10 @@ export const BottomTradingPanel: React.FC = () => {
                         cursor: 'pointer',
                         fontSize: '10px',
                         fontWeight: 600,
+                        whiteSpace: 'nowrap',
                       }}
                     >
-                      {t}
+                      {t === 'STOP_LIMIT' ? 'STOP LIMIT' : t}
                     </button>
                   ))}
                 </div>

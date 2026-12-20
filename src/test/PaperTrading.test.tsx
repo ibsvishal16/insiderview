@@ -17,6 +17,8 @@ import {
   calculateOrderFees,
   getExchangeSpecification,
 } from '../services/trading/ExchangeSpecEngine';
+import { getMarketSessionStatus } from '../utils/marketHours';
+import { evaluateMobilePendingOrdersAndPositions } from '../services/trading/MobilePaperBrokerEngine';
 import { ChartTradingOverlay } from '../components/chart/ChartTradingOverlay';
 import type { CanonicalCandle, Instrument, OptionChainSnapshot } from '../types/market';
 
@@ -1451,7 +1453,7 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
     });
 
     it('calculates realistic Indian broker NSE option charges, direct FYERS option ticks, spot-up Put loss, and Theta decay', () => {
-      const refNowMs = Date.parse('2026-11-27T08:01:11Z'); // 13:31:11 IST
+      const refNowMs = Date.parse('2026-11-26T08:01:11Z'); // Thu 13:31:11 IST (+24h = Fri 13:31:11 IST, open session!)
       vi.useFakeTimers();
       vi.setSystemTime(refNowMs);
       try {
@@ -1604,7 +1606,7 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       act(() => {
         useAppStore.getState().evaluatePaperOrdersAndPositions(
           186.65,
-          Date.parse('2026-11-27T10:00:00Z'),
+          Date.parse('2026-11-27T09:55:00Z'), // Fri 15:25:00 IST (within live NSE market hours)
           'FYERS:OPTIONS:NIFTY26D0125650PE',
         );
       });
@@ -1701,6 +1703,478 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       expect(screen.queryByTestId('chart-exec-marker-hist-chfjpy-1')).not.toBeInTheDocument();
       expect(useAppStore.getState().isHistoricalTradeLevelsVisible).toBe(false);
       expect(useAppStore.getState().chartSettings.tradingShowExecutedTrades).toBe(false);
+    });
+  });
+
+  describe('Market-Hours Enforcement, AMO Queue & Replay Bypass', () => {
+    const nseRelianceInst: Instrument = {
+      id: 'FYERS:STOCK:RELIANCE',
+      symbol: 'RELIANCE',
+      displayName: 'Reliance Industries',
+      assetCategory: 'STOCK',
+      baseCurrency: 'RELIANCE',
+      quoteCurrency: 'INR',
+      dataProvider: 'FYERS',
+      productType: 'STOCK',
+      pricePrecision: 2,
+      pipSize: 0.05,
+      isActive: true,
+      feedStatus: 'ACTIVE',
+    };
+
+    const eurusdInst: Instrument = {
+      id: 'EXNESS_API:FOREX:EURUSD',
+      symbol: 'EURUSD',
+      displayName: 'EUR / USD',
+      assetCategory: 'FOREX',
+      baseCurrency: 'EUR',
+      quoteCurrency: 'USD',
+      dataProvider: 'EXNESS_API',
+      productType: 'FOREX',
+      pricePrecision: 5,
+      pipSize: 0.0001,
+      isActive: true,
+      feedStatus: 'ACTIVE',
+    };
+
+    it('classifies Crypto 24/7, NSE/BSE (09:15-15:30 IST), MCX (09:00-23:30 IST), and DST-aware Forex/CFD hours cleanly', () => {
+      // Fri 2026-12-18 22:15 IST (= 16:45 UTC): NSE closed, MCX open, Forex (EST) open, Crypto open
+      const fri2215Ist = Date.UTC(2026, 11, 18, 16, 45, 0);
+      expect(getMarketSessionStatus('RELIANCE', 'FYERS', fri2215Ist).isOpen).toBe(false);
+      expect(getMarketSessionStatus('NIFTY', 'NSE', fri2215Ist).isOpen).toBe(false);
+      expect(getMarketSessionStatus('CRUDEOIL', 'MCX', fri2215Ist).isOpen).toBe(true);
+      expect(getMarketSessionStatus('EURUSD', 'EXNESS', fri2215Ist).isOpen).toBe(true);
+      expect(getMarketSessionStatus('BTCUSDT', 'BINANCE', fri2215Ist).isOpen).toBe(true);
+      expect(getMarketSessionStatus('SOLINR', 'COINDCX', fri2215Ist).isOpen).toBe(true);
+
+      // NSE exact IST boundaries: 09:14 closed, 09:15 open, 15:29 open, 15:30 closed
+      expect(getMarketSessionStatus('NIFTY', 'NSE', Date.UTC(2026, 11, 18, 3, 44, 0)).isOpen).toBe(false);
+      expect(getMarketSessionStatus('NIFTY', 'NSE', Date.UTC(2026, 11, 18, 3, 45, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('NIFTY', 'NSE', Date.UTC(2026, 11, 18, 9, 59, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('NIFTY', 'NSE', Date.UTC(2026, 11, 18, 10, 0, 0)).isOpen).toBe(false);
+
+      // MCX exact IST boundaries: 08:59 closed, 09:00 open, 23:29 open, 23:30 closed
+      expect(getMarketSessionStatus('GOLD', 'MCX', Date.UTC(2026, 11, 18, 3, 29, 0)).isOpen).toBe(false);
+      expect(getMarketSessionStatus('GOLD', 'MCX', Date.UTC(2026, 11, 18, 3, 30, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('NATURALGAS', 'MCX', Date.UTC(2026, 11, 18, 17, 59, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('NATURALGAS', 'MCX', Date.UTC(2026, 11, 18, 18, 0, 0)).isOpen).toBe(false);
+
+      // Forex DST check: Summer EDT rollover at 21:00 UTC vs Winter EST rollover at 22:00 UTC
+      expect(getMarketSessionStatus('XAUUSD', 'EXNESS', Date.UTC(2026, 6, 17, 20, 59, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('XAUUSD', 'EXNESS', Date.UTC(2026, 6, 17, 21, 0, 0)).isOpen).toBe(false);
+      expect(getMarketSessionStatus('USOIL', 'DUKASCOPY', Date.UTC(2026, 6, 19, 20, 59, 0)).isOpen).toBe(false);
+      expect(getMarketSessionStatus('USOIL', 'DUKASCOPY', Date.UTC(2026, 6, 19, 21, 0, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('EURUSD', 'EXNESS', Date.UTC(2026, 11, 18, 21, 59, 0)).isOpen).toBe(true);
+      expect(getMarketSessionStatus('EURUSD', 'EXNESS', Date.UTC(2026, 11, 18, 22, 0, 0)).isOpen).toBe(false);
+      expect(getMarketSessionStatus('US500', 'EXNESS', Date.UTC(2026, 11, 19, 12, 0, 0)).isOpen).toBe(false);
+    });
+
+    it('enforces NSE closed-market blocks, AMO queueing (even when marketable), cancel/modify, paused SL/TP, and Monday reopen fill', () => {
+      const friOpenMs = Date.UTC(2026, 11, 18, 7, 30, 0); // Fri 13:00 IST (open)
+      const friClosedMs = Date.UTC(2026, 11, 18, 16, 45, 0); // Fri 22:15 IST (closed)
+      const sunClosedMs = Date.UTC(2026, 11, 20, 6, 30, 0); // Sun 12:00 IST (closed)
+      const monOpenMs = Date.UTC(2026, 11, 21, 3, 46, 0); // Mon 09:16 IST (reopen!)
+
+      vi.useFakeTimers();
+      try {
+        // 1. Seed an open NSE position during live hours (Fri 13:00 IST) with SL/TP
+        vi.setSystemTime(friOpenMs);
+        act(() => {
+          useAppStore.getState().resetPaperAccount(500_000, 'nse_inr');
+          useAppStore.getState().switchPaperAccount('nse_inr');
+          useAppStore.setState({
+            instruments: [nseRelianceInst],
+            selectedInstrumentId: nseRelianceInst.id,
+            selectedSymbol: nseRelianceInst.symbol,
+            selectedExchange: 'FYERS',
+            connectedTradingAccount: 'PAPER',
+            isPaperBottomPanelOpen: true,
+            isReplayActive: false,
+            candles: [
+              {
+                ...generateMockCandle(1300),
+                instrumentId: nseRelianceInst.id,
+                symbol: 'RELIANCE',
+                openTimeMs: friOpenMs,
+              },
+            ],
+            tickerSnapshots: {
+              [nseRelianceInst.id]: {
+                instrumentId: nseRelianceInst.id,
+                lastPrice: 1300,
+                changePercent: 0,
+                volume: 5000,
+                isPartial: false,
+                updatedAtMs: friOpenMs,
+              },
+            },
+            paperPositions: [],
+            paperOrders: [],
+            paperTradeHistory: [],
+          });
+
+          const openRes = useAppStore.getState().placePaperOrder({
+            side: 'BUY',
+            type: 'MARKET',
+            qty: 10,
+            stopLoss: 1270,
+            takeProfit: 1350,
+            nowMs: friOpenMs,
+          });
+          expect(openRes.ok).toBe(true);
+        });
+        expect(useAppStore.getState().paperPositions).toHaveLength(1);
+        const posId = useAppStore.getState().paperPositions[0].id;
+
+        // 2. Switch clock to Fri 22:15 IST (CLOSED): Market order & Close Position MUST be rejected cleanly
+        vi.setSystemTime(friClosedMs);
+        let mktBlockedRes: ReturnType<ReturnType<typeof useAppStore.getState>['placePaperOrder']>;
+        let routedBlockedRes: ReturnType<ReturnType<typeof useAppStore.getState>['placeChartRoutedOrder']>;
+        let closeBlockedRes: ReturnType<ReturnType<typeof useAppStore.getState>['closePaperPosition']>;
+        act(() => {
+          mktBlockedRes = useAppStore.getState().placePaperOrder({
+            side: 'BUY',
+            type: 'MARKET',
+            qty: 5,
+            nowMs: friClosedMs,
+          });
+          routedBlockedRes = useAppStore.getState().placeChartRoutedOrder({
+            side: 'BUY',
+            type: 'MARKET',
+            qty: 5,
+            symbol: 'RELIANCE',
+            instrumentId: nseRelianceInst.id,
+            nowMs: friClosedMs,
+          });
+          closeBlockedRes = useAppStore.getState().closePaperPosition(posId, 1300, 'CLOSE_MARKET', friClosedMs);
+        });
+        expect(mktBlockedRes!.ok).toBe(false);
+        expect(mktBlockedRes!.reason).toContain('09:15–15:30 IST');
+        expect(routedBlockedRes!.ok).toBe(false);
+        expect(routedBlockedRes!.routedTo).toBe('BLOCKED');
+        expect(closeBlockedRes!.ok).toBe(false);
+        expect(useAppStore.getState().paperPositions).toHaveLength(1);
+
+        // 3. Even if BUY LIMIT (₹1320) is ABOVE last closed LTP (₹1300), it MUST NOT fill when closed — queued as AMO!
+        let amoBuyRes: ReturnType<ReturnType<typeof useAppStore.getState>['placePaperOrder']>;
+        let amoStopRes: ReturnType<ReturnType<typeof useAppStore.getState>['placePaperOrder']>;
+        act(() => {
+          amoBuyRes = useAppStore.getState().placePaperOrder({
+            side: 'BUY',
+            type: 'LIMIT',
+            price: 1320,
+            qty: 4,
+            nowMs: sunClosedMs,
+          });
+          amoStopRes = useAppStore.getState().placePaperOrder({
+            side: 'SELL',
+            type: 'STOP',
+            price: 1250,
+            qty: 2,
+            nowMs: sunClosedMs,
+          });
+        });
+        expect(amoBuyRes!.ok).toBe(true);
+        expect(amoBuyRes!.isAmo).toBe(true);
+        expect(amoBuyRes!.message).toContain('AMO queued');
+        expect(amoStopRes!.ok).toBe(true);
+        expect(amoStopRes!.isAmo).toBe(true);
+
+        const openAmoOrders = useAppStore.getState().paperOrders.filter((o) => o.status === 'OPEN');
+        expect(openAmoOrders).toHaveLength(2);
+        expect(openAmoOrders.every((o) => o.isAmo === true)).toBe(true);
+        expect(useAppStore.getState().paperPositions).toHaveLength(1); // Marketable AMO Buy Limit did NOT fill!
+
+        // 4. Modify and cancel AMO orders MUST work while market is closed
+        const amoBuyId = amoBuyRes!.orderId!;
+        const amoStopId = amoStopRes!.orderId!;
+        act(() => {
+          useAppStore.getState().updatePaperOrderPrice(amoBuyId, 1295);
+          useAppStore.getState().updatePaperOrderSlTp(amoBuyId, 1260, 1340);
+          useAppStore.getState().cancelPaperOrder(amoStopId);
+        });
+        const modOrd = useAppStore.getState().paperOrders.find((o) => o.id === amoBuyId);
+        const canOrd = useAppStore.getState().paperOrders.find((o) => o.id === amoStopId);
+        expect(modOrd?.price).toBe(1295);
+        expect(modOrd?.stopLoss).toBe(1260);
+        expect(canOrd?.status).toBe('CANCELLED');
+
+        // 5. Render UI: Closed Market order error banner + AMO badge & queued banner in BottomTradingPanel & PaperTradingPanel
+        const { unmount } = render(<BottomTradingPanel />);
+        fireEvent.click(screen.getByTestId('bottom-panel-tab-trade'));
+        fireEvent.click(screen.getByTestId('bottom-form-type-market'));
+        fireEvent.click(screen.getByTestId('bottom-form-submit-btn'));
+        expect(screen.getByTestId('bottom-paper-order-notice')).toHaveTextContent('09:15–15:30 IST');
+        fireEvent.click(screen.getByTestId('bottom-panel-tab-orders'));
+        expect(screen.getByTestId(`bottom-order-amo-badge-${amoBuyId}`)).toHaveTextContent('AMO');
+        unmount();
+
+        const sidePanel = render(<PaperTradingPanel />);
+        fireEvent.click(screen.getByTestId('paper-tab-trade'));
+        fireEvent.click(screen.getByTestId('paper-type-limit'));
+        fireEvent.change(screen.getByTestId('paper-qty-input'), { target: { value: '5' } });
+        fireEvent.change(screen.getByTestId('paper-price-input'), { target: { value: '1290' } });
+        fireEvent.click(screen.getByTestId('paper-submit-order-btn'));
+        expect(screen.getByTestId('paper-panel-order-notice')).toHaveTextContent('AMO queued');
+        expect(screen.getByTestId(`paper-order-amo-badge-${amoBuyId}`)).toHaveTextContent('AMO');
+        sidePanel.unmount();
+
+        // 6. Resting SL (1270) / TP (1350) & AMO Limit (1295) MUST NOT fill on closed-market ticks
+        act(() => {
+          useAppStore.getState().evaluatePaperOrdersAndPositions(
+            { open: 1200, high: 1400, low: 1200, close: 1290 },
+            friClosedMs,
+            nseRelianceInst.id,
+          );
+          useAppStore.getState().evaluatePaperOrdersAndPositions(
+            { open: 1200, high: 1400, low: 1200, close: 1290 },
+            sunClosedMs,
+            nseRelianceInst.id,
+          );
+        });
+        expect(useAppStore.getState().paperPositions).toHaveLength(1);
+        expect(useAppStore.getState().paperOrders.find((o) => o.id === amoBuyId)?.status).toBe('OPEN');
+        expect(useAppStore.getState().paperTradeHistory).toHaveLength(0);
+
+        // 7. Reopen on Mon 09:16 IST -> queued AMO Buy Limit @ 1295 fills cleanly!
+        vi.setSystemTime(monOpenMs);
+        act(() => {
+          useAppStore.getState().evaluatePaperOrdersAndPositions(
+            { open: 1298, high: 1299, low: 1292, close: 1296 },
+            monOpenMs,
+            nseRelianceInst.id,
+          );
+        });
+        const filledAmo = useAppStore.getState().paperOrders.find((o) => o.id === amoBuyId);
+        expect(filledAmo?.status).toBe('FILLED');
+        expect(filledAmo?.fillPrice).toBe(1295);
+        expect(useAppStore.getState().paperPositions).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('bypasses closed-market blocks during Bar Replay, blocks Forex weekend market orders, allows Crypto 24/7, and guards Mobile evaluator', () => {
+      const friClosedIst = Date.UTC(2026, 11, 18, 16, 45, 0); // Fri 22:15 IST (NSE closed)
+      const satNoonUtc = Date.UTC(2026, 11, 19, 12, 0, 0); // Sat 12:00 UTC (Forex & NSE closed, Crypto open)
+      const friOpenForexUtc = Date.UTC(2026, 11, 18, 14, 0, 0); // Fri 14:00 UTC (Forex open)
+      const monOpenIst = Date.UTC(2026, 11, 21, 3, 46, 0); // Mon 09:16 IST (NSE open)
+
+      // 1. NSE Replay Mode ON at Fri 22:15 IST -> Market order + fills succeed cleanly
+      act(() => {
+        useAppStore.getState().resetPaperAccount(500_000, 'nse_inr');
+        useAppStore.getState().switchPaperAccount('nse_inr');
+        useAppStore.setState({
+          instruments: [nseRelianceInst, eurusdInst, mockInstrument],
+          selectedInstrumentId: nseRelianceInst.id,
+          selectedSymbol: nseRelianceInst.symbol,
+          selectedExchange: 'FYERS',
+          isReplayActive: true,
+          candles: [
+            {
+              ...generateMockCandle(1300),
+              instrumentId: nseRelianceInst.id,
+              symbol: 'RELIANCE',
+              openTimeMs: friClosedIst,
+            },
+          ],
+          paperPositions: [],
+          paperOrders: [],
+          paperTradeHistory: [],
+        });
+        const replayRes = useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'MARKET',
+          qty: 5,
+          takeProfit: 1325,
+          nowMs: friClosedIst,
+        });
+        expect(replayRes.ok).toBe(true);
+        expect(replayRes.isAmo).toBe(false);
+        useAppStore.getState().evaluatePaperOrdersAndPositions(1330, friClosedIst + 60_000, nseRelianceInst.id);
+      });
+      expect(useAppStore.getState().paperPositions).toHaveLength(0);
+      expect(useAppStore.getState().paperTradeHistory).toHaveLength(1);
+      expect(useAppStore.getState().paperTradeHistory[0].reason).toBe('TAKE_PROFIT');
+
+      // 2. Forex weekend (Sat 12:00 UTC, Replay OFF): Market blocked, Limit queued as AMO; Replay ON bypasses; Fri 14:00 UTC allowed
+      act(() => {
+        useAppStore.getState().resetPaperAccount(100_000, 'exness_usd');
+        useAppStore.getState().switchPaperAccount('exness_usd');
+        useAppStore.setState({
+          isReplayActive: false,
+          selectedInstrumentId: eurusdInst.id,
+          selectedSymbol: 'EURUSD',
+          selectedExchange: 'EXNESS_API',
+          candles: [
+            {
+              ...generateMockCandle(1.08),
+              instrumentId: eurusdInst.id,
+              symbol: 'EURUSD',
+              openTimeMs: friOpenForexUtc,
+            },
+          ],
+          tickerSnapshots: {
+            [eurusdInst.id]: {
+              instrumentId: eurusdInst.id,
+              lastPrice: 1.08,
+              changePercent: 0,
+              volume: 1000,
+              isPartial: false,
+              updatedAtMs: satNoonUtc,
+            },
+          },
+          paperPositions: [],
+          paperOrders: [],
+          paperTradeHistory: [],
+        });
+
+        const fxMktClosed = useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'MARKET',
+          qty: 0.1,
+          nowMs: satNoonUtc,
+        });
+        expect(fxMktClosed.ok).toBe(false);
+
+        const fxLimitAmo = useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'LIMIT',
+          price: 1.09, // marketable vs 1.08 close, must still queue as AMO!
+          qty: 0.1,
+          nowMs: satNoonUtc,
+        });
+        expect(fxLimitAmo.ok).toBe(true);
+        expect(fxLimitAmo.isAmo).toBe(true);
+        expect(useAppStore.getState().paperPositions).toHaveLength(0);
+
+        useAppStore.setState({ isReplayActive: true });
+        const fxReplay = useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'MARKET',
+          qty: 0.1,
+          nowMs: satNoonUtc,
+        });
+        expect(fxReplay.ok).toBe(true);
+
+        useAppStore.setState({ isReplayActive: false });
+        const fxOpenMkt = useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'MARKET',
+          qty: 0.1,
+          nowMs: friOpenForexUtc,
+        });
+        expect(fxOpenMkt.ok).toBe(true);
+        expect(fxOpenMkt.isAmo).toBe(false);
+      });
+
+      // 3. Crypto (BTCUSDT & COINDCX SOLINR on Sat 12:00 UTC): Market allowed 24/7 with isAmo: false
+      act(() => {
+        useAppStore.setState({
+          isReplayActive: false,
+          selectedInstrumentId: mockInstrument.id,
+          selectedSymbol: 'BTCUSDT',
+          selectedExchange: 'BINANCE',
+          tickerSnapshots: {
+            [mockInstrument.id]: {
+              instrumentId: mockInstrument.id,
+              lastPrice: 60_000,
+              changePercent: 0,
+              volume: 1000,
+              isPartial: false,
+              updatedAtMs: satNoonUtc,
+            },
+            'COINDCX_SPOT:SOLINR': {
+              instrumentId: 'COINDCX_SPOT:SOLINR',
+              lastPrice: 16_000,
+              changePercent: 0,
+              volume: 500,
+              isPartial: false,
+              updatedAtMs: satNoonUtc,
+            },
+          },
+          paperPositions: [],
+          paperOrders: [],
+        });
+
+        const btcSat = useAppStore.getState().placePaperOrder({
+          side: 'BUY',
+          type: 'MARKET',
+          qty: 0.1,
+          nowMs: satNoonUtc,
+        });
+        expect(btcSat.ok).toBe(true);
+        expect(btcSat.isAmo).toBe(false);
+
+        const solInrSat = useAppStore.getState().placePaperOrder({
+          instrumentId: 'COINDCX_SPOT:SOLINR',
+          symbol: 'SOLINR',
+          exchange: 'COINDCX',
+          currency: 'INR',
+          side: 'BUY',
+          type: 'MARKET',
+          qty: 1,
+          nowMs: satNoonUtc,
+        });
+        expect(solInrSat.ok).toBe(true);
+        expect(solInrSat.isAmo).toBe(false);
+      });
+
+      // 4. MobilePendingOrders & Position SL/TP Evaluator pauses closed NSE/Forex & resumes at Mon 09:16 IST
+      const mobilePending = [
+        {
+          id: 'm_amo_nse',
+          accountId: 'nse_inr' as const,
+          instrumentId: 'FYERS:STOCK:RELIANCE',
+          symbol: 'RELIANCE',
+          orderType: 'BUY_LIMIT' as const,
+          limitPrice: 1300,
+          isAmo: true,
+        },
+        {
+          id: 'm_crypto_sat',
+          accountId: 'binance_usd' as const,
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          orderType: 'BUY_LIMIT' as const,
+          limitPrice: 60000,
+          isAmo: false,
+        },
+      ];
+      const mobilePositions = [
+        {
+          id: 'm_pos_nse',
+          accountId: 'nse_inr' as const,
+          instrumentId: 'FYERS:STOCK:RELIANCE',
+          symbol: 'RELIANCE',
+          side: 'LONG' as const,
+          slPrice: 1280,
+          tpPrice: 1350,
+        },
+      ];
+      const livePriceMap: Record<string, number> = {
+        'FYERS:STOCK:RELIANCE': 1250,
+        'BINANCE_SPOT:BTCUSDT': 59500,
+      };
+      const satEval = evaluateMobilePendingOrdersAndPositions({
+        pendingOrders: mobilePending,
+        positions: mobilePositions,
+        resolveLivePrice: (id) => livePriceMap[id] ?? null,
+        nowMs: satNoonUtc,
+      });
+      // Crypto fills 24/7 on Saturday, while NSE AMO & NSE SL are paused
+      expect(satEval.triggeredOrders.map((t) => t.ord.id)).toEqual(['m_crypto_sat']);
+      expect(satEval.triggeredSlTp).toHaveLength(0);
+
+      // Reopen Mon 09:16 IST -> NSE AMO fills and SL evaluates normally
+      const monEval = evaluateMobilePendingOrdersAndPositions({
+        pendingOrders: [mobilePending[0]],
+        positions: mobilePositions,
+        resolveLivePrice: (id) => livePriceMap[id] ?? null,
+        nowMs: monOpenIst,
+      });
+      expect(monEval.triggeredOrders.map((t) => t.ord.id)).toEqual(['m_amo_nse']);
+      expect(monEval.triggeredSlTp.map((s) => `${s.pos.id}:${s.reason}`)).toEqual(['m_pos_nse:SL']);
     });
   });
 });

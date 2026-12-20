@@ -162,7 +162,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     // Initial Margin = ₹46,428 / 5 = ₹9,285.60
     // Taker Fee (0.059% incl. 18% GST) = ₹46,428 * 0.00059 = ₹27.39
     // Total Required = ₹9,312.99
-    // Est. Isolated Liq = 43800 * (1 - 0.2 + 0.015) = $35,697.0
+    // Est. Isolated Liq = 43800 * (1 - 0.2 + 0.015 + 0.00118 + 0.01) = $36,186.7
     const audit = computeCoinDcxOrderAudit({
       spec: BTC_FUTURES_INR_SPEC,
       side: 'BUY',
@@ -183,7 +183,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(audit.initialMarginWallet).toBe(9285.6);
     expect(audit.estEntryFeeWallet).toBe(27.39);
     expect(audit.totalRequiredWallet).toBe(9312.99);
-    expect(audit.estLiquidationPrice).toBe(35697);
+    expect(audit.estLiquidationPrice).toBe(36186.7);
     // Gross SL = (43000 - 43800) * 0.01 = -8 USDT * 106 = -₹848; minus entry fee ₹27.39 + exit fee on 43000 ₹26.89 -> -₹902.28
     expect(audit.estSlPnlWallet).toBe(-902.28);
     // Gross TP = (45800 - 43800) * 0.01 = +20 USDT * 106 = +₹2,120; minus entry fee ₹27.39 + exit fee on 45800 ₹28.64 -> +₹2,063.96
@@ -635,7 +635,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     );
 
     expect(screen.getByTestId('mobile-coindcx-audit-margin').textContent).toBe('₹9285.60');
-    expect(screen.getByTestId('mobile-coindcx-audit-liq').textContent).toBe('$35697.00');
+    expect(screen.getByTestId('mobile-coindcx-audit-liq').textContent).toBe('$36186.70');
     expect(screen.getByTestId('mobile-coindcx-audit-errors').textContent).toContain('Insufficient INR Futures balance');
     const confirmBtn = screen.getByTestId('mobile-coindcx-confirm-real-order-btn') as HTMLButtonElement;
     expect(confirmBtn.disabled).toBe(true);
@@ -956,7 +956,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
       },
     };
 
-    // Real CoinDCX screenshot math verification: BTC @ 42912.6 at 50x uses 0.42% MMR -> liq ≈ 42234.6 & min pay ≈ ₹187.32
+    // Real CoinDCX screenshot math verification (incl. entry/exit fees + liquidationFeePct): BTC @ 42912.6 at 50x uses 0.42% MMR -> liq ≈ 42714.3 & min pay ≈ ₹187.32
     const audit50xReal = computeCoinDcxOrderAudit({
       spec: spec150x,
       side: 'BUY',
@@ -972,7 +972,7 @@ describe('CoinDCX Real Trading Deep Financial Audit (FX, Margin, Fees, Liquidati
     expect(audit50xReal.pairMaxLeverage).toBe(150);
     expect(audit50xReal.effectiveSafetyMarginPct).toBe(0.42);
     expect(audit50xReal.minOrderPayWallet).toBeCloseTo(187.32, 0);
-    expect(audit50xReal.estLiquidationPrice).toBeCloseTo(42234.6, 0);
+    expect(audit50xReal.estLiquidationPrice).toBeCloseTo(42714.3, 0);
 
     // Tiered notional bracket guard: $50,000 BTC order at 100x exceeds $40,000 100x cap -> blocks and suggests <= 50x
     const tooLargeFor100x = computeCoinDcxOrderAudit({

@@ -1560,7 +1560,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       ? buildOrderOptionMeta(symbol, price, strike, type, iv, delta, gamma, theta, vega)
       : null;
     publishOptionTicker(symbol, price);
-    placePaperOrder({
+    const orderRes = placePaperOrder({
       side,
       type: 'LIMIT',
       price,
@@ -1570,7 +1570,11 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       exchange: meta?.exchange,
       multiplier: lotMeta.lotSize,
       optionDetails: meta?.optionDetails,
-    });
+    }) as { ok?: boolean; isAmo?: boolean; message?: string; reason?: string } | undefined;
+    if (orderRes && orderRes.ok === false) {
+      showTradeToast(orderRes.reason || 'Market is closed. Order could not be placed.', 4000);
+      return;
+    }
     if (strike !== undefined && type) {
       userManuallySelectedStrikeRef.current = true;
       setSelectedContract({
@@ -1586,6 +1590,10 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         vega,
       });
       setOrderPrice(price);
+    }
+    if (orderRes?.isAmo) {
+      showTradeToast(orderRes.message || 'AMO queued — will activate when market opens', 3500);
+      return;
     }
     showTradeToast(`Placed Paper ${side} Limit for ${symbol} @ ${currencySymbol}${price}`, 3000);
   };
@@ -1614,7 +1622,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     if (selectedContract.price > 0) {
       publishOptionTicker(selectedContract.symbol, selectedContract.price);
     }
-    placePaperOrder({
+    const orderRes = placePaperOrder({
       side: selectedContract.side,
       type: orderType,
       price: finalPrice,
@@ -1624,7 +1632,15 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       exchange: meta.exchange,
       multiplier: lotMeta.lotSize,
       optionDetails: meta.optionDetails,
-    });
+    }) as { ok?: boolean; isAmo?: boolean; message?: string; reason?: string } | undefined;
+    if (orderRes && orderRes.ok === false) {
+      showTradeToast(orderRes.reason || 'Market is closed. Market order rejected.', 4000);
+      return;
+    }
+    if (orderRes?.isAmo) {
+      showTradeToast(orderRes.message || 'AMO queued — will activate when market opens', 3500);
+      return;
+    }
     const totalUnitsText = formatLotAmount(qtyToUse * lotMeta.lotSize);
     showTradeToast(
       `Placed Paper ${selectedContract.side} ${selectedContract.type} (${formatStrike(selectedContract.strike)}) @ ${currencySymbol}${finalPrice} (${qtyToUse} ${qtyToUse === 1 ? 'Lot' : 'Lots'} = ${totalUnitsText} ${lotMeta.unitLabel})`,

@@ -33,25 +33,39 @@ import {
 import type {
   AiChatResponse,
   AiConfigStatus,
+  AppUpdaterState,
   AuthSessionResponse,
   BackendStatus,
   CanonicalCandle,
   CorporateEventsResponse,
   DeliveryScanResponse,
+  ExnessConfigView,
+  ExnessConnectionTestResult,
   FiiDiiFlowResponse,
   FoBanMwplResponse,
   FoBuildupScanResponse,
+  FootprintAvailability,
+  FootprintLatestResponse,
+  FootprintQueryResponse,
+  ForexBootstrapSyncStatus,
+  FyersConfigView,
+  FyersConnectionTestResult,
   InsiderviewBridge,
   Instrument,
   LiveBrokerId,
   NseTopMoversResponse,
   OptionChainSnapshot,
   OptionWallScanResponse,
+  OrderBookHistorySnapshot,
+  OrderBookSnapshotView,
   OrderflowScannerResponse,
   SectorRotationResponse,
+  StorageInventoryReport,
   Timeframe,
+  TimeSalesResponse,
   TradingBrokerAccountSummary,
 } from '../types/market';
+import { mergeCandlePreservingRange } from '../utils/candle-merge';
 
 import {
   APP_VERSION,
@@ -73,6 +87,7 @@ interface StoredWorkspaceEntry {
   value: Record<string, unknown>;
   version: number;
   updatedAt: string;
+  updatedAtMs?: number;
 }
 
 type StreamListener = (event: {
@@ -253,15 +268,88 @@ function toMobileSymbolEntry(inst: Instrument): MobileSymbolEntry {
 
 const memoryWorkspaceStore = new Map<string, Record<string, StoredWorkspaceEntry>>();
 
+function isAllowedExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol === 'https:') return true;
+    return (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Opens a new tab/window without passing `'noopener,noreferrer'` in `windowFeatures`,
+ * because browsers return `null` per spec even when allowed; clears `.opener` immediately instead.
+ */
+function openWindowSafely(url: string, target = '_blank', features?: string): boolean {
+  if (typeof window === 'undefined' || typeof window.open !== 'function') {
+    return false;
+  }
+  const win = features ? window.open(url, target, features) : window.open(url, target);
+  if (win) {
+    try {
+      win.opener = null;
+    } catch {
+      // Cross-origin opener assignment may throw in strict sandboxes
+    }
+  }
+  return Boolean(win);
+}
+
+function normalizeStoredWorkspaceMap(
+  rawMap: Record<string, unknown>,
+): Record<string, StoredWorkspaceEntry> {
+  const normalized: Record<string, StoredWorkspaceEntry> = {};
+  for (const [k, rawEntry] of Object.entries(rawMap)) {
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+    const rec = rawEntry as Record<string, unknown>;
+    if (
+      'value' in rec &&
+      rec.value &&
+      typeof rec.value === 'object' &&
+      !Array.isArray(rec.value) &&
+      typeof rec.version === 'number'
+    ) {
+      const updatedAt = typeof rec.updatedAt === 'string' ? rec.updatedAt : '';
+      const parsedMs =
+        typeof rec.updatedAtMs === 'number' && Number.isFinite(rec.updatedAtMs)
+          ? rec.updatedAtMs
+          : updatedAt
+            ? Date.parse(updatedAt) || 0
+            : 0;
+      normalized[k] = {
+        value: rec.value as Record<string, unknown>,
+        version: Number.isFinite(rec.version) ? Math.max(0, Math.floor(rec.version)) : 0,
+        updatedAt,
+        updatedAtMs: parsedMs,
+      };
+    } else {
+      // Legacy raw localStorage workspace entry (stored without metadata envelope)
+      normalized[k] = {
+        value: rec,
+        version: 0,
+        updatedAt: '',
+        updatedAtMs: 0,
+      };
+    }
+  }
+  return normalized;
+}
+
 function readUserWorkspaceMap(userId: string): Record<string, StoredWorkspaceEntry> {
   try {
     if (typeof localStorage !== 'undefined' && typeof localStorage.getItem === 'function') {
       const raw = localStorage.getItem(`${WEB_WORKSPACE_PREFIX}${userId}`);
       if (raw) {
-        const parsed = JSON.parse(raw) as Record<string, StoredWorkspaceEntry>;
-        if (parsed && typeof parsed === 'object') {
-          memoryWorkspaceStore.set(userId, parsed);
-          return { ...parsed };
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const normalized = normalizeStoredWorkspaceMap(parsed);
+          memoryWorkspaceStore.set(userId, normalized);
+          return { ...normalized };
         }
       }
     }
@@ -490,6 +578,7 @@ export function createWebBridge(): InsiderviewBridge {
   const quotesBatchCache = new Map<string, { expiresAtMs: number; result: Awaited<ReturnType<NonNullable<NonNullable<InsiderviewBridge['quotes']>['batch']>>> }>();
   const streamListeners = new Set<StreamListener>();
   const statusListeners = new Set<(status: BackendStatus) => void>();
+  const updaterListeners = new Set<(state: AppUpdaterState) => void>();
   const activeStreams = new Map<
     string,
     {
@@ -498,6 +587,8 @@ export function createWebBridge(): InsiderviewBridge {
       owners: Set<string>;
       entry: MobileSymbolEntry;
       timeframe: Timeframe;
+      state: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED';
+      transport: 'WEBSOCKET' | 'REST_FALLBACK';
     }
   >();
   let eventSeq = 1;
@@ -938,6 +1029,40 @@ export function createWebBridge(): InsiderviewBridge {
         return { polledCount: activeStreams.size };
       },
       getV2Endpoints: async () => ({ enabled: false, apiBaseUrl: null }),
+      compactAndArchive: async (options) => {
+        const maxBarsPerSeries = 2_000;
+        const cutoffMs =
+          typeof options?.pruneOlderThanDays === 'number' &&
+          Number.isFinite(options.pruneOlderThanDays) &&
+          options.pruneOlderThanDays > 0
+            ? Date.now() - Math.floor(options.pruneOlderThanDays) * 86_400_000
+            : 0;
+        let prunedRows = 0;
+        for (const [cacheKey, series] of Array.from(latestCandleCache.entries())) {
+          let filtered = cutoffMs > 0 ? series.filter((bar) => bar.openTimeMs >= cutoffMs) : series;
+          if (filtered.length > maxBarsPerSeries) {
+            filtered = filtered.slice(filtered.length - maxBarsPerSeries);
+          }
+          const removed = series.length - filtered.length;
+          if (removed > 0) {
+            prunedRows += removed;
+            setCachedCandleSeries(cacheKey, filtered);
+          }
+        }
+        return {
+          exportedFiles: 0,
+          prunedRows,
+          evictedQuotaFiles: 0,
+          totalBytesAfter: 0,
+        };
+      },
+      archiveCloudHotBuffer: async () => ({
+        ok: false,
+        totalFetched: 0,
+        totalArchived: 0,
+        errors: ['Cloud hot-buffer local archival requires Insiderview Desktop.'],
+      }),
+      clearFootprintClusters: async () => ({ deletedRows: 0 }),
       onStatusChanged: (callback) => {
         statusListeners.add(callback);
         const timer = window.setTimeout(() => callback(getStatusPayload()), 10);
@@ -946,6 +1071,295 @@ export function createWebBridge(): InsiderviewBridge {
           window.clearTimeout(timer);
         };
       },
+    },
+
+    exness: (() => {
+      const webExnessConfig = (): ExnessConfigView => ({
+        enabled: false,
+        environment: 'demo',
+        accountId: '',
+        hasApiKey: false,
+        maskedApiKey: '',
+        hasApiSecret: false,
+        maskedApiSecret: '',
+        restBaseUrl: '',
+        wsUrl: '',
+        symbolSuffix: '',
+        isReady: false,
+        status: {
+          connected: false,
+          state: 'UNAVAILABLE',
+          mode: 'CLOUDFLARE_EDGE',
+          message: 'Direct Exness broker config requires Insiderview Desktop; Web uses Cloudflare edge market feeds.',
+        },
+      });
+      return {
+        getConfig: async () => webExnessConfig(),
+        saveConfig: async () => webExnessConfig(),
+        testConnection: async (): Promise<ExnessConnectionTestResult> => ({
+          success: false,
+          state: 'UNAVAILABLE',
+          message: 'Direct Exness MT5 connection testing requires Insiderview Desktop.',
+          error: 'Unsupported on Web/PWA',
+        }),
+        disconnect: async () => webExnessConfig(),
+      };
+    })(),
+
+    fyers: (() => {
+      const webFyersConfig = (): FyersConfigView => ({
+        enabled: false,
+        configured: false,
+        appId: '',
+        appIdMasked: '',
+        fyersId: '',
+        hasSecretKey: false,
+        hasPin: false,
+        hasTotpKey: false,
+        hasSession: false,
+        tokenMasked: null,
+        tokenExpiresAt: null,
+        redirectUri: '',
+        lastError: 'Direct FYERS broker login requires Insiderview Desktop.',
+        cooldownRemainingSec: 0,
+      });
+      return {
+        getConfig: async () => webFyersConfig(),
+        saveConfig: async () => webFyersConfig(),
+        testConnection: async (): Promise<FyersConnectionTestResult> => ({
+          success: false,
+          authenticated: false,
+          message: 'Direct FYERS connection testing requires Insiderview Desktop.',
+          error: 'Unsupported on Web/PWA',
+        }),
+        browserLogin: async (): Promise<FyersConnectionTestResult> => ({
+          success: false,
+          authenticated: false,
+          message: 'FYERS Browser OAuth requires Insiderview Desktop.',
+          error: 'Unsupported on Web/PWA',
+        }),
+        completeAuthCode: async (): Promise<FyersConnectionTestResult> => ({
+          success: false,
+          authenticated: false,
+          message: 'FYERS auth code exchange requires Insiderview Desktop.',
+          error: 'Unsupported on Web/PWA',
+        }),
+        disconnect: async () => webFyersConfig(),
+        searchOptions: async (params) => {
+          const search = String(params?.search || '').trim().toUpperCase();
+          const underlying = String(params?.underlying || '').trim().toUpperCase();
+          const limit = Math.max(1, Math.min(200, Math.floor(params?.limit ?? 50)));
+          const matches = catalog.filter((inst) => {
+            if (inst.dataProvider !== 'FYERS' && inst.dataProvider !== 'NSE') return false;
+            if (inst.productType !== 'OPTIONS') return false;
+            if (underlying && !inst.baseCurrency.toUpperCase().includes(underlying) && !inst.symbol.toUpperCase().includes(underlying)) {
+              return false;
+            }
+            if (search && !inst.symbol.toUpperCase().includes(search) && !inst.displayName.toUpperCase().includes(search)) {
+              return false;
+            }
+            return true;
+          });
+          return {
+            totalMatches: matches.length,
+            count: Math.min(matches.length, limit),
+            totalCatalog: catalog.length,
+            instruments: matches.slice(0, limit),
+          };
+        },
+      };
+    })(),
+
+    footprint: {
+      get: async (params): Promise<FootprintQueryResponse> => {
+        const inst = resolveInstrument(params.instrumentId, params.symbol);
+        const tf = (params.timeframe || '15m') as Timeframe;
+        return {
+          instrumentId: inst.id,
+          symbol: inst.symbol,
+          provider: inst.dataProvider,
+          productType: inst.productType || 'SPOT',
+          timeframe: tf,
+          tickSize: inst.pipSize || 0.01,
+          count: 0,
+          candles: [],
+          hasData: false,
+          historicalFootprintAvailable: false,
+          aggressorMethod: 'UNAVAILABLE',
+          provenance: 'UNSUPPORTED_WEB_PWA',
+          limitation: 'Real-time & historical Footprint cluster storage requires Insiderview Desktop.',
+          availability: {
+            instrumentId: inst.id,
+            timeframe: tf,
+            hasCapturedFootprint: false,
+            capturedCandleCount: 0,
+            capturedClusterCount: 0,
+            earliestCandleMs: null,
+            latestCandleMs: null,
+            retentionDays: 0,
+            retentionCutoffMs: 0,
+            historicalFootprintAvailable: false,
+            historicalLimitation: 'Footprint cluster capture requires Insiderview Desktop.',
+            requestedRangeHasMissingHistory: true,
+            recordedGaps: [],
+          },
+        };
+      },
+      getInner: async (params): Promise<FootprintQueryResponse> => bridge.footprint!.get(params),
+      latest: async (params): Promise<FootprintLatestResponse> => {
+        const inst = resolveInstrument(params.instrumentId, params.symbol);
+        const tf = (params.timeframe || '15m') as Timeframe;
+        return {
+          instrumentId: inst.id,
+          symbol: inst.symbol,
+          provider: inst.dataProvider,
+          productType: inst.productType || 'SPOT',
+          timeframe: tf,
+          available: false,
+          candle: null,
+          provenance: 'UNSUPPORTED_WEB_PWA',
+          historicalFootprintAvailable: false,
+          limitation: 'Footprint cluster capture requires Insiderview Desktop.',
+        };
+      },
+      availability: async (params): Promise<FootprintAvailability> => {
+        const inst = resolveInstrument(params.instrumentId, params.symbol);
+        const tf = (params.timeframe || '15m') as Timeframe;
+        return {
+          instrumentId: inst.id,
+          timeframe: tf,
+          hasCapturedFootprint: false,
+          capturedCandleCount: 0,
+          capturedClusterCount: 0,
+          earliestCandleMs: null,
+          latestCandleMs: null,
+          retentionDays: 0,
+          retentionCutoffMs: 0,
+          historicalFootprintAvailable: false,
+          historicalLimitation: 'Footprint cluster capture requires Insiderview Desktop.',
+          requestedRangeHasMissingHistory: true,
+          recordedGaps: [],
+        };
+      },
+    },
+
+    orderbook: {
+      get: async (params): Promise<OrderBookSnapshotView> => {
+        const inst = resolveInstrument(params.instrumentId, params.symbol);
+        return {
+          instrumentId: inst.id,
+          symbol: inst.symbol,
+          provider: inst.dataProvider,
+          productType: inst.productType || 'SPOT',
+          tickSize: inst.pipSize || 0.01,
+          status: 'UNAVAILABLE',
+          statusReason: 'Level 2 order book stream requires Insiderview Desktop.',
+          sequence: null,
+          exchangeTimestampMs: null,
+          updatedAtMs: null,
+          requestedDepth: params.depth ?? 50,
+          supportedMaxDepth: 0,
+          aggregationStep: params.aggregationStep ?? 0,
+          rawBidCount: 0,
+          rawAskCount: 0,
+          bestBid: null,
+          bestAsk: null,
+          spread: null,
+          spreadPct: null,
+          midpoint: null,
+          totalBidQty: 0,
+          totalAskQty: 0,
+          bids: [],
+          asks: [],
+          metrics: { snapshotCount: 0, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
+        };
+      },
+      resync: async (params): Promise<OrderBookSnapshotView> => bridge.orderbook!.get(params),
+      history: async (): Promise<OrderBookHistorySnapshot[]> => [],
+    },
+
+    timesales: {
+      get: async (params): Promise<TimeSalesResponse> => {
+        const inst = resolveInstrument(params.instrumentId, params.symbol);
+        return {
+          instrumentId: inst.id,
+          symbol: inst.symbol,
+          provider: inst.dataProvider,
+          productType: inst.productType || 'SPOT',
+          available: false,
+          reason: 'Time & Sales tick stream requires Insiderview Desktop.',
+          count: 0,
+          trades: [],
+        };
+      },
+    },
+
+    storage: {
+      getTelemetry: async () => ({
+        runtime: 'INSIDERVIEW_WEB_PWA',
+        cachedSeriesCount: latestCandleCache.size,
+        candleRows: Array.from(latestCandleCache.values()).reduce((sum, bars) => sum + bars.length, 0),
+        timestampMs: Date.now(),
+      }),
+      getInventory: async (): Promise<StorageInventoryReport | null> => null,
+      setQuota: async (params) => {
+        const quotaGb = Math.max(1, Math.floor(params?.quotaGb ?? 10));
+        const quotaBytes = quotaGb * 1024 * 1024 * 1024;
+        return {
+          quotaGb,
+          quotaBytes,
+          enforcement: {
+            enforced: false,
+            quotaBytes,
+            evictedFiles: 0,
+            bytesFreed: 0,
+            totalBytesBefore: 0,
+            totalBytesAfter: 0,
+          },
+        };
+      },
+      purgeSymbol: async (params) => {
+        const target = String(params?.instrumentId || '').trim().toUpperCase();
+        let deletedCandleRows = 0;
+        if (target) {
+          for (const [k, bars] of Array.from(latestCandleCache.entries())) {
+            if (k.toUpperCase().startsWith(`${target}::`) || k.toUpperCase() === target) {
+              deletedCandleRows += bars.length;
+              latestCandleCache.delete(k);
+            }
+          }
+        }
+        return {
+          instrumentId: target,
+          deletedCandleRows,
+          deletedTickRows: 0,
+          deletedLargeOrderRows: 0,
+          deletedFootprintRows: 0,
+          deletedParquetFiles: 0,
+          bytesFreed: 0,
+        };
+      },
+      backupWorkspace: async () => ({
+        success: false,
+        backupPath: null,
+        sizeBytes: 0,
+        backupCount: 0,
+        createdAtMs: Date.now(),
+        error: 'Local SQLite workspace backup files require Insiderview Desktop; Web uses Cloudflare Cloud Sync.',
+      }),
+      compactAndArchive: async (options) => bridge.system.compactAndArchive!(options),
+      archiveCloudHotBuffer: async (params) => bridge.system.archiveCloudHotBuffer!(params),
+      getLargeOrders: async () => ({ count: 0, events: [] }),
+      archiveParquet: async () => ({ exportedFiles: [], prunedRows: 0 }),
+      ingestCandles: async () => ({ ingested: 0 }),
+      ingestTimeSales: async () => ({ ingested: 0 }),
+    },
+
+    forexSync: {
+      getStatus: async (): Promise<ForexBootstrapSyncStatus | null> => null,
+      pause: async (): Promise<ForexBootstrapSyncStatus | null> => null,
+      resume: async (): Promise<ForexBootstrapSyncStatus | null> => null,
+      prioritize: async (): Promise<ForexBootstrapSyncStatus | null> => null,
     },
 
     instruments: {
@@ -1236,6 +1650,7 @@ export function createWebBridge(): InsiderviewBridge {
           inFlightCandleRequests.delete(reqKey);
         }
       },
+      cancel: async () => ({ ok: true }),
     },
 
     stream: {
@@ -1281,6 +1696,10 @@ export function createWebBridge(): InsiderviewBridge {
         }
 
         const existingStream = activeStreams.get(streamKey);
+        const defaultTransport: 'WEBSOCKET' | 'REST_FALLBACK' =
+          entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES'
+            ? 'WEBSOCKET'
+            : 'REST_FALLBACK';
         if (existingStream) {
           existingStream.owners.add(ownerId);
         } else {
@@ -1289,8 +1708,42 @@ export function createWebBridge(): InsiderviewBridge {
           let prevBar: CanonicalCandle | null = null;
           let currentStop: () => void = () => {};
 
+          const streamRecord = {
+            stop: () => currentStop(),
+            restart: () => startUnderlying(),
+            owners: new Set([ownerId]),
+            entry,
+            timeframe: tf,
+            state: 'CONNECTING' as 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED',
+            transport: defaultTransport,
+          };
+
+          const emitStreamStatus = (
+            nextState: 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' | 'DISCONNECTED',
+            transport: 'WEBSOCKET' | 'REST_FALLBACK',
+            lastError: string | null = null,
+          ) => {
+            streamRecord.state = nextState;
+            streamRecord.transport = transport;
+            emitStreamEvent('stream_status_changed', {
+              instrumentId: inst.id,
+              symbol: inst.symbol,
+              provider: inst.dataProvider,
+              productType: inst.productType,
+              timeframe: tf,
+              channelName,
+              adapterStatus: {
+                state: nextState,
+                active_channels: [channelName],
+                last_error: lastError,
+              },
+              transport,
+            });
+          };
+
           const startUnderlying = () => {
             currentStop();
+            streamRecord.state = 'CONNECTING';
             currentStop = subscribeMobileLiveCandle(
               entry,
               tf,
@@ -1308,22 +1761,49 @@ export function createWebBridge(): InsiderviewBridge {
                   productType: inst.productType,
                   timeframe: tf,
                 };
-                const wasRollover = prevOpenTimeMs !== null && liveCandle.openTimeMs > prevOpenTimeMs;
-                const completedCandle = wasRollover && prevBar ? { ...prevBar, isComplete: true } : undefined;
-                prevOpenTimeMs = liveCandle.openTimeMs;
-                prevBar = liveCandle;
 
                 const existing = getCachedCandleSeries(cacheKey) || [];
+                let effectiveCandle = liveCandle;
+                let wasRollover = false;
+                let completedCandle: CanonicalCandle | undefined;
+
                 if (existing.length > 0) {
                   const last = existing[existing.length - 1];
-                  if (last.openTimeMs === liveCandle.openTimeMs) {
-                    existing[existing.length - 1] = liveCandle;
-                  } else if (liveCandle.openTimeMs > last.openTimeMs) {
-                    existing.push(liveCandle);
-                    if (existing.length > 8_000) existing.shift();
+                  if (liveCandle.openTimeMs < last.openTimeMs) {
+                    // Drop out-of-order stale frame instead of overwriting newer cached history
+                    return;
+                  }
+                  if (liveCandle.openTimeMs === last.openTimeMs) {
+                    const merged = mergeCandlePreservingRange(last, liveCandle);
+                    effectiveCandle = merged;
+                    if (merged !== last) {
+                      const next = existing.slice();
+                      next[next.length - 1] = merged;
+                      setCachedCandleSeries(cacheKey, next);
+                    }
+                  } else {
+                    const next =
+                      existing.length >= 8_000
+                        ? existing.slice(existing.length - 7_999)
+                        : existing.slice();
+                    next.push(liveCandle);
+                    setCachedCandleSeries(cacheKey, next);
                   }
                 } else {
                   setCachedCandleSeries(cacheKey, [liveCandle]);
+                }
+
+                wasRollover =
+                  prevOpenTimeMs !== null && effectiveCandle.openTimeMs > prevOpenTimeMs;
+                completedCandle =
+                  wasRollover && prevBar ? { ...prevBar, isComplete: true } : undefined;
+                if (prevOpenTimeMs === null || effectiveCandle.openTimeMs >= prevOpenTimeMs) {
+                  prevOpenTimeMs = effectiveCandle.openTimeMs;
+                  prevBar = effectiveCandle;
+                }
+
+                if (streamRecord.state !== 'CONNECTED') {
+                  emitStreamStatus('CONNECTED', streamRecord.transport, null);
                 }
 
                 emitStreamEvent('live_candle_update', {
@@ -1332,13 +1812,16 @@ export function createWebBridge(): InsiderviewBridge {
                   provider: inst.dataProvider,
                   productType: inst.productType,
                   timeframe: tf,
-                  candle: liveCandle,
+                  candle: effectiveCandle,
                   completedCandle,
                   wasRollover,
                 });
               },
               {
                 onQuoteTick: (q) => {
+                  if (streamRecord.state !== 'CONNECTED') {
+                    emitStreamStatus('CONNECTED', streamRecord.transport, null);
+                  }
                   const bid = q.bid && q.bid > 0 ? q.bid : q.price;
                   const ask = q.ask && q.ask > 0 ? q.ask : q.price;
                   emitStreamEvent('live_quote_update', {
@@ -1354,55 +1837,49 @@ export function createWebBridge(): InsiderviewBridge {
                   });
                 },
                 onStateChange: (nextState, transport) => {
-                  emitStreamEvent('stream_status_changed', {
-                    instrumentId: inst.id,
-                    symbol: inst.symbol,
-                    provider: inst.dataProvider,
-                    productType: inst.productType,
-                    timeframe: tf,
-                    channelName,
-                    adapterStatus: {
-                      state: nextState,
-                      active_channels: [channelName],
-                      last_error: nextState === 'RECONNECTING' ? 'Reconnecting live stream...' : null,
-                    },
-                    transport,
-                  });
+                  const mappedTransport: 'WEBSOCKET' | 'REST_FALLBACK' =
+                    transport === 'WEBSOCKET' ? 'WEBSOCKET' : 'REST_FALLBACK';
+                  const mappedState =
+                    nextState === 'CONNECTED' || nextState === 'RECONNECTING' || nextState === 'DISCONNECTED'
+                      ? nextState
+                      : 'CONNECTING';
+                  emitStreamStatus(
+                    mappedState,
+                    mappedTransport,
+                    mappedState === 'RECONNECTING' ? 'Reconnecting live stream...' : null,
+                  );
                 },
               },
             );
           };
 
           startUnderlying();
-          activeStreams.set(streamKey, {
-            stop: () => currentStop(),
-            restart: () => startUnderlying(),
-            owners: new Set([ownerId]),
-            entry,
-            timeframe: tf,
-          });
+          activeStreams.set(streamKey, streamRecord);
         }
 
-        const isWs = entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES';
-        emitStreamEvent('stream_status_changed', {
-          instrumentId: inst.id,
-          symbol: inst.symbol,
-          provider: inst.dataProvider,
-          productType: inst.productType,
-          timeframe: tf,
-          channelName,
-          adapterStatus: {
-            state: 'CONNECTED',
-            active_channels: [channelName],
-            last_error: null,
-          },
-          transport: isWs ? 'WEBSOCKET' : 'REST_FALLBACK',
-        });
+        const currentStreamState = activeStreams.get(streamKey)?.state ?? 'CONNECTING';
+        const currentTransport = activeStreams.get(streamKey)?.transport ?? defaultTransport;
+        if (currentStreamState !== 'CONNECTED') {
+          emitStreamEvent('stream_status_changed', {
+            instrumentId: inst.id,
+            symbol: inst.symbol,
+            provider: inst.dataProvider,
+            productType: inst.productType,
+            timeframe: tf,
+            channelName,
+            adapterStatus: {
+              state: currentStreamState,
+              active_channels: [channelName],
+              last_error: null,
+            },
+            transport: currentTransport,
+          });
+        }
 
         return {
           ok: true,
           subscribed: streamKey,
-          streamState: 'CONNECTED',
+          streamState: currentStreamState,
           channelName,
         };
       },
@@ -1455,12 +1932,19 @@ export function createWebBridge(): InsiderviewBridge {
         return { ok: true };
       },
       getLeases: async () => ({ count: activeStreams.size, leases: Array.from(activeStreams.keys()) }),
-      getStatus: async () => ({
-        connected: true,
-        state: 'CONNECTED',
-        activeSubscriptions: activeStreams.size,
-        transport: 'WEBSOCKET',
-      } as unknown as import('../types/market').MarketStreamStatus),
+      getStatus: async () => {
+        const streams = Array.from(activeStreams.values());
+        const anyConnected = streams.some((s) => s.state === 'CONNECTED');
+        const anyConnecting = streams.some((s) => s.state === 'CONNECTING' || s.state === 'RECONNECTING');
+        const computedState =
+          streams.length === 0 ? 'CONNECTED' : anyConnected ? 'CONNECTED' : anyConnecting ? 'CONNECTING' : 'DISCONNECTED';
+        return {
+          connected: computedState === 'CONNECTED',
+          state: computedState,
+          activeSubscriptions: activeStreams.size,
+          transport: 'WEBSOCKET',
+        } as unknown as import('../types/market').MarketStreamStatus;
+      },
       notifyNetworkOnline: async () => {
         for (const s of activeStreams.values()) {
           s.restart();
@@ -2093,13 +2577,10 @@ export function createWebBridge(): InsiderviewBridge {
         }
       },
 
-      openExternalOAuth: async (url) => {
-        if (typeof window !== 'undefined' && typeof window.open === 'function') {
-          const popup = window.open(url, 'insiderview_google_oauth', 'width=520,height=680');
-          return Boolean(popup);
-        }
-        return false;
-      },
+      openExternalOAuth: async (url) =>
+        isAllowedExternalUrl(url)
+          ? openWindowSafely(url, 'insiderview_google_oauth', 'width=520,height=680')
+          : false,
 
       importLegacyWorkspace: async () => ({
         imported: false,
@@ -2117,11 +2598,33 @@ export function createWebBridge(): InsiderviewBridge {
         const uid = sharedCloudSyncClient.getState().user?.id || 'web_guest';
         const map = readUserWorkspaceMap(uid);
         const prev = map[params.key];
-        const nextVersion = (prev?.version || 0) + 1;
-        const updatedAt = new Date().toISOString();
-        map[params.key] = { value: params.value, version: nextVersion, updatedAt };
+        const currentVersion = prev?.version ?? 0;
+        if (
+          typeof params.expectedVersion === 'number' &&
+          Number.isFinite(params.expectedVersion)
+        ) {
+          const expectedVersion = Math.floor(params.expectedVersion);
+          if (expectedVersion !== currentVersion) {
+            return {
+              ok: false,
+              conflict: true,
+              code: 'VERSION_CONFLICT',
+              error: `Workspace version conflict for "${params.key}": expected ${expectedVersion}, current ${currentVersion}.`,
+              key: params.key,
+              expectedVersion,
+              currentVersion,
+              version: currentVersion,
+              updatedAt: prev?.updatedAt ?? null,
+              updatedAtMs: prev?.updatedAtMs ?? null,
+            };
+          }
+        }
+        const nextVersion = currentVersion + 1;
+        const nowMs = Date.now();
+        const updatedAt = new Date(nowMs).toISOString();
+        map[params.key] = { value: params.value, version: nextVersion, updatedAt, updatedAtMs: nowMs };
         writeUserWorkspaceMap(uid, map);
-        return { key: params.key, version: nextVersion, updatedAt };
+        return { ok: true, key: params.key, version: nextVersion, updatedAt, updatedAtMs: nowMs };
       },
     },
 
@@ -2345,13 +2848,32 @@ export function createWebBridge(): InsiderviewBridge {
         ok: false,
         broker: params.broker,
         executionMode: 'LOCAL_DESK',
+        code: 'VALIDATION_ERROR',
         message: 'Live broker order placement requires Insiderview Desktop. Paper Trading is active on Web!',
       }),
+      getOpenOrders: async (broker) => ({
+        ok: false,
+        broker,
+        orders: [],
+        message: 'Live broker open orders require Insiderview Desktop.',
+      }),
       cancelOrder: async () => ({ ok: false, message: 'Live broker execution requires Insiderview Desktop.' }),
+      onAuthUpdated: () => () => {},
     },
 
     updater: (() => {
-      const checkWebRelease = async () => {
+      const notifyUpdaterListeners = (next: AppUpdaterState): AppUpdaterState => {
+        for (const listener of updaterListeners) {
+          try {
+            listener(next);
+          } catch {
+            // Ignore listener errors
+          }
+        }
+        return next;
+      };
+
+      const checkWebRelease = async (): Promise<AppUpdaterState> => {
         const checkedAt = new Date().toISOString();
         const base = {
           appName: 'Insiderview Web',
@@ -2388,7 +2910,7 @@ export function createWebBridge(): InsiderviewBridge {
             const latestVer =
               normalizeReleaseVersion(json.version) || normalizeReleaseVersion(json.tagName);
             if (json.ok && latestVer && compareAppSemver(latestVer, WEB_APP_VERSION) > 0) {
-              return {
+              return notifyUpdaterListeners({
                 ...base,
                 status: 'update-available' as const,
                 candidate: {
@@ -2410,38 +2932,50 @@ export function createWebBridge(): InsiderviewBridge {
                   downloadProgress: 100,
                 },
                 error: null,
-              };
+              });
             }
           }
         } catch {
           // Offline or transient edge failure -> treat as current
         }
-        return {
+        return notifyUpdaterListeners({
           ...base,
           status: 'up-to-date' as const,
           candidate: null,
           error: null,
-        };
+        });
       };
 
+      const buildInfoState = (): AppUpdaterState => ({
+        appName: 'Insiderview Web',
+        platform: 'web',
+        isPackaged: true,
+        configuredFolder: null,
+        status: 'up-to-date',
+        currentVersion: WEB_APP_VERSION,
+        lastCheckedAt: new Date().toISOString(),
+        candidate: null,
+        error: null,
+        githubRepo: `${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}`,
+        githubOwner: GITHUB_RELEASES_OWNER,
+        githubRepoName: GITHUB_RELEASES_REPO,
+        autoCheckGithub: true,
+      });
+
       return {
-        getInfo: async () => ({
-          appName: 'Insiderview Web',
-          platform: 'web',
-          isPackaged: true,
-          configuredFolder: null,
-          status: 'up-to-date' as const,
-          currentVersion: WEB_APP_VERSION,
-          lastCheckedAt: new Date().toISOString(),
-          candidate: null,
-          error: null,
-          githubRepo: `${GITHUB_RELEASES_OWNER}/${GITHUB_RELEASES_REPO}`,
-          githubOwner: GITHUB_RELEASES_OWNER,
-          githubRepoName: GITHUB_RELEASES_REPO,
-          autoCheckGithub: true,
-        }),
+        getInfo: async () => notifyUpdaterListeners(buildInfoState()),
         check: checkWebRelease,
+        setGithubConfig: async () => notifyUpdaterListeners(buildInfoState()),
         checkGithub: checkWebRelease,
+        downloadGithub: checkWebRelease,
+        openReleaseUrl: async (url) =>
+          isAllowedExternalUrl(url) ? openWindowSafely(url, '_blank') : false,
+        onStateChanged: (callback) => {
+          updaterListeners.add(callback);
+          return () => {
+            updaterListeners.delete(callback);
+          };
+        },
         selectFolder: async () => checkWebRelease(),
         selectInstaller: async () => checkWebRelease(),
         install: async () => {
@@ -2484,14 +3018,24 @@ export function createWebBridge(): InsiderviewBridge {
         }
       },
       popoutTab: async (params) => {
+        if (typeof window === 'undefined' || typeof window.open !== 'function') {
+          return false;
+        }
         const q = new URLSearchParams({ popout: '1' });
-        const p = params as Record<string, unknown>;
-        if (typeof p.panel === 'string' && p.panel) q.set('panel', p.panel);
+        const p = (params ?? {}) as Record<string, unknown>;
+        const rawPanel =
+          typeof p.panelMode === 'string' && p.panelMode
+            ? p.panelMode
+            : typeof p.panel === 'string' && p.panel
+              ? p.panel
+              : '';
+        if (rawPanel === 'dom' || rawPanel === 'tape') q.set('panel', rawPanel);
         if (typeof p.instrumentId === 'string' && p.instrumentId) q.set('instrumentId', p.instrumentId);
         if (typeof p.symbol === 'string' && p.symbol) q.set('symbol', p.symbol);
         if (typeof p.exchange === 'string' && p.exchange) q.set('exchange', p.exchange);
         if (typeof p.timeframe === 'string' && p.timeframe) q.set('timeframe', p.timeframe);
         if (typeof p.chartType === 'string' && p.chartType) q.set('chartType', p.chartType);
+        if (typeof p.category === 'string' && p.category) q.set('category', p.category);
         if (p.tabType === 'option-chain') {
           q.set('view', 'option-chain');
           if (typeof p.optionChainUnderlying === 'string') q.set('underlying', p.optionChainUnderlying);
@@ -2500,8 +3044,10 @@ export function createWebBridge(): InsiderviewBridge {
           q.set('view', 'scanner');
         }
         if (typeof p.linkGroup === 'string' && p.linkGroup) q.set('linkGroup', p.linkGroup);
-        window.open(`${window.location.origin}${window.location.pathname}?${q.toString()}`, '_blank');
-        return true;
+        return openWindowSafely(
+          `${window.location.origin}${window.location.pathname}?${q.toString()}`,
+          '_blank',
+        );
       },
       setAlwaysOnTop: async () => false,
       isAlwaysOnTop: async () => false,

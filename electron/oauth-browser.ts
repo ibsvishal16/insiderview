@@ -303,29 +303,51 @@ ${WIN32_CSHARP_HELPER}
 $proc = $env:IV_OAUTH_PROC
 $hwndRaw = $env:IV_OAUTH_HWND
 $exactTitle = $env:IV_OAUTH_EXACT_TITLE
-$closed = $false
 
 $hwndVal = 0L
-if (-not [string]::IsNullOrWhiteSpace($hwndRaw) -and [long]::TryParse($hwndRaw, [ref]$hwndVal) -and $hwndVal -gt 0L) {
-  $ptr = [IntPtr]$hwndVal
-  if ([InsiderviewOAuthWin32]::IsWindow($ptr) -and [InsiderviewOAuthWin32]::GetClass($ptr) -eq 'Chrome_WidgetWin_1') {
-    $owner = [InsiderviewOAuthWin32]::GetProcName($ptr)
-    $title = ([InsiderviewOAuthWin32]::GetTitle($ptr) -replace '[\\u200B-\\u200D\\uFEFF]', '').Trim()
-    if (($owner -ieq $proc) -and ($title -notmatch '(?i)more pages?')) {
-      [void][InsiderviewOAuthWin32]::PostMessage($ptr, [InsiderviewOAuthWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-      $closed = $true
+[void]([long]::TryParse($hwndRaw, [ref]$hwndVal))
+
+for ($attempt = 0; $attempt -lt 10; $attempt++) {
+  $didPostClose = $false
+
+  if ($hwndVal -gt 0L) {
+    $ptr = [IntPtr]$hwndVal
+    if ([InsiderviewOAuthWin32]::IsWindow($ptr) -and [InsiderviewOAuthWin32]::GetClass($ptr) -eq 'Chrome_WidgetWin_1') {
+      $owner = [InsiderviewOAuthWin32]::GetProcName($ptr)
+      $title = ([InsiderviewOAuthWin32]::GetTitle($ptr) -replace '[\\u200B-\\u200D\\uFEFF]', '').Trim()
+      if (($owner -ieq $proc) -and ($title -notmatch '(?i)more pages?')) {
+        [void][InsiderviewOAuthWin32]::PostMessage($ptr, [InsiderviewOAuthWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+        $didPostClose = $true
+      }
     }
   }
-}
 
-if (-not $closed -and -not [string]::IsNullOrWhiteSpace($proc) -and -not [string]::IsNullOrWhiteSpace($exactTitle)) {
-  foreach ($h in [InsiderviewOAuthWin32]::ListBrowserWindows($proc)) {
-    $ptr = [IntPtr]$h
-    $title = ([InsiderviewOAuthWin32]::GetTitle($ptr) -replace '[\\u200B-\\u200D\\uFEFF]', '').Trim()
-    if ($title -eq $exactTitle) {
-      [void][InsiderviewOAuthWin32]::PostMessage($ptr, [InsiderviewOAuthWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-      break
+  if (-not [string]::IsNullOrWhiteSpace($proc) -and -not [string]::IsNullOrWhiteSpace($exactTitle)) {
+    foreach ($h in [InsiderviewOAuthWin32]::ListBrowserWindows($proc)) {
+      $ptr = [IntPtr]$h
+      $title = ([InsiderviewOAuthWin32]::GetTitle($ptr) -replace '[\\u200B-\\u200D\\uFEFF]', '').Trim()
+      if ($title -eq $exactTitle) {
+        [void][InsiderviewOAuthWin32]::PostMessage($ptr, [InsiderviewOAuthWin32]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+        $didPostClose = $true
+      }
     }
+  }
+
+  Start-Sleep -Milliseconds 350
+
+  # Verify whether the tracked or exact-title popup is already gone before retrying
+  $stillOpen = $false
+  if (-not [string]::IsNullOrWhiteSpace($proc) -and -not [string]::IsNullOrWhiteSpace($exactTitle)) {
+    foreach ($h in [InsiderviewOAuthWin32]::ListBrowserWindows($proc)) {
+      $title = ([InsiderviewOAuthWin32]::GetTitle([IntPtr]$h) -replace '[\\u200B-\\u200D\\uFEFF]', '').Trim()
+      if ($title -eq $exactTitle) {
+        $stillOpen = $true
+        break
+      }
+    }
+  }
+  if ($didPostClose -and -not $stillOpen) {
+    break
   }
 }
 `;
@@ -379,11 +401,11 @@ function launchDedicatedChromiumAppPopup(
 
       let stdoutBuf = '';
       const launchTimer = setTimeout(() => {
-        // Fallback so UI never stalls waiting on PowerShell startup
+        // Fallback so UI never stalls waiting on PowerShell startup + C# compilation
         if (!launchResolved) {
           finishLaunch(false);
         }
-      }, 4000);
+      }, 7500);
 
       const hardKillTimer = setTimeout(() => {
         try {
@@ -392,7 +414,7 @@ function launchDedicatedChromiumAppPopup(
           // ignore
         }
         resolveCapture(null);
-      }, 9000);
+      }, 13000);
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
         stdoutBuf += chunk.toString();
@@ -532,7 +554,7 @@ export async function closeTrackedOAuthBrowserWindow(): Promise<void> {
           // ignore
         }
         resolve();
-      }, 5000);
+      }, 9500);
       child.on('error', () => {
         clearTimeout(timer);
         resolve();

@@ -4,6 +4,7 @@ import {
   tickAggregator,
 } from '../chart-engine/tick-aggregator';
 import {
+  buildCanonicalTimeframe,
   isTickTimeframe,
   parseTickCount,
   parseTimeframeInput,
@@ -53,11 +54,12 @@ describe('Institutional Tick Aggregator Engine', () => {
       expect(parsed3?.count).toBe(100);
     });
 
-    it('verifies Ticks option is in TIMEFRAME_UNIT_OPTIONS', () => {
-      const tickOption = TIMEFRAME_UNIT_OPTIONS.find((opt) => opt.unit === 'T');
-      expect(tickOption).toBeDefined();
-      expect(tickOption?.label).toBe('Ticks');
-      expect(tickOption?.maxCount).toBe(100000);
+    it('keeps TIMEFRAME_UNIT_OPTIONS clean (m/h/D/W/M) while canonical Ticks still build explicitly', () => {
+      expect(TIMEFRAME_UNIT_OPTIONS.map((opt) => opt.unit)).toEqual(['m', 'h', 'D', 'W', 'M']);
+      const builtTick = buildCanonicalTimeframe(500, 'T');
+      expect(builtTick).not.toBeNull();
+      expect(builtTick?.canonical).toBe('500T');
+      expect(builtTick?.label).toBe('500 Ticks');
     });
 
     it('formats countdown as tick counter for tick timeframes', () => {

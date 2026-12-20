@@ -5,6 +5,7 @@ import {
   BaselineSeries,
   CandlestickSeries,
   LineSeries,
+  PriceScaleMode,
   TickMarkType,
   createChart,
   type IChartApi,
@@ -54,7 +55,10 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
   const candlesCacheRef = useRef<CanonicalCandle[]>([]);
   const appTheme = useAppStore((s) => s.appTheme);
   const chartSettings = useAppStore((s) => s.chartSettings);
+  const drawings = useAppStore((s) => s.drawings);
+  const drawingsHidden = useAppStore((s) => s.drawingsHidden);
   const connectionState = useAppStore((s) => s.connectionState);
+  const [overlayTick, setOverlayTick] = useState(0);
   const slotExchangeIana = useAppStore((s) => {
     const inst =
       s.instruments.find((i) => i.id === tab.instrumentId) ??
@@ -501,6 +505,9 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
 
     // Load older history automatically on zoom-out or scroll-left in secondary multi-chart panes
     const onSecondaryRangeChange = (logicalRange: { from: number; to: number } | null) => {
+      if (isMounted) {
+        setOverlayTick((t) => (t + 1) % 1_000_000);
+      }
       if (!isMounted || !logicalRange || loadingOlderRef.current || !window.insiderview?.candles) {
         return;
       }
@@ -644,10 +651,19 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
     };
   }, [tab.instrumentId, tab.symbol, tab.timeframe, tab.id, connectionState]);
 
-  // Apply theme palette changes without tearing down chart controllers or streams
+  // Apply theme palette & price-scale mode changes without tearing down chart controllers or streams
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
+    const effectiveMode = tab.priceScaleMode ?? (chartSettings.logScale ? 'logarithmic' : chartSettings.priceScaleMode);
+    const tvScaleMode =
+      effectiveMode === 'logarithmic'
+        ? PriceScaleMode.Logarithmic
+        : effectiveMode === 'percentage'
+          ? PriceScaleMode.Percentage
+          : effectiveMode === 'indexed100'
+            ? PriceScaleMode.IndexedTo100
+            : PriceScaleMode.Normal;
     chart.applyOptions({
       layout: {
         background: { color: isDark ? '#131722' : '#ffffff' },
@@ -662,9 +678,12 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
       },
       rightPriceScale: {
         borderColor: isDark ? 'rgba(42, 46, 57, 0.6)' : 'rgba(224, 227, 235, 0.8)',
+        mode: tvScaleMode,
+        ...(typeof tab.autoScale === 'boolean' ? { autoScale: tab.autoScale } : {}),
       },
     });
-  }, [isDark]);
+    setOverlayTick((t) => (t + 1) % 1_000_000);
+  }, [isDark, chartSettings.priceScaleMode, chartSettings.logScale, tab.priceScaleMode, tab.autoScale]);
 
   // Live WebSocket streaming listener (throttled state header updates on secondary panels)
   useEffect(() => {
@@ -942,7 +961,227 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = ({
           height: 'calc(100% - 28px)',
           position: 'relative',
         }}
-      />
+      >
+        {/* Lightweight synced read-only drawings overlay (zero base canvas redraws) */}
+        {!drawingsHidden && (() => {
+          void overlayTick;
+          const chart = chartRef.current;
+          const ct = tab.chartType || 'candlestick';
+          const activeS =
+            ct === 'line' || ct === 'step-line' || ct === 'price-histogram'
+              ? lineSeriesRef.current
+              : ct === 'area'
+                ? areaSeriesRef.current
+                : ct === 'baseline'
+                  ? baselineSeriesRef.current
+                  : ct === 'bar' || ct === 'hlc-bars'
+                    ? barSeriesRef.current
+                    : seriesRef.current;
+          if (!chart || !activeS) return null;
+          const targetInst = (tab.instrumentId || tab.symbol).trim().toUpperCase();
+          const targetSym = tab.symbol.trim().toUpperCase();
+          const matching = drawings.filter((d) => {
+            if (d.visible === false || !Array.isArray(d.points) || d.points.length === 0) return false;
+            const dInst = (d.instrumentId || '').trim().toUpperCase();
+            return (
+              dInst === targetInst ||
+              dInst === targetSym ||
+              dInst.endsWith(`:${targetSym}`) ||
+              targetInst.endsWith(`:${dInst}`)
+            );
+          });
+          if (matching.length === 0) return null;
+          const timeSecs = renderedTimeSecsRef.current;
+          const ts = chart.timeScale();
+          const resolveX = (tSec: number): number | null => {
+            const direct = ts.timeToCoordinate(tSec as Time);
+            if (direct !== null && Number.isFinite(direct)) return direct;
+            if (timeSecs.length < 2) return null;
+            const match = findNearestSyncedBarMatch(timeSecs, tSec);
+            if (!match) return null;
+            const x = ts.logicalToCoordinate(match.index as never);
+            return x !== null && Number.isFinite(x) ? x : null;
+          };
+          return (
+            <svg
+              data-testid={`secondary-slot-drawings-${slotIndex}`}
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                pointerEvents: 'none',
+                zIndex: 6,
+                overflow: 'hidden',
+              }}
+            >
+              {matching.map((d) => {
+                const col = d.color || '#2962FF';
+                const lw = Math.max(1, d.lineWidth || 1.5);
+                const dash =
+                  d.lineStyle === 'dashed' ? '5 4' : d.lineStyle === 'dotted' ? '2 3' : undefined;
+                if (d.tool === 'hline') {
+                  const y = activeS.priceToCoordinate(d.points[0].price);
+                  if (y === null || !Number.isFinite(y)) return null;
+                  return (
+                    <line
+                      key={d.id}
+                      x1="0"
+                      x2="100%"
+                      y1={y}
+                      y2={y}
+                      stroke={col}
+                      strokeWidth={lw}
+                      strokeDasharray={dash}
+                    />
+                  );
+                }
+                if (d.tool === 'vline') {
+                  const x = resolveX(d.points[0].timeSec);
+                  if (x === null) return null;
+                  return (
+                    <line
+                      key={d.id}
+                      x1={x}
+                      x2={x}
+                      y1="0"
+                      y2="100%"
+                      stroke={col}
+                      strokeWidth={lw}
+                      strokeDasharray={dash}
+                    />
+                  );
+                }
+                if (d.points.length >= 2) {
+                  const x1 = resolveX(d.points[0].timeSec);
+                  const y1 = activeS.priceToCoordinate(d.points[0].price);
+                  const x2 = resolveX(d.points[1].timeSec);
+                  const y2 = activeS.priceToCoordinate(d.points[1].price);
+                  if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
+                  if (d.tool === 'rectangle' || d.tool === 'fibRetracement') {
+                    return (
+                      <rect
+                        key={d.id}
+                        x={Math.min(x1, x2)}
+                        y={Math.min(y1, y2)}
+                        width={Math.max(1, Math.abs(x2 - x1))}
+                        height={Math.max(1, Math.abs(y2 - y1))}
+                        fill={col}
+                        fillOpacity={0.12}
+                        stroke={col}
+                        strokeWidth={lw}
+                        strokeDasharray={dash}
+                      />
+                    );
+                  }
+                  return (
+                    <line
+                      key={d.id}
+                      x1={x1}
+                      y1={y1}
+                      x2={x2}
+                      y2={y2}
+                      stroke={col}
+                      strokeWidth={lw}
+                      strokeDasharray={dash}
+                    />
+                  );
+                }
+                return null;
+              })}
+            </svg>
+          );
+        })()}
+
+        {/* Compact per-pane Bottom-Right Price-Axis Footer (%, log, A) */}
+        {(() => {
+          const paneMode =
+            tab.priceScaleMode ??
+            (chartSettings.logScale ? 'logarithmic' : chartSettings.priceScaleMode);
+          const paneAuto = tab.autoScale ?? chartSettings.autoScale !== false;
+          const isPercent = paneMode === 'percentage';
+          const isLog = paneMode === 'logarithmic';
+          const isDarkTheme = appTheme !== 'light';
+          const btnStyle = (active: boolean): React.CSSProperties => ({
+            background: active
+              ? isDarkTheme
+                ? 'rgba(41, 98, 255, 0.22)'
+                : 'rgba(41, 98, 255, 0.14)'
+              : 'transparent',
+            color: active ? '#2962FF' : isDarkTheme ? '#9598A1' : '#5D606B',
+            border: 'none',
+            borderRadius: 3,
+            padding: '0px 4px',
+            height: 16,
+            minWidth: 16,
+            fontSize: 9.5,
+            fontWeight: active ? 700 : 600,
+            lineHeight: '15px',
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+          });
+          const updatePaneScale = (patch: Partial<Pick<ChartTabItem, 'priceScaleMode' | 'autoScale'>>) => {
+            useAppStore.setState((prev) => ({
+              chartTabs: prev.chartTabs.map((t) => (t.id === tab.id ? { ...t, ...patch } : t)),
+            }));
+          };
+          return (
+            <div
+              data-testid={`secondary-price-scale-footer-${slotIndex}`}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'absolute',
+                right: 3,
+                bottom: 2,
+                zIndex: 12,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 1,
+                padding: '1px 2px',
+                borderRadius: 3,
+                background: isDarkTheme ? 'rgba(19, 23, 34, 0.9)' : 'rgba(255, 255, 255, 0.92)',
+                border: `1px solid ${isDarkTheme ? 'rgba(54, 58, 69, 0.8)' : 'rgba(224, 227, 235, 0.95)'}`,
+                pointerEvents: 'auto',
+                userSelect: 'none',
+              }}
+            >
+              <button
+                type="button"
+                data-testid={`secondary-scale-percent-btn-${slotIndex}`}
+                aria-pressed={isPercent}
+                title="Percentage Scale (%)"
+                style={btnStyle(isPercent)}
+                onClick={() => updatePaneScale({ priceScaleMode: isPercent ? 'regular' : 'percentage' })}
+              >
+                %
+              </button>
+              <button
+                type="button"
+                data-testid={`secondary-scale-log-btn-${slotIndex}`}
+                aria-pressed={isLog}
+                title="Logarithmic Scale (Log)"
+                style={btnStyle(isLog)}
+                onClick={() => updatePaneScale({ priceScaleMode: isLog ? 'regular' : 'logarithmic' })}
+              >
+                log
+              </button>
+              <button
+                type="button"
+                data-testid={`secondary-scale-auto-btn-${slotIndex}`}
+                aria-pressed={paneAuto}
+                title="Auto Scale"
+                style={btnStyle(paneAuto)}
+                onClick={() => updatePaneScale({ autoScale: !paneAuto })}
+              >
+                A
+              </button>
+            </div>
+          );
+        })()}
+      </div>
     </div>
   );
 };

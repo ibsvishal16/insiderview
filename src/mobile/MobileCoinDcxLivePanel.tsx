@@ -2148,52 +2148,103 @@ export const MobileCoinDcxLivePanel: React.FC<{
                     }}
                   >
                     <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                        <span style={{ fontSize: 9.5, fontWeight: 700, color: P.red }}>Stop Loss ($)</span>
-                        <input
-                          type="number"
-                          inputMode="decimal"
-                          step="any"
-                          placeholder={pos.side === 'LONG' ? `< ${formatCoinDcxPrice(pos.markPrice)}` : `> ${formatCoinDcxPrice(pos.markPrice)}`}
-                          data-testid={`mobile-coindcx-tpsl-sl-${pos.id}`}
-                          value={slDraft}
-                          onChange={(e) => setSlDraft(e.target.value)}
-                          style={{
-                            width: '100%',
-                            padding: '5px 7px',
-                            borderRadius: 6,
-                            border: `1px solid ${P.borderStrong}`,
-                            backgroundColor: P.surface,
-                            color: P.textStrong,
-                            fontSize: 11.5,
-                            fontWeight: 800,
-                            fontVariantNumeric: 'tabular-nums',
-                          }}
-                        />
-                      </label>
-                      <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                        <span style={{ fontSize: 9.5, fontWeight: 700, color: P.green }}>Take Profit ($)</span>
-                        <input
-                          type="number"
-                          inputMode="decimal"
-                          step="any"
-                          placeholder={pos.side === 'LONG' ? `> ${formatCoinDcxPrice(pos.markPrice)}` : `< ${formatCoinDcxPrice(pos.markPrice)}`}
-                          data-testid={`mobile-coindcx-tpsl-tp-${pos.id}`}
-                          value={tpDraft}
-                          onChange={(e) => setTpDraft(e.target.value)}
-                          style={{
-                            width: '100%',
-                            padding: '5px 7px',
-                            borderRadius: 6,
-                            border: `1px solid ${P.borderStrong}`,
-                            backgroundColor: P.surface,
-                            color: P.textStrong,
-                            fontSize: 11.5,
-                            fontWeight: 800,
-                            fontVariantNumeric: 'tabular-nums',
-                          }}
-                        />
-                      </label>
+                      {(() => {
+                        const parsedSl = slDraft.trim() ? Number(slDraft.trim()) : NaN;
+                        const parsedTp = tpDraft.trim() ? Number(tpDraft.trim()) : NaN;
+                        const dir = pos.side === 'LONG' ? 1 : -1;
+                        const isInrPos = String(pos.marginCurrency || '').toUpperCase() === 'INR';
+                        const fxMult = isInrPos && Number.isFinite(pos.settlementRate) && pos.settlementRate > 0 ? pos.settlementRate : 1;
+                        const ccySym = isInrPos ? '₹' : '$';
+                        const fmtProj = (val: number) => {
+                          const norm = Math.abs(val) < 0.005 ? 0 : val;
+                          const sign = norm > 0 ? '+' : norm < 0 ? '-' : '';
+                          return `${sign}${ccySym}${Math.abs(norm).toLocaleString(isInrPos ? 'en-IN' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                        };
+                        const slProj =
+                          Number.isFinite(parsedSl) && parsedSl > 0 && pos.avgPrice > 0 && pos.quantity > 0
+                            ? (parsedSl - pos.avgPrice) * dir * pos.quantity * fxMult
+                            : null;
+                        const tpProj =
+                          Number.isFinite(parsedTp) && parsedTp > 0 && pos.avgPrice > 0 && pos.quantity > 0
+                            ? (parsedTp - pos.avgPrice) * dir * pos.quantity * fxMult
+                            : null;
+                        return (
+                          <>
+                            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <span style={{ fontSize: 9.5, fontWeight: 700, color: P.red, display: 'flex', justifyContent: 'space-between', gap: 4 }}>
+                                <span>Stop Loss ($)</span>
+                                {slProj !== null && (
+                                  <span
+                                    data-testid={`mobile-coindcx-tpsl-sl-pnl-${pos.id}`}
+                                    style={{
+                                      color: slProj > 0 ? P.green : slProj < 0 ? P.red : P.muted,
+                                      fontVariantNumeric: 'tabular-nums',
+                                    }}
+                                  >
+                                    {fmtProj(slProj)}
+                                  </span>
+                                )}
+                              </span>
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                step="any"
+                                placeholder={pos.side === 'LONG' ? `< ${formatCoinDcxPrice(pos.markPrice)}` : `> ${formatCoinDcxPrice(pos.markPrice)}`}
+                                data-testid={`mobile-coindcx-tpsl-sl-${pos.id}`}
+                                value={slDraft}
+                                onChange={(e) => setSlDraft(e.target.value)}
+                                style={{
+                                  width: '100%',
+                                  padding: '5px 7px',
+                                  borderRadius: 6,
+                                  border: `1px solid ${P.borderStrong}`,
+                                  backgroundColor: P.surface,
+                                  color: P.textStrong,
+                                  fontSize: 11.5,
+                                  fontWeight: 800,
+                                  fontVariantNumeric: 'tabular-nums',
+                                }}
+                              />
+                            </label>
+                            <label style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <span style={{ fontSize: 9.5, fontWeight: 700, color: P.green, display: 'flex', justifyContent: 'space-between', gap: 4 }}>
+                                <span>Take Profit ($)</span>
+                                {tpProj !== null && (
+                                  <span
+                                    data-testid={`mobile-coindcx-tpsl-tp-pnl-${pos.id}`}
+                                    style={{
+                                      color: tpProj > 0 ? P.green : tpProj < 0 ? P.red : P.muted,
+                                      fontVariantNumeric: 'tabular-nums',
+                                    }}
+                                  >
+                                    {fmtProj(tpProj)}
+                                  </span>
+                                )}
+                              </span>
+                              <input
+                                type="number"
+                                inputMode="decimal"
+                                step="any"
+                                placeholder={pos.side === 'LONG' ? `> ${formatCoinDcxPrice(pos.markPrice)}` : `< ${formatCoinDcxPrice(pos.markPrice)}`}
+                                data-testid={`mobile-coindcx-tpsl-tp-${pos.id}`}
+                                value={tpDraft}
+                                onChange={(e) => setTpDraft(e.target.value)}
+                                style={{
+                                  width: '100%',
+                                  padding: '5px 7px',
+                                  borderRadius: 6,
+                                  border: `1px solid ${P.borderStrong}`,
+                                  backgroundColor: P.surface,
+                                  color: P.textStrong,
+                                  fontSize: 11.5,
+                                  fontWeight: 800,
+                                  fontVariantNumeric: 'tabular-nums',
+                                }}
+                              />
+                            </label>
+                          </>
+                        );
+                      })()}
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
                       <button

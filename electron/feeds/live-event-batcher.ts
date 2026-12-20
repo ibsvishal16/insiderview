@@ -208,6 +208,25 @@ export class LiveEventBatcher {
       timeframe: params.timeframe,
       candles: mapped,
     });
+    // Drop queued pre-heal candle updates strictly older than the reconciled head so
+    // stale frame bars cannot contradict reconciled history.
+    let maxReconciledOpenMs = -Infinity;
+    for (const c of mapped) {
+      if (c.openTimeMs > maxReconciledOpenMs) {
+        maxReconciledOpenMs = c.openTimeMs;
+      }
+    }
+    const prefix = `${params.instrumentId}::${params.timeframe}::`;
+    for (const [candleKey, pendingPayload] of this.pendingCandles.entries()) {
+      if (!candleKey.startsWith(prefix)) continue;
+      const pendingOpenMs = Number(
+        (pendingPayload.candle as { openTimeMs?: unknown } | undefined)?.openTimeMs ?? NaN,
+      );
+      if (Number.isFinite(pendingOpenMs) && pendingOpenMs < maxReconciledOpenMs) {
+        this.pendingCandles.delete(candleKey);
+        this.totalCoalescedDrops += 1;
+      }
+    }
     this.scheduleFlush();
   }
 
@@ -369,20 +388,22 @@ export class LiveEventBatcher {
         }
       }
 
-      if (this.pendingReconciliations.size > 0) {
-        const recs = Array.from(this.pendingReconciliations.values());
-        this.pendingReconciliations.clear();
-        for (const rec of recs) {
-          this.emit('candles_reconciled', rec, nowMs, frameBatch);
-          emitted += 1;
-        }
-      }
-
+      // Flush live candle updates BEFORE reconciliations so any pre-heal ticks queued
+      // in the same 33ms frame never overwrite healed historical/reconciled bars.
       if (this.pendingCandles.size > 0) {
         const candles = Array.from(this.pendingCandles.values());
         this.pendingCandles.clear();
         for (const payload of candles) {
           this.emit('live_candle_update', payload, nowMs, frameBatch);
+          emitted += 1;
+        }
+      }
+
+      if (this.pendingReconciliations.size > 0) {
+        const recs = Array.from(this.pendingReconciliations.values());
+        this.pendingReconciliations.clear();
+        for (const rec of recs) {
+          this.emit('candles_reconciled', rec, nowMs, frameBatch);
           emitted += 1;
         }
       }

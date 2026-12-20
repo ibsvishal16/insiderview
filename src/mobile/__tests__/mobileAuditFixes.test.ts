@@ -189,10 +189,20 @@ describe('Mobile Deep Audit — P0/P1 Regression Fixes', () => {
     const pushedPayloads: unknown[] = [];
     const baseNow = Date.now();
     const expectedSinceMs = Math.max(0, baseNow - 10_000 - 5_000);
+    const toB64Url = (obj: unknown) =>
+      Buffer.from(JSON.stringify(obj))
+        .toString('base64')
+        .replace(/=+$/g, '')
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_');
+    const unexpiredTestJwt = `${toB64Url({ alg: 'HS256', typ: 'JWT' })}.${toB64Url({
+      sub: 'u1',
+      exp: Math.floor((baseNow + 3_600_000) / 1000),
+    })}.test_sig`;
     const client = new CloudSyncClient({
       initialState: {
         serverUrl: 'https://sync.example.workers.dev',
-        token: 'jwt_test_token',
+        token: unexpiredTestJwt,
         user: { id: 'u1', email: 'u1@test.dev', displayName: 'Tester' },
         deviceId: 'dev_1',
         lastSyncedAtMs: baseNow - 10_000,

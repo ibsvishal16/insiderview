@@ -101,6 +101,14 @@ function maskSecret(val?: string): string {
   return `${s.slice(0, 3)}•••${s.slice(-3)}`;
 }
 
+export interface TradingBrokerVaultOptions {
+  /**
+   * Explicit opt-in for isolated unit tests running without OS DPAPI/safeStorage.
+   * Never enabled automatically in production execution.
+   */
+  allowInsecurePlaintextInTests?: boolean;
+}
+
 /**
  * Isolated encrypted credential vault strictly for Live Trading Execution accounts
  * (FYERS, CoinDCX, Exness). Stored in its own dedicated file (`trading-execution-vault.json`)
@@ -108,11 +116,22 @@ function maskSecret(val?: string): string {
  */
 export class TradingBrokerVault {
   private readonly vaultPath: string;
+  private readonly allowInsecurePlaintextInTests: boolean;
   private cache: Record<TradingBrokerId, TradingBrokerSecretRecord> | null = null;
+  private vaultLockedError: string | null = null;
 
-  constructor(customDir?: string) {
+  constructor(customDir?: string, options?: TradingBrokerVaultOptions) {
     const baseDir = customDir || (typeof app?.getPath === 'function' ? app.getPath('userData') : process.cwd());
     this.vaultPath = path.join(baseDir, 'trading-execution-vault.json');
+    this.allowInsecurePlaintextInTests = Boolean(options?.allowInsecurePlaintextInTests);
+  }
+
+  public getVaultLockError(): string | null {
+    return this.vaultLockedError;
+  }
+
+  public isReadOnlyLocked(): boolean {
+    return this.vaultLockedError !== null;
   }
 
   private canUseDpapi(): boolean {
@@ -135,28 +154,64 @@ export class TradingBrokerVault {
     try {
       if (fs.existsSync(this.vaultPath)) {
         const rawText = fs.readFileSync(this.vaultPath, 'utf-8');
-        const envelope = JSON.parse(rawText) as EncryptedVaultFile;
-        if (envelope && typeof envelope.payload === 'string') {
-          let jsonStr: string;
-          if (envelope.encrypted && this.canUseDpapi()) {
-            jsonStr = safeStorage.decryptString(Buffer.from(envelope.payload, 'base64'));
-          } else {
-            jsonStr = Buffer.from(envelope.payload, 'base64').toString('utf-8');
+        let envelope: EncryptedVaultFile | null = null;
+        try {
+          envelope = JSON.parse(rawText) as EncryptedVaultFile;
+        } catch {
+          if (rawText.trim().length > 0) {
+            this.vaultLockedError =
+              'Existing trading vault file is unreadable or corrupt; writes are locked to prevent overwriting saved credentials.';
           }
-          const parsed = JSON.parse(jsonStr) as Partial<Record<TradingBrokerId, TradingBrokerSecretRecord>>;
-          for (const broker of ['FYERS', 'COINDCX', 'EXNESS'] as const) {
-            if (parsed[broker]) {
-              hydrated[broker] = {
-                ...DEFAULT_RECORDS[broker],
-                ...parsed[broker],
-                broker,
-              };
+        }
+        if (envelope && typeof envelope.payload === 'string') {
+          if (envelope.encrypted) {
+            if (!this.canUseDpapi()) {
+              this.vaultLockedError =
+                'Encrypted trading vault is locked because OS secure encryption (DPAPI/safeStorage) is unavailable; refusing to downgrade or overwrite existing credentials.';
+            } else {
+              try {
+                const jsonStr = safeStorage.decryptString(Buffer.from(envelope.payload, 'base64'));
+                const parsed = JSON.parse(jsonStr) as Partial<Record<TradingBrokerId, TradingBrokerSecretRecord>>;
+                for (const broker of ['FYERS', 'COINDCX', 'EXNESS'] as const) {
+                  if (parsed[broker]) {
+                    hydrated[broker] = {
+                      ...DEFAULT_RECORDS[broker],
+                      ...parsed[broker],
+                      broker,
+                    };
+                  }
+                }
+              } catch {
+                this.vaultLockedError =
+                  'Failed to decrypt existing encrypted trading vault; writes are locked to protect existing credentials on disk.';
+              }
+            }
+          } else {
+            const jsonStr = Buffer.from(envelope.payload, 'base64').toString('utf-8');
+            const parsed = JSON.parse(jsonStr) as Partial<Record<TradingBrokerId, TradingBrokerSecretRecord>>;
+            for (const broker of ['FYERS', 'COINDCX', 'EXNESS'] as const) {
+              if (parsed[broker]) {
+                hydrated[broker] = {
+                  ...DEFAULT_RECORDS[broker],
+                  ...parsed[broker],
+                  broker,
+                };
+              }
             }
           }
         }
       }
     } catch {
-      // Corrupt or unreadable vault starts cleanly without crashing
+      if (fs.existsSync(this.vaultPath)) {
+        this.vaultLockedError =
+          'Unable to read existing trading vault; writes are locked to prevent overwriting saved credentials.';
+      }
+    }
+
+    if (this.vaultLockedError) {
+      for (const broker of ['FYERS', 'COINDCX', 'EXNESS'] as const) {
+        hydrated[broker].lastError = this.vaultLockedError;
+      }
     }
 
     this.cache = hydrated;
@@ -165,12 +220,20 @@ export class TradingBrokerVault {
 
   private persist(): void {
     if (!this.cache) return;
+    if (this.vaultLockedError) {
+      throw new Error(this.vaultLockedError);
+    }
+    const useDpapi = this.canUseDpapi();
+    if (!useDpapi && !this.allowInsecurePlaintextInTests) {
+      throw new Error(
+        'OS credential encryption (Electron safeStorage/DPAPI) is unavailable; refusing to store live broker secrets in plaintext.',
+      );
+    }
     const dir = path.dirname(this.vaultPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
     const plain = JSON.stringify(this.cache);
-    const useDpapi = this.canUseDpapi();
     const payload = useDpapi
       ? safeStorage.encryptString(plain).toString('base64')
       : Buffer.from(plain, 'utf-8').toString('base64');
@@ -196,27 +259,28 @@ export class TradingBrokerVault {
   ): TradingBrokerSecretRecord {
     const all = this.loadAll();
     const current = all[broker];
+    const preserveMaskedSecret = (
+      incoming: string | undefined,
+      previous: string | undefined,
+    ): string | undefined => (incoming === undefined || incoming === '***' ? previous : incoming);
+
     const next: TradingBrokerSecretRecord = {
       ...current,
       ...patch,
       broker,
+      appSecret: preserveMaskedSecret(patch.appSecret, current.appSecret),
+      apiKey: preserveMaskedSecret(patch.apiKey, current.apiKey),
+      apiSecret: preserveMaskedSecret(patch.apiSecret, current.apiSecret),
+      accessToken: preserveMaskedSecret(patch.accessToken, current.accessToken),
       updatedAt: new Date().toISOString(),
     };
-    // Preserve existing secrets if UI sent empty/masked placeholder
-    if (patch.appSecret === '***' || patch.appSecret === '') {
-      next.appSecret = current.appSecret;
-    }
-    if (patch.apiKey === '***') {
-      next.apiKey = current.apiKey;
-    }
-    if (patch.apiSecret === '***' || patch.apiSecret === '') {
-      next.apiSecret = current.apiSecret;
-    }
-    if (patch.accessToken === '***') {
-      next.accessToken = current.accessToken;
-    }
     all[broker] = next;
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      all[broker] = current;
+      throw err;
+    }
     return { ...next };
   }
 
@@ -232,11 +296,17 @@ export class TradingBrokerVault {
 
   clearAllBrokerCredentials(broker: TradingBrokerId): TradingBrokerSecretRecord {
     const all = this.loadAll();
+    const current = all[broker];
     all[broker] = {
       ...DEFAULT_RECORDS[broker],
       updatedAt: new Date().toISOString(),
     };
-    this.persist();
+    try {
+      this.persist();
+    } catch (err) {
+      all[broker] = current;
+      throw err;
+    }
     return { ...all[broker] };
   }
 

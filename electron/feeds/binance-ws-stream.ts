@@ -368,14 +368,50 @@ interface EndpointConnection {
   streamsKey: string;
   reconnectAttempts: number;
   reconnectTimer: NodeJS.Timeout | null;
+  handshakeTimer: NodeJS.Timeout | null;
+  leaseSwitchTimer: NodeJS.Timeout | null;
   lastMessageAtMs: number;
+  lastError: string | null;
   hadPreviousConnection: boolean;
+}
+
+const DEFAULT_BINANCE_CONNECT_TIMEOUT_MS = 15_000;
+const DEFAULT_BINANCE_LEASE_DEBOUNCE_MS = 300;
+
+function sanitizeBinanceWsError(ev: unknown): string {
+  if (!ev || typeof ev !== 'object') {
+    return typeof ev === 'string' && ev.trim() ? ev.trim() : 'WebSocket error';
+  }
+  const obj = ev as {
+    message?: unknown;
+    error?: { message?: unknown; statusCode?: unknown; code?: unknown } | unknown;
+    statusCode?: unknown;
+    status?: unknown;
+    code?: unknown;
+    reason?: unknown;
+  };
+  const errObj = obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null;
+  const status = obj.statusCode ?? obj.status ?? errObj?.statusCode;
+  const code = obj.code ?? errObj?.code;
+  const rawMsg =
+    (typeof obj.message === 'string' && obj.message) ||
+    (errObj && typeof errObj.message === 'string' && errObj.message) ||
+    (typeof obj.reason === 'string' && obj.reason) ||
+    'WebSocket error';
+  const prefix = [status ? `HTTP ${status}` : '', code ? String(code) : ''].filter(Boolean).join('/');
+  const combined = prefix ? `${prefix}: ${rawMsg}` : rawMsg;
+  return combined
+    .replace(/([?&](?:access_token|token|apikey|api_key|secret|signature)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._:-]+/gi, '$1[REDACTED]')
+    .slice(0, 240);
 }
 
 export interface BinanceWsStreamEngineOptions {
   callbacks: BinanceWsStreamCallbacks;
   webSocketCtor?: WebSocketCtorLike | null;
   staleTimeoutMs?: number;
+  connectTimeoutMs?: number;
+  leaseSwitchDebounceMs?: number;
   spotWsBaseUrl?: string;
   futuresWsBaseUrl?: string;
 }
@@ -384,6 +420,8 @@ export class BinanceWsStreamEngine {
   private readonly callbacks: BinanceWsStreamCallbacks;
   private readonly wsCtor: WebSocketCtorLike | null;
   private readonly staleTimeoutMs: number;
+  private readonly connectTimeoutMs: number;
+  private readonly leaseSwitchDebounceMs: number;
   private readonly spotWsBaseUrl: string;
   private readonly futuresWsBaseUrl: string;
 
@@ -413,6 +451,8 @@ export class BinanceWsStreamEngine {
           ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
           : null;
     this.staleTimeoutMs = Math.max(5_000, options.staleTimeoutMs ?? 30_000);
+    this.connectTimeoutMs = Math.max(1_000, options.connectTimeoutMs ?? DEFAULT_BINANCE_CONNECT_TIMEOUT_MS);
+    this.leaseSwitchDebounceMs = Math.max(0, options.leaseSwitchDebounceMs ?? DEFAULT_BINANCE_LEASE_DEBOUNCE_MS);
     // Use Port-443 Binance Vision public stream first (fast & unblocked globally including India), failing over to :9443
     this.spotWsBaseUrl = options.spotWsBaseUrl ?? 'wss://data-stream.binance.vision/stream';
     // Binance USD-M Futures moved live public market streams from /stream (silent 0 msg/s) to /market/stream
@@ -426,7 +466,10 @@ export class BinanceWsStreamEngine {
         streamsKey: '',
         reconnectAttempts: 0,
         reconnectTimer: null,
+        handshakeTimer: null,
+        leaseSwitchTimer: null,
         lastMessageAtMs: 0,
+        lastError: null,
         hadPreviousConnection: false,
       },
       FUTURES: {
@@ -436,7 +479,10 @@ export class BinanceWsStreamEngine {
         streamsKey: '',
         reconnectAttempts: 0,
         reconnectTimer: null,
+        handshakeTimer: null,
+        leaseSwitchTimer: null,
         lastMessageAtMs: 0,
+        lastError: null,
         hadPreviousConnection: false,
       },
     };
@@ -504,6 +550,10 @@ export class BinanceWsStreamEngine {
     if (this.stopped) return;
     for (const pt of ['SPOT', 'FUTURES'] as const) {
       const ep = this.endpoints[pt];
+      if (ep.leaseSwitchTimer) {
+        clearTimeout(ep.leaseSwitchTimer);
+        ep.leaseSwitchTimer = null;
+      }
       if (ep.reconnectTimer) {
         clearTimeout(ep.reconnectTimer);
         ep.reconnectTimer = null;
@@ -524,6 +574,10 @@ export class BinanceWsStreamEngine {
     }
     for (const pt of ['SPOT', 'FUTURES'] as const) {
       const ep = this.endpoints[pt];
+      if (ep.leaseSwitchTimer) {
+        clearTimeout(ep.leaseSwitchTimer);
+        ep.leaseSwitchTimer = null;
+      }
       if (ep.reconnectTimer) {
         clearTimeout(ep.reconnectTimer);
         ep.reconnectTimer = null;
@@ -531,6 +585,7 @@ export class BinanceWsStreamEngine {
       this.closeSocket(ep);
       ep.state = 'IDLE';
       ep.streamsKey = '';
+      ep.lastError = null;
     }
     this.leases.clear();
     this.books.clear();
@@ -581,36 +636,97 @@ export class BinanceWsStreamEngine {
 
   private reconcileEndpoint(productType: 'SPOT' | 'FUTURES'): void {
     const ep = this.endpoints[productType];
-    const streams = this.buildStreamsForProduct(productType);
-    const nextKey = streams.join('/');
+    const nextKey = this.buildStreamsForProduct(productType).join('/');
 
     if (
       nextKey === ep.streamsKey &&
       (ep.state === 'CONNECTED' || ep.state === 'CONNECTING' || ep.state === 'RECONNECTING')
     ) {
+      if (ep.leaseSwitchTimer) {
+        clearTimeout(ep.leaseSwitchTimer);
+        ep.leaseSwitchTimer = null;
+      }
       return;
     }
 
-    if (ep.reconnectTimer) {
-      clearTimeout(ep.reconnectTimer);
-      ep.reconnectTimer = null;
-    }
-
     if (!nextKey) {
+      if (ep.leaseSwitchTimer) {
+        clearTimeout(ep.leaseSwitchTimer);
+        ep.leaseSwitchTimer = null;
+      }
+      if (ep.reconnectTimer) {
+        clearTimeout(ep.reconnectTimer);
+        ep.reconnectTimer = null;
+      }
       this.closeSocket(ep);
       ep.streamsKey = '';
       ep.state = 'IDLE';
       return;
     }
 
-    ep.streamsKey = nextKey;
-    ep.reconnectAttempts = 0;
-    this.closeSocket(ep);
-    this.connectEndpoint(ep, nextKey);
+    // Initial cold connect from IDLE runs synchronously without debounce;
+    // subsequent stream changes coalesce via debounce and preserve error backoff.
+    if (ep.state === 'IDLE' && !ep.streamsKey && !ep.ws) {
+      ep.streamsKey = nextKey;
+      this.connectEndpoint(ep, nextKey);
+      return;
+    }
+
+    if (ep.leaseSwitchTimer) {
+      clearTimeout(ep.leaseSwitchTimer);
+      ep.leaseSwitchTimer = null;
+    }
+
+    const applyLeaseSwitch = () => {
+      ep.leaseSwitchTimer = null;
+      if (this.stopped) return;
+      const desiredKey = this.buildStreamsForProduct(productType).join('/');
+      if (!desiredKey) {
+        if (ep.reconnectTimer) {
+          clearTimeout(ep.reconnectTimer);
+          ep.reconnectTimer = null;
+        }
+        this.closeSocket(ep);
+        ep.streamsKey = '';
+        ep.state = 'IDLE';
+        return;
+      }
+      if (desiredKey === ep.streamsKey && (ep.state === 'CONNECTED' || ep.state === 'CONNECTING')) {
+        return;
+      }
+      ep.streamsKey = desiredKey;
+      // Preserve accumulated reconnect backoff when switching leases while reconnecting
+      if (ep.state === 'RECONNECTING' && ep.reconnectTimer) {
+        return;
+      }
+      if (ep.reconnectTimer) {
+        clearTimeout(ep.reconnectTimer);
+        ep.reconnectTimer = null;
+      }
+      this.closeSocket(ep);
+      this.connectEndpoint(ep, desiredKey);
+    };
+
+    if (this.leaseSwitchDebounceMs === 0) {
+      applyLeaseSwitch();
+      return;
+    }
+    ep.leaseSwitchTimer = setTimeout(applyLeaseSwitch, this.leaseSwitchDebounceMs);
+    if (typeof (ep.leaseSwitchTimer as { unref?: () => void }).unref === 'function') {
+      (ep.leaseSwitchTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private clearHandshakeTimer(ep: EndpointConnection): void {
+    if (ep.handshakeTimer) {
+      clearTimeout(ep.handshakeTimer);
+      ep.handshakeTimer = null;
+    }
   }
 
   private connectEndpoint(ep: EndpointConnection, streamsKey: string): void {
     if (this.stopped || !this.wsCtor || !streamsKey) return;
+    this.clearHandshakeTimer(ep);
     const spotBase =
       ep.reconnectAttempts % 2 === 1 && this.spotWsBaseUrl === 'wss://data-stream.binance.vision/stream'
         ? 'wss://stream.binance.com:9443/stream'
@@ -622,18 +738,33 @@ export class BinanceWsStreamEngine {
     let ws: WsLike;
     try {
       ws = new this.wsCtor(url);
-    } catch {
+    } catch (err) {
+      ep.lastError = sanitizeBinanceWsError(err);
       this.scheduleReconnect(ep);
       return;
     }
 
     ep.ws = ws;
+    ep.handshakeTimer = setTimeout(() => {
+      ep.handshakeTimer = null;
+      if (ep.ws !== ws || this.stopped || !ep.streamsKey) return;
+      ep.lastError = `Binance ${ep.productType} WS connect handshake timed out after ${this.connectTimeoutMs}ms`;
+      console.warn(`[BinanceWs:${ep.productType}] ${ep.lastError}`);
+      this.closeSocket(ep);
+      this.scheduleReconnect(ep);
+    }, this.connectTimeoutMs);
+    if (typeof (ep.handshakeTimer as { unref?: () => void }).unref === 'function') {
+      (ep.handshakeTimer as { unref: () => void }).unref();
+    }
+
     ws.onopen = () => {
       if (ep.ws !== ws || this.stopped) return;
+      this.clearHandshakeTimer(ep);
       const wasReconnect = ep.hadPreviousConnection;
       ep.hadPreviousConnection = true;
       ep.state = 'CONNECTED';
       ep.reconnectAttempts = 0;
+      ep.lastError = null;
       ep.lastMessageAtMs = Date.now();
       if (wasReconnect) {
         this.callbacks.onReconnectGapHeal?.(ep.productType);
@@ -648,12 +779,16 @@ export class BinanceWsStreamEngine {
       this.handleRawMessage(ep.productType, ev?.data, now);
     };
 
-    ws.onerror = () => {
-      // Handled cleanly in onclose -> exponential backoff reconnect
+    ws.onerror = (ev) => {
+      if (ep.ws !== ws || this.stopped) return;
+      const errMsg = sanitizeBinanceWsError(ev);
+      ep.lastError = errMsg;
+      console.warn(`[BinanceWs:${ep.productType}] WebSocket error: ${errMsg}`);
     };
 
     ws.onclose = () => {
       if (ep.ws !== ws) return;
+      this.clearHandshakeTimer(ep);
       ep.ws = null;
       if (this.stopped || !ep.streamsKey) {
         ep.state = 'IDLE';
@@ -665,6 +800,7 @@ export class BinanceWsStreamEngine {
 
   private scheduleReconnect(ep: EndpointConnection): void {
     if (this.stopped || !ep.streamsKey) return;
+    this.clearHandshakeTimer(ep);
     if (ep.reconnectTimer) {
       clearTimeout(ep.reconnectTimer);
       ep.reconnectTimer = null;
@@ -685,6 +821,7 @@ export class BinanceWsStreamEngine {
   }
 
   private closeSocket(ep: EndpointConnection): void {
+    this.clearHandshakeTimer(ep);
     const ws = ep.ws;
     ep.ws = null;
     if (!ws) return;

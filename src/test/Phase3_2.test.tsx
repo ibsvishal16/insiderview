@@ -327,8 +327,7 @@ describe('Phase 3.2 — Live WebSocket Streaming & Real-Time Chart Integration',
 
     await waitFor(() => {
       const banner = screen.getByTestId('chart-stream-reconnect-banner');
-      expect(banner.textContent).toContain('Live WebSocket RECONNECTING');
-      expect(banner.textContent).toContain('Simulated connection drop');
+      expect(banner.textContent).toContain('Reconnecting Live Feed (BTCUSDT · 1m)');
       expect(screen.getByTestId('live-stream-status').textContent).toContain(
         'Binance · RECONNECTING',
       );

@@ -23,14 +23,17 @@ export interface PriceTickMark {
 }
 
 const NICE_STEP_FACTORS = [1, 2, 2.5, 5, 10];
+const LOG_WIDE_TICK_MULTIPLIERS = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8];
+const LOG_MIN_EPSILON = 1e-9;
 
 function toLogSpace(val: number): number {
-  if (val <= 0) return -30;
-  return Math.log10(val);
+  const safe = Number.isFinite(val) && val > LOG_MIN_EPSILON ? val : LOG_MIN_EPSILON;
+  return Math.log10(safe);
 }
 
 function fromLogSpace(logVal: number): number {
-  return Math.pow(10, Math.max(-30, Math.min(30, logVal)));
+  if (!Number.isFinite(logVal)) return LOG_MIN_EPSILON;
+  return Math.pow(10, Math.max(-15, Math.min(15, logVal)));
 }
 
 export class PriceScaleModel implements IPriceScaleApi {
@@ -92,7 +95,17 @@ export class PriceScaleModel implements IPriceScaleApi {
     if (!options) return;
     if (typeof options.visible === 'boolean') this.opts.visible = options.visible;
     if (typeof options.autoScale === 'boolean') this.opts.autoScale = options.autoScale;
-    if (typeof options.mode === 'number') this.opts.mode = options.mode;
+    if (typeof options.mode === 'number') {
+      this.opts.mode = options.mode;
+      if (
+        this.opts.mode === PriceScaleMode.Logarithmic &&
+        this.hasRange &&
+        this.maxPrice > 0 &&
+        this.minPrice <= 0
+      ) {
+        this.minPrice = Math.max(LOG_MIN_EPSILON, this.maxPrice * 1e-4);
+      }
+    }
     if (typeof options.invertScale === 'boolean') this.opts.invertScale = options.invertScale;
     if (typeof options.alignLabels === 'boolean') this.opts.alignLabels = options.alignLabels;
     if (typeof options.borderVisible === 'boolean') this.opts.borderVisible = options.borderVisible;
@@ -167,19 +180,37 @@ export class PriceScaleModel implements IPriceScaleApi {
   }
 
   public setBaseValue(val: number): void {
-    if (Number.isFinite(val) && val !== 0) {
+    if (Number.isFinite(val) && Math.abs(val) > 1e-12) {
       this.baseValue = val;
     }
+  }
+
+  public getBaseValue(): number {
+    return this.baseValue;
+  }
+
+  private isEffectiveLogMode(): boolean {
+    return (
+      this.opts.mode === PriceScaleMode.Logarithmic &&
+      this.minPrice > 0 &&
+      this.maxPrice > 0
+    );
   }
 
   public setVisibleRange(range: IRange<number>): void {
     if (!range || !Number.isFinite(range.from) || !Number.isFinite(range.to)) return;
     let lo = Math.min(range.from, range.to);
     let hi = Math.max(range.from, range.to);
+    if (this.opts.mode === PriceScaleMode.Logarithmic && hi > 0 && lo <= 0) {
+      lo = Math.max(LOG_MIN_EPSILON, hi * 1e-6);
+    }
     if (hi - lo < 1e-12) {
       const pad = Math.max(Math.abs(lo) * 0.005, this.priceFormat.minMove ?? 0.01, 1e-6);
       lo -= pad;
       hi += pad;
+      if (this.opts.mode === PriceScaleMode.Logarithmic && hi > 0 && lo <= 0) {
+        lo = Math.max(LOG_MIN_EPSILON, hi * 1e-6);
+      }
     }
     this.minPrice = lo;
     this.maxPrice = hi;
@@ -211,15 +242,18 @@ export class PriceScaleModel implements IPriceScaleApi {
     const botM = this.opts.scaleMargins.bottom;
     const usable = Math.max(0.1, 1 - topM - botM);
 
-    if (this.opts.mode === PriceScaleMode.Logarithmic && lo > 0 && hi > 0) {
-      const logLo = toLogSpace(lo);
+    if (this.opts.mode === PriceScaleMode.Logarithmic && hi > 0) {
+      // Clamp non-positive lower bound (e.g. mixed series) safely above zero before log padding;
+      // purely non-positive series (hi <= 0) gracefully fall back to linear space below.
+      const safeLo = lo > LOG_MIN_EPSILON ? lo : Math.max(LOG_MIN_EPSILON, hi * 1e-4);
+      const logLo = toLogSpace(safeLo);
       const logHi = toLogSpace(hi);
       const logSpan = Math.max(1e-9, logHi - logLo);
       const totalLogSpan = logSpan / usable;
       const paddedLogLo = logLo - totalLogSpan * botM;
       const paddedLogHi = logHi + totalLogSpan * topM;
-      this.minPrice = fromLogSpace(paddedLogLo);
-      this.maxPrice = fromLogSpace(paddedLogHi);
+      this.minPrice = Math.max(LOG_MIN_EPSILON, fromLogSpace(paddedLogLo));
+      this.maxPrice = Math.max(this.minPrice * (1 + 1e-9), fromLogSpace(paddedLogHi));
     } else {
       const span = hi - lo;
       const totalSpan = span / usable;
@@ -230,27 +264,31 @@ export class PriceScaleModel implements IPriceScaleApi {
   }
 
   private toTransformed(price: number): number {
-    if (this.opts.mode === PriceScaleMode.Logarithmic) {
+    if (this.isEffectiveLogMode()) {
       return toLogSpace(price);
     }
     if (this.opts.mode === PriceScaleMode.Percentage) {
-      return ((price - this.baseValue) / Math.abs(this.baseValue || 1)) * 100;
+      const denom = Math.abs(this.baseValue) > 1e-12 ? Math.abs(this.baseValue) : 1;
+      return ((price - this.baseValue) / denom) * 100;
     }
     if (this.opts.mode === PriceScaleMode.IndexedTo100) {
-      return (price / (this.baseValue || 1)) * 100;
+      const denom = Math.abs(this.baseValue) > 1e-12 ? this.baseValue : 1;
+      return (price / denom) * 100;
     }
     return price;
   }
 
   private fromTransformed(val: number): number {
-    if (this.opts.mode === PriceScaleMode.Logarithmic) {
+    if (this.isEffectiveLogMode()) {
       return fromLogSpace(val);
     }
     if (this.opts.mode === PriceScaleMode.Percentage) {
-      return this.baseValue + (val / 100) * Math.abs(this.baseValue || 1);
+      const denom = Math.abs(this.baseValue) > 1e-12 ? Math.abs(this.baseValue) : 1;
+      return this.baseValue + (val / 100) * denom;
     }
     if (this.opts.mode === PriceScaleMode.IndexedTo100) {
-      return (val / 100) * (this.baseValue || 1);
+      const denom = Math.abs(this.baseValue) > 1e-12 ? this.baseValue : 1;
+      return (val / 100) * denom;
     }
     return val;
   }
@@ -281,8 +319,10 @@ export class PriceScaleModel implements IPriceScaleApi {
   public formatPrice(price: number): string {
     if (!Number.isFinite(price)) return '--';
     if (this.opts.mode === PriceScaleMode.Percentage) {
-      const pct = ((price - this.baseValue) / Math.abs(this.baseValue || 1)) * 100;
-      return `${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%`;
+      const denom = Math.abs(this.baseValue) > 1e-12 ? Math.abs(this.baseValue) : 1;
+      const pct = ((price - this.baseValue) / denom) * 100;
+      if (Math.abs(pct) < 0.005) return '0.00%';
+      return `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
     }
     if (this.opts.mode === PriceScaleMode.IndexedTo100) {
       const idx = (price / (this.baseValue || 1)) * 100;
@@ -310,13 +350,81 @@ export class PriceScaleModel implements IPriceScaleApi {
   }
 
   /**
-   * Generate clean institutional price tick marks using `[1, 2, 2.5, 5] * 10^n` steps.
+   * Generate clean institutional price tick marks using `[1, 2, 2.5, 5] * 10^n` steps
+   * (with round decade/sub-decade ticks in Logarithmic mode).
    */
   public computeTickMarks(fontSize = 11): PriceTickMark[] {
     if (!this.hasRange || this.paneHeight < 24) return [];
 
     const minPxSpacing = Math.max(26, fontSize * Math.max(1.8, this.opts.tickMarkDensity * 1.4));
     const targetTicks = Math.max(2, Math.min(20, Math.floor(this.paneHeight / minPxSpacing)));
+
+    if (this.isEffectiveLogMode()) {
+      const safeMin = Math.max(LOG_MIN_EPSILON, this.minPrice);
+      const safeMax = Math.max(safeMin * (1 + 1e-9), this.maxPrice);
+      const ratio = safeMax / safeMin;
+      const ticks: PriceTickMark[] = [];
+
+      if (ratio >= 2.0) {
+        const minExp = Math.floor(Math.log10(safeMin));
+        const maxExp = Math.ceil(Math.log10(safeMax));
+        const candidates: number[] = [];
+        for (let e = minExp; e <= maxExp && candidates.length < 200; e += 1) {
+          const decade = Math.pow(10, e);
+          for (const m of LOG_WIDE_TICK_MULTIPLIERS) {
+            const p = m * decade;
+            if (p >= safeMin && p <= safeMax) {
+              candidates.push(p);
+            }
+          }
+        }
+        let lastAcceptedY: number | null = null;
+        for (const price of candidates) {
+          const y = this.priceToCoordinate(price);
+          if (y === null || y < 8 || y > this.paneHeight - 8) continue;
+          if (lastAcceptedY !== null && Math.abs(y - lastAcceptedY) < minPxSpacing) continue;
+          ticks.push({ price, y, label: this.formatPrice(price) });
+          lastAcceptedY = y;
+        }
+        if (ticks.length >= 2) return ticks;
+      }
+
+      // Tight intraday log ranges (ratio < 2): generate clean nice price increments projected via log10
+      const linSpan = safeMax - safeMin;
+      if (Number.isFinite(linSpan) && linSpan > 0) {
+        const rawStep = linSpan / targetTicks;
+        const exp = Math.floor(Math.log10(rawStep));
+        const pow10 = Math.pow(10, exp);
+        const frac = rawStep / pow10;
+        let niceFactor = 10;
+        for (const f of NICE_STEP_FACTORS) {
+          if (f >= frac) {
+            niceFactor = f;
+            break;
+          }
+        }
+        let step = niceFactor * pow10;
+        const minMove =
+          typeof this.priceFormat.minMove === 'number' && this.priceFormat.minMove > 0
+            ? this.priceFormat.minMove
+            : 0;
+        if (minMove > 0 && step < minMove) step = minMove;
+        const firstPrice = Math.ceil(safeMin / step) * step;
+        const denseTicks: PriceTickMark[] = [];
+        let lastAcceptedY: number | null = null;
+        for (let i = 0; i < 40; i += 1) {
+          const price = firstPrice + i * step;
+          if (price > safeMax + step * 1e-6) break;
+          if (price <= 0) continue;
+          const y = this.priceToCoordinate(price);
+          if (y === null || y < 8 || y > this.paneHeight - 8) continue;
+          if (lastAcceptedY !== null && Math.abs(y - lastAcceptedY) < minPxSpacing * 0.85) continue;
+          denseTicks.push({ price, y, label: this.formatPrice(price) });
+          lastAcceptedY = y;
+        }
+        if (denseTicks.length > 0) return denseTicks;
+      }
+    }
 
     const tMin = this.toTransformed(this.minPrice);
     const tMax = this.toTransformed(this.maxPrice);

@@ -2789,6 +2789,9 @@ export class BackendSupervisor {
     endTimeMs?: number;
     autoBackfill?: boolean;
     forceRefresh?: boolean;
+    staleWhileRevalidate?: boolean;
+    priority?: 'high' | 'low';
+    ownerId?: string;
   }): Promise<{
     instrumentId: string;
     symbol: string;
@@ -2824,6 +2827,13 @@ export class BackendSupervisor {
     hasMoreBefore?: boolean;
     coverage?: Record<string, unknown>;
     error?: string;
+    perf?: {
+      path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK';
+      cacheMs: number;
+      reconcileMs: number;
+      networkMs: number;
+      totalMs: number;
+    };
   }> {
     if (!this.port || this.usePlatformV2) {
       if (this.feedManager && this.storage?.isStarted()) {
@@ -2855,6 +2865,7 @@ export class BackendSupervisor {
           gaps: [],
           hasMoreBefore: res.hasMoreBefore,
           ...(res.error ? { error: res.error } : {}),
+          ...(res.perf ? { perf: res.perf } : {}),
         };
       }
       if (this.storage?.isStarted()) {
@@ -2920,6 +2931,9 @@ export class BackendSupervisor {
     if (params.forceRefresh) {
       query.set('forceRefresh', 'true');
     }
+    if (params.staleWhileRevalidate === false) {
+      query.set('staleWhileRevalidate', 'false');
+    }
     const resp = await this.authenticatedGet<{
       instrumentId: string;
       symbol: string;
@@ -2963,6 +2977,12 @@ export class BackendSupervisor {
       void this.syncActiveFyersSessionToVault();
     }
     return resp;
+  }
+
+  public cancelPendingCandleLoads(ownerId: string): void {
+    const cleanOwnerId = typeof ownerId === 'string' ? ownerId.trim() : '';
+    if (!cleanOwnerId) return;
+    this.feedManager?.cancelPendingCandleLoads(cleanOwnerId);
   }
 
   public async getFootprint(params: {
@@ -3228,6 +3248,14 @@ export class BackendSupervisor {
           });
           return latest.length > 0 ? latest[latest.length - 1].openTimeMs : null;
         },
+        getCandlesInRange: (instrumentId, timeframe, startTimeMs, endTimeMs) =>
+          marketStore.queryCandles({
+            instrumentId,
+            timeframe,
+            startTimeMs,
+            endTimeMs,
+            limit: 5_000,
+          }),
       },
     });
   }

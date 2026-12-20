@@ -54,6 +54,7 @@ describe('Live Level-2 Order Book Dock & Panel Integration', () => {
       useAppStore.setState({
         selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         rightDockTab: 'watchlist',
+        isOrderBookEnabled: true,
         workspaceLayout: {
           watchlistWidth: 320,
           watchlistCollapsed: false,
@@ -64,24 +65,18 @@ describe('Live Level-2 Order Book Dock & Panel Integration', () => {
     });
   });
 
-  it('renders Orderbook tab button directly on the right vertical rail below Alerts', () => {
+  it('keeps RightMarketDock focused on Watchlist/Alerts/Objects while OrderBookPanel runs standalone via Smart DOM', () => {
     render(<RightMarketDock />);
-
-    const orderbookBtn = screen.getByTestId('right-dock-tab-orderbook');
 
     expect(screen.queryByTestId('header-indicators-btn')).not.toBeInTheDocument();
-    expect(orderbookBtn).toBeInTheDocument();
-    expect(orderbookBtn).toHaveTextContent(/book/i);
+    expect(screen.getByTestId('right-dock-tab-watchlist')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-alerts')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-objects')).toBeInTheDocument();
+    expect(screen.queryByTestId('right-dock-tab-orderbook')).not.toBeInTheDocument();
   });
 
-  it('clicking Orderbook tab expands dock and opens the live Orderbook panel', async () => {
-    render(<RightMarketDock />);
-
-    const orderbookBtn = screen.getByTestId('right-dock-tab-orderbook');
-    fireEvent.click(orderbookBtn);
-
-    expect(useAppStore.getState().rightDockTab).toBe('orderbook');
-    expect(useAppStore.getState().workspaceLayout.watchlistCollapsed).toBe(false);
+  it('opens live OrderBookPanel with synchronized BTCUSDT Binance stream header when enabled', async () => {
+    render(<OrderBookPanel isCollapsed={false} />);
 
     await waitFor(() => {
       expect(screen.getByTestId('orderbook-panel')).toBeInTheDocument();
@@ -143,20 +138,8 @@ describe('Live Level-2 Order Book Dock & Panel Integration', () => {
     });
   });
 
-  it('runs continuously in background when dock is collapsed', async () => {
-    act(() => {
-      useAppStore.setState({
-        rightDockTab: 'orderbook',
-        workspaceLayout: {
-          watchlistWidth: 320,
-          watchlistCollapsed: true, // Collapsed!
-          leftPanelWidth: 236,
-          leftPanelCollapsed: false,
-        },
-      });
-    });
-
-    render(<RightMarketDock />);
+  it('runs continuously in background when collapsed and forceEnabled/enabled', async () => {
+    render(<OrderBookPanel isCollapsed={true} />);
 
     // Orderbook should still be invoked even though collapsed!
     await waitFor(() => {
@@ -177,31 +160,28 @@ describe('Live Level-2 Order Book Dock & Panel Integration', () => {
     expect(screen.getByTestId('orderbook-unsupported-panel')).toHaveTextContent(/Level-2 Depth Unavailable/i);
   });
 
-  it('toggles Order Book ON and OFF from the dock header', async () => {
+  it('toggles Order Book ON and OFF via store action and updates panel header', async () => {
     act(() => {
       useAppStore.setState({
-        rightDockTab: 'orderbook',
         isOrderBookEnabled: true,
       });
     });
 
-    render(<RightMarketDock />);
-
-    const toggleBtn = screen.getByTestId('toggle-orderbook-btn');
-    expect(toggleBtn).toBeInTheDocument();
-    expect(toggleBtn).toHaveTextContent('ON');
+    render(<OrderBookPanel isCollapsed={false} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('orderbook-header')).toHaveTextContent(/LIVE/);
+    });
 
     act(() => {
-      fireEvent.click(toggleBtn);
+      useAppStore.getState().toggleOrderBookEnabled();
     });
     expect(useAppStore.getState().isOrderBookEnabled).toBe(false);
-    expect(toggleBtn).toHaveTextContent('OFF');
+    expect(screen.getByTestId('orderbook-header')).toHaveTextContent(/PAUSED/);
 
     act(() => {
-      fireEvent.click(toggleBtn);
+      useAppStore.getState().toggleOrderBookEnabled();
     });
     expect(useAppStore.getState().isOrderBookEnabled).toBe(true);
-    expect(toggleBtn).toHaveTextContent('ON');
   });
 
   it('shows PAUSED status in OrderBookPanel when isOrderBookEnabled is false', async () => {

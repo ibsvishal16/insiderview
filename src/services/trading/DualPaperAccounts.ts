@@ -333,6 +333,48 @@ export function normalizeIndianUnderlyingKey(raw: string): string {
   return clean;
 }
 
+const SORTED_NSE_LOT_KEYS = Object.keys(NSE_OPTION_LOT_SIZES).sort((a, b) => b.length - a.length);
+
+const FX_AND_METAL_CODES = new Set([
+  'USD', 'EUR', 'GBP', 'JPY', 'CHF', 'CAD', 'AUD', 'NZD', 'SGD', 'HKD',
+  'CNH', 'CNY', 'AED', 'SAR', 'THB', 'TRY', 'ZAR', 'MXN', 'NOK', 'SEK',
+  'DKK', 'PLN', 'RUB', 'XAU', 'XAG', 'XPT', 'XPD',
+]);
+
+const UNAMBIGUOUS_CRYPTO_BASES = new Set([
+  'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'ADA', 'AVAX', 'BNB', 'DOT', 'LINK',
+  'LTC', 'BCH', 'MATIC', 'POL', 'UNI', 'AAVE', 'NEAR', 'SUI', 'TON', 'SHIB',
+  'PEPE', 'APT', 'ARB', 'OP', 'TRX', 'XLM', 'ATOM', 'FIL', 'ICP', 'HBAR',
+  'VET', 'ALGO', 'SAND', 'MANA', 'CRV', 'LDO', 'MKR', 'INJ', 'RUNE', 'FET',
+  'RENDER', 'WIF', 'BONK', 'FLOKI', 'SEI', 'TIA', 'JUP', 'PYTH', 'TAO', 'ENA',
+]);
+
+function extractBareSymbolCore(raw: string): string {
+  const upper = String(raw || '').trim().toUpperCase();
+  const tail = upper.includes(':') ? upper.split(':').pop() || upper : upper;
+  return tail.replace(/[^A-Z0-9]/g, '');
+}
+
+function isBareCryptoInrPair(symOrId: string): boolean {
+  const core = extractBareSymbolCore(symOrId);
+  if (!core.endsWith('INR') || core.length < 5) return false;
+  const base = core.slice(0, -3);
+  if (FX_AND_METAL_CODES.has(base)) return false;
+  if (NSE_OPTION_LOT_SIZES[base]) return false;
+  return UNAMBIGUOUS_CRYPTO_BASES.has(base) || core.length <= 9;
+}
+
+function isBareCryptoUsdOrQuotePair(symOrId: string): boolean {
+  const core = extractBareSymbolCore(symOrId);
+  const match = /^([A-Z0-9]+?)(USDT|USDC|BUSD|FDUSD|TUSD|USD|EUR|PERP)$/.exec(core);
+  if (!match) return false;
+  const [, base, quote] = match;
+  if (quote === 'USDT' || quote === 'USDC' || quote === 'BUSD' || quote === 'FDUSD' || quote === 'TUSD' || quote === 'PERP') {
+    return true;
+  }
+  return UNAMBIGUOUS_CRYPTO_BASES.has(base);
+}
+
 export function getIndianLotSize(underlyingOrSymbol: string, isOption = true): number {
   const key = normalizeIndianUnderlyingKey(underlyingOrSymbol);
   if (NSE_OPTION_LOT_SIZES[key]) {
@@ -342,7 +384,17 @@ export function getIndianLotSize(underlyingOrSymbol: string, isOption = true): n
   if (NSE_OPTION_LOT_SIZES[firstToken]) {
     return NSE_OPTION_LOT_SIZES[firstToken];
   }
-  return isOption ? 250 : 1;
+  for (const candidate of SORTED_NSE_LOT_KEYS) {
+    if (key.startsWith(candidate)) {
+      const nextCh = key.charAt(candidate.length);
+      if (!nextCh || /\d/.test(nextCh)) {
+        return NSE_OPTION_LOT_SIZES[candidate];
+      }
+    }
+  }
+  // Safe explicit fallback (1) instead of multiplying unknown symbols by an arbitrary 250 lot size
+  void isOption;
+  return 1;
 }
 
 /**
@@ -388,9 +440,7 @@ export function resolvePaperAccountIdForInstrument(params: {
     return 'binance_usd';
   }
 
-  // 3. NSE / FYERS / BSE / MCX / Indian F&O
-  if (
-    cur === 'INR' ||
+  const explicitIndianVenue =
     cat === 'INDIAN' ||
     prov === 'NSE' ||
     prov === 'FYERS' ||
@@ -404,7 +454,17 @@ export function resolvePaperAccountIdForInstrument(params: {
     id.startsWith('BSE:') ||
     id.startsWith('MCX:') ||
     id.includes('OPTIDX') ||
-    id.includes('OPTSTK')
+    id.includes('OPTSTK');
+
+  // 2b. Bare INR-quoted crypto pairs (e.g. BTCINR, SOLINR) route to CoinDCX INR wallet
+  if (!explicitIndianVenue && !prov.includes('EXNESS') && !id.startsWith('EXNESS:') && (isBareCryptoInrPair(sym) || isBareCryptoInrPair(id))) {
+    return 'coindcx_usd';
+  }
+
+  // 3. NSE / FYERS / BSE / MCX / Indian F&O
+  if (
+    explicitIndianVenue ||
+    (cur === 'INR' && !isBareCryptoInrPair(sym) && !isBareCryptoInrPair(id))
   ) {
     return 'nse_inr';
   }
@@ -437,19 +497,55 @@ export function resolvePaperAccountIdForInstrument(params: {
     return 'exness_usd';
   }
 
-  // 5. Fallback by symbol style (crypto USDT/USDC/PERP -> Binance, Forex/Metals -> Exness)
-  if (cat === 'CRYPTO' || /(?:USDT|USDC|BUSD|PERP)$/.test(sym)) {
+  // 5. Fallback by symbol style (crypto pairs -> Binance, crypto INR -> CoinDCX, Forex/Metals -> Exness)
+  if (isBareCryptoInrPair(sym) || isBareCryptoInrPair(id)) {
+    return 'coindcx_usd';
+  }
+  if (
+    cat === 'CRYPTO' ||
+    /(?:USDT|USDC|BUSD|PERP)$/.test(sym) ||
+    isBareCryptoUsdOrQuotePair(sym) ||
+    isBareCryptoUsdOrQuotePair(id)
+  ) {
     return 'binance_usd';
   }
 
   return 'exness_usd';
 }
 
+const REFERENCE_INDIAN_INDEX_LEVELS: Readonly<Record<string, number>> = {
+  NIFTY: 24_000,
+  NIFTY50: 24_000,
+  BANKNIFTY: 52_000,
+  NIFTYBANK: 52_000,
+  FINNIFTY: 24_000,
+  MIDCPNIFTY: 12_500,
+  SENSEX: 79_000,
+  BANKEX: 59_000,
+};
+
+function parseStrikeFromContractText(raw?: string | null): number {
+  if (!raw) return 0;
+  const upper = String(raw).trim().toUpperCase();
+  const pipeOrColon = /(?:^|:)(\d+(?:\.\d+)?):(?:CE|PE|CALL|PUT)$/i.exec(upper);
+  if (pipeOrColon) {
+    const val = Number(pipeOrColon[1]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  const suffix = /\b(\d+(?:\.\d+)?)\s*(?:CE|PE|CALL|PUT)\b/i.exec(upper);
+  if (suffix) {
+    const val = Number(suffix[1]);
+    if (Number.isFinite(val) && val > 0) return val;
+  }
+  return 0;
+}
+
 /**
  * Calculates Indian broker-style margin required in INR (₹) for paper trading:
  * - Option BUY (LONG): Premium Paid = LTP * lots * lotSize
- * - Option SELL (SHORT): Estimated SPAN + Exposure margin per lot (~₹1.15L-₹1.35L index, scaled by strike)
- * - Cash Equity / Index: Notional / 5 (standard 5x intraday MIS leverage)
+ * - Option SELL (SHORT): Estimated SPAN + Exposure margin per lot (uses explicit strike, parsed symbol strike,
+ *   underlying price/reference, or conservative ₹1.25L/lot minimum floor without fabricating 25x multiples)
+ * - Futures / MIS Intraday vs Cash Delivery (CNC): uses explicit leverage / productType instead of blindly assuming 5x
  */
 export function calculateIndianBrokerMargin(params: {
   side: 'LONG' | 'SHORT';
@@ -458,6 +554,11 @@ export function calculateIndianBrokerMargin(params: {
   lotSize: number;
   isOption: boolean;
   strike?: number;
+  underlyingPrice?: number;
+  symbol?: string;
+  instrumentId?: string;
+  productType?: 'CNC' | 'NRML' | 'MIS' | 'FUTURES' | 'EQUITY' | string;
+  leverage?: number;
 }): number {
   const safePrice = Math.max(0.05, Number(params.price) || 0);
   const safeLots = Math.max(1, Math.round(Number(params.lots) || 1));
@@ -470,14 +571,50 @@ export function calculateIndianBrokerMargin(params: {
       return Math.round(safePrice * totalQty * 100) / 100;
     }
     // Option Seller SPAN + Exposure estimate (realistic Indian broker margin)
-    const strikeRef = Number(params.strike) > 0 ? Number(params.strike) : safePrice * 25;
-    const spanEstimate = Math.min(strikeRef * totalQty * 0.14, 135_000 * safeLots);
-    const minFloor = Math.max(safePrice * totalQty * 3, 25_000 * safeLots);
-    return Math.round(Math.max(spanEstimate, minFloor) * 100) / 100;
+    const explicitStrike = Number(params.strike);
+    const parsedStrike = parseStrikeFromContractText(params.symbol) || parseStrikeFromContractText(params.instrumentId);
+    const underlyingPx = Number(params.underlyingPrice);
+    const undKey = normalizeIndianUnderlyingKey(params.symbol || params.instrumentId || '');
+    const firstUndToken = undKey.split(/[\s:_-]+/)[0] || undKey;
+    const indexRef = REFERENCE_INDIAN_INDEX_LEVELS[firstUndToken] || 0;
+
+    const strikeRef =
+      Number.isFinite(explicitStrike) && explicitStrike > 0
+        ? explicitStrike
+        : parsedStrike > 0
+          ? parsedStrike
+          : Number.isFinite(underlyingPx) && underlyingPx > 0
+            ? underlyingPx
+            : indexRef;
+
+    if (strikeRef > 0) {
+      const spanEstimate = Math.min(strikeRef * totalQty * 0.14, 135_000 * safeLots);
+      const minFloor = Math.max(safePrice * totalQty * 3, 25_000 * safeLots);
+      return Math.round(Math.max(spanEstimate, minFloor) * 100) / 100;
+    }
+
+    // Strike/underlying metadata unavailable: apply realistic Indian short-option minimum floor per lot
+    // rather than fabricating an arbitrary `safePrice * 25` strike multiple
+    const conservativeFloor = Math.max(safePrice * totalQty * 3, 125_000 * safeLots);
+    return Math.round(conservativeFloor * 100) / 100;
   }
 
-  // Cash equity / index intraday MIS (~5x margin)
-  return Math.round(((safePrice * totalQty) / 5) * 100) / 100;
+  const notional = safePrice * totalQty;
+  const prod = String(params.productType || '').trim().toUpperCase();
+  const symUpper = String(params.symbol || params.instrumentId || '').trim().toUpperCase();
+  const isFutures = prod === 'FUTURES' || prod === 'NRML' || /FUT(?::|$|\s)/.test(symUpper);
+  const explicitLev = Number(params.leverage);
+
+  let effectiveLeverage = 1;
+  if (Number.isFinite(explicitLev) && explicitLev > 0) {
+    effectiveLeverage = prod === 'CNC' ? 1 : Math.min(5, Math.max(1, explicitLev));
+  } else if (prod === 'MIS' || prod === 'INTRADAY') {
+    effectiveLeverage = 5;
+  } else if (isFutures) {
+    effectiveLeverage = 5;
+  }
+
+  return Math.round((notional / effectiveLeverage) * 100) / 100;
 }
 
 export function formatPaperCurrency(amount: number, currency: 'USD' | 'INR', signed = false): string {

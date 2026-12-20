@@ -181,6 +181,35 @@ describe('VWAP & Session/Replay Orderflow Tools', () => {
     expect(computeReplayCutoffTimestampMs([c1], true)).toBe(t1 + 59_999);
     expect(computeReplayCutoffTimestampMs([c1, c2], false)).toBeNull();
 
+    vi.spyOn(backendClient, 'fetchOrderBookHistory').mockResolvedValue([
+      {
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        tickSize: 0.01,
+        sequence: 1001,
+        timestampMs: t1 + 15_000, // <= cutoff
+        bestBid: 94999.5,
+        bestAsk: 95000.5,
+        bids: [{ price: 94999.5, quantity: 2.0 }],
+        asks: [{ price: 95000.5, quantity: 2.0 }],
+      },
+      {
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+        productType: 'SPOT',
+        tickSize: 0.01,
+        sequence: 1002,
+        timestampMs: t2 + 25_000, // > cutoff — must NOT leak into Replay DOM!
+        bestBid: 95998.5,
+        bestAsk: 95999.5,
+        bids: [{ price: 95998.5, quantity: 4.0 }],
+        asks: [{ price: 95999.5, quantity: 4.0 }],
+      },
+    ]);
+
     vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
       instrumentId: 'BINANCE:SPOT:BTCUSDT',
       symbol: 'BTCUSDT',
@@ -241,6 +270,7 @@ describe('VWAP & Session/Replay Orderflow Tools', () => {
     await waitFor(() => {
       expect(screen.getByTestId('orderbook-status-badge')).toHaveTextContent('REPLAY');
       expect(screen.getByTestId('orderbook-spread-bar')).toHaveTextContent('95000');
+      expect(screen.getByTestId('orderbook-spread-bar')).not.toHaveTextContent('95999');
     });
 
     // Also exit replay briefly to fetch mock TimeSales then re-enter replay to verify TimeSales cutoff filtering

@@ -8,6 +8,7 @@ import {
   Minimize2,
   NotebookPen,
   PlugZap,
+  RotateCcw,
   Search,
   Settings,
   SlidersHorizontal,
@@ -113,6 +114,30 @@ export const CommandPaletteModal: React.FC = () => {
         keywords: 'workspace chart candlestick',
         icon: <BarChart2 size={14} />,
         run: () => setActiveWorkspace('chart'),
+      },
+      {
+        id: 'cmd-reset-chart-view',
+        group: 'Command',
+        label: 'Reset Chart View',
+        hint: 'Alt+Shift+R',
+        keywords: 'reset chart view auto scale zoom fit home default',
+        icon: <RotateCcw size={14} />,
+        run: () => {
+          setActiveWorkspace('chart');
+          if (typeof window !== 'undefined') {
+            window.requestAnimationFrame(() => {
+              window.dispatchEvent(
+                new KeyboardEvent('keydown', {
+                  key: 'R',
+                  code: 'KeyR',
+                  altKey: true,
+                  shiftKey: true,
+                  bubbles: true,
+                }),
+              );
+            });
+          }
+        },
       },
       {
         id: 'cmd-options',

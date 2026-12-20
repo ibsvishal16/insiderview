@@ -268,6 +268,63 @@ describe('SEC-02: Electron IPC Sender & Frame Validation', () => {
       'IPC request rejected: Unauthorized sender.',
     );
   });
+
+  it('validates and proxies pinned Worker requests cleanly through auth:cloud-fetch without browser CORS', async () => {
+    registerIpcHandlers(mockWindow, mockSupervisor);
+    const cloudFetchHandler = mockHandlers.get('auth:cloud-fetch');
+    expect(cloudFetchHandler).toBeDefined();
+
+    const validEvent = {
+      sender: mockWebContents,
+      senderFrame: mockMainFrame,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, state: 'abc', authUrl: 'https://accounts.google.com/o/oauth2/v2/auth' }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+
+    try {
+      const res = await cloudFetchHandler!(validEvent, {
+        url: 'https://insiderview-cloud-sync.insiderview-app.workers.dev/api/auth/google/init',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Device-Id': 'desktop_123',
+          Cookie: 'session=evil',
+          Origin: 'null',
+        },
+        body: JSON.stringify({ clientType: 'desktop' }),
+      });
+
+      expect(res.ok).toBe(true);
+      expect(res.status).toBe(200);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      const passedInit = fetchSpy.mock.calls[0]?.[1] as { headers?: Record<string, string> };
+      expect(passedInit.headers?.['content-type']).toBe('application/json');
+      expect(passedInit.headers?.['x-device-id']).toBe('desktop_123');
+      expect(passedInit.headers?.['cookie']).toBeUndefined();
+      expect(passedInit.headers?.['origin']).toBeUndefined();
+
+      await expect(
+        cloudFetchHandler!(validEvent, {
+          url: 'https://evil.example.com/api/auth/google/init',
+          method: 'POST',
+        }),
+      ).rejects.toThrow(/Blocked untrusted cloudUrl/);
+
+      await expect(
+        cloudFetchHandler!(validEvent, {
+          url: 'https://insiderview-cloud-sync.insiderview-app.workers.dev/not-api',
+          method: 'GET',
+        }),
+      ).rejects.toThrow(/only \/api\/\* endpoints are allowed/);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe('SEC-01: Exness Credential Sanitization & Provider Independence', () => {

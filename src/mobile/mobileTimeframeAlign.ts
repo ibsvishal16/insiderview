@@ -11,8 +11,184 @@
  */
 
 import type { CanonicalCandle, Timeframe } from '../types/market';
+import {
+  TIMEFRAME_UNIT_OPTIONS,
+  parseTimeframeInput,
+  sortTimeframesAscending,
+  type TimeframeUnit,
+} from '../utils/timeframe';
 
 export type MobileMarketAlignKind = 'CRYPTO_UTC' | 'FOREX_NY' | 'NSE_IST';
+
+export const MOBILE_CUSTOM_TF_STORAGE_KEY = 'insiderview_custom_timeframes_v1';
+export const MOBILE_ALLOWED_CUSTOM_UNITS: ReadonlyArray<TimeframeUnit> = ['m', 'h', 'D', 'W'];
+export const MOBILE_CUSTOM_UNIT_OPTIONS = TIMEFRAME_UNIT_OPTIONS.filter((opt) =>
+  MOBILE_ALLOWED_CUSTOM_UNITS.includes(opt.unit),
+);
+
+const MOBILE_NATIVE_TIMEFRAMES = new Set<string>([
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '6h',
+  '8h',
+  '12h',
+  '1D',
+  '1W',
+  '1M',
+  '12M',
+]);
+
+export interface MobileParsedCustomTf {
+  canonical: Timeframe;
+  count: number;
+  unit: 'm' | 'h' | 'D' | 'W' | 'M';
+  label: string;
+}
+
+/**
+ * Validates and canonicalizes a Mobile custom timeframe input (either combined string like "45m"/"3h"
+ * or numeric value + unit). Strictly rejects seconds ('s'), ticks ('T'), zero, negative, or out-of-range values.
+ */
+export function parseMobileCustomTimeframeInput(
+  rawValue: string,
+  fallbackUnit?: TimeframeUnit,
+): { ok: true; parsed: MobileParsedCustomTf } | { ok: false; error: string } {
+  const trimmed = String(rawValue || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a number (e.g. 10m, 45m, 3h).' };
+  }
+  // Reject explicit seconds or tick suffixes with clear user guidance
+  if (/(?:s|sec|secs|second|seconds|t|tick|ticks)$/i.test(trimmed)) {
+    return { ok: false, error: 'Seconds and tick intervals are not supported on Mobile. Use m, h, D, or W.' };
+  }
+  if (/^0+(?:[a-zA-Z]*)$/.test(trimmed) || trimmed.startsWith('-')) {
+    return { ok: false, error: 'Interval must be a positive whole number (>= 1).' };
+  }
+  const hasExplicitUnit = /[a-zA-Z]$/.test(trimmed);
+  const candidateStr =
+    hasExplicitUnit || !fallbackUnit ? trimmed : `${trimmed}${fallbackUnit}`;
+  const parsed = parseTimeframeInput(candidateStr);
+  if (!parsed) {
+    return { ok: false, error: 'Invalid timeframe. Enter a whole number with m, h, D, or W.' };
+  }
+  if (parsed.unit === 's' || parsed.unit === 'T') {
+    return { ok: false, error: 'Seconds and tick intervals are not supported on Mobile. Use m, h, D, or W.' };
+  }
+  if (!MOBILE_ALLOWED_CUSTOM_UNITS.includes(parsed.unit)) {
+    return { ok: false, error: 'Supported custom units on Mobile are m, h, D, and W.' };
+  }
+  return {
+    ok: true,
+    parsed: {
+      canonical: parsed.canonical as Timeframe,
+      count: parsed.count,
+      unit: parsed.unit as 'm' | 'h' | 'D' | 'W',
+      label: parsed.label,
+    },
+  };
+}
+
+export function sanitizeMobileCustomTimeframes(raw: unknown): Timeframe[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const valid: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const res = parseMobileCustomTimeframeInput(item);
+    if (!res.ok) continue;
+    if (seen.has(res.parsed.canonical)) continue;
+    seen.add(res.parsed.canonical);
+    valid.push(res.parsed.canonical);
+    if (valid.length >= 12) break;
+  }
+  return sortTimeframesAscending(valid) as Timeframe[];
+}
+
+function getSafeWebStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage && typeof window.localStorage.getItem === 'function') {
+      return window.localStorage;
+    }
+    if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+      return localStorage;
+    }
+  } catch {
+    // Ignore restricted storage access
+  }
+  return null;
+}
+
+export function loadSavedMobileCustomTimeframes(fallbackList?: unknown): Timeframe[] {
+  const fromFallback = sanitizeMobileCustomTimeframes(fallbackList);
+  try {
+    const store = getSafeWebStorage();
+    if (!store) return fromFallback;
+    const raw = store.getItem(MOBILE_CUSTOM_TF_STORAGE_KEY);
+    if (!raw) return fromFallback;
+    const parsed = JSON.parse(raw);
+    const merged = sanitizeMobileCustomTimeframes([...fromFallback, ...(Array.isArray(parsed) ? parsed : [])]);
+    return merged;
+  } catch {
+    return fromFallback;
+  }
+}
+
+export function persistMobileCustomTimeframes(list: readonly Timeframe[]): void {
+  try {
+    const store = getSafeWebStorage();
+    if (!store) return;
+    store.setItem(MOBILE_CUSTOM_TF_STORAGE_KEY, JSON.stringify(sanitizeMobileCustomTimeframes(list)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export interface MobileBaseFetchPlan {
+  baseTf: Timeframe;
+  needsResample: boolean;
+  multiplier: number;
+}
+
+/**
+ * Chooses the coarsest native base interval that cleanly divides `timeframe` so Mobile
+ * custom timeframes (e.g. `2m`, `7m`, `10m`, `45m`, `3h`, `2D`, `2W`) minimize network payload
+ * while preserving exact OHLCV resampling fidelity across Crypto, NSE/MCX, and Forex/CFDs.
+ */
+export function resolveMobileBaseFetchPlan(tf: Timeframe | string): MobileBaseFetchPlan {
+  const trimmed = String(tf || '1h').trim();
+  if (MOBILE_NATIVE_TIMEFRAMES.has(trimmed)) {
+    return { baseTf: trimmed as Timeframe, needsResample: false, multiplier: 1 };
+  }
+  const parsed = parseTimeframeInput(trimmed);
+  if (!parsed) {
+    return { baseTf: '1h', needsResample: false, multiplier: 1 };
+  }
+  if (parsed.unit === 'm') {
+    if (parsed.count % 30 === 0) return { baseTf: '30m', needsResample: true, multiplier: parsed.count / 30 };
+    if (parsed.count % 15 === 0) return { baseTf: '15m', needsResample: true, multiplier: parsed.count / 15 };
+    if (parsed.count % 5 === 0) return { baseTf: '5m', needsResample: true, multiplier: parsed.count / 5 };
+    return { baseTf: '1m', needsResample: true, multiplier: parsed.count };
+  }
+  if (parsed.unit === 'h') {
+    return { baseTf: '1h', needsResample: true, multiplier: parsed.count };
+  }
+  if (parsed.unit === 'D') {
+    return { baseTf: '1D', needsResample: true, multiplier: parsed.count };
+  }
+  if (parsed.unit === 'W') {
+    return { baseTf: '1W', needsResample: true, multiplier: parsed.count };
+  }
+  if (parsed.unit === 'M') {
+    return { baseTf: '1M', needsResample: true, multiplier: parsed.count };
+  }
+  return { baseTf: '1h', needsResample: false, multiplier: 1 };
+}
 
 export interface MobileAlignEntryLike {
   id?: string;
@@ -65,7 +241,8 @@ export function resolveMobileMarketAlignKind(
 }
 
 export function timeframeToMobileMs(tf: Timeframe | string): number {
-  switch (String(tf).trim()) {
+  const trimmed = String(tf || '').trim();
+  switch (trimmed) {
     case '1m': return 60_000;
     case '3m': return 180_000;
     case '5m': return 300_000;
@@ -83,7 +260,16 @@ export function timeframeToMobileMs(tf: Timeframe | string): number {
     case '1w': return 604_800_000;
     case '1M': return 2_592_000_000;
     case '12M': return 31_536_000_000;
-    default: return 3_600_000;
+    default: {
+      const parsed = parseTimeframeInput(trimmed);
+      if (!parsed) return 3_600_000;
+      if (parsed.unit === 'm') return parsed.count * 60_000;
+      if (parsed.unit === 'h') return parsed.count * 3_600_000;
+      if (parsed.unit === 'D') return parsed.count * 86_400_000;
+      if (parsed.unit === 'W') return parsed.count * 604_800_000;
+      if (parsed.unit === 'M') return parsed.count * 2_592_000_000;
+      return 3_600_000;
+    }
   }
 }
 
@@ -216,25 +402,36 @@ export function alignMobileCandleBucketOpenMs(
 ): number {
   const tf = String(timeframe || '1h').trim();
   const kind = resolveMobileMarketAlignKind(entry);
+  const parsed = parseTimeframeInput(tf);
   const tfMs = timeframeToMobileMs(tf);
+  const isMonthUnit = parsed?.unit === 'M';
+  const monthCount = isMonthUnit ? parsed.count : 1;
+  const isWeekUnit = parsed?.unit === 'W';
+  const weekCount = isWeekUnit ? parsed.count : 1;
+  const isDayUnit = parsed?.unit === 'D';
+  const dayCount = isDayUnit ? parsed.count : 1;
+  const isMultiHourSubDaily =
+    parsed?.unit === 'h' && tfMs > 3_600_000 && tfMs < 86_400_000;
 
   if (kind === 'NSE_IST') {
     const { istDayMidnightUtcMs, sessionOpenUtcMs, sessionCloseUtcMs } = getNseSessionOpenUtcMs(tsMs);
-    if (tf === '12M') {
+    if (isMonthUnit) {
       const ist = new Date(tsMs + IST_OFFSET_MS);
-      return Date.UTC(ist.getUTCFullYear(), 0, 1);
+      const bucketMonth = Math.floor(ist.getUTCMonth() / monthCount) * monthCount;
+      return Date.UTC(ist.getUTCFullYear(), bucketMonth, 1);
     }
-    if (tf === '1M') {
-      const ist = new Date(tsMs + IST_OFFSET_MS);
-      return Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), 1);
+    if (isWeekUnit) {
+      if (weekCount === 1) return snapToMondayUtcMs(istDayMidnightUtcMs);
+      const spanMs = weekCount * 604_800_000;
+      const monMs = snapToMondayUtcMs(istDayMidnightUtcMs);
+      return Math.floor((monMs - MONDAY_EPOCH_MS) / spanMs) * spanMs + MONDAY_EPOCH_MS;
     }
-    if (tf === '1W' || tf === '1w') {
-      return snapToMondayUtcMs(istDayMidnightUtcMs);
+    if (isDayUnit) {
+      if (dayCount === 1) return istDayMidnightUtcMs;
+      const spanMs = dayCount * 86_400_000;
+      return Math.floor(istDayMidnightUtcMs / spanMs) * spanMs;
     }
-    if (tf === '1D' || tf === '1d') {
-      return istDayMidnightUtcMs;
-    }
-    if (tf === '8h' || tf === '12h') {
+    if (tfMs >= 7 * 3_600_000 && tfMs < 86_400_000) {
       return sessionOpenUtcMs;
     }
     if (tsMs <= sessionOpenUtcMs) {
@@ -245,41 +442,41 @@ export function alignMobileCandleBucketOpenMs(
   }
 
   if (kind === 'FOREX_NY') {
-    if (tf === '12M') {
+    if (isMonthUnit) {
       const td = new Date(getForexNyTradingDateMidnightUtcMs(tsMs));
-      return Date.UTC(td.getUTCFullYear(), 0, 1);
+      const bucketMonth = Math.floor(td.getUTCMonth() / monthCount) * monthCount;
+      return Date.UTC(td.getUTCFullYear(), bucketMonth, 1);
     }
-    if (tf === '1M') {
-      const td = new Date(getForexNyTradingDateMidnightUtcMs(tsMs));
-      return Date.UTC(td.getUTCFullYear(), td.getUTCMonth(), 1);
+    if (isWeekUnit) {
+      const monMs = snapToMondayUtcMs(getForexNyTradingDateMidnightUtcMs(tsMs));
+      if (weekCount === 1) return monMs;
+      const spanMs = weekCount * 604_800_000;
+      return Math.floor((monMs - MONDAY_EPOCH_MS) / spanMs) * spanMs + MONDAY_EPOCH_MS;
     }
-    if (tf === '1W' || tf === '1w') {
-      return snapToMondayUtcMs(getForexNyTradingDateMidnightUtcMs(tsMs));
+    if (isDayUnit) {
+      const tradingMid = getForexNyTradingDateMidnightUtcMs(tsMs);
+      if (dayCount === 1) return tradingMid;
+      const spanMs = dayCount * 86_400_000;
+      return Math.floor(tradingMid / spanMs) * spanMs;
     }
-    if (tf === '1D' || tf === '1d') {
-      return getForexNyTradingDateMidnightUtcMs(tsMs);
-    }
-    if (tf === '2h' || tf === '4h' || tf === '6h' || tf === '8h' || tf === '12h') {
+    if (isMultiHourSubDaily) {
       const sessionStartMs = getForexNyTradingDayStartMs(tsMs);
       const offset = Math.max(0, tsMs - sessionStartMs);
       return sessionStartMs + Math.floor(offset / tfMs) * tfMs;
     }
-    // 1m, 3m, 5m, 15m, 30m, 1h align identically on UTC boundaries
+    // 1m..1h (including custom minute intervals like 2m, 7m, 10m, 45m) align on UTC multiples
     return Math.floor(tsMs / tfMs) * tfMs;
   }
 
   // CRYPTO_UTC
-  if (tf === '12M') {
+  if (isMonthUnit) {
     const d = new Date(tsMs);
-    return Date.UTC(d.getUTCFullYear(), 0, 1);
+    const bucketMonth = Math.floor(d.getUTCMonth() / monthCount) * monthCount;
+    return Date.UTC(d.getUTCFullYear(), bucketMonth, 1);
   }
-  if (tf === '1M') {
-    const d = new Date(tsMs);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
-  }
-  if (tf === '1W' || tf === '1w') {
-    const WEEK_MS = 604_800_000;
-    return Math.floor((tsMs - MONDAY_EPOCH_MS) / WEEK_MS) * WEEK_MS + MONDAY_EPOCH_MS;
+  if (isWeekUnit) {
+    const spanMs = weekCount * 604_800_000;
+    return Math.floor((tsMs - MONDAY_EPOCH_MS) / spanMs) * spanMs + MONDAY_EPOCH_MS;
   }
   return Math.floor(tsMs / tfMs) * tfMs;
 }
@@ -294,57 +491,56 @@ export function getMobileCandleCloseTimeMs(
 ): number {
   const tf = String(timeframe || '1h').trim();
   const kind = resolveMobileMarketAlignKind(entry);
+  const parsed = parseTimeframeInput(tf);
   const tfMs = timeframeToMobileMs(tf);
+  const isMonthUnit = parsed?.unit === 'M';
+  const monthCount = isMonthUnit ? parsed.count : 1;
+  const isWeekUnit = parsed?.unit === 'W';
+  const weekCount = isWeekUnit ? parsed.count : 1;
+  const isDayUnit = parsed?.unit === 'D';
+  const dayCount = isDayUnit ? parsed.count : 1;
+  const isMultiHourSubDaily =
+    parsed?.unit === 'h' && tfMs > 3_600_000 && tfMs < 86_400_000;
 
-  if (tf === '12M') {
+  if (isMonthUnit) {
     const d = new Date(bucketOpenMs);
-    const nextJan1 = Date.UTC(d.getUTCFullYear() + 1, 0, 1);
+    const nextMonthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + monthCount, 1);
     if (kind === 'FOREX_NY') {
-      // Previous Dec 31 NY rollover closes the year in Forex
-      const prevMid = nextJan1 - 86_400_000;
-      const rolloverHour = getForexNyRolloverUtcHour(prevMid + 12 * 3_600_000);
-      return prevMid + rolloverHour * 3_600_000;
-    }
-    return nextJan1;
-  }
-  if (tf === '1M') {
-    const d = new Date(bucketOpenMs);
-    const nextMonth1 = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-    if (kind === 'FOREX_NY') {
-      const lastDayMid = nextMonth1 - 86_400_000;
+      const lastDayMid = nextMonthStart - 86_400_000;
       const rolloverHour = getForexNyRolloverUtcHour(lastDayMid + 12 * 3_600_000);
       return lastDayMid + rolloverHour * 3_600_000;
     }
-    return nextMonth1;
+    return nextMonthStart;
   }
-  if (tf === '1W' || tf === '1w') {
+  if (isWeekUnit) {
     if (kind === 'FOREX_NY') {
-      // Weekly bar (bucketOpenMs = Monday 00:00) rolls into next Monday's week at Sunday NY 17:00
-      const sundayMid = bucketOpenMs + 6 * 86_400_000;
+      const sundayMid = bucketOpenMs + (weekCount * 7 - 1) * 86_400_000;
       const rolloverHour = getForexNyRolloverUtcHour(sundayMid + 12 * 3_600_000);
       return sundayMid + rolloverHour * 3_600_000;
     }
-    return bucketOpenMs + 604_800_000;
+    return bucketOpenMs + weekCount * 604_800_000;
   }
-  if (kind === 'FOREX_NY' && (tf === '1D' || tf === '1d')) {
-    const rolloverHour = getForexNyRolloverUtcHour(bucketOpenMs + 12 * 3_600_000);
-    return bucketOpenMs + rolloverHour * 3_600_000;
+  if (kind === 'FOREX_NY' && isDayUnit) {
+    const lastDayMid = bucketOpenMs + (dayCount - 1) * 86_400_000;
+    const rolloverHour = getForexNyRolloverUtcHour(lastDayMid + 12 * 3_600_000);
+    return lastDayMid + rolloverHour * 3_600_000;
   }
-  if (kind === 'FOREX_NY' && (tf === '2h' || tf === '4h' || tf === '6h' || tf === '8h' || tf === '12h')) {
-    // Cap at next NY trading day rollover (handles EST<->EDT 23h/25h transitions cleanly)
+  if (kind === 'FOREX_NY' && isMultiHourSubDaily) {
+    // Cap at next NY trading day rollover (handles EST<->EDT transitions AND non-24-dividing hours like 5h/7h)
     const nextDayStart = getForexNyTradingDayStartMs(bucketOpenMs + 26 * 3_600_000);
     const nominalEnd = bucketOpenMs + tfMs;
-    if (nextDayStart > bucketOpenMs && nextDayStart < nominalEnd && nominalEnd - nextDayStart <= 3_600_000) {
+    if (nextDayStart > bucketOpenMs && nextDayStart < nominalEnd && nominalEnd - nextDayStart <= tfMs) {
       return nextDayStart;
     }
     return nominalEnd;
   }
   if (kind === 'NSE_IST') {
-    if (tf === '1D' || tf === '1d') {
-      return bucketOpenMs - IST_OFFSET_MS + NSE_CLOSE_UTC_MIN_IN_IST_DAY * 60_000;
+    if (isDayUnit) {
+      const lastDayMid = bucketOpenMs + (dayCount - 1) * 86_400_000;
+      return lastDayMid - IST_OFFSET_MS + NSE_CLOSE_UTC_MIN_IN_IST_DAY * 60_000;
     }
     const { sessionCloseUtcMs } = getNseSessionOpenUtcMs(bucketOpenMs);
-    if (tf === '8h' || tf === '12h') {
+    if (tfMs >= 7 * 3_600_000 && tfMs < 86_400_000) {
       return sessionCloseUtcMs;
     }
     return Math.min(bucketOpenMs + tfMs, sessionCloseUtcMs > bucketOpenMs ? sessionCloseUtcMs : bucketOpenMs + tfMs);
@@ -615,6 +811,70 @@ export function sanitizeAndAlignMobileCandles(
     .sort((a, b) => a.openTimeMs - b.openTimeMs);
 
   return normalizeMobileCandleContinuity(aligned, entry, timeframe);
+}
+
+/**
+ * Resamples base-interval candles (e.g. `1m`, `5m`, `15m`, `1h`, `1D`, `1W`) into any target
+ * custom Mobile timeframe (e.g. `2m`, `7m`, `10m`, `45m`, `3h`, `6h`, `2D`, `2W`) using exact
+ * market-aware session boundaries (`CRYPTO_UTC`, DST-aware `FOREX_NY` 17:00 rollover, `NSE_IST` 09:15 open).
+ */
+export function resampleMobileCandles(
+  baseCandles: readonly CanonicalCandle[],
+  targetTimeframe: Timeframe,
+  entry: Pick<MobileAlignEntryLike, 'id' | 'provider' | 'symbol'>,
+  nowMs = Date.now(),
+): CanonicalCandle[] {
+  if (!Array.isArray(baseCandles) || baseCandles.length === 0) return [];
+  const sorted = [...baseCandles]
+    .filter(
+      (c) =>
+        c &&
+        Number.isFinite(c.openTimeMs) &&
+        Number.isFinite(c.open) &&
+        Number.isFinite(c.high) &&
+        Number.isFinite(c.low) &&
+        Number.isFinite(c.close) &&
+        c.open > 0 &&
+        c.high > 0 &&
+        c.low > 0 &&
+        c.close > 0,
+    )
+    .sort((a, b) => a.openTimeMs - b.openTimeMs);
+  if (sorted.length === 0) return [];
+
+  const buckets = new Map<number, CanonicalCandle>();
+  for (const bar of sorted) {
+    const bucketOpen = alignMobileCandleBucketOpenMs(bar.openTimeMs, targetTimeframe, entry);
+    const closeBoundary = getMobileCandleCloseTimeMs(bucketOpen, targetTimeframe, entry);
+    const existing = buckets.get(bucketOpen);
+    if (!existing) {
+      buckets.set(bucketOpen, {
+        ...bar,
+        instrumentId: entry.id ?? bar.instrumentId,
+        symbol: entry.symbol,
+        timeframe: targetTimeframe,
+        openTimeMs: bucketOpen,
+        high: Math.max(bar.high, bar.open, bar.close),
+        low: Math.min(bar.low, bar.open, bar.close),
+        volume: Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : 0,
+        isComplete: closeBoundary <= nowMs && bar.isComplete !== false,
+      });
+    } else {
+      existing.high = Math.max(existing.high, bar.high, bar.open, bar.close);
+      existing.low = Math.min(existing.low, bar.low, bar.open, bar.close);
+      existing.close = bar.close;
+      existing.volume =
+        (Number.isFinite(existing.volume) ? existing.volume : 0) +
+        (Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : 0);
+      existing.isComplete = closeBoundary <= nowMs && existing.isComplete && bar.isComplete !== false;
+      if (bar.ingestedAt > existing.ingestedAt) {
+        existing.ingestedAt = bar.ingestedAt;
+      }
+    }
+  }
+
+  const resampled = Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  return sanitizeAndAlignMobileCandles(resampled, entry, targetTimeframe);
 }
 
 /**

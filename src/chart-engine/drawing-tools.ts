@@ -522,14 +522,33 @@ export function formatDrawingInstrumentBadge(instrumentId: string): string {
   return lastSegment.replace(/-INDEX$|-EQ$/i, '');
 }
 
-export function snapPriceToNearestOhlc(
+export type MagnetMode = 'off' | 'weak' | 'strong';
+
+export interface OhlcSnapResult {
+  price: number;
+  timeSec: number;
+  snapped: boolean;
+}
+
+/**
+ * Snaps a raw cursor `(price, timeSec)` to the nearest candle's exact `Open`, `High`, `Low`, or `Close`
+ * price and exact candle `openTimeMs` timestamp without jitter.
+ * - `'strong'`: always snaps to the closest OHLC value of the nearest candle.
+ * - `'weak'` (or numeric `toleranceRatio`, default `0.015`): snaps only when within tolerance.
+ */
+export function snapPointToNearestOhlc(
   rawPrice: number,
   timeSec: number,
   candles: readonly CanonicalCandle[],
-  toleranceRatio = 0.015,
-): number {
-  if (!Number.isFinite(rawPrice) || candles.length === 0) {
-    return rawPrice;
+  modeOrTolerance: MagnetMode | number = 'weak',
+): OhlcSnapResult {
+  if (
+    modeOrTolerance === 'off' ||
+    !Number.isFinite(rawPrice) ||
+    !Number.isFinite(timeSec) ||
+    candles.length === 0
+  ) {
+    return { price: rawPrice, timeSec, snapped: false };
   }
   const targetMs = timeSec * 1000;
   // O(log N) binary search on ascending openTimeMs candles
@@ -550,17 +569,35 @@ export function snapPriceToNearestOhlc(
       nearestBar = prevBar;
     }
   }
-  if (!nearestBar) return rawPrice;
+  if (!nearestBar) return { price: rawPrice, timeSec, snapped: false };
 
   const candidates = [nearestBar.open, nearestBar.high, nearestBar.low, nearestBar.close];
-  let snapped = rawPrice;
-  let minDiff = Math.abs(rawPrice) * toleranceRatio;
+  const isStrong = modeOrTolerance === 'strong';
+  const toleranceRatio = typeof modeOrTolerance === 'number' ? modeOrTolerance : 0.015;
+  let snappedPrice = rawPrice;
+  let minDiff = isStrong ? Infinity : Math.abs(rawPrice) * toleranceRatio;
+  let didSnap = false;
   for (const cand of candidates) {
+    if (!Number.isFinite(cand)) continue;
     const d = Math.abs(cand - rawPrice);
     if (d < minDiff) {
       minDiff = d;
-      snapped = cand;
+      snappedPrice = cand;
+      didSnap = true;
     }
   }
-  return snapped;
+  if (!didSnap) {
+    return { price: rawPrice, timeSec, snapped: false };
+  }
+  const snappedTimeSec = Math.floor(nearestBar.openTimeMs / 1000);
+  return { price: snappedPrice, timeSec: snappedTimeSec, snapped: true };
+}
+
+export function snapPriceToNearestOhlc(
+  rawPrice: number,
+  timeSec: number,
+  candles: readonly CanonicalCandle[],
+  toleranceRatio = 0.015,
+): number {
+  return snapPointToNearestOhlc(rawPrice, timeSec, candles, toleranceRatio).price;
 }

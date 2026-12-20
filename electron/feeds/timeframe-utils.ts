@@ -1,4 +1,12 @@
 import type { StoredCandle } from '../storage/types';
+import {
+  alignForexMultiHourBucketOpenMs,
+  getForexMultiHourBucketCloseMs,
+  getForexNyRolloverUtcHour,
+  getForexNyTradingDateUtcMs,
+} from './forex-session-utils';
+
+export type BucketScheduleMode = 'UTC' | 'NSE_IST' | 'FOREX_NY';
 
 export type CanonicalTfUnit = 's' | 'm' | 'h' | 'D' | 'W' | 'M' | 'T';
 
@@ -76,13 +84,20 @@ export function alignTimeframeBucketOpenMs(
   timeframe: string,
   bucketMs: number,
   tzOffsetMs = 0,
+  scheduleMode?: BucketScheduleMode,
 ): number {
   const tf = String(timeframe || '').trim();
   const normTf = tf === '1w' ? '1W' : tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf;
   const parsed = parseCanonicalTimeframe(normTf);
+  const effectiveMode: BucketScheduleMode =
+    scheduleMode ?? (tzOffsetMs === 19_800_000 ? 'NSE_IST' : 'UTC');
 
   if (parsed?.unit === 'W') {
-    const dt = new Date(openTimeMs + tzOffsetMs);
+    const shiftedMs =
+      effectiveMode === 'FOREX_NY'
+        ? getForexNyTradingDateUtcMs(openTimeMs)
+        : openTimeMs + tzOffsetMs;
+    const dt = new Date(shiftedMs);
     const dow = dt.getUTCDay();
     const diffToMonday = dow === 0 ? -6 : 1 - dow;
     const mondayMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + diffToMonday);
@@ -93,12 +108,23 @@ export function alignTimeframeBucketOpenMs(
   }
 
   if (parsed?.unit === 'M') {
-    const dt = new Date(openTimeMs + tzOffsetMs);
+    const shiftedMs =
+      effectiveMode === 'FOREX_NY'
+        ? getForexNyTradingDateUtcMs(openTimeMs)
+        : openTimeMs + tzOffsetMs;
+    const dt = new Date(shiftedMs);
     const totalMonths = dt.getUTCFullYear() * 12 + dt.getUTCMonth();
     const bucketMonths = Math.floor(totalMonths / parsed.count) * parsed.count;
     const year = Math.floor(bucketMonths / 12);
     const month = bucketMonths % 12;
     return Date.UTC(year, month, 1);
+  }
+
+  if (parsed?.unit === 'D' && effectiveMode === 'FOREX_NY') {
+    const dayStartUtcMs = getForexNyTradingDateUtcMs(openTimeMs);
+    if (parsed.count === 1) return dayStartUtcMs;
+    const dayIndex = Math.floor(dayStartUtcMs / 86_400_000);
+    return Math.floor(dayIndex / parsed.count) * parsed.count * 86_400_000;
   }
 
   if (parsed?.unit === 'D' && tzOffsetMs !== 0) {
@@ -107,6 +133,15 @@ export function alignTimeframeBucketOpenMs(
     if (parsed.count === 1) return dayStartUtcMs;
     const dayIndex = Math.floor(dayStartUtcMs / 86_400_000);
     return Math.floor(dayIndex / parsed.count) * parsed.count * 86_400_000;
+  }
+
+  if (
+    effectiveMode === 'FOREX_NY' &&
+    bucketMs > 3_600_000 &&
+    bucketMs < 86_400_000 &&
+    bucketMs % 3_600_000 === 0
+  ) {
+    return alignForexMultiHourBucketOpenMs(openTimeMs, bucketMs);
   }
 
   // Indian NSE/BSE intraday alignment (+05:30 IST): anchor intraday m/h buckets to 09:15 IST (03:45 UTC)
@@ -129,12 +164,24 @@ export function computeTimeframeBucketCloseMs(
   bucketOpenMs: number,
   timeframe: string,
   bucketMs: number,
+  scheduleMode?: BucketScheduleMode,
 ): number {
   const tf = String(timeframe || '').trim();
   const parsed = parseCanonicalTimeframe(tf);
   if (parsed?.unit === 'M') {
     const dt = new Date(bucketOpenMs);
     return Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + parsed.count, 1) - 1;
+  }
+  if (scheduleMode === 'FOREX_NY' && parsed?.unit === 'D' && parsed.count === 1) {
+    return bucketOpenMs + getForexNyRolloverUtcHour(bucketOpenMs + 12 * 3_600_000) * 3_600_000 - 1;
+  }
+  if (
+    scheduleMode === 'FOREX_NY' &&
+    bucketMs > 3_600_000 &&
+    bucketMs < 86_400_000 &&
+    bucketMs % 3_600_000 === 0
+  ) {
+    return getForexMultiHourBucketCloseMs(bucketOpenMs, bucketMs) - 1;
   }
   return bucketOpenMs + bucketMs - 1;
 }
@@ -145,14 +192,15 @@ export function resampleStoredCandles(
   bucketMs: number,
   nowMs: number,
   tzOffsetMs = 0,
+  scheduleMode?: BucketScheduleMode,
 ): StoredCandle[] {
   if (candles.length === 0) return [];
   const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
   const buckets = new Map<number, StoredCandle>();
 
   for (const c of sorted) {
-    const bucketOpen = alignTimeframeBucketOpenMs(c.openTimeMs, targetTimeframe, bucketMs, tzOffsetMs);
-    const closeMs = computeTimeframeBucketCloseMs(bucketOpen, targetTimeframe, bucketMs);
+    const bucketOpen = alignTimeframeBucketOpenMs(c.openTimeMs, targetTimeframe, bucketMs, tzOffsetMs, scheduleMode);
+    const closeMs = computeTimeframeBucketCloseMs(bucketOpen, targetTimeframe, bucketMs, scheduleMode);
     const existing = buckets.get(bucketOpen);
     if (!existing) {
       buckets.set(bucketOpen, {

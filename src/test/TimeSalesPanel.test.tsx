@@ -75,6 +75,7 @@ describe('TimeSalesPanel & Right Rail Integration', () => {
       useAppStore.setState({
         selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         rightDockTab: 'watchlist',
+        isTimeSalesEnabled: true,
         workspaceLayout: {
           watchlistWidth: 320,
           watchlistCollapsed: false,
@@ -85,25 +86,18 @@ describe('TimeSalesPanel & Right Rail Integration', () => {
     });
   });
 
-  it('renders Time and Sales tab button directly on the right vertical rail below Book', () => {
+  it('keeps RightMarketDock focused on Watchlist/Alerts/Objects while TimeSalesPanel runs standalone', () => {
     render(<RightMarketDock />);
 
-    const orderbookBtn = screen.getByTestId('right-dock-tab-orderbook');
-    const timesalesBtn = screen.getByTestId('right-dock-tab-timesales');
-
-    expect(orderbookBtn).toBeInTheDocument();
-    expect(timesalesBtn).toBeInTheDocument();
-    expect(timesalesBtn).toHaveTextContent(/time and sales/i);
+    expect(screen.getByTestId('right-dock-tab-watchlist')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-alerts')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-objects')).toBeInTheDocument();
+    expect(screen.queryByTestId('right-dock-tab-orderbook')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('right-dock-tab-timesales')).not.toBeInTheDocument();
   });
 
-  it('clicking Tape tab expands dock and opens the live Time & Sales panel', async () => {
-    render(<RightMarketDock />);
-
-    const timesalesBtn = screen.getByTestId('right-dock-tab-timesales');
-    fireEvent.click(timesalesBtn);
-
-    expect(useAppStore.getState().rightDockTab).toBe('timesales');
-    expect(useAppStore.getState().workspaceLayout.watchlistCollapsed).toBe(false);
+  it('opens live TimeSalesPanel with BTCUSDT Binance header when enabled', async () => {
+    render(<TimeSalesPanel isCollapsed={false} />);
 
     await waitFor(() => {
       expect(screen.getByTestId('timesales-panel')).toBeInTheDocument();
@@ -192,20 +186,8 @@ describe('TimeSalesPanel & Right Rail Integration', () => {
     expect(screen.queryByTestId('timesales-row-1')).not.toBeInTheDocument();
   });
 
-  it('runs continuously in background when dock is collapsed', async () => {
-    act(() => {
-      useAppStore.setState({
-        rightDockTab: 'timesales',
-        workspaceLayout: {
-          watchlistWidth: 320,
-          watchlistCollapsed: true, // Collapsed!
-          leftPanelWidth: 236,
-          leftPanelCollapsed: false,
-        },
-      });
-    });
-
-    render(<RightMarketDock />);
+  it('runs continuously in background when collapsed while enabled', async () => {
+    render(<TimeSalesPanel isCollapsed={true} />);
 
     // Time & Sales should still fetch and stream even though collapsed
     await waitFor(() => {
@@ -226,31 +208,28 @@ describe('TimeSalesPanel & Right Rail Integration', () => {
     expect(screen.getByTestId('timesales-unsupported-panel')).toHaveTextContent(/Time & Sales Unavailable/i);
   });
 
-  it('toggles Time & Sales ON and OFF from the dock header', async () => {
+  it('toggles Time & Sales ON and OFF via store action and updates panel header', async () => {
     act(() => {
       useAppStore.setState({
-        rightDockTab: 'timesales',
         isTimeSalesEnabled: true,
       });
     });
 
-    render(<RightMarketDock />);
-
-    const toggleBtn = screen.getByTestId('toggle-timesales-btn');
-    expect(toggleBtn).toBeInTheDocument();
-    expect(toggleBtn).toHaveTextContent('ON');
+    render(<TimeSalesPanel isCollapsed={false} />);
+    await waitFor(() => {
+      expect(screen.getByTestId('timesales-header')).toHaveTextContent(/LIVE/);
+    });
 
     act(() => {
-      fireEvent.click(toggleBtn);
+      useAppStore.getState().toggleTimeSalesEnabled();
     });
     expect(useAppStore.getState().isTimeSalesEnabled).toBe(false);
-    expect(toggleBtn).toHaveTextContent('OFF');
+    expect(screen.getByTestId('timesales-header')).toHaveTextContent(/PAUSED/);
 
     act(() => {
-      fireEvent.click(toggleBtn);
+      useAppStore.getState().toggleTimeSalesEnabled();
     });
     expect(useAppStore.getState().isTimeSalesEnabled).toBe(true);
-    expect(toggleBtn).toHaveTextContent('ON');
   });
 
   it('shows PAUSED status in TimeSalesPanel when isTimeSalesEnabled is false', async () => {

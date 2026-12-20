@@ -25,6 +25,10 @@ export interface AtmPositionRuntime {
   breakevenTriggered: boolean;
   partialTpTaken: boolean;
   peakFavorablePrice: number;
+  /** Stop-loss level set by the trailing stop engine once trailing has engaged. */
+  lastTrailStop?: number | null;
+  /** Peak profit in ticks recorded when breakeven fired (used to avoid step-parity stalling). */
+  bePeakProfitTicks?: number | null;
 }
 
 export interface AtmEvaluationResult {
@@ -208,6 +212,16 @@ function roundToTickPrecision(price: number, pipSize: number): number {
   return Math.round(price * factor) / factor;
 }
 
+function quantizeDownToLotStep(qty: number, stepSize: number): number {
+  if (!Number.isFinite(qty) || qty <= 0 || !Number.isFinite(stepSize) || stepSize <= 0) return 0;
+  const decimals = Math.min(10, Math.max(0, Math.ceil(-Math.log10(stepSize))));
+  const scale = 10 ** decimals;
+  const scaledQty = qty * scale;
+  const scaledStep = Math.max(1, Math.round(stepSize * scale));
+  const units = Math.floor((scaledQty + 1e-9) / scaledStep);
+  return Number(((units * scaledStep) / scale).toFixed(decimals));
+}
+
 /**
  * Evaluate ATM rules (Auto-Breakeven, Trailing Stop, Partial Take-Profit) for one open position.
  */
@@ -217,11 +231,13 @@ export function evaluateAtmPositionUpdate(
     entryPrice: number;
     qty: number;
     stopLoss?: number | null;
+    stepSize?: number | null;
   },
   currentPrice: number,
   pipSize: number,
   config: AtmStrategyConfig,
   prevRuntime?: AtmPositionRuntime | null,
+  quotes?: { bidPrice?: number | null; askPrice?: number | null; stepSize?: number | null } | null,
 ): AtmEvaluationResult {
   const safePip = Number.isFinite(pipSize) && pipSize > 0 ? pipSize : 0.01;
   const initRuntime: AtmPositionRuntime = prevRuntime
@@ -230,6 +246,8 @@ export function evaluateAtmPositionUpdate(
         breakevenTriggered: false,
         partialTpTaken: false,
         peakFavorablePrice: position.entryPrice,
+        lastTrailStop: null,
+        bePeakProfitTicks: null,
       };
 
   const currentSl =
@@ -237,7 +255,15 @@ export function evaluateAtmPositionUpdate(
       ? position.stopLoss
       : null;
 
-  if (!config.enabled || !Number.isFinite(currentPrice) || currentPrice <= 0) {
+  const isBuy = position.side === 'BUY';
+  // Evaluate BUY exits against Bid and SELL exits against Ask when BBO quotes are supplied
+  const quotedExitPrice = isBuy ? quotes?.bidPrice : quotes?.askPrice;
+  const evalPrice =
+    typeof quotedExitPrice === 'number' && Number.isFinite(quotedExitPrice) && quotedExitPrice > 0
+      ? quotedExitPrice
+      : currentPrice;
+
+  if (!config.enabled || !Number.isFinite(evalPrice) || evalPrice <= 0) {
     return {
       nextStopLoss: currentSl,
       slChanged: false,
@@ -248,16 +274,18 @@ export function evaluateAtmPositionUpdate(
     };
   }
 
-  const isBuy = position.side === 'BUY';
-  if (isBuy && currentPrice > initRuntime.peakFavorablePrice) {
-    initRuntime.peakFavorablePrice = currentPrice;
-  } else if (!isBuy && currentPrice < initRuntime.peakFavorablePrice) {
-    initRuntime.peakFavorablePrice = currentPrice;
+  if (isBuy && evalPrice > initRuntime.peakFavorablePrice) {
+    initRuntime.peakFavorablePrice = evalPrice;
+  } else if (!isBuy && evalPrice < initRuntime.peakFavorablePrice) {
+    initRuntime.peakFavorablePrice = evalPrice;
   }
 
   const profitTicks = isBuy
-    ? (currentPrice - position.entryPrice) / safePip
-    : (position.entryPrice - currentPrice) / safePip;
+    ? (evalPrice - position.entryPrice) / safePip
+    : (position.entryPrice - evalPrice) / safePip;
+  const peakProfitTicks = isBuy
+    ? (initRuntime.peakFavorablePrice - position.entryPrice) / safePip
+    : (position.entryPrice - initRuntime.peakFavorablePrice) / safePip;
 
   let nextStopLoss = currentSl;
   let movedToBreakeven = false;
@@ -279,11 +307,19 @@ export function evaluateAtmPositionUpdate(
     );
     const improves =
       nextStopLoss === null || (isBuy ? beCandidate > nextStopLoss : beCandidate < nextStopLoss);
+    const alreadyAtOrPastBe =
+      nextStopLoss !== null &&
+      (isBuy ? nextStopLoss >= beCandidate - safePip * 1e-6 : nextStopLoss <= beCandidate + safePip * 1e-6);
+
     if (improves) {
       nextStopLoss = beCandidate;
       movedToBreakeven = true;
+      initRuntime.breakevenTriggered = true;
+      initRuntime.bePeakProfitTicks = peakProfitTicks;
+    } else if (alreadyAtOrPastBe) {
+      initRuntime.breakevenTriggered = true;
+      initRuntime.bePeakProfitTicks = peakProfitTicks;
     }
-    initRuntime.breakevenTriggered = true;
   }
 
   // 2. Trailing Stop (trails peak favorable price by trailingStopTicks in trailingStepTicks increments)
@@ -294,18 +330,41 @@ export function evaluateAtmPositionUpdate(
         : initRuntime.peakFavorablePrice + config.trailingStopTicks * safePip,
       safePip,
     );
-    const minStep = Math.max(1, config.trailingStepTicks) * safePip - safePip * 1e-6;
+    const stepTicks = Math.max(1, config.trailingStepTicks);
+    const improveTicks =
+      nextStopLoss === null
+        ? Infinity
+        : isBuy
+          ? (trailCandidate - nextStopLoss) / safePip
+          : (nextStopLoss - trailCandidate) / safePip;
+
+    const hasPriorTrailAnchor =
+      typeof initRuntime.lastTrailStop === 'number' && Number.isFinite(initRuntime.lastTrailStop);
+    const peakProgressSinceBe =
+      typeof initRuntime.bePeakProfitTicks === 'number' && Number.isFinite(initRuntime.bePeakProfitTicks)
+        ? peakProfitTicks - initRuntime.bePeakProfitTicks
+        : peakProfitTicks;
+
     if (nextStopLoss === null) {
       if (profitTicks >= config.trailingStopTicks) {
         nextStopLoss = trailCandidate;
         trailedStop = true;
+        initRuntime.lastTrailStop = trailCandidate;
       }
-    } else if (isBuy && trailCandidate - nextStopLoss >= minStep) {
+    } else if (improveTicks >= stepTicks - 1e-6) {
       nextStopLoss = trailCandidate;
       trailedStop = true;
-    } else if (!isBuy && nextStopLoss - trailCandidate >= minStep) {
+      initRuntime.lastTrailStop = trailCandidate;
+    } else if (
+      !hasPriorTrailAnchor &&
+      improveTicks >= 1 - 1e-6 &&
+      peakProfitTicks >= config.trailingStopTicks &&
+      peakProgressSinceBe >= stepTicks - 1e-6
+    ) {
+      // Initial trail after a BE-offset SL shouldn't stall waiting for extra distance beyond stepTicks
       nextStopLoss = trailCandidate;
       trailedStop = true;
+      initRuntime.lastTrailStop = trailCandidate;
     }
   }
 
@@ -319,11 +378,22 @@ export function evaluateAtmPositionUpdate(
     profitTicks >= config.partialTpTicks &&
     position.qty > 0
   ) {
+    const rawStep = quotes?.stepSize ?? position.stepSize;
+    const stepSize = typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep > 0 ? rawStep : null;
     const rawClose = position.qty * (config.partialTpPct / 100);
-    const roundedClose = Math.round(rawClose * 1_000_000) / 1_000_000;
-    if (roundedClose > 0 && position.qty - roundedClose > 1e-8) {
-      partialCloseQty = roundedClose;
-      initRuntime.partialTpTaken = true;
+    if (stepSize !== null) {
+      const steppedClose = quantizeDownToLotStep(rawClose, stepSize);
+      const remainingQty = position.qty - steppedClose;
+      if (steppedClose >= stepSize - 1e-12 && remainingQty >= stepSize - 1e-12) {
+        partialCloseQty = steppedClose;
+        initRuntime.partialTpTaken = true;
+      }
+    } else {
+      const roundedClose = Math.round(rawClose * 1_000_000) / 1_000_000;
+      if (roundedClose > 0 && position.qty - roundedClose > 1e-8) {
+        partialCloseQty = roundedClose;
+        initRuntime.partialTpTaken = true;
+      }
     }
   }
 
@@ -339,31 +409,61 @@ export function evaluateAtmPositionUpdate(
 
 /**
  * Evaluate Prop-Firm Daily Risk Manager limits against realized + open unrealized PnL.
+ * Automatically resets daily counters (and day-scoped locks) when the UTC trading day rolls over.
  */
 export function evaluateRiskManager(
   config: RiskManagerConfig,
   state: RiskManagerState,
   openUnrealizedPnl: number,
   currencySymbol = '$',
+  nowMs = Date.now(),
 ): {
   breached: boolean;
   code: RiskBreachCode | null;
   reason: string | null;
   shouldAutoFlatten: boolean;
+  dayRolledOver: boolean;
+  nextState: RiskManagerState;
 } {
-  if (!config.enabled || state.manualUnlockOverride) {
-    return { breached: false, code: null, reason: null, shouldAutoFlatten: false };
+  const currentDayUtc = getUtcTradingDayKey(nowMs);
+  const dayRolledOver = Boolean(state.tradingDayUtc) && state.tradingDayUtc !== currentDayUtc;
+  const isDayScopedLock = state.breachCode !== 'MAX_CONSECUTIVE_LOSSES';
+  const effectiveState: RiskManagerState = dayRolledOver
+    ? {
+        ...state,
+        tradingDayUtc: currentDayUtc,
+        dailyRealizedPnl: 0,
+        dailyTradeCount: 0,
+        manualUnlockOverride: false,
+        locked: isDayScopedLock ? false : state.locked,
+        breachCode: isDayScopedLock ? null : state.breachCode,
+        reason: isDayScopedLock ? null : state.reason,
+        lockedAtMs: isDayScopedLock ? null : state.lockedAtMs,
+      }
+    : state;
+
+  if (!config.enabled || effectiveState.manualUnlockOverride) {
+    return {
+      breached: false,
+      code: null,
+      reason: null,
+      shouldAutoFlatten: false,
+      dayRolledOver,
+      nextState: effectiveState,
+    };
   }
-  if (state.locked) {
+  if (effectiveState.locked) {
     return {
       breached: true,
-      code: state.breachCode,
-      reason: state.reason || 'Risk Manager trading lock is active.',
+      code: effectiveState.breachCode,
+      reason: effectiveState.reason || 'Risk Manager trading lock is active.',
       shouldAutoFlatten: false,
+      dayRolledOver,
+      nextState: effectiveState,
     };
   }
 
-  const totalDailyPnl = state.dailyRealizedPnl + (Number.isFinite(openUnrealizedPnl) ? openUnrealizedPnl : 0);
+  const totalDailyPnl = effectiveState.dailyRealizedPnl + (Number.isFinite(openUnrealizedPnl) ? openUnrealizedPnl : 0);
 
   if (config.maxDailyLoss > 0 && totalDailyPnl <= -config.maxDailyLoss) {
     return {
@@ -371,33 +471,44 @@ export function evaluateRiskManager(
       code: 'DAILY_MAX_LOSS',
       reason: `Risk Lock: Daily loss (${currencySymbol}${Math.abs(totalDailyPnl).toFixed(2)}) hit max limit (${currencySymbol}${config.maxDailyLoss}).`,
       shouldAutoFlatten: config.autoFlattenOnBreach,
+      dayRolledOver,
+      nextState: effectiveState,
     };
   }
 
-  if (config.maxDailyTrades > 0 && state.dailyTradeCount >= config.maxDailyTrades) {
+  if (config.maxDailyTrades > 0 && effectiveState.dailyTradeCount >= config.maxDailyTrades) {
     return {
       breached: true,
       code: 'MAX_DAILY_TRADES',
-      reason: `Risk Lock: Daily trade cap (${state.dailyTradeCount}/${config.maxDailyTrades}) reached.`,
+      reason: `Risk Lock: Daily trade cap (${effectiveState.dailyTradeCount}/${config.maxDailyTrades}) reached.`,
+      // Block new entries without forcibly closing an already-open position
       shouldAutoFlatten: false,
+      dayRolledOver,
+      nextState: effectiveState,
     };
   }
 
-  if (config.maxConsecutiveLosses > 0 && state.consecutiveLosses >= config.maxConsecutiveLosses) {
+  if (config.maxConsecutiveLosses > 0 && effectiveState.consecutiveLosses >= config.maxConsecutiveLosses) {
     return {
       breached: true,
       code: 'MAX_CONSECUTIVE_LOSSES',
-      reason: `Risk Lock: ${state.consecutiveLosses} consecutive losses reached limit (${config.maxConsecutiveLosses}).`,
+      reason: `Risk Lock: ${effectiveState.consecutiveLosses} consecutive losses reached limit (${config.maxConsecutiveLosses}).`,
       shouldAutoFlatten: config.autoFlattenOnBreach,
+      dayRolledOver,
+      nextState: effectiveState,
     };
   }
 
-  return { breached: false, code: null, reason: null, shouldAutoFlatten: false };
+  return {
+    breached: false,
+    code: null,
+    reason: null,
+    shouldAutoFlatten: false,
+    dayRolledOver,
+    nextState: effectiveState,
+  };
 }
 
-/**
- * Estimate resting order queue ahead of a passive working limit order at `orderPrice`.
- */
 /**
  * Compute initial ATM bracket stop-loss & take-profit prices from entry reference price.
  * Respects `slTicks === 0` or `tpTicks === 0` to disable either leg independently.
@@ -416,13 +527,13 @@ export function computeAtmBracketPrices(
   const tpDist = cfg.tpTicks > 0 ? cfg.tpTicks * tick : 0;
   if (side === 'BUY') {
     return {
-      stopLoss: slDist > 0 ? Math.max(tick, entryPrice - slDist) : null,
-      takeProfit: tpDist > 0 ? entryPrice + tpDist : null,
+      stopLoss: slDist > 0 ? roundToTickPrecision(Math.max(tick, entryPrice - slDist), tick) : null,
+      takeProfit: tpDist > 0 ? roundToTickPrecision(entryPrice + tpDist, tick) : null,
     };
   }
   return {
-    stopLoss: slDist > 0 ? entryPrice + slDist : null,
-    takeProfit: tpDist > 0 ? Math.max(tick, entryPrice - tpDist) : null,
+    stopLoss: slDist > 0 ? roundToTickPrecision(entryPrice + slDist, tick) : null,
+    takeProfit: tpDist > 0 ? roundToTickPrecision(Math.max(tick, entryPrice - tpDist), tick) : null,
   };
 }
 

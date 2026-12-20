@@ -167,7 +167,8 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
 
     const bentoStart = auraCss.indexOf(".app-shell[data-ui-style='bento']");
     expect(bentoStart).toBeGreaterThan(-1);
-    const bentoCss = auraCss.slice(bentoStart);
+    const nextSectionStart = auraCss.indexOf('/* ==========================================================================', bentoStart);
+    const bentoCss = nextSectionStart > bentoStart ? auraCss.slice(bentoStart, nextSectionStart) : auraCss.slice(bentoStart);
     expect(bentoCss).toContain('#2962ff');
     expect(bentoCss).not.toMatch(/#(?:eab308|f59e0b|fbbf24|fde047|d97706|b45309|ca8a04|92400e)/i);
   });

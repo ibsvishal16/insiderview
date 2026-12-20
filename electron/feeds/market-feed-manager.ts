@@ -37,13 +37,21 @@ import {
 } from './exness-rest-adapter';
 import { FyersRestAdapter, resolveFyersTarget } from './fyers-rest-adapter';
 import {
+  alignForexMultiHourBucketOpenMs,
   detectForexWeekdayGap,
+  getForexMultiHourBucketCloseMs,
+  getForexNyTradingDayStartMs,
   getLastForexMarketActiveMs,
+  isAlignedForexMultiHourOpenMs,
+  isForexClosedOrHolidayAtMs,
   isForexCrypto247Symbol,
   isForexMarketClosedAtMs,
+  isForexMultiHourIntervalMs,
+  isForexNySeries,
+  isIndianExchangeHolidayAtMs,
   sanitizeForexSeriesCandles,
 } from './forex-session-utils';
-import { getTimeframeDurationMs, resampleStoredCandles } from './timeframe-utils';
+import { alignTimeframeBucketOpenMs, getTimeframeDurationMs, resampleStoredCandles } from './timeframe-utils';
 import type { LiveEventBatcher } from './live-event-batcher';
 import type {
   CatalogInstrument,
@@ -178,82 +186,6 @@ function detectDesktopSeriesGap(
   return { hasGap: true, earliestGapStartMs, latestGapEndMs, missingBarsEstimate };
 }
 
-function trimDesktopToLatestContiguous(
-  candles: readonly StoredCandle[],
-  timeframe: string,
-  tfMs: number,
-  instrumentId: string,
-  symbol: string,
-  minRemaining = 5,
-): StoredCandle[] {
-  if (candles.length < 2 || tfMs <= 0) return [...candles];
-  for (let i = candles.length - 1; i >= 1; i -= 1) {
-    if (hasDesktopSeriesTimeGap(candles[i - 1].openTimeMs, candles[i].openTimeMs, timeframe, tfMs, instrumentId, symbol)) {
-      const tailLen = candles.length - i;
-      if (tailLen >= minRemaining) {
-        return candles.slice(i);
-      }
-      return [...candles];
-    }
-  }
-  return [...candles];
-}
-
-function normalizeDesktopCandleContinuity(
-  candles: readonly StoredCandle[],
-  timeframe: string,
-  tfMs: number,
-  instrumentId: string,
-  symbol: string,
-): StoredCandle[] {
-  if (candles.length < 2 || tfMs <= 0) return [...candles];
-  const tf = timeframe.trim();
-  const isFyers = instrumentId.startsWith('FYERS:');
-  const isForex = instrumentId.startsWith('EXNESS:') && !isForexCrypto247Symbol(symbol);
-  const isMonthlyOrYearly = tf === '1M' || tf === '12M';
-  const out: StoredCandle[] = [{ ...candles[0] }];
-
-  for (let i = 1; i < candles.length; i += 1) {
-    const prev = out[out.length - 1];
-    const cur = { ...candles[i] };
-    const diffMs = cur.openTimeMs - prev.openTimeMs;
-    const prevClose = prev.close;
-
-    if (prevClose > 0 && cur.open > 0 && cur.open !== prevClose && diffMs > 0) {
-      const gapRatio = Math.abs(cur.open - prevClose) / prevClose;
-      let shouldChain = false;
-
-      if (!isFyers && !isForex) {
-        // 24/7 Crypto (Binance, CoinDCX, BTCUSD/ETHUSD)
-        const maxContigMs = isMonthlyOrYearly ? 375 * 86_400_000 : tfMs * 1.5;
-        shouldChain = diffMs <= maxContigMs && gapRatio <= 0.025;
-      } else if (isForex) {
-        if (tfMs < 86_400_000) {
-          const maxIntraWeekMs = Math.max(tfMs * 1.5, 4 * 3_600_000);
-          shouldChain = diffMs <= maxIntraWeekMs && gapRatio <= 0.006;
-        } else if (tf === '1D' || tf === '1d') {
-          shouldChain = diffMs <= 36 * 3_600_000 && gapRatio <= 0.006;
-        }
-      } else if (isFyers) {
-        if (tfMs < 86_400_000 && diffMs <= tfMs * 1.5) {
-          const prevDay = Math.floor((prev.openTimeMs + IST_OFFSET_MS) / 86_400_000);
-          const curDay = Math.floor((cur.openTimeMs + IST_OFFSET_MS) / 86_400_000);
-          shouldChain = prevDay === curDay && gapRatio <= 0.008;
-        }
-      }
-
-      if (shouldChain) {
-        cur.open = prevClose;
-        cur.high = Math.max(cur.high, prevClose, cur.close);
-        cur.low = Math.min(cur.low, prevClose, cur.close);
-      }
-    }
-
-    out.push(cur);
-  }
-  return out;
-}
-
 export class MarketFeedManager {
   private readonly storage: StorageEngine;
   private readonly adapters: MarketFeedAdapter[];
@@ -285,6 +217,18 @@ export class MarketFeedManager {
   private readonly maxTradeWatermarkEntries = 256;
 
   private readonly inFlightLeases = new Set<string>();
+  private readonly inFlightBackgroundRefreshes = new Map<string, Promise<void>>();
+  private readonly activeSwitchControllers = new Map<string, AbortController>();
+  private inFlightHighPriorityLoads = 0;
+  private lastSwitchPerf: {
+    instrumentId: string;
+    timeframe: string;
+    path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK';
+    cacheMs: number;
+    reconcileMs: number;
+    networkMs: number;
+    totalMs: number;
+  } | null = null;
   private readonly leasesByInstrument = new Map<string, ActiveLeaseEntry[]>();
   private readonly instrumentMetaCache = new Map<string, { pipSize: number; pricePrecision: number }>();
   private readonly wsEngine: BinanceWsStreamEngine | null;
@@ -605,6 +549,7 @@ export class MarketFeedManager {
     this.liveBatcher?.setBeforeFlushHook(null);
     this.footprintAssembler.clear();
     this.activeLeases.clear();
+    this.latestLiveCandleByLease.clear();
     this.leasesByInstrument.clear();
     this.instrumentMetaCache.clear();
     this.inFlightLeases.clear();
@@ -817,6 +762,18 @@ export class MarketFeedManager {
     return null;
   }
 
+  private shouldSeedHotQuoteFromCandle(instrumentId: string, candle: StoredCandle, tfMs: number): boolean {
+    const existingHot = this.storage?.hotCache?.getQuote?.(instrumentId);
+    if (!existingHot) return true;
+    const nowMs = Date.now();
+    const isLastActiveOrRecent =
+      !candle.isComplete || nowMs - Math.max(candle.openTimeMs, candle.updatedAtMs) <= Math.max(tfMs * 1.5, 3_600_000);
+    if (!isLastActiveOrRecent) {
+      return false;
+    }
+    return !candle.isComplete || nowMs - existingHot.updatedAtMs > 5_000;
+  }
+
   private upsertHotQuote(params: {
     instrumentId: string;
     symbol: string;
@@ -824,15 +781,42 @@ export class MarketFeedManager {
     bid?: number;
     ask?: number;
   }): void {
-    const existing = this.storage.hotCache.getQuote(params.instrumentId);
-    const lastPrice = params.lastPrice ?? existing?.lastPrice ?? params.bid ?? params.ask ?? 0;
+    const existing = this.storage?.hotCache?.getQuote?.(params.instrumentId);
     const updatedAtMs = Date.now();
-    this.storage.hotCache.setQuote({
+    const hasExplicitBid = typeof params.bid === 'number' && Number.isFinite(params.bid) && params.bid > 0;
+    const hasExplicitAsk = typeof params.ask === 'number' && Number.isFinite(params.ask) && params.ask > 0;
+    const hasValidExistingSpread =
+      typeof existing?.bid === 'number' &&
+      Number.isFinite(existing.bid) &&
+      existing.bid > 0 &&
+      typeof existing?.ask === 'number' &&
+      Number.isFinite(existing.ask) &&
+      existing.ask > existing.bid;
+    const lastPrice = params.lastPrice ?? existing?.lastPrice ?? params.bid ?? params.ask ?? 0;
+
+    let nextBid: number | undefined;
+    let nextAsk: number | undefined;
+    if (hasExplicitBid || hasExplicitAsk) {
+      const candidateBid = hasExplicitBid ? params.bid : hasValidExistingSpread ? existing!.bid : undefined;
+      const candidateAsk = hasExplicitAsk ? params.ask : hasValidExistingSpread ? existing!.ask : undefined;
+      if (candidateBid !== undefined && candidateAsk !== undefined && candidateAsk > candidateBid) {
+        nextBid = candidateBid;
+        nextAsk = candidateAsk;
+      }
+    } else if (hasValidExistingSpread && existing && updatedAtMs - existing.updatedAtMs <= 10_000) {
+      const spreadSpan = existing.ask! - existing.bid!;
+      if (lastPrice <= 0 || Math.abs(lastPrice - existing.lastPrice) <= Math.max(spreadSpan * 2, existing.lastPrice * 0.0005)) {
+        nextBid = existing.bid;
+        nextAsk = existing.ask;
+      }
+    }
+
+    this.storage?.hotCache?.setQuote?.({
       instrumentId: params.instrumentId,
       symbol: params.symbol,
       lastPrice,
-      bid: params.bid ?? existing?.bid,
-      ask: params.ask ?? existing?.ask,
+      bid: nextBid,
+      ask: nextAsk,
       changeAbs: existing?.changeAbs ?? 0,
       changePercent: existing?.changePercent ?? 0,
       volume24h: existing?.volume24h ?? 0,
@@ -844,8 +828,7 @@ export class MarketFeedManager {
         symbol: params.symbol,
         ltp: lastPrice,
         lastPrice,
-        bid: params.bid ?? existing?.bid ?? lastPrice,
-        ask: params.ask ?? existing?.ask ?? lastPrice,
+        ...(nextBid !== undefined && nextAsk !== undefined ? { bid: nextBid, ask: nextAsk } : {}),
         timestampMs: updatedAtMs,
       });
     }
@@ -1127,8 +1110,11 @@ export class MarketFeedManager {
     targetBars: number;
     startTimeMs?: number;
     endTimeMs?: number;
+    forceRefresh?: boolean;
+    priority?: 'high' | 'low';
+    signal?: AbortSignal;
   }): Promise<StoredCandle[]> {
-    const { adapter, instrumentId, symbol, timeframe, tfMs, targetBars, startTimeMs, endTimeMs } = params;
+    const { adapter, instrumentId, symbol, timeframe, tfMs, targetBars, startTimeMs, endTimeMs, forceRefresh, priority, signal } = params;
     const isFyers = instrumentId.startsWith('FYERS:');
     const isExness = instrumentId.startsWith('EXNESS:');
     // FyersRestAdapter natively performs 90d/355d multi-window chunking; ExnessRestAdapter
@@ -1149,6 +1135,9 @@ export class MarketFeedManager {
         limit: Math.min(targetBars, singleRequestMax),
         startTimeMs,
         endTimeMs,
+        ...(forceRefresh !== undefined ? { forceRefresh } : {}),
+        ...(priority ? { priority } : {}),
+        ...(signal ? { signal } : {}),
       });
     }
 
@@ -1194,6 +1183,8 @@ export class MarketFeedManager {
               limit: w.limit,
               startTimeMs: w.start,
               endTimeMs: w.end,
+              ...(priority ? { priority } : {}),
+              ...(signal ? { signal } : {}),
             })
             .then((candles) => ({ candles }))
             .catch((error: unknown) => {
@@ -1224,6 +1215,638 @@ export class MarketFeedManager {
     return Array.from(byOpenMs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
   }
 
+  public cancelPendingCandleLoads(ownerId: string): void {
+    const existing = this.activeSwitchControllers.get(ownerId);
+    if (existing) {
+      this.activeSwitchControllers.delete(ownerId);
+      existing.abort();
+    }
+  }
+
+  public async waitForBackgroundRefreshes(): Promise<void> {
+    if (this.inFlightBackgroundRefreshes.size === 0) return;
+    await Promise.allSettled(Array.from(this.inFlightBackgroundRefreshes.values()));
+  }
+
+  public getLastSwitchPerf() {
+    return this.lastSwitchPerf;
+  }
+
+  private recordSwitchPerf(perf: {
+    instrumentId: string;
+    timeframe: string;
+    path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK';
+    cacheMs: number;
+    reconcileMs: number;
+    networkMs: number;
+    totalMs: number;
+  }): void {
+    this.lastSwitchPerf = perf;
+    if (process.env.INSIDERVIEW_PERF_LOG === '1') {
+      console.debug(
+        `[TF-Switch-Perf] ${perf.instrumentId} ${perf.timeframe} path=${perf.path} cacheMs=${perf.cacheMs.toFixed(1)} reconcileMs=${perf.reconcileMs.toFixed(1)} networkMs=${perf.networkMs.toFixed(1)} totalMs=${perf.totalMs.toFixed(1)}`,
+      );
+    }
+  }
+
+  private createExternalSignalError(): Error {
+    const err = new Error('Timeframe switch aborted (superseded)');
+    err.name = 'AbortError';
+    return err;
+  }
+
+  private async reconcileForexLocalSlice(params: {
+    candles: StoredCandle[];
+    instrumentId: string;
+    symbol: string;
+    timeframe: string;
+    tfMs: number;
+    limit: number;
+    nowForHeal: number;
+  }): Promise<StoredCandle[]> {
+    const { instrumentId, symbol, timeframe, tfMs, limit, nowForHeal } = params;
+    let outCandles = params.candles;
+
+    const loadCleanLocalSeries = async (
+      targetTf: '1m' | '15m' | '1h' | '4h',
+      stepMs: number,
+      startMs: number,
+      reqLimit: number,
+    ): Promise<StoredCandle[]> => {
+      const hotRows = this.storage.hotCache?.getRecentCandles?.(instrumentId, targetTf, reqLimit);
+      const isHydrated = Boolean(this.storage.hotCache?.isCandleSeriesHydrated?.(instrumentId, targetTf));
+      if (
+        hotRows &&
+        hotRows.length > 0 &&
+        (isHydrated || startMs <= 0 || hotRows[0].openTimeMs <= startMs + stepMs * 2)
+      ) {
+        const sliced = startMs > 0 ? hotRows.filter((r) => r.openTimeMs >= startMs) : hotRows;
+        if (sliced.length > 0) {
+          return sanitizeForexSeriesCandles(sliced, targetTf, stepMs, symbol).candles;
+        }
+      }
+      const res = await this.storage.getCandles({
+        instrumentId,
+        symbol,
+        timeframe: targetTf,
+        limit: reqLimit,
+        startTimeMs: startMs > 0 ? startMs : undefined,
+      });
+      if (res.candles.length === 0) return [];
+      return sanitizeForexSeriesCandles(res.candles, targetTf, stepMs, symbol).candles;
+    };
+
+    const isSubHourTf = tfMs < 3_600_000;
+    const isHourlyTf = tfMs === 3_600_000;
+    const isMultiHourTf = isForexMultiHourIntervalMs(tfMs);
+
+    if (isSubHourTf) {
+      const postGap = detectForexWeekdayGap(outCandles, tfMs, symbol);
+      const tailLatestMs = outCandles.length > 0 ? outCandles[outCandles.length - 1].openTimeMs : 0;
+      const currentSubBucketMs = Math.floor(nowForHeal / tfMs) * tfMs;
+      const needs1mHeal =
+        outCandles.length === 0 ||
+        postGap.hasGap ||
+        tailLatestMs < currentSubBucketMs ||
+        nowForHeal - tailLatestMs > tfMs * 2;
+      if (needs1mHeal) {
+        try {
+          const healStartMs = postGap.hasGap
+            ? Math.max(0, postGap.earliestGapStartMs - tfMs)
+            : tailLatestMs > 0
+              ? Math.max(0, Math.min(tailLatestMs, currentSubBucketMs) - tfMs * 2)
+              : Math.max(0, nowForHeal - Math.min(limit, 500) * tfMs);
+          const est1mBars = Math.min(25_000, Math.max(500, Math.ceil((nowForHeal - healStartMs) / 60_000) + 120));
+          const clean1m = await loadCleanLocalSeries('1m', 60_000, healStartMs, est1mBars);
+          if (clean1m.length > 0) {
+            const derived = sanitizeForexSeriesCandles(
+              resampleStoredCandles(clean1m, timeframe, tfMs, nowForHeal, 0, 'FOREX_NY'),
+              timeframe,
+              tfMs,
+              symbol,
+            ).candles;
+            if (derived.length > 0) {
+              const mergedMap = new Map<number, StoredCandle>();
+              for (const c of outCandles) mergedMap.set(c.openTimeMs, c);
+              const newlyHealed: StoredCandle[] = [];
+              for (const d of derived) {
+                const prev = mergedMap.get(d.openTimeMs);
+                if (!prev || d.openTimeMs >= tailLatestMs || d.openTimeMs >= currentSubBucketMs || postGap.hasGap) {
+                  const bar: StoredCandle = prev
+                    ? {
+                        ...d,
+                        high: Math.max(prev.high, d.high),
+                        low: Math.min(prev.low, d.low),
+                        volume: Math.max(prev.volume, d.volume),
+                        source: prev.source || 'derived_1m',
+                      }
+                    : { ...d, source: 'derived_1m' };
+                  mergedMap.set(d.openTimeMs, bar);
+                  newlyHealed.push(bar);
+                }
+              }
+              if (newlyHealed.length > 0) {
+                this.storage.ingestCandles(newlyHealed);
+              }
+              outCandles = Array.from(mergedMap.values())
+                .sort((a, b) => a.openTimeMs - b.openTimeMs)
+                .slice(-limit);
+            }
+          }
+        } catch {
+          // Optional self-heal only
+        }
+      }
+    } else if (isHourlyTf && !isForexCrypto247Symbol(symbol)) {
+      try {
+        const currentHourOpenMs = Math.floor(nowForHeal / 3_600_000) * 3_600_000;
+        const tailLatestMs = outCandles.length > 0 ? outCandles[outCandles.length - 1].openTimeMs : 0;
+        const postGap = detectForexWeekdayGap(outCandles, 3_600_000, symbol);
+        const healStartMs = postGap.hasGap
+          ? Math.max(0, postGap.earliestGapStartMs - 3_600_000)
+          : tailLatestMs > 0
+            ? Math.max(0, Math.min(tailLatestMs, currentHourOpenMs) - 3_600_000)
+            : Math.max(0, currentHourOpenMs - 4 * 3_600_000);
+        const est1mBars = Math.min(10_000, Math.max(240, Math.ceil((nowForHeal - healStartMs) / 60_000) + 60));
+        const [clean1m, clean15m] = await Promise.all([
+          loadCleanLocalSeries('1m', 60_000, healStartMs, est1mBars),
+          loadCleanLocalSeries('15m', 900_000, healStartMs, 256),
+        ]);
+        const mergedMap = new Map<number, StoredCandle>();
+        for (const c of outCandles) mergedMap.set(c.openTimeMs, c);
+        const newlyHealed = new Map<number, StoredCandle>();
+
+        if (clean1m.length > 0) {
+          const derived1h = sanitizeForexSeriesCandles(
+            resampleStoredCandles(clean1m, '1h', 3_600_000, nowForHeal, 0, 'FOREX_NY'),
+            '1h',
+            3_600_000,
+            symbol,
+          ).candles;
+          for (const d of derived1h) {
+            const prev = mergedMap.get(d.openTimeMs);
+            if (!prev || d.openTimeMs >= currentHourOpenMs || d.openTimeMs > tailLatestMs || postGap.hasGap) {
+              const bar: StoredCandle = prev
+                ? {
+                    ...d,
+                    high: Math.max(prev.high, d.high),
+                    low: Math.min(prev.low, d.low),
+                    volume: Math.max(prev.volume, d.volume),
+                    source: prev.source || 'dukascopy_ecn',
+                  }
+                : { ...d, source: 'dukascopy_ecn' };
+              mergedMap.set(d.openTimeMs, bar);
+              newlyHealed.set(d.openTimeMs, bar);
+            }
+          }
+        }
+
+        if (clean15m.length > 0) {
+          const byHour15m = new Map<number, StoredCandle[]>();
+          for (const c15 of clean15m) {
+            const hOpen = Math.floor(c15.openTimeMs / 3_600_000) * 3_600_000;
+            const arr = byHour15m.get(hOpen) ?? [];
+            arr.push(c15);
+            byHour15m.set(hOpen, arr);
+          }
+          for (const [hOpen, subList] of byHour15m.entries()) {
+            subList.sort((a, b) => a.openTimeMs - b.openTimeMs);
+            let hi = -Infinity;
+            let lo = Infinity;
+            let volSum = 0;
+            for (const s of subList) {
+              if (s.high > hi) hi = s.high;
+              if (s.low < lo) lo = s.low;
+              if (Number.isFinite(s.volume) && s.volume > 0) volSum += s.volume;
+            }
+            const existing = mergedMap.get(hOpen);
+            if (existing) {
+              const nextHigh = Math.max(existing.high, hi);
+              const nextLow = Math.min(existing.low, lo);
+              if (nextHigh !== existing.high || nextLow !== existing.low) {
+                const updated: StoredCandle = {
+                  ...existing,
+                  high: nextHigh,
+                  low: nextLow,
+                  updatedAtMs: Math.max(existing.updatedAtMs, nowForHeal),
+                };
+                mergedMap.set(hOpen, updated);
+                newlyHealed.set(hOpen, updated);
+              }
+            } else if (subList[0].openTimeMs === hOpen && (hOpen >= currentHourOpenMs || subList.length >= 4)) {
+              const synth: StoredCandle = {
+                ...subList[0],
+                timeframe: '1h',
+                openTimeMs: hOpen,
+                open: subList[0].open,
+                high: hi,
+                low: lo,
+                close: subList[subList.length - 1].close,
+                volume: volSum,
+                isComplete: hOpen + 3_600_000 <= nowForHeal,
+                updatedAtMs: nowForHeal,
+                source: 'dukascopy_ecn',
+              };
+              mergedMap.set(hOpen, synth);
+              newlyHealed.set(hOpen, synth);
+            }
+          }
+        }
+
+        if (newlyHealed.size > 0) {
+          const toIngest = Array.from(newlyHealed.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+          this.storage.ingestCandles(toIngest);
+          outCandles = Array.from(mergedMap.values())
+            .sort((a, b) => a.openTimeMs - b.openTimeMs)
+            .slice(-limit);
+        }
+      } catch {
+        // Optional 1h cross-timeframe reconciliation
+      }
+    } else if (isMultiHourTf && !isForexCrypto247Symbol(symbol)) {
+      try {
+        const currentMultiOpenMs = alignForexMultiHourBucketOpenMs(nowForHeal, tfMs);
+        const earliestMs =
+          outCandles.length > 0
+            ? Math.max(0, alignForexMultiHourBucketOpenMs(outCandles[0].openTimeMs, tfMs) - tfMs)
+            : Math.max(0, nowForHeal - Math.min(limit, 500) * tfMs);
+        const est1hBars = Math.min(12_000, Math.max(200, Math.ceil((nowForHeal - earliestMs) / 3_600_000) + 48));
+        const tailStartMs = Math.max(0, currentMultiOpenMs - 3_600_000);
+        const [clean1h, tail1m, tail15m] = await Promise.all([
+          loadCleanLocalSeries('1h', 3_600_000, earliestMs, est1hBars),
+          loadCleanLocalSeries('1m', 60_000, tailStartMs, 600),
+          loadCleanLocalSeries('15m', 900_000, tailStartMs, 64),
+        ]);
+        const deduped1h = new Map<number, StoredCandle>();
+        for (const h of [...clean1h].sort(
+          (a, b) => a.openTimeMs - b.openTimeMs || (a.updatedAtMs || 0) - (b.updatedAtMs || 0),
+        )) {
+          deduped1h.set(Math.floor(h.openTimeMs / 3_600_000) * 3_600_000, h);
+        }
+
+        const currentHourOpenMs = Math.floor(nowForHeal / 3_600_000) * 3_600_000;
+        if (tail1m.length > 0) {
+          const derivedTail1h = sanitizeForexSeriesCandles(
+            resampleStoredCandles(tail1m, '1h', 3_600_000, nowForHeal, 0, 'FOREX_NY'),
+            '1h',
+            3_600_000,
+            symbol,
+          ).candles;
+          for (const d of derivedTail1h) {
+            if (d.openTimeMs < currentMultiOpenMs) continue;
+            const prev = deduped1h.get(d.openTimeMs);
+            if (!prev || d.openTimeMs >= currentHourOpenMs) {
+              deduped1h.set(
+                d.openTimeMs,
+                prev
+                  ? {
+                      ...d,
+                      high: Math.max(prev.high, d.high),
+                      low: Math.min(prev.low, d.low),
+                      volume: Math.max(prev.volume, d.volume),
+                      source: prev.source || 'dukascopy_ecn',
+                    }
+                  : { ...d, source: 'dukascopy_ecn' },
+              );
+            }
+          }
+        }
+        if (tail15m.length > 0) {
+          const byHour15m = new Map<number, StoredCandle[]>();
+          for (const c15 of tail15m) {
+            if (c15.openTimeMs < currentMultiOpenMs) continue;
+            const hOpen = Math.floor(c15.openTimeMs / 3_600_000) * 3_600_000;
+            const arr = byHour15m.get(hOpen) ?? [];
+            arr.push(c15);
+            byHour15m.set(hOpen, arr);
+          }
+          for (const [hOpen, subList] of byHour15m.entries()) {
+            subList.sort((a, b) => a.openTimeMs - b.openTimeMs);
+            let hi = -Infinity;
+            let lo = Infinity;
+            let volSum = 0;
+            for (const s of subList) {
+              if (s.high > hi) hi = s.high;
+              if (s.low < lo) lo = s.low;
+              if (Number.isFinite(s.volume) && s.volume > 0) volSum += s.volume;
+            }
+            const existing = deduped1h.get(hOpen);
+            if (existing) {
+              if (hi > existing.high || lo < existing.low) {
+                deduped1h.set(hOpen, {
+                  ...existing,
+                  high: Math.max(existing.high, hi),
+                  low: Math.min(existing.low, lo),
+                });
+              }
+            } else if (subList[0].openTimeMs === hOpen && (hOpen >= currentHourOpenMs || subList.length >= 4)) {
+              deduped1h.set(hOpen, {
+                ...subList[0],
+                timeframe: '1h',
+                openTimeMs: hOpen,
+                open: subList[0].open,
+                high: hi,
+                low: lo,
+                close: subList[subList.length - 1].close,
+                volume: volSum,
+                isComplete: hOpen + 3_600_000 <= nowForHeal,
+                updatedAtMs: nowForHeal,
+                source: 'dukascopy_ecn',
+              });
+            }
+          }
+        }
+
+        if (deduped1h.size > 0) {
+          const expectedHoursPerBucket = Math.max(1, Math.round(tfMs / 3_600_000));
+          const buckets = new Map<
+            number,
+            { candle: StoredCandle; hourCount: number; minHourMs: number; closeMs: number }
+          >();
+          for (const h of Array.from(deduped1h.values()).sort((a, b) => a.openTimeMs - b.openTimeMs)) {
+            const bucketOpen = alignForexMultiHourBucketOpenMs(h.openTimeMs, tfMs);
+            const bucketCloseMs = getForexMultiHourBucketCloseMs(h.openTimeMs, tfMs);
+            const existing = buckets.get(bucketOpen);
+            if (!existing) {
+              buckets.set(bucketOpen, {
+                candle: {
+                  ...h,
+                  timeframe,
+                  openTimeMs: bucketOpen,
+                  isComplete: bucketCloseMs <= nowForHeal,
+                  updatedAtMs: nowForHeal,
+                  source: 'dukascopy_ecn',
+                },
+                hourCount: 1,
+                minHourMs: h.openTimeMs,
+                closeMs: bucketCloseMs,
+              });
+            } else {
+              const cur = existing.candle;
+              cur.high = Math.max(cur.high, h.high);
+              cur.low = Math.min(cur.low, h.low);
+              cur.close = h.close;
+              cur.volume += Number.isFinite(h.volume) && h.volume > 0 ? h.volume : 0;
+              if (typeof h.buyVolume === 'number') {
+                cur.buyVolume = (cur.buyVolume ?? 0) + h.buyVolume;
+              }
+              if (typeof h.sellVolume === 'number') {
+                cur.sellVolume = (cur.sellVolume ?? 0) + h.sellVolume;
+              }
+              if (typeof h.tradeCount === 'number' || typeof cur.tradeCount === 'number') {
+                cur.tradeCount = (cur.tradeCount ?? 0) + (h.tradeCount ?? 0);
+              }
+              cur.isComplete = bucketCloseMs <= nowForHeal;
+              cur.updatedAtMs = nowForHeal;
+              existing.hourCount += 1;
+              if (h.openTimeMs < existing.minHourMs) {
+                existing.minHourMs = h.openTimeMs;
+              }
+            }
+          }
+          const completeDerived = sanitizeForexSeriesCandles(
+            Array.from(buckets.values())
+              .filter(
+                (b) =>
+                  b.hourCount >= expectedHoursPerBucket ||
+                  (b.closeMs > nowForHeal && b.minHourMs === b.candle.openTimeMs),
+              )
+              .map((b) => b.candle),
+            timeframe,
+            tfMs,
+            symbol,
+          ).candles;
+          if (completeDerived.length > 0) {
+            const mergedMap = new Map<number, StoredCandle>();
+            const purgedOverlapTimes: number[] = [];
+            for (const c of outCandles) {
+              if (isAlignedForexMultiHourOpenMs(c.openTimeMs, tfMs)) {
+                mergedMap.set(c.openTimeMs, c);
+              } else {
+                purgedOverlapTimes.push(c.openTimeMs);
+              }
+            }
+            const toPersist: StoredCandle[] = [];
+            let applied = purgedOverlapTimes.length > 0;
+            for (const d of completeDerived) {
+              const dClose = getForexMultiHourBucketCloseMs(d.openTimeMs, tfMs);
+              for (const [existingKey, existingBar] of mergedMap.entries()) {
+                if (
+                  existingKey !== d.openTimeMs &&
+                  existingBar.openTimeMs < dClose &&
+                  existingBar.openTimeMs + tfMs > d.openTimeMs
+                ) {
+                  mergedMap.delete(existingKey);
+                  purgedOverlapTimes.push(existingKey);
+                  applied = true;
+                }
+              }
+              const prev = mergedMap.get(d.openTimeMs);
+              if (
+                !prev ||
+                prev.open !== d.open ||
+                prev.high !== d.high ||
+                prev.low !== d.low ||
+                prev.close !== d.close ||
+                prev.isComplete !== d.isComplete
+              ) {
+                toPersist.push(d);
+              }
+              mergedMap.set(d.openTimeMs, d);
+              applied = true;
+            }
+            if (purgedOverlapTimes.length > 0) {
+              const storageAny = this.storage as {
+                purgeMisalignedSeriesCandles?: (
+                  instrumentId: string,
+                  timeframe: string,
+                  openTimesMs: readonly number[],
+                ) => Promise<number>;
+              };
+              if (typeof storageAny.purgeMisalignedSeriesCandles === 'function') {
+                void storageAny
+                  .purgeMisalignedSeriesCandles(instrumentId, timeframe, purgedOverlapTimes)
+                  .catch(() => {});
+              }
+            }
+            if (toPersist.length > 0) {
+              this.storage.ingestCandles(toPersist);
+            }
+            if (applied) {
+              outCandles = Array.from(mergedMap.values())
+                .sort((a, b) => a.openTimeMs - b.openTimeMs)
+                .slice(-limit);
+            }
+          }
+        }
+      } catch {
+        // Optional canonical 1h reconciliation
+      }
+    } else if (tfMs === 86_400_000 && !isForexCrypto247Symbol(symbol)) {
+      try {
+        const daySessionStartMs = getForexNyTradingDayStartMs(nowForHeal);
+        const currentDayOpenMs = alignTimeframeBucketOpenMs(nowForHeal, '1D', 86_400_000, 0, 'FOREX_NY');
+        const [raw1h, raw4h, clean15m, clean1m] = await Promise.all([
+          loadCleanLocalSeries('1h', 3_600_000, daySessionStartMs, 48),
+          loadCleanLocalSeries('4h', 14_400_000, daySessionStartMs, 16),
+          loadCleanLocalSeries('15m', 900_000, daySessionStartMs, 160),
+          loadCleanLocalSeries('1m', 60_000, Math.max(daySessionStartMs, nowForHeal - 4 * 3_600_000), 360),
+        ]);
+
+        const clean1h = raw1h.filter((c) => c.openTimeMs >= daySessionStartMs && c.openTimeMs <= nowForHeal);
+        const clean4h = raw4h.filter(
+          (c) =>
+            c.openTimeMs >= daySessionStartMs &&
+            c.openTimeMs <= nowForHeal &&
+            isAlignedForexMultiHourOpenMs(c.openTimeMs, 14_400_000),
+        );
+        const session15m = clean15m.filter((c) => c.openTimeMs >= daySessionStartMs && c.openTimeMs <= nowForHeal);
+        const session1m = clean1m.filter((c) => c.openTimeMs >= daySessionStartMs && c.openTimeMs <= nowForHeal);
+
+        const byHour = new Map<number, StoredCandle>();
+        for (const h of clean1h) {
+          const hOpen = Math.floor(h.openTimeMs / 3_600_000) * 3_600_000;
+          byHour.set(hOpen, h);
+        }
+        const mergeSubDailySource = (bars: readonly StoredCandle[], stepMs: number) => {
+          const derived1h = sanitizeForexSeriesCandles(
+            resampleStoredCandles(bars, '1h', 3_600_000, nowForHeal, 0, 'FOREX_NY'),
+            '1h',
+            3_600_000,
+            symbol,
+          ).candles;
+          const currentHourOpenMs = Math.floor(nowForHeal / 3_600_000) * 3_600_000;
+          for (const d of derived1h) {
+            if (d.openTimeMs < daySessionStartMs || d.openTimeMs > nowForHeal) continue;
+            const prev = byHour.get(d.openTimeMs);
+            if (!prev) {
+              if (d.openTimeMs >= currentHourOpenMs || stepMs <= 60_000 || d.openTimeMs > (clean1h[clean1h.length - 1]?.openTimeMs ?? 0)) {
+                byHour.set(d.openTimeMs, { ...d, source: 'dukascopy_ecn' });
+              }
+            } else if (d.openTimeMs >= currentHourOpenMs) {
+              byHour.set(d.openTimeMs, {
+                ...prev,
+                high: Math.max(prev.high, d.high),
+                low: Math.min(prev.low, d.low),
+                close: d.close,
+                volume: Math.max(prev.volume, d.volume),
+              });
+            }
+          }
+        };
+        if (session15m.length > 0) mergeSubDailySource(session15m, 900_000);
+        if (session1m.length > 0) mergeSubDailySource(session1m, 60_000);
+
+        const envelopeBars: StoredCandle[] = [...byHour.values(), ...clean4h];
+        if (envelopeBars.length > 0) {
+          const timeline1h = Array.from(byHour.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+          const fallbackTimeline = clean4h.length > 0 ? clean4h : session15m.length > 0 ? session15m : session1m;
+          const openBarCandidates = [
+            ...(timeline1h.length > 0 ? [timeline1h[0]] : []),
+            ...(clean4h.length > 0 ? [clean4h[0]] : []),
+            ...(session15m.length > 0 ? [session15m[0]] : []),
+            ...(session1m.length > 0 ? [session1m[0]] : []),
+          ].sort((a, b) => a.openTimeMs - b.openTimeMs);
+
+          const closeCandidates: Array<{ bar: StoredCandle; endMs: number; rank: number }> = [
+            ...clean4h.map((b) => ({ bar: b, endMs: getForexMultiHourBucketCloseMs(b.openTimeMs, 14_400_000), rank: 1 })),
+            ...timeline1h.map((b) => ({ bar: b, endMs: b.openTimeMs + 3_600_000, rank: 2 })),
+            ...session15m.map((b) => ({ bar: b, endMs: b.openTimeMs + 900_000, rank: 3 })),
+            ...session1m.map((b) => ({ bar: b, endMs: b.openTimeMs + 60_000, rank: 4 })),
+          ].sort((a, b) => b.endMs - a.endMs || (b.bar.updatedAtMs || 0) - (a.bar.updatedAtMs || 0) || b.rank - a.rank);
+
+          let maxHigh = -Infinity;
+          let minLow = Infinity;
+          for (const b of envelopeBars) {
+            if (b.high > maxHigh) maxHigh = b.high;
+            if (b.low < minLow) minLow = b.low;
+          }
+          const summedVol = (timeline1h.length > 0 ? timeline1h : fallbackTimeline).reduce(
+            (acc, b) => acc + (Number.isFinite(b.volume) && b.volume > 0 ? b.volume : 0),
+            0,
+          );
+          const existingToday = outCandles.find((c) => c.openTimeMs === currentDayOpenMs);
+          const reconciledOpen =
+            existingToday && existingToday.open > 0
+              ? existingToday.open
+              : (openBarCandidates[0]?.open ?? closeCandidates[0].bar.open);
+          const latestClose = closeCandidates[0].bar.close;
+          const reconciledDaily: StoredCandle = {
+            instrumentId,
+            symbol,
+            provider: existingToday?.provider ?? envelopeBars[0].provider,
+            productType: existingToday?.productType ?? envelopeBars[0].productType,
+            timeframe,
+            openTimeMs: currentDayOpenMs,
+            open: reconciledOpen,
+            high: Math.max(reconciledOpen, existingToday?.high ?? -Infinity, maxHigh),
+            low: Math.min(reconciledOpen, existingToday?.low ?? Infinity, minLow),
+            close: latestClose,
+            volume: Math.max(existingToday?.volume ?? 0, summedVol),
+            tradeCount: existingToday?.tradeCount ?? 0,
+            isComplete: false,
+            source: existingToday?.source ?? 'dukascopy_ecn',
+            updatedAtMs: Math.max(existingToday?.updatedAtMs ?? 0, nowForHeal),
+          };
+
+          const needsUpdate =
+            !existingToday ||
+            existingToday.high !== reconciledDaily.high ||
+            existingToday.low !== reconciledDaily.low ||
+            existingToday.close !== reconciledDaily.close ||
+            existingToday.volume !== reconciledDaily.volume ||
+            existingToday.isComplete;
+          if (needsUpdate) {
+            this.storage.ingestCandles([reconciledDaily]);
+            const nextMap = new Map<number, StoredCandle>();
+            for (const c of outCandles) nextMap.set(c.openTimeMs, c);
+            nextMap.set(currentDayOpenMs, reconciledDaily);
+            outCandles = Array.from(nextMap.values())
+              .sort((a, b) => a.openTimeMs - b.openTimeMs)
+              .slice(-limit);
+          }
+        }
+      } catch {
+        // Optional local 1D cross-timeframe reconciliation
+      }
+    }
+
+    return outCandles;
+  }
+
+  public isUpstreamRateLimited(instrumentIdOrSymbol?: string): boolean {
+    const exnessAdapter = this.adapters.find((a) => a.id === 'EXNESS_API') as
+      | (MarketFeedAdapter & { getDukascopyRateLimitRemainingMs?: () => number })
+      | undefined;
+    if (
+      exnessAdapter &&
+      typeof exnessAdapter.getDukascopyRateLimitRemainingMs === 'function' &&
+      exnessAdapter.getDukascopyRateLimitRemainingMs() > 0
+    ) {
+      if (
+        !instrumentIdOrSymbol ||
+        /^(?:EXNESS|DUKASCOPY|FOREX)/i.test(instrumentIdOrSymbol.trim())
+      ) {
+        return true;
+      }
+    }
+    const nowMs = Date.now();
+    for (const lease of this.activeLeases.values()) {
+      if (
+        lease.nextRetryAtMs > nowMs &&
+        /(?:429|-360|rate[- ]?limit|too many requests|paused until)/i.test(lease.lastError ?? '')
+      ) {
+        if (
+          !instrumentIdOrSymbol ||
+          lease.instrumentId.toUpperCase() === instrumentIdOrSymbol.trim().toUpperCase()
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   public async getCandles(params: {
     instrumentId?: string;
     symbol: string;
@@ -1233,6 +1856,10 @@ export class MarketFeedManager {
     endTimeMs?: number;
     autoBackfill?: boolean;
     forceRefresh?: boolean;
+    ownerId?: string;
+    staleWhileRevalidate?: boolean;
+    priority?: 'high' | 'low';
+    signal?: AbortSignal;
   }): Promise<{
     instrumentId: string;
     symbol: string;
@@ -1243,12 +1870,51 @@ export class MarketFeedManager {
     candles: StoredCandle[];
     hasMoreBefore: boolean;
     error?: string;
+    perf?: {
+      path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK';
+      cacheMs: number;
+      reconcileMs: number;
+      networkMs: number;
+      totalMs: number;
+    };
   }> {
+    const perfStartMs = performance.now();
     const instrumentId = this.normalizeInstrumentId(params.instrumentId, params.symbol);
     const symbol = this.extractSymbolFromInstrumentId(instrumentId, params.symbol);
     const limit = Math.max(1, Math.min(50_000, Math.floor(params.limit ?? 500)));
     const isUnbounded = (!params.startTimeMs || params.startTimeMs <= 0) && (!params.endTimeMs || params.endTimeMs <= 0);
     const tfMs = getTimeframeMs(params.timeframe);
+
+    let ownerController: AbortController | null = null;
+    if (params.ownerId) {
+      const prevController = this.activeSwitchControllers.get(params.ownerId);
+      if (prevController) {
+        prevController.abort();
+      }
+      ownerController = new AbortController();
+      this.activeSwitchControllers.set(params.ownerId, ownerController);
+    }
+
+    const effectiveSignal = ownerController
+      ? ownerController.signal
+      : params.signal;
+    if (params.signal && ownerController) {
+      if (params.signal.aborted) {
+        ownerController.abort();
+      } else {
+        params.signal.addEventListener('abort', () => ownerController?.abort(), { once: true });
+      }
+    }
+
+    const isLowPriorityRequest = params.priority === 'low';
+    if (!isLowPriorityRequest) {
+      this.inFlightHighPriorityLoads += 1;
+    }
+
+    try {
+    if (effectiveSignal?.aborted) {
+      throw this.createExternalSignalError();
+    }
 
     let local = await this.storage.getCandles({
       instrumentId,
@@ -1260,6 +1926,8 @@ export class MarketFeedManager {
     });
 
     const isExnessSeries = instrumentId.startsWith('EXNESS:');
+    const isForexNy = isForexNySeries(instrumentId) || isForexNySeries(symbol);
+    const isForexCleanupSeries = isExnessSeries || isForexNy;
     const isFyersSeries = instrumentId.startsWith('FYERS:');
     const standardNativeTfs = new Set(['1s', '1m', '5m', '15m', '30m', '1h', '4h', '1D', '1W', '1M']);
     const isCustomIntradayTf =
@@ -1267,21 +1935,30 @@ export class MarketFeedManager {
       !standardNativeTfs.has(params.timeframe.trim()) &&
       tfMs > 60_000 &&
       tfMs < 86_400_000;
-    const sanitizeExnessAligned = (candles: StoredCandle[]): { candles: StoredCandle[]; hadOffGrid: boolean } => {
+    const useForexNyMultiHour =
+      isForexCleanupSeries && !isForexCrypto247Symbol(symbol) && isForexMultiHourIntervalMs(tfMs);
+
+    const sanitizeExnessAligned = (
+      candles: StoredCandle[],
+    ): { candles: StoredCandle[]; hadOffGrid: boolean; purgedOpenTimes: number[] } => {
       if (candles.length === 0) {
-        return { candles, hadOffGrid: false };
+        return { candles, hadOffGrid: false, purgedOpenTimes: [] };
       }
       const tfTrim = params.timeframe.trim();
       // Drop off-grid non-Monday 1W bars (e.g. legacy Thursday weekly rows that create artificial gaps)
       if (tfTrim === '1W' || tfTrim === '1w') {
         const mondayBars = candles.filter((c) => new Date(c.openTimeMs).getUTCDay() === 1);
         if (mondayBars.length > 0 && mondayBars.length < candles.length) {
-          return { candles: mondayBars, hadOffGrid: true };
+          const mondayBad = candles
+            .filter((c) => new Date(c.openTimeMs).getUTCDay() !== 1)
+            .map((c) => c.openTimeMs);
+          return { candles: mondayBars, hadOffGrid: true, purgedOpenTimes: mondayBad };
         }
       }
       // Prevent mixed-source Dukascopy/Binance price jumps on 24/7 Exness BTCUSD/ETHUSD
       let workingCandles = candles;
       let droppedMixedSource = false;
+      const purgedOpenTimes: number[] = [];
       if (isExnessSeries && isForexCrypto247Symbol(symbol)) {
         const hasBinance = candles.some((c) => c.source === 'binance_rest' || c.source === 'binance_ws');
         if (hasBinance) {
@@ -1292,88 +1969,235 @@ export class MarketFeedManager {
           }
         }
       }
-      if ((!isExnessSeries && !isCustomIntradayTf) || tfMs <= 0 || tfMs > 86_400_000) {
-        return { candles: workingCandles, hadOffGrid: droppedMixedSource };
+      if ((!isForexCleanupSeries && !isCustomIntradayTf) || tfMs <= 0 || tfMs > 86_400_000) {
+        return { candles: workingCandles, hadOffGrid: droppedMixedSource, purgedOpenTimes };
       }
-      if (!isExnessSeries && isCustomIntradayTf) {
+      if (!isForexCleanupSeries && isCustomIntradayTf) {
         // For non-Exness custom intraday timeframes (e.g. 20m, 3h), strip any legacy off-grid 1m rows
         // saved by older versions instead of merging them with real resampled bars.
         const onGrid = workingCandles.filter((c) => c.openTimeMs % tfMs === 0);
         return {
           candles: onGrid,
           hadOffGrid: onGrid.length < workingCandles.length || droppedMixedSource,
+          purgedOpenTimes,
         };
       }
+
+      // CRITICAL: For Forex multi-hour bars (2h/4h/6h/8h/12h), DROP misaligned UTC-grid bars instead
+      // of shifting/merging their timestamps onto NY rollover buckets (which corrupts open/high/low/polarity).
+      if (useForexNyMultiHour) {
+        const onGridByOpen = new Map<number, StoredCandle>();
+        for (const c of [...workingCandles].sort(
+          (a, b) => a.openTimeMs - b.openTimeMs || (a.updatedAtMs || 0) - (b.updatedAtMs || 0),
+        )) {
+          if (!isAlignedForexMultiHourOpenMs(c.openTimeMs, tfMs)) {
+            purgedOpenTimes.push(c.openTimeMs);
+            continue;
+          }
+          const prev = onGridByOpen.get(c.openTimeMs);
+          if (
+            !prev ||
+            (c.isComplete && !prev.isComplete) ||
+            (!prev.isComplete && (c.updatedAtMs || 0) >= (prev.updatedAtMs || 0)) ||
+            (prev.isComplete && c.isComplete && (c.updatedAtMs || 0) >= (prev.updatedAtMs || 0))
+          ) {
+            onGridByOpen.set(c.openTimeMs, c);
+          }
+        }
+        const sortedNy = Array.from(onGridByOpen.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+        const forexCleaned = sanitizeForexSeriesCandles(sortedNy, params.timeframe, tfMs, symbol);
+        return {
+          candles: forexCleaned.candles,
+          hadOffGrid: droppedMixedSource || purgedOpenTimes.length > 0 || forexCleaned.removedOrMergedCount > 0,
+          purgedOpenTimes,
+        };
+      }
+
+      const alignExnessOpenMs = (tsMs: number): number => Math.floor(tsMs / tfMs) * tfMs;
       let hadOffGrid = droppedMixedSource;
-      const merged = new Map<number, StoredCandle>();
-      for (const c of workingCandles) {
-        const alignedOpen = Math.floor(c.openTimeMs / tfMs) * tfMs;
+      const orderedCandles = [...workingCandles].sort(
+        (a, b) => a.openTimeMs - b.openTimeMs || (a.updatedAtMs || 0) - (b.updatedAtMs || 0),
+      );
+      const merged = new Map<
+        number,
+        { candle: StoredCandle; earliestRawOpenMs: number; latestRawOpenMs: number }
+      >();
+      for (const c of orderedCandles) {
+        const alignedOpen = alignExnessOpenMs(c.openTimeMs);
         if (alignedOpen !== c.openTimeMs) {
           hadOffGrid = true;
         }
         const existing = merged.get(alignedOpen);
         if (!existing) {
-          merged.set(alignedOpen, alignedOpen === c.openTimeMs ? c : { ...c, openTimeMs: alignedOpen });
-        } else if (alignedOpen === c.openTimeMs) {
-          // Exact aligned candle is authoritative; discard stale off-grid tick pollution
-          merged.set(alignedOpen, c);
-        } else if (existing.openTimeMs !== alignedOpen) {
-          // Only merge off-grid ticks with each other when no aligned bar exists yet
-          existing.high = Math.max(existing.high, c.high);
-          existing.low = Math.min(existing.low, c.low);
-          if (c.updatedAtMs >= existing.updatedAtMs) {
-            existing.close = c.close;
-            existing.updatedAtMs = c.updatedAtMs;
+          merged.set(alignedOpen, {
+            candle: { ...c, openTimeMs: alignedOpen },
+            earliestRawOpenMs: c.openTimeMs,
+            latestRawOpenMs: c.openTimeMs,
+          });
+        } else {
+          const cur = existing.candle;
+          const prevUpdated = Number.isFinite(cur.updatedAtMs) ? cur.updatedAtMs : 0;
+          const nextUpdated = Number.isFinite(c.updatedAtMs) ? c.updatedAtMs : 0;
+          const prevVol = Number.isFinite(cur.volume) && cur.volume > 0 ? cur.volume : 0;
+          const nextVol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
+          cur.high = Math.max(cur.high, c.high);
+          cur.low = Math.min(cur.low, c.low);
+          if (c.openTimeMs < existing.earliestRawOpenMs) {
+            cur.open = c.open;
+            existing.earliestRawOpenMs = c.openTimeMs;
           }
-          existing.volume = Math.max(existing.volume, c.volume);
+          if (
+            nextUpdated > prevUpdated ||
+            (nextUpdated === prevUpdated && c.openTimeMs >= existing.latestRawOpenMs) ||
+            (c.openTimeMs > existing.latestRawOpenMs && prevUpdated <= 0)
+          ) {
+            cur.close = c.close;
+            cur.updatedAtMs = c.updatedAtMs;
+            cur.isComplete = c.isComplete;
+            cur.source = c.source;
+            existing.latestRawOpenMs = c.openTimeMs;
+          }
+          cur.volume = prevVol + nextVol;
+          if (typeof cur.tradeCount === 'number' || typeof c.tradeCount === 'number') {
+            cur.tradeCount = (cur.tradeCount ?? 0) + (c.tradeCount ?? 0);
+          }
         }
       }
-      const sorted = Array.from(merged.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+      const sorted = Array.from(merged.values(), (entry) => entry.candle).sort(
+        (a, b) => a.openTimeMs - b.openTimeMs,
+      );
       // Strip Forex weekend flat stubs (< 1D) and roll Sunday 2-hour 1D candles into Monday
-      const forexCleaned = isExnessSeries
+      const forexCleaned = isForexCleanupSeries
         ? sanitizeForexSeriesCandles(sorted, params.timeframe, tfMs, symbol)
         : { candles: sorted, removedOrMergedCount: 0 };
       const cleanedSorted = forexCleaned.candles;
-      // Self-heal already-cached Yahoo 1m Forex flat snapshot bars (O === H === L === C) by chaining open = prev.close
-      if (tfMs === 60_000 && cleanedSorted.length >= 2) {
-        let flatCount = 0;
-        for (const bar of cleanedSorted) {
-          if (bar.open === bar.high && bar.high === bar.low && bar.low === bar.close) {
-            flatCount += 1;
-          }
-        }
-        if (flatCount / cleanedSorted.length >= 0.7) {
-          for (let i = 1; i < cleanedSorted.length; i += 1) {
-            const prev = cleanedSorted[i - 1];
-            const cur = cleanedSorted[i];
-            if (cur.open === cur.high && cur.high === cur.low && cur.low === cur.close) {
-              const chainedOpen = prev.close;
-              cleanedSorted[i] = {
-                ...cur,
-                open: chainedOpen,
-                high: Math.max(chainedOpen, cur.close),
-                low: Math.min(chainedOpen, cur.close),
-              };
-            }
-          }
-        }
-      }
       return {
         candles: cleanedSorted,
         hadOffGrid: hadOffGrid || forexCleaned.removedOrMergedCount > 0,
+        purgedOpenTimes,
       };
     };
 
-    const initialClean = sanitizeExnessAligned(local.candles);
+    const sanitizeLocalSlice = (candlesToClean: readonly StoredCandle[]) => sanitizeExnessAligned([...candlesToClean]);
+
+    const mergeAndPersistFetched = (
+      baseLocalCandles: readonly StoredCandle[],
+      fetched: readonly StoredCandle[],
+      targetLimit: number,
+    ): { candles: StoredCandle[]; source: string } => {
+      const cleanFetched = fetched.length > 0 ? sanitizeLocalSlice(fetched).candles : [];
+      if (cleanFetched.length === 0) {
+        return { candles: [...baseLocalCandles], source: local.source };
+      }
+      const isDailyPlusTf = tfMs >= 86_400_000;
+      const isForexHourlyTf = isForexCleanupSeries && tfMs >= 3_600_000 && tfMs < 86_400_000;
+      const retentionMs = (isDailyPlusTf ? 1825 : isForexHourlyTf ? 740 : 35) * 86_400_000;
+      const hotLatest = this.storage.hotCache.getRecentCandles(instrumentId, params.timeframe, 1)?.[0];
+      const referenceLatestMs = hotLatest?.openTimeMs ?? 0;
+      const isOlderPage = typeof params.endTimeMs === 'number' && params.endTimeMs > 0;
+      const persistableCandles =
+        isOlderPage && referenceLatestMs > 0
+          ? cleanFetched.filter((c) => c.openTimeMs >= referenceLatestMs - retentionMs)
+          : cleanFetched;
+      if (persistableCandles.length > 0) {
+        this.storage.ingestCandles(persistableCandles);
+      }
+      const last = cleanFetched[cleanFetched.length - 1];
+      if (!isOlderPage && this.shouldSeedHotQuoteFromCandle(instrumentId, last, tfMs)) {
+        this.upsertHotQuote({
+          instrumentId,
+          symbol: last.symbol,
+          lastPrice: last.close,
+        });
+      }
+      const mergedMap = new Map<number, StoredCandle>();
+      for (const c of baseLocalCandles) {
+        mergedMap.set(c.openTimeMs, c);
+      }
+      for (const c of cleanFetched) {
+        if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0 && c.openTimeMs < params.startTimeMs) {
+          continue;
+        }
+        if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0 && c.openTimeMs > params.endTimeMs) {
+          continue;
+        }
+        const prev = mergedMap.get(c.openTimeMs);
+        if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
+          mergedMap.set(c.openTimeMs, c);
+        }
+      }
+      const mergedClean = sanitizeLocalSlice(
+        Array.from(mergedMap.values()).sort((a, b) => a.openTimeMs - b.openTimeMs),
+      ).candles.slice(-targetLimit);
+      const nextSource =
+        adapter?.id === 'FYERS'
+          ? last.source || 'fyers_rest'
+          : adapter?.id === 'EXNESS_API'
+            ? 'exness_rest'
+            : adapter?.id === 'COINDCX'
+              ? 'coindcx_rest'
+              : 'binance_rest';
+      return { candles: mergedClean, source: nextSource };
+    };
+
+    const initialClean = sanitizeLocalSlice(local.candles);
     local = { ...local, candles: initialClean.candles };
+    if (initialClean.purgedOpenTimes.length > 0) {
+      const storageAny = this.storage as {
+        purgeMisalignedSeriesCandles?: (
+          instrumentId: string,
+          timeframe: string,
+          openTimesMs: readonly number[],
+        ) => Promise<number>;
+      };
+      if (typeof storageAny.purgeMisalignedSeriesCandles === 'function') {
+        void storageAny
+          .purgeMisalignedSeriesCandles(instrumentId, params.timeframe, initialClean.purgedOpenTimes)
+          .catch(() => {});
+      }
+    }
+    const cacheMs = performance.now() - perfStartMs;
+
+    const reconcileStartMs = performance.now();
+    if (isForexCleanupSeries && isUnbounded && tfMs >= 180_000 && tfMs <= 86_400_000) {
+      const preHealed = await this.reconcileForexLocalSlice({
+        candles: local.candles,
+        instrumentId,
+        symbol,
+        timeframe: params.timeframe,
+        tfMs,
+        limit,
+        nowForHeal: getLastForexMarketActiveMs(Date.now(), symbol),
+      });
+      local = { ...local, candles: preHealed };
+    }
+    let reconcileMs = performance.now() - reconcileStartMs;
 
     const earliestLocalMs = local.candles.length > 0 ? local.candles[0].openTimeMs : 0;
     const latestLocalMs = local.candles.length > 0 ? local.candles[local.candles.length - 1].openTimeMs : 0;
-    const effectiveNowMs = isExnessSeries ? getLastForexMarketActiveMs(Date.now(), symbol) : Date.now();
-    const isStale =
+    const nowMs = Date.now();
+    const isForexActiveNyFeed = isForexCleanupSeries && !isForexCrypto247Symbol(symbol);
+    const effectiveNowMs = isForexCleanupSeries ? getLastForexMarketActiveMs(nowMs, symbol) : nowMs;
+    const isFyersHolidayNow =
+      isFyersSeries && isIndianExchangeHolidayAtMs(nowMs, instrumentId.includes(':MCX:'));
+    const expectedCurrentBucketOpenMs =
+      isForexActiveNyFeed && tfMs >= 300_000 && tfMs <= 86_400_000 && !isForexClosedOrHolidayAtMs(nowMs, symbol)
+        ? tfMs === 86_400_000
+          ? alignTimeframeBucketOpenMs(nowMs, '1D', 86_400_000, 0, 'FOREX_NY')
+          : isForexMultiHourIntervalMs(tfMs)
+            ? alignForexMultiHourBucketOpenMs(nowMs, tfMs)
+            : Math.floor(nowMs / tfMs) * tfMs
+        : 0;
+    const isMissingActiveForexBucket =
       isUnbounded &&
       latestLocalMs > 0 &&
-      effectiveNowMs - latestLocalMs > Math.max(tfMs * 1.5, 15_000);
+      expectedCurrentBucketOpenMs > 0 &&
+      latestLocalMs < expectedCurrentBucketOpenMs;
+    const isStale =
+      !isFyersHolidayNow &&
+      isUnbounded &&
+      latestLocalMs > 0 &&
+      (effectiveNowMs - latestLocalMs > Math.max(tfMs * 1.5, 15_000) || isMissingActiveForexBucket);
     const weekdayGap = detectDesktopSeriesGap(
       local.candles,
       params.timeframe,
@@ -1415,27 +2239,32 @@ export class MarketFeedManager {
       ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
       : isFyersSeries && !fyersAlreadyBackfilledRecently
         ? Math.min(limit, Math.max(20, Math.floor(limit * 0.6)))
-        : isExnessSeries
+        : isForexCleanupSeries
           ? Math.min(limit, Math.max(20, Math.min(80, Math.floor(limit * 0.5))))
           : Math.min(limit, 20);
     const isInsufficient = local.candles.length < minLocalForPage || missingDeepHistory;
+    const isLowPriorityPrewarm = params.priority === 'low';
+    const skipPrewarmForRateLimit =
+      isLowPriorityPrewarm &&
+      (this.isUpstreamRateLimited() || this.inFlightHighPriorityLoads > 0);
     const needsBackfill =
+      !skipPrewarmForRateLimit &&
       params.autoBackfill !== false &&
       (Boolean(params.forceRefresh) || isInsufficient || isStale || initialClean.hadOffGrid || weekdayGap.hasGap);
 
     const adapter = this.findAdapter(instrumentId);
     let source: string = local.source;
     let backfillError: string | undefined;
+    let networkMs = 0;
+    let path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK' = 'CACHE_HIT';
 
     if (needsBackfill && adapter) {
-      // Fast revisit tail refresh: only cap to a compact tail when the missing tail is ACTUALLY small
-      // and there is NO internal weekday gap (previously capped to 50 bars even across a 2-day 15m hole!).
       const staleMissingBars =
         isStale && latestLocalMs > 0 && tfMs > 0
           ? Math.max(1, Math.ceil((effectiveNowMs - latestLocalMs) / tfMs) + 12)
           : 0;
       const isTailOnlyRefresh =
-        isExnessSeries &&
+        isForexCleanupSeries &&
         !isOlderPagination &&
         !params.forceRefresh &&
         !isInsufficient &&
@@ -1450,252 +2279,185 @@ export class MarketFeedManager {
         : Math.max(limit, expectedTargetBars, weekdayGap.missingBarsEstimate + 30);
       const flightKey = `${instrumentId}::${params.timeframe}::${params.startTimeMs ?? 0}::${params.endTimeMs ?? 0}::${targetBarsNeeded}`;
       const coarseKey = `${instrumentId}::${params.timeframe}::tail`;
-      let inflightEntry = this.inFlightCandleBackfills.get(flightKey);
-      // Never coalesce a large chart load (e.g. limit=350) onto a tiny watchlist poll (limit=2)!
-      if (!inflightEntry && !params.forceRefresh && (!params.endTimeMs || params.endTimeMs <= 0)) {
-        const coarseInflight = this.inFlightCandleBackfills.get(coarseKey);
-        if (coarseInflight && coarseInflight.targetBars >= targetBarsNeeded) {
-          inflightEntry = coarseInflight;
-        }
-      }
-      if (!inflightEntry) {
-        const createdPromise = this.fetchPagedCandles({
-          adapter,
-          instrumentId,
-          symbol,
-          timeframe: params.timeframe,
-          tfMs,
-          targetBars: targetBarsNeeded,
-          startTimeMs: params.startTimeMs,
-          endTimeMs: params.endTimeMs,
-        }).finally(() => {
-          this.inFlightCandleBackfills.delete(flightKey);
-          if (this.inFlightCandleBackfills.get(coarseKey)?.promise === createdPromise) {
-            this.inFlightCandleBackfills.delete(coarseKey);
+
+      const startOrReuseBackfill = (attachSignal?: AbortSignal) => {
+        let inflightEntry = !params.forceRefresh ? this.inFlightCandleBackfills.get(flightKey) : undefined;
+        // Never coalesce a large chart load (e.g. limit=350) onto a tiny watchlist poll (limit=2)!
+        if (!inflightEntry && !params.forceRefresh && (!params.endTimeMs || params.endTimeMs <= 0)) {
+          const coarseInflight = this.inFlightCandleBackfills.get(coarseKey);
+          if (coarseInflight && coarseInflight.targetBars >= targetBarsNeeded) {
+            inflightEntry = coarseInflight;
           }
-        });
-        inflightEntry = { promise: createdPromise, targetBars: targetBarsNeeded };
-        this.inFlightCandleBackfills.set(flightKey, inflightEntry);
-        if ((!params.endTimeMs || params.endTimeMs <= 0) && targetBarsNeeded >= 100) {
-          this.inFlightCandleBackfills.set(coarseKey, inflightEntry);
         }
-      }
-      const inflight = inflightEntry.promise;
+        if (!inflightEntry) {
+          const createdPromise = this.fetchPagedCandles({
+            adapter,
+            instrumentId,
+            symbol,
+            timeframe: params.timeframe,
+            tfMs,
+            targetBars: targetBarsNeeded,
+            startTimeMs: params.startTimeMs,
+            endTimeMs: params.endTimeMs,
+            forceRefresh: params.forceRefresh,
+            ...(params.priority ? { priority: params.priority } : {}),
+            signal: attachSignal,
+          }).finally(() => {
+            if (this.inFlightCandleBackfills.get(flightKey)?.promise === createdPromise) {
+              this.inFlightCandleBackfills.delete(flightKey);
+            }
+            if (this.inFlightCandleBackfills.get(coarseKey)?.promise === createdPromise) {
+              this.inFlightCandleBackfills.delete(coarseKey);
+            }
+          });
+          inflightEntry = { promise: createdPromise, targetBars: targetBarsNeeded };
+          if (!params.forceRefresh) {
+            this.inFlightCandleBackfills.set(flightKey, inflightEntry);
+            if ((!params.endTimeMs || params.endTimeMs <= 0) && targetBarsNeeded >= 100) {
+              this.inFlightCandleBackfills.set(coarseKey, inflightEntry);
+            }
+          }
+        }
+        return inflightEntry.promise;
+      };
+
       const watermarkStartMs =
         effectiveTargetStartMs > 0
           ? effectiveTargetStartMs
           : isFyersSeries && !isOlderPagination
             ? Math.max(1, expectedSpanEnd - limit * tfMs)
             : 0;
-
-      try {
-        const fetched = await inflight;
-        // Only record backfill watermark AFTER inflight succeeds so transient errors never lock out retries
-        if (watermarkStartMs > 0) {
-          if (this.backfilledRangeWatermark.size >= 256) {
-            const oldest = this.backfilledRangeWatermark.keys().next().value;
-            if (oldest !== undefined) this.backfilledRangeWatermark.delete(oldest);
-          }
-          this.backfilledRangeWatermark.set(watermarkKey, {
-            minRequestedStartMs: existingWatermark
-              ? Math.min(existingWatermark.minRequestedStartMs, watermarkStartMs)
-              : watermarkStartMs,
-            maxLimit: Math.max(existingWatermark?.maxLimit ?? 0, limit),
-            updatedAtMs: Date.now(),
-          });
+      const updateRangeWatermark = () => {
+        if (watermarkStartMs <= 0) return;
+        if (this.backfilledRangeWatermark.size >= 256) {
+          const oldest = this.backfilledRangeWatermark.keys().next().value;
+          if (oldest !== undefined) this.backfilledRangeWatermark.delete(oldest);
         }
-        if (fetched.length > 0) {
-          const isDailyPlusTf = tfMs >= 86_400_000;
-          const isForexHourlyTf = isExnessSeries && tfMs >= 3_600_000 && tfMs < 86_400_000;
-          const retentionMs = (isDailyPlusTf ? 1825 : isForexHourlyTf ? 740 : 35) * 86_400_000;
-          const hotLatest = this.storage.hotCache.getRecentCandles(instrumentId, params.timeframe, 1)?.[0];
-          const referenceLatestMs = hotLatest?.openTimeMs ?? 0;
-          const persistableCandles =
-            isOlderPagination && referenceLatestMs > 0
-              ? fetched.filter((c) => c.openTimeMs >= referenceLatestMs - retentionMs)
-              : fetched;
-          if (persistableCandles.length > 0) {
-            this.storage.ingestCandles(persistableCandles);
-          }
-          const last = fetched[fetched.length - 1];
-          if (!isOlderPagination) {
+        this.backfilledRangeWatermark.set(watermarkKey, {
+          minRequestedStartMs: existingWatermark
+            ? Math.min(existingWatermark.minRequestedStartMs, watermarkStartMs)
+            : watermarkStartMs,
+          maxLimit: Math.max(existingWatermark?.maxLimit ?? 0, limit),
+          updatedAtMs: Date.now(),
+        });
+      };
+
+      const canUseSwrFastPath =
+        isUnbounded &&
+        !isOlderPagination &&
+        !params.forceRefresh &&
+        params.staleWhileRevalidate !== false &&
+        !isInsufficient &&
+        local.candles.length > 0;
+
+      if (canUseSwrFastPath) {
+        path = 'SWR_CACHE';
+        const swrKey = `${instrumentId}::${params.timeframe}`;
+        if (local.candles.length > 0) {
+          const lastLocal = local.candles[local.candles.length - 1];
+          if (this.shouldSeedHotQuoteFromCandle(instrumentId, lastLocal, tfMs)) {
             this.upsertHotQuote({
               instrumentId,
-              symbol: last.symbol,
-              lastPrice: last.close,
+              symbol: lastLocal.symbol,
+              lastPrice: lastLocal.close,
             });
           }
-          // Merge local + fetched directly in RAM to avoid an extra blocking DuckDB flush+SELECT roundtrip
-          const mergedMap = new Map<number, StoredCandle>();
-          for (const c of local.candles) {
-            mergedMap.set(c.openTimeMs, c);
-          }
-          for (const c of fetched) {
-            if (typeof params.startTimeMs === 'number' && params.startTimeMs > 0 && c.openTimeMs < params.startTimeMs) {
-              continue;
-            }
-            if (typeof params.endTimeMs === 'number' && params.endTimeMs > 0 && c.openTimeMs > params.endTimeMs) {
-              continue;
-            }
-            const prev = mergedMap.get(c.openTimeMs);
-            if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
-              mergedMap.set(c.openTimeMs, c);
-            }
-          }
-          const mergedClean = sanitizeExnessAligned(
-            Array.from(mergedMap.values()).sort((a, b) => a.openTimeMs - b.openTimeMs),
-          ).candles.slice(-limit);
-          local = {
-            candles: mergedClean,
-            source: 'duckdb',
-          };
-          source =
-            adapter.id === 'FYERS'
-              ? last.source || 'fyers_rest'
-              : adapter.id === 'EXNESS_API'
-                ? 'exness_rest'
-                : adapter.id === 'COINDCX'
-                  ? 'coindcx_rest'
-                  : 'binance_rest';
         }
-      } catch (err) {
-        // Offline or rate-limited: gracefully fall back to local 3-tier cache and surface error when empty
-        backfillError = err instanceof Error ? err.message : String(err);
-      }
-    }
+        if (!this.inFlightBackgroundRefreshes.has(swrKey) && !effectiveSignal?.aborted) {
+          const bgBaselineCandles = local.candles;
+          const prevTail = bgBaselineCandles[bgBaselineCandles.length - 1];
+          const bgPromise = (async () => {
+            try {
+              const fetched = await startOrReuseBackfill();
+              updateRangeWatermark();
+              let { candles: nextCandles } = mergeAndPersistFetched(bgBaselineCandles, fetched, limit);
+              if (isForexCleanupSeries && tfMs >= 180_000 && tfMs <= 86_400_000 && nextCandles.length > 0) {
+                nextCandles = await this.reconcileForexLocalSlice({
+                  candles: nextCandles,
+                  instrumentId,
+                  symbol,
+                  timeframe: params.timeframe,
+                  tfMs,
+                  limit,
+                  nowForHeal: getLastForexMarketActiveMs(Date.now(), symbol),
+                });
+              }
+              if (nextCandles.length > 0) {
+                const nextTail = nextCandles[nextCandles.length - 1];
+                const changed =
+                  nextCandles.length !== bgBaselineCandles.length ||
+                  !prevTail ||
+                  nextTail.openTimeMs !== prevTail.openTimeMs ||
+                  nextTail.close !== prevTail.close ||
+                  nextTail.high !== prevTail.high ||
+                  nextTail.low !== prevTail.low ||
+                  nextTail.volume !== prevTail.volume ||
+                  nextTail.isComplete !== prevTail.isComplete;
+                if (changed) {
+                  this.liveBatcher?.pushCandlesReconciled({
+                    instrumentId,
+                    symbol: nextTail.symbol || symbol,
+                    timeframe: params.timeframe,
+                    candles: nextCandles,
+                  });
+                }
+              }
+            } catch {
+              // Background SWR refresh failed gracefully — cached chart already rendered
+            } finally {
+              this.inFlightBackgroundRefreshes.delete(swrKey);
+            }
+          })();
+          this.inFlightBackgroundRefreshes.set(swrKey, bgPromise);
+        }
+      } else {
+        path = 'COLD_NETWORK';
+        const netStartMs = performance.now();
+        try {
+          const fetched = await startOrReuseBackfill(effectiveSignal);
+          if (effectiveSignal?.aborted) {
+            throw this.createExternalSignalError();
+          }
+          updateRangeWatermark();
+          const merged = mergeAndPersistFetched(local.candles, fetched, limit);
+          if (fetched.length > 0) {
+            local = { candles: merged.candles, source: 'duckdb' };
+            source = merged.source;
+          }
+        } catch (err) {
+          if (effectiveSignal?.aborted) {
+            throw err;
+          }
+          backfillError = err instanceof Error ? err.message : String(err);
+        } finally {
+          networkMs = performance.now() - netStartMs;
+        }
 
-    // Forex Cross-Timeframe Canonical Reconciliation & Self-Heal:
-    // 1. Sub-hour TFs (3m/5m/15m/30m): heal stale tails AND internal weekday gaps from canonical 1m bars.
-    // 2. Multi-hour TFs (2h/4h/6h/8h/12h): reconcile & heal from canonical 1h bars so 4h ALWAYS matches 1h!
-    if (isExnessSeries && isUnbounded && tfMs >= 180_000 && tfMs < 86_400_000) {
-      const nowForHeal = getLastForexMarketActiveMs(Date.now(), symbol);
-      const isSubHourTf = tfMs < 3_600_000;
-      const isMultiHourTf = tfMs > 3_600_000 && tfMs % 3_600_000 === 0;
-
-      if (isSubHourTf) {
-        const postGap = detectForexWeekdayGap(local.candles, tfMs, symbol);
-        const tailLatestMs = local.candles.length > 0 ? local.candles[local.candles.length - 1].openTimeMs : 0;
-        const needs1mHeal =
-          local.candles.length === 0 ||
-          postGap.hasGap ||
-          nowForHeal - tailLatestMs > tfMs * 2;
-        if (needs1mHeal) {
-          try {
-            const healStartMs = postGap.hasGap
-              ? Math.max(0, postGap.earliestGapStartMs - tfMs)
-              : tailLatestMs > 0
-                ? Math.max(0, tailLatestMs - tfMs * 2)
-                : Math.max(0, nowForHeal - Math.min(limit, 500) * tfMs);
-            const est1mBars = Math.min(25_000, Math.max(500, Math.ceil((nowForHeal - healStartMs) / 60_000) + 120));
-            const oneMin = await this.storage.getCandles({
+        if (isForexCleanupSeries && isUnbounded && tfMs >= 180_000 && tfMs <= 86_400_000) {
+          const r2StartMs = performance.now();
+          local = {
+            ...local,
+            candles: await this.reconcileForexLocalSlice({
+              candles: local.candles,
               instrumentId,
               symbol,
-              timeframe: '1m',
-              limit: est1mBars,
-              startTimeMs: healStartMs > 0 ? healStartMs : undefined,
-            });
-            if (oneMin.candles.length > 0) {
-              const clean1m = sanitizeForexSeriesCandles(oneMin.candles, '1m', 60_000, symbol).candles;
-              const derived = sanitizeForexSeriesCandles(
-                resampleStoredCandles(clean1m, params.timeframe, tfMs, nowForHeal),
-                params.timeframe,
-                tfMs,
-                symbol,
-              ).candles;
-              if (derived.length > 0) {
-                const mergedMap = new Map<number, StoredCandle>();
-                for (const c of local.candles) mergedMap.set(c.openTimeMs, c);
-                const newlyHealed: StoredCandle[] = [];
-                for (const d of derived) {
-                  const prev = mergedMap.get(d.openTimeMs);
-                  if (!prev || d.openTimeMs >= tailLatestMs || postGap.hasGap) {
-                    const bar: StoredCandle = { ...d, source: prev?.source || 'derived_1m' };
-                    mergedMap.set(d.openTimeMs, bar);
-                    newlyHealed.push(bar);
-                  }
-                }
-                if (newlyHealed.length > 0) {
-                  this.storage.ingestCandles(newlyHealed);
-                }
-                local = {
-                  ...local,
-                  candles: Array.from(mergedMap.values())
-                    .sort((a, b) => a.openTimeMs - b.openTimeMs)
-                    .slice(-limit),
-                };
-              }
-            }
-          } catch {
-            // Optional self-heal only
-          }
-        }
-      } else if (isMultiHourTf && !isForexCrypto247Symbol(symbol)) {
-        try {
-          const earliestMs =
-            local.candles.length > 0
-              ? local.candles[0].openTimeMs
-              : Math.max(0, nowForHeal - Math.min(limit, 500) * tfMs);
-          const est1hBars = Math.min(12_000, Math.max(200, Math.ceil((nowForHeal - earliestMs) / 3_600_000) + 48));
-          const oneHour = await this.storage.getCandles({
-            instrumentId,
-            symbol,
-            timeframe: '1h',
-            limit: est1hBars,
-            startTimeMs: earliestMs > 0 ? earliestMs : undefined,
-          });
-          if (oneHour.candles.length > 0) {
-            const clean1h = sanitizeForexSeriesCandles(oneHour.candles, '1h', 3_600_000, symbol).candles;
-            const derivedMulti = sanitizeForexSeriesCandles(
-              resampleStoredCandles(clean1h, params.timeframe, tfMs, nowForHeal),
-              params.timeframe,
+              timeframe: params.timeframe,
               tfMs,
-              symbol,
-            ).candles;
-            if (derivedMulti.length > 0) {
-              const mergedMap = new Map<number, StoredCandle>();
-              for (const c of local.candles) mergedMap.set(c.openTimeMs, c);
-              // Canonical 1h -> 4h (and 2h/6h/8h/12h) bars override stale/divergent multi-hour bars so
-              // 4h OHLC matches its constituent 1h candles to the exact pip!
-              for (const d of derivedMulti) {
-                mergedMap.set(d.openTimeMs, { ...d, source: 'dukascopy_ecn' });
-              }
-              local = {
-                ...local,
-                candles: Array.from(mergedMap.values())
-                  .sort((a, b) => a.openTimeMs - b.openTimeMs)
-                  .slice(-limit),
-              };
-            }
-          }
-        } catch {
-          // Optional canonical 1h reconciliation
+              limit,
+              nowForHeal: getLastForexMarketActiveMs(Date.now(), symbol),
+            }),
+          };
+          reconcileMs += performance.now() - r2StartMs;
         }
       }
     }
 
-    // Final continuity guard across ALL providers:
-    // 1. On initial/live loads, trim any unhealed multi-day disconnected pre-hole cache tail so
-    //    stale cached bars never stitch across missing days (scroll-left cleanly backfills older history).
-    // 2. Smooth artificial intra-session Bid-spread / thin-book open drifts while preserving real
-    //    NSE overnight gaps & Forex Friday->Monday weekend gaps.
-    let finalCandles = local.candles;
-    if (!isOlderPagination && finalCandles.length >= 2) {
-      finalCandles = trimDesktopToLatestContiguous(
-        finalCandles,
-        params.timeframe,
-        tfMs,
-        instrumentId,
-        symbol,
-        5,
-      );
-    }
-    finalCandles = normalizeDesktopCandleContinuity(
-      finalCandles,
-      params.timeframe,
-      tfMs,
-      instrumentId,
-      symbol,
-    );
+    // Keep full sorted history with raw exchange-reported OHLC values
+    // (never truncate pre-gap history or overwrite bar opens with previous close).
+    const finalCandles =
+      local.candles.length >= 2
+        ? [...local.candles].sort((a, b) => a.openTimeMs - b.openTimeMs)
+        : [...local.candles];
 
     const provider =
       finalCandles[0]?.provider ??
@@ -1704,6 +2466,18 @@ export class MarketFeedManager {
         : instrumentId.includes(':')
           ? instrumentId.split(':')[0]
           : 'LOCAL');
+
+    const totalMs = performance.now() - perfStartMs;
+    const perf = {
+      instrumentId,
+      timeframe: params.timeframe,
+      path,
+      cacheMs,
+      reconcileMs,
+      networkMs,
+      totalMs,
+    };
+    this.recordSwitchPerf(perf);
 
     return {
       instrumentId,
@@ -1715,7 +2489,16 @@ export class MarketFeedManager {
       candles: finalCandles,
       hasMoreBefore: isOlderPagination ? Boolean(backfillError) || finalCandles.length > 0 : true,
       ...(backfillError && (finalCandles.length === 0 || isOlderPagination) ? { error: backfillError } : {}),
+      perf: { path, cacheMs, reconcileMs, networkMs, totalMs },
     };
+    } finally {
+      if (!isLowPriorityRequest) {
+        this.inFlightHighPriorityLoads = Math.max(0, this.inFlightHighPriorityLoads - 1);
+      }
+      if (params.ownerId && ownerController && this.activeSwitchControllers.get(params.ownerId) === ownerController) {
+        this.activeSwitchControllers.delete(params.ownerId);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2147,6 +2930,7 @@ export class MarketFeedManager {
       }
       if (entry.owners.size === 0) {
         this.activeLeases.delete(key);
+        this.latestLiveCandleByLease.delete(key);
       }
     }
     if (this.activeLeases.size === 0) {
@@ -2172,6 +2956,7 @@ export class MarketFeedManager {
       entry.includeTrades = entry.tradeOwners.size > 0;
       if (entry.owners.size === 0) {
         this.activeLeases.delete(key);
+        this.latestLiveCandleByLease.delete(key);
       }
     }
     if (this.activeLeases.size === 0) {
@@ -2183,6 +2968,7 @@ export class MarketFeedManager {
 
   public releaseAllLeases(): void {
     this.activeLeases.clear();
+    this.latestLiveCandleByLease.clear();
     this.stopPoller();
     this.syncWsLeases();
   }
@@ -2391,8 +3177,19 @@ export class MarketFeedManager {
             !skipRestBook && entry.includeOrderBook && !polledInstrumentsForBook.has(entry.instrumentId);
           if (shouldPollBook) polledInstrumentsForBook.add(entry.instrumentId);
 
+          const isLeaseActive = (): boolean => this.activeLeases.get(entry.key) === entry;
+
           const candleTask = async (): Promise<void> => {
-            if (skipRestCandles) return;
+            if (skipRestCandles || !isLeaseActive()) return;
+            // Skip duplicate poll when a primary switch or SWR background refresh for this lease is already in flight
+            if (
+              this.inFlightBackgroundRefreshes.has(entry.key) ||
+              Array.from(this.inFlightCandleBackfills.keys()).some((k) =>
+                k.startsWith(`${entry.instrumentId}::${entry.timeframe}::`),
+              )
+            ) {
+              return;
+            }
             // Skip redundant live Dukascopy REST polls on Forex pairs while the global FX market is closed
             // (Fri 17:00 NY -> Sun 17:00 NY) once initial candles are already hydrated — saves 100% of weekend quota!
             if (
@@ -2471,10 +3268,15 @@ export class MarketFeedManager {
                       timeframe: entry.timeframe,
                       limit: 3,
                     });
+                    const alignedSeeds =
+                      isForexNySeries(entry.instrumentId, provider, productType) &&
+                      isForexMultiHourIntervalMs(tfMs)
+                        ? seedRes.candles.filter((c) => isAlignedForexMultiHourOpenMs(c.openTimeMs, tfMs))
+                        : seedRes.candles;
                     const swissTicked = await exnessAdapterRef.tickCandleWithSwissquote(
                       entry.instrumentId,
                       entry.timeframe,
-                      seedRes.candles,
+                      alignedSeeds,
                     );
                     if (swissTicked && swissTicked.length > 0) {
                       candles = swissTicked;
@@ -2522,6 +3324,10 @@ export class MarketFeedManager {
                 }
               }
 
+              if (!isLeaseActive()) {
+                return;
+              }
+
               const maxCandleUpdatedMs = candles.reduce((m, c) => Math.max(m, c.updatedAtMs || 0), 0);
               const isStaleCacheHit =
                 entry.lastPolledAtMs > 0 &&
@@ -2539,6 +3345,18 @@ export class MarketFeedManager {
                 return;
               }
 
+              if (!isLeaseActive()) {
+                return;
+              }
+
+              if (
+                candles.length > 0 &&
+                isForexNySeries(entry.instrumentId, provider, productType) &&
+                isForexMultiHourIntervalMs(tfMs)
+              ) {
+                candles = candles.filter((c) => isAlignedForexMultiHourOpenMs(c.openTimeMs, tfMs));
+              }
+
               if (candles.length > 0) {
                 this.storage.ingestCandles(candles);
                 const last = candles[candles.length - 1];
@@ -2548,11 +3366,13 @@ export class MarketFeedManager {
                   (prevKnownOpenMs > 0 && last.openTimeMs - prevKnownOpenMs >= tfMs * 2 && candles.length >= 3);
 
                 entry.lastCandleOpenMs = Math.max(entry.lastCandleOpenMs, last.openTimeMs);
-                this.upsertHotQuote({
-                  instrumentId: entry.instrumentId,
-                  symbol: last.symbol,
-                  lastPrice: last.close,
-                });
+                if (this.shouldSeedHotQuoteFromCandle(entry.instrumentId, last, tfMs)) {
+                  this.upsertHotQuote({
+                    instrumentId: entry.instrumentId,
+                    symbol: last.symbol,
+                    lastPrice: last.close,
+                  });
+                }
                 // Persist real 1-second intrabar candle for Exness/Forex live ticks (never during Forex weekend closure!)
                 if (
                   provider === 'EXNESS_API' &&
@@ -2573,12 +3393,11 @@ export class MarketFeedManager {
                       close: last.close,
                     };
                   } else {
-                    const openPx = prev1s ? prev1s.close : last.close;
                     next1s = {
                       openTimeMs: secOpenMs,
-                      open: openPx,
-                      high: Math.max(openPx, last.close),
-                      low: Math.min(openPx, last.close),
+                      open: last.close,
+                      high: last.close,
+                      low: last.close,
                       close: last.close,
                     };
                   }
@@ -2641,6 +3460,9 @@ export class MarketFeedManager {
               }
               polledCount += 1;
             } catch (err) {
+              if (!isLeaseActive()) {
+                return;
+              }
               const nowErrMs = Date.now();
               if (entry.consecutiveErrors === 0 || entry.firstErrorAtMs === 0) {
                 entry.firstErrorAtMs = nowErrMs;
@@ -2696,7 +3518,7 @@ export class MarketFeedManager {
 
           // 2. Recent Trades Poll (Fault-Isolated + Concurrent: wider catch-up after reconnect/wake)
           const tradesTask = async (): Promise<void> => {
-            if (!shouldPollTrades) return;
+            if (!shouldPollTrades || !isLeaseActive()) return;
             try {
               const tradeLimit = hadOutage ? 200 : 50;
               const ticks = await adapter.fetchRecentTrades({
@@ -2704,6 +3526,7 @@ export class MarketFeedManager {
                 symbol: entry.symbol,
                 limit: tradeLimit,
               });
+              if (!isLeaseActive()) return;
               const freshTicks = this.filterNewTicks(entry.instrumentId, ticks);
               if (freshTicks.length > 0) {
                 this.storage.ingestTimeSales(freshTicks, {
@@ -2721,7 +3544,7 @@ export class MarketFeedManager {
 
           // 3. Order Book Poll (Fault-Isolated + Concurrent: depth hiccup NEVER stalls candles)
           const bookTask = async (): Promise<void> => {
-            if (!shouldPollBook) return;
+            if (!shouldPollBook || !isLeaseActive()) return;
             try {
               const pollDepth = 50;
               const book = await adapter.fetchOrderBook({
@@ -2729,6 +3552,7 @@ export class MarketFeedManager {
                 symbol: entry.symbol,
                 depth: pollDepth,
               });
+              if (!isLeaseActive()) return;
               this.captureDepthSnapshot(book);
               this.putOrderBookCache(`${entry.instrumentId}::${pollDepth}::0`, {
                 snapshot: book,

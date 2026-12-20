@@ -58,6 +58,54 @@ export interface CloudSyncLocalSnapshot {
   paperAccounts?: CloudSyncedPaperAccountsSnapshot;
 }
 
+export interface CloudSyncPushChunkCheckpoint {
+  committedCount: number;
+  totalCount: number;
+  committedChunks: number;
+  totalChunks: number;
+  failedChunkIndex: number;
+  acknowledgedEntityKeys: string[];
+  acknowledgedEntityTimestamps?: Record<string, number>;
+  checkpointedAtMs: number;
+}
+
+export class CloudSyncRateLimitError extends Error {
+  public readonly status = 429;
+  public readonly code = 'RATE_LIMITED';
+  public readonly retryAfterSec: number;
+  public readonly retryAtMs: number;
+
+  constructor(message: string, retryAfterMs: number) {
+    super(message);
+    this.name = 'CloudSyncRateLimitError';
+    this.retryAfterSec = Math.max(1, Math.ceil(retryAfterMs / 1_000));
+    this.retryAtMs = Date.now() + Math.max(1_000, retryAfterMs);
+  }
+}
+
+export class CloudSyncPartialPushError extends Error {
+  public readonly checkpoint: CloudSyncPushChunkCheckpoint;
+  public readonly status?: number;
+  public readonly retryAfterSec?: number;
+
+  constructor(
+    message: string,
+    checkpoint: CloudSyncPushChunkCheckpoint,
+    cause?: unknown,
+  ) {
+    super(message);
+    this.name = 'CloudSyncPartialPushError';
+    this.checkpoint = checkpoint;
+    if (cause instanceof CloudSyncRateLimitError) {
+      this.status = 429;
+      this.retryAfterSec = cause.retryAfterSec;
+    }
+    if (cause !== undefined) {
+      (this as Error & { cause?: unknown }).cause = cause;
+    }
+  }
+}
+
 export interface CloudSyncState {
   serverUrl: string;
   token: string | null;
@@ -70,10 +118,234 @@ export interface CloudSyncState {
   syncing: boolean;
   /** Tracks local tombstones (`entityType::entityKey` -> deletedAtMs) so deletes propagate to other devices. */
   tombstones: Record<string, number>;
+  /** Tracks committed partial push chunks so mid-batch retries don't lose committed progress. */
+  lastPushCheckpoint?: CloudSyncPushChunkCheckpoint | null;
+}
+
+const CLOUD_SYNC_REQUEST_TIMEOUT_MS = 15_000;
+const DEFAULT_SYNC_429_COOLDOWN_MS = 15_000;
+const MAX_SYNC_429_COOLDOWN_MS = 120_000;
+
+async function parseJsonResponseSafe<T extends Record<string, unknown>>(
+  res: Response,
+): Promise<{ data: T | null; rawText: string }> {
+  if (typeof res.text === 'function') {
+    const rawText = await res.text().catch(() => '');
+    const trimmed = rawText.trim();
+    if (!trimmed) return { data: null, rawText: '' };
+    const ct = res.headers?.get?.('content-type') || '';
+    if (ct && !/json/i.test(ct) && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      return { data: null, rawText };
+    }
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { data: parsed as T, rawText };
+      }
+      return { data: null, rawText };
+    } catch {
+      return { data: null, rawText };
+    }
+  }
+  if (typeof res.json === 'function') {
+    try {
+      const parsed = (await res.json()) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return { data: parsed as T, rawText: '' };
+      }
+    } catch {
+      return { data: null, rawText: '' };
+    }
+  }
+  return { data: null, rawText: '' };
+}
+
+function parseRetryAfterMs(
+  res: Response,
+  data?: { retryAfterSec?: number } | null,
+): number {
+  const fromBody =
+    data && typeof data.retryAfterSec === 'number' && Number.isFinite(data.retryAfterSec)
+      ? data.retryAfterSec
+      : null;
+  if (fromBody !== null && fromBody > 0) {
+    return Math.min(MAX_SYNC_429_COOLDOWN_MS, Math.max(1_000, Math.ceil(fromBody * 1_000)));
+  }
+  const headerVal = res.headers?.get?.('Retry-After');
+  if (headerVal) {
+    const trimmed = headerVal.trim();
+    const sec = Number(trimmed);
+    if (Number.isFinite(sec) && sec > 0) {
+      return Math.min(MAX_SYNC_429_COOLDOWN_MS, Math.max(1_000, Math.ceil(sec * 1_000)));
+    }
+    const dateMs = Date.parse(trimmed);
+    if (Number.isFinite(dateMs)) {
+      const delta = dateMs - Date.now();
+      if (delta > 0) {
+        return Math.min(MAX_SYNC_429_COOLDOWN_MS, Math.max(1_000, delta));
+      }
+    }
+  }
+  return DEFAULT_SYNC_429_COOLDOWN_MS;
+}
+
+function buildHttpErrorMessage(
+  prefix: string,
+  status: number,
+  data: { error?: string } | null,
+  rawText: string,
+): string {
+  if (data?.error && typeof data.error === 'string' && data.error.trim()) {
+    return data.error.trim();
+  }
+  const snippet = !data && rawText
+    ? rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120)
+    : '';
+  return snippet ? `${prefix} (HTTP ${status}): ${snippet}` : `${prefix} (HTTP ${status})`;
+}
+
+function isRevokedSession403(
+  status: number,
+  data: { code?: string; error?: string } | null,
+): boolean {
+  if (status !== 403 || !data) return false;
+  const code = typeof data.code === 'string' ? data.code : '';
+  const error = typeof data.error === 'string' ? data.error : '';
+  return (
+    /(revoked|expired|invalid_session|invalid_token|session_revoked|reuse_detected|token_revoked)/i.test(
+      code,
+    ) || /(session\s+(?:revoked|expired|signed out)|refresh token.*revoked|token.*revoked)/i.test(error)
+  );
 }
 
 const NATIVE_ACCESS_TOKEN_KEY = 'cloud_access_token';
 const NATIVE_REFRESH_TOKEN_KEY = 'cloud_refresh_token';
+
+function isOpaqueFetchNetworkError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err || '').trim();
+  return /^(failed to fetch|fetch failed|load failed|networkerror|network request failed)/i.test(msg);
+}
+
+function describeTargetOrigin(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return rawUrl;
+  }
+}
+
+type DesktopCloudFetchBridge = (params: {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+}) => Promise<
+  | {
+      ok: true;
+      status: number;
+      statusText: string;
+      headers: Record<string, string>;
+      bodyText: string;
+    }
+  | {
+      ok: false;
+      timedOut?: boolean;
+      error: string;
+    }
+>;
+
+function getDesktopCloudFetchBridge(): DesktopCloudFetchBridge | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const iv = (
+      window as unknown as {
+        insiderview?: {
+          __isWebRuntime?: boolean;
+          auth?: { cloudFetch?: DesktopCloudFetchBridge };
+        };
+      }
+    ).insiderview;
+    if (!iv || iv.__isWebRuntime === true) return null;
+    return typeof iv.auth?.cloudFetch === 'function' ? iv.auth.cloudFetch : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeRequestHeadersRecord(headersInit?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!headersInit) return out;
+  if (typeof Headers !== 'undefined' && headersInit instanceof Headers) {
+    headersInit.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+  if (Array.isArray(headersInit)) {
+    for (const [key, value] of headersInit) {
+      out[key] = value;
+    }
+    return out;
+  }
+  for (const [key, value] of Object.entries(headersInit)) {
+    if (typeof value === 'string') {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+async function performDefaultCloudFetch(
+  input: string,
+  init?: RequestInit,
+  timeoutMs = CLOUD_SYNC_REQUEST_TIMEOUT_MS,
+): Promise<Response> {
+  const bridge = getDesktopCloudFetchBridge();
+  if (bridge && /^https?:\/\//i.test(input)) {
+    const extSignal = init?.signal;
+    if (extSignal?.aborted) {
+      throw new Error('Cloud request aborted');
+    }
+    const headers = normalizeRequestHeadersRecord(init?.headers);
+    const body = typeof init?.body === 'string' ? init.body : undefined;
+    let onAbort: (() => void) | null = null;
+    const result = await new Promise<Awaited<ReturnType<DesktopCloudFetchBridge>>>((resolve, reject) => {
+      if (extSignal && typeof extSignal.addEventListener === 'function') {
+        onAbort = () => reject(new Error('Cloud request aborted'));
+        extSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      bridge({
+        url: input,
+        method: init?.method || 'GET',
+        headers,
+        body,
+        timeoutMs,
+      }).then(resolve, reject);
+    }).finally(() => {
+      if (extSignal && onAbort && typeof extSignal.removeEventListener === 'function') {
+        extSignal.removeEventListener('abort', onAbort);
+      }
+    });
+
+    if (!result.ok) {
+      if (result.timedOut) {
+        throw new Error(result.error);
+      }
+      throw new Error(
+        `Cannot reach Cloud Auth server (${describeTargetOrigin(input)}): ${result.error}`,
+      );
+    }
+    const isNullBodyStatus =
+      result.status === 204 || result.status === 205 || result.status === 304;
+    return new Response(isNullBodyStatus ? null : result.bodyText, {
+      status: result.status,
+      statusText: result.statusText,
+      headers: result.headers,
+    });
+  }
+  return fetch(input, init);
+}
 
 interface NativeKeystoreBridge {
   setSecureSecret?: (opts: { key: string; value: string | null }) => Promise<{ ok: boolean }>;
@@ -224,6 +496,10 @@ export function loadCloudSyncState(): CloudSyncState {
       lastSyncError: null,
       syncing: false,
       tombstones: parsed.tombstones && typeof parsed.tombstones === 'object' ? parsed.tombstones : {},
+      lastPushCheckpoint:
+        parsed.lastPushCheckpoint && typeof parsed.lastPushCheckpoint === 'object'
+          ? parsed.lastPushCheckpoint
+          : null,
     };
   } catch {
     return fallback;
@@ -270,6 +546,7 @@ export function saveCloudSyncState(
     autoSyncEnabled: state.autoSyncEnabled,
     lastSyncedAtMs: state.lastSyncedAtMs,
     tombstones: state.tombstones,
+    lastPushCheckpoint: state.lastPushCheckpoint ?? null,
   });
   try {
     const target = getStorageBackend(persistMode);
@@ -594,7 +871,14 @@ export class CloudSyncClient {
     } catch {
       this.persistMode = 'local';
     }
-    this.fetchFn = options?.fetchFn ?? ((input, init) => fetch(input, init));
+    this.fetchFn = options?.fetchFn ?? ((input, init) => performDefaultCloudFetch(input, init));
+  }
+
+  public async prewarmHealth(): Promise<void> {
+    if (!this.state.serverUrl.startsWith('https://')) return;
+    await this.fetchWithTimeout(`${this.state.serverUrl}/api/health`, { method: 'GET' }, 5_000).catch(
+      () => {},
+    );
   }
 
   public setRememberSession(remember: boolean): void {
@@ -634,7 +918,12 @@ export class CloudSyncClient {
   }
 
   public setServerUrl(url: string): void {
-    this.state.serverUrl = normalizeCloudServerUrl(url);
+    const nextUrl = normalizeCloudServerUrl(url);
+    if (nextUrl !== this.state.serverUrl) {
+      this.rateLimitedUntilMs = 0;
+      this.state.lastPushCheckpoint = null;
+    }
+    this.state.serverUrl = nextUrl;
     this.state.lastSyncError = null;
     this.emit(true);
   }
@@ -695,7 +984,9 @@ export class CloudSyncClient {
       this.state.tombstones = {};
       this.state.lastSyncedAtMs = null;
       this.state.refreshToken = null;
+      this.state.lastPushCheckpoint = null;
     }
+    this.rateLimitedUntilMs = 0;
     this.state.token = token;
     if (refreshToken !== undefined) {
       this.state.refreshToken = refreshToken || null;
@@ -803,40 +1094,40 @@ export class CloudSyncClient {
   }
 
   public async register(email: string, password: string, displayName?: string): Promise<CloudSyncUser> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/register`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/register`, {
       method: 'POST',
       headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, password, displayName }),
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       token?: string;
       refreshToken?: string | null;
       user?: CloudSyncUser;
       error?: string;
-    };
-    if (!res.ok || !data.ok || !data.token || !data.user) {
-      throw new Error(data.error || `Registration failed (HTTP ${res.status})`);
+    }>(res);
+    if (!res.ok || !data?.ok || !data?.token || !data?.user) {
+      throw new Error(buildHttpErrorMessage('Registration failed', res.status, data, rawText));
     }
     this.applyAuthenticatedCloudUser(data.token, data.user, data.refreshToken ?? null);
     return this.state.user!;
   }
 
   public async login(email: string, password: string): Promise<CloudSyncUser> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/login`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/login`, {
       method: 'POST',
       headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, password }),
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       token?: string;
       refreshToken?: string | null;
       user?: CloudSyncUser;
       error?: string;
-    };
-    if (!res.ok || !data.ok || !data.token || !data.user) {
-      throw new Error(data.error || `Login failed (HTTP ${res.status})`);
+    }>(res);
+    if (!res.ok || !data?.ok || !data?.token || !data?.user) {
+      throw new Error(buildHttpErrorMessage('Login failed', res.status, data, rawText));
     }
     this.applyAuthenticatedCloudUser(data.token, data.user, data.refreshToken ?? null);
     return this.state.user!;
@@ -855,11 +1146,11 @@ export class CloudSyncClient {
       ttlMinutes: number;
     };
   }> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/providers`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/providers`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       google?: { enabled: boolean; clientId: string | null; callbackUrl: string };
       emailOtp?: {
@@ -869,9 +1160,11 @@ export class CloudSyncClient {
         ttlMinutes: number;
       };
       error?: string;
-    };
-    if (!res.ok || !data.ok || !data.google || !data.emailOtp) {
-      throw new Error(data.error || `Auth provider discovery failed (HTTP ${res.status})`);
+    }>(res);
+    if (!res.ok || !data?.ok || !data?.google || !data?.emailOtp) {
+      throw new Error(
+        buildHttpErrorMessage('Auth provider discovery failed', res.status, data, rawText),
+      );
     }
     return { google: data.google, emailOtp: data.emailOtp };
   }
@@ -887,12 +1180,12 @@ export class CloudSyncClient {
     delivery: 'resend' | 'dev_preview';
     devPreviewCode?: string;
   }> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/otp/request`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/otp/request`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, purpose }),
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       email?: string;
       expiresInSec?: number;
@@ -902,14 +1195,16 @@ export class CloudSyncClient {
       code?: string;
       retryAfterSec?: number;
       error?: string;
-    };
-    if (!res.ok || !data.ok) {
-      const err = new Error(data.error || `Failed to send verification code (HTTP ${res.status})`) as Error & {
+    }>(res);
+    if (!res.ok || !data?.ok) {
+      const err = new Error(
+        buildHttpErrorMessage('Failed to send verification code', res.status, data, rawText),
+      ) as Error & {
         code?: string;
         retryAfterSec?: number;
       };
-      err.code = data.code;
-      err.retryAfterSec = data.retryAfterSec;
+      err.code = data?.code;
+      err.retryAfterSec = data?.retryAfterSec;
       throw err;
     }
     return {
@@ -927,21 +1222,21 @@ export class CloudSyncClient {
     code: string,
     displayName?: string,
   ): Promise<{ token: string; user: CloudSyncUser; isNewUser: boolean }> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/otp/verify`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/otp/verify`, {
       method: 'POST',
       headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, code, displayName }),
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       token?: string;
       refreshToken?: string | null;
       user?: CloudSyncUser;
       isNewUser?: boolean;
       error?: string;
-    };
-    if (!res.ok || !data.ok || !data.token || !data.user) {
-      throw new Error(data.error || `Verification failed (HTTP ${res.status})`);
+    }>(res);
+    if (!res.ok || !data?.ok || !data?.token || !data?.user) {
+      throw new Error(buildHttpErrorMessage('Verification failed', res.status, data, rawText));
     }
     this.adoptSession(data.token, data.user, data.refreshToken ?? null);
     return {
@@ -956,20 +1251,20 @@ export class CloudSyncClient {
     code: string,
     newPassword: string,
   ): Promise<{ token: string; user: CloudSyncUser }> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/password/reset`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/password/reset`, {
       method: 'POST',
       headers: this.buildAuthHeaders(),
       body: JSON.stringify({ email, code, newPassword }),
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       token?: string;
       refreshToken?: string | null;
       user?: CloudSyncUser;
       error?: string;
-    };
-    if (!res.ok || !data.ok || !data.token || !data.user) {
-      throw new Error(data.error || `Password reset failed (HTTP ${res.status})`);
+    }>(res);
+    if (!res.ok || !data?.ok || !data?.token || !data?.user) {
+      throw new Error(buildHttpErrorMessage('Password reset failed', res.status, data, rawText));
     }
     this.adoptSession(data.token, data.user, data.refreshToken ?? null);
     return { token: data.token, user: data.user };
@@ -979,12 +1274,12 @@ export class CloudSyncClient {
     clientType: 'desktop' | 'web' | 'mobile',
     returnOrigin?: string,
   ): Promise<{ state: string; authUrl: string; expiresAtMs: number }> {
-    const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/google/init`, {
+    const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/google/init`, {
       method: 'POST',
       headers: this.buildAuthHeaders(),
       body: JSON.stringify({ clientType, returnOrigin }),
     });
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       state?: string;
       authUrl?: string;
@@ -992,14 +1287,16 @@ export class CloudSyncClient {
       code?: string;
       callbackUrl?: string;
       error?: string;
-    };
-    if (!res.ok || !data.ok || !data.state || !data.authUrl) {
-      const err = new Error(data.error || `Google Sign-In init failed (HTTP ${res.status})`) as Error & {
+    }>(res);
+    if (!res.ok || !data?.ok || !data?.state || !data?.authUrl) {
+      const err = new Error(
+        buildHttpErrorMessage('Google Sign-In init failed', res.status, data, rawText),
+      ) as Error & {
         code?: string;
         callbackUrl?: string;
       };
-      err.code = data.code;
-      err.callbackUrl = data.callbackUrl;
+      err.code = data?.code;
+      err.callbackUrl = data?.callbackUrl;
       throw err;
     }
     return {
@@ -1014,33 +1311,89 @@ export class CloudSyncClient {
     | { status: 'completed'; token: string; user: CloudSyncUser }
     | { status: 'error' | 'expired'; error: string }
   > {
-    const res = await this.fetchFn(
+    const res = await this.fetchWithTimeout(
       `${this.state.serverUrl}/api/auth/google/poll?state=${encodeURIComponent(state)}`,
       { method: 'GET', headers: this.buildAuthHeaders({ json: false, accept: true }) },
     );
-    const data = (await res.json()) as {
+    const { data, rawText } = await parseJsonResponseSafe<{
       ok?: boolean;
       status?: string;
       token?: string;
       refreshToken?: string | null;
       user?: CloudSyncUser;
       error?: string;
-    };
-    if (data.status === 'pending') {
+    }>(res);
+    if (!res.ok && !data) {
+      return {
+        status: 'error',
+        error: buildHttpErrorMessage('Google Sign-In status check failed', res.status, data, rawText),
+      };
+    }
+    if (data?.status === 'pending') {
       return { status: 'pending' };
     }
-    if (data.status === 'completed' && data.token && data.user) {
+    if (data?.status === 'completed' && data.token && data.user) {
       this.adoptSession(data.token, data.user, data.refreshToken ?? null);
       return { status: 'completed', token: data.token, user: data.user };
     }
     return {
-      status: data.status === 'expired' ? 'expired' : 'error',
-      error: data.error || 'Google Sign-In did not complete.',
+      status: data?.status === 'expired' ? 'expired' : 'error',
+      error: data?.error || buildHttpErrorMessage('Google Sign-In did not complete', res.status, data, rawText),
     };
   }
 
   private inFlightSyncPromise: Promise<CloudSyncResult> | null = null;
   private inFlightRefreshPromise: Promise<string | null> | null = null;
+  private rateLimitedUntilMs = 0;
+
+  private async fetchWithTimeout(
+    url: string,
+    init: RequestInit = {},
+    timeoutMs = CLOUD_SYNC_REQUEST_TIMEOUT_MS,
+  ): Promise<Response> {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const externalSignal = init.signal;
+    if (externalSignal?.aborted) {
+      throw new Error('Cloud request aborted');
+    }
+    let onExternalAbort: (() => void) | null = null;
+    if (controller && externalSignal) {
+      onExternalAbort = () => controller.abort();
+      if (typeof externalSignal.addEventListener === 'function') {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (controller) {
+      timer = setTimeout(() => {
+        controller.abort();
+      }, timeoutMs);
+      if (typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+        (timer as unknown as { unref: () => void }).unref();
+      }
+    }
+    try {
+      return await this.fetchFn(url, {
+        ...init,
+        signal: controller ? controller.signal : externalSignal,
+      });
+    } catch (err) {
+      if (controller?.signal.aborted && !externalSignal?.aborted) {
+        throw new Error(`Cloud request timed out after ${Math.round(timeoutMs / 1_000)}s`);
+      }
+      if (isOpaqueFetchNetworkError(err)) {
+        throw new Error(
+          `Cannot reach Cloud Auth server (${describeTargetOrigin(url)}). Check your internet connection or firewall/CORS settings.`,
+        );
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === 'function') {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
 
   /**
    * Rotates the stored 30-day refresh token for a fresh 1-hour short-lived Access JWT.
@@ -1051,9 +1404,10 @@ export class CloudSyncClient {
     if (!refreshToken) return null;
     if (this.inFlightRefreshPromise) return this.inFlightRefreshPromise;
 
+    let taskRef: Promise<string | null> | null = null;
     const task = (async (): Promise<string | null> => {
       try {
-        const res = await this.fetchFn(`${this.state.serverUrl}/api/auth/refresh`, {
+        const res = await this.fetchWithTimeout(`${this.state.serverUrl}/api/auth/refresh`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -1061,14 +1415,22 @@ export class CloudSyncClient {
           },
           body: JSON.stringify({ refreshToken }),
         });
-        const data = (await res.json().catch(() => ({}))) as {
+        const { data } = await parseJsonResponseSafe<{
           ok?: boolean;
           token?: string;
           refreshToken?: string | null;
           user?: CloudSyncUser;
-        };
-        if (!res.ok || !data.ok || !data.token) {
-          if (res.status === 401) {
+          code?: string;
+          error?: string;
+          retryAfterSec?: number;
+        }>(res);
+        if (res.status === 429) {
+          const retryMs = parseRetryAfterMs(res, data);
+          this.rateLimitedUntilMs = Date.now() + retryMs;
+          return null;
+        }
+        if (!res.ok || !data?.ok || !data?.token) {
+          if (res.status === 401 || res.status === 403) {
             this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
           }
           return null;
@@ -1105,10 +1467,13 @@ export class CloudSyncClient {
       } catch {
         return null;
       } finally {
-        this.inFlightRefreshPromise = null;
+        if (this.inFlightRefreshPromise === taskRef) {
+          this.inFlightRefreshPromise = null;
+        }
       }
     })();
 
+    taskRef = task;
     this.inFlightRefreshPromise = task;
     return task;
   }
@@ -1116,7 +1481,7 @@ export class CloudSyncClient {
   /**
    * Ensures the current Access JWT has at least 5 minutes left before expiry,
    * proactively rotating via the refresh token when nearing expiry.
-   * Returns `null` if the token is already expired and rotation failed (never returns a dead JWT).
+   * Returns `null` if the token is unverified/expired and rotation failed (never returns a dead JWT).
    */
   public async ensureFreshAccessToken(): Promise<string | null> {
     if (!this.state.token) {
@@ -1127,11 +1492,18 @@ export class CloudSyncClient {
     }
     const expMs = decodeJwtExpiryMs(this.state.token);
     const now = Date.now();
-    if (expMs !== null && expMs - now < 5 * 60 * 1000 && this.state.refreshToken) {
+    if (expMs === null) {
+      if (this.state.refreshToken) {
+        const rotated = await this.refreshSession();
+        if (rotated) return rotated;
+      }
+      return null;
+    }
+    if (expMs - now < 5 * 60 * 1000 && this.state.refreshToken) {
       const rotated = await this.refreshSession();
       if (rotated) return rotated;
     }
-    if (expMs !== null && expMs <= now + 5_000) {
+    if (expMs <= now + 5_000) {
       return null;
     }
     return this.state.token;
@@ -1143,12 +1515,14 @@ export class CloudSyncClient {
     const serverUrl = this.state.serverUrl;
     const deviceId = this.state.deviceId;
 
+    this.rateLimitedUntilMs = 0;
     this.state.token = null;
     this.state.refreshToken = null;
     this.state.user = null;
     this.state.lastSyncedAtMs = null;
     this.state.lastSyncError = null;
     this.state.syncing = false;
+    this.state.lastPushCheckpoint = null;
     if (!options?.preserveTombstones) {
       this.state.tombstones = {};
     }
@@ -1250,6 +1624,14 @@ export class CloudSyncClient {
     if (!this.state.token && !this.state.refreshToken) {
       throw new Error('Please sign in to Cloud Sync first.');
     }
+    const nowMs = Date.now();
+    if (this.rateLimitedUntilMs > nowMs) {
+      const remainingMs = this.rateLimitedUntilMs - nowMs;
+      throw new CloudSyncRateLimitError(
+        `Cloud sync rate-limited (HTTP 429). Retry in ${Math.max(1, Math.ceil(remainingMs / 1_000))}s.`,
+        remainingMs,
+      );
+    }
     if (this.inFlightSyncPromise) {
       return this.inFlightSyncPromise;
     }
@@ -1258,6 +1640,7 @@ export class CloudSyncClient {
         ? localSnapshotOrGetter
         : () => localSnapshotOrGetter;
 
+    let taskRef: Promise<CloudSyncResult> | null = null;
     const task = (async (): Promise<CloudSyncResult> => {
       this.state.syncing = true;
       this.state.lastSyncError = null;
@@ -1281,7 +1664,7 @@ export class CloudSyncClient {
             : 0;
 
         const pullRemote = async (): Promise<{ remoteEntities: CloudSyncEntityRecord[]; serverTimeMs: number }> => {
-          let pullRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
+          let pullRes = await this.fetchWithTimeout(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
             method: 'GET',
             headers: buildHeaders(currentToken),
           });
@@ -1289,24 +1672,34 @@ export class CloudSyncClient {
             const rotated = await this.refreshSession();
             if (rotated) {
               currentToken = rotated;
-              pullRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
+              pullRes = await this.fetchWithTimeout(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
                 method: 'GET',
                 headers: buildHeaders(currentToken),
               });
             }
           }
-          const pullJson = (await pullRes.json()) as {
+          const { data: pullJson, rawText } = await parseJsonResponseSafe<{
             ok?: boolean;
             serverTimeMs?: number;
             entities?: CloudSyncEntityRecord[];
+            code?: string;
+            retryAfterSec?: number;
             error?: string;
-          };
-          if (pullRes.status === 401) {
+          }>(pullRes);
+          if (pullRes.status === 429) {
+            const retryMs = parseRetryAfterMs(pullRes, pullJson);
+            this.rateLimitedUntilMs = Date.now() + retryMs;
+            const errMsg =
+              pullJson?.error ||
+              `Pull rate-limited (HTTP 429). Retry in ${Math.max(1, Math.ceil(retryMs / 1_000))}s.`;
+            throw new CloudSyncRateLimitError(errMsg, retryMs);
+          }
+          if (pullRes.status === 401 || isRevokedSession403(pullRes.status, pullJson)) {
             this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
             throw new Error('Cloud session expired. Please sign in again.');
           }
-          if (!pullRes.ok || !pullJson.ok) {
-            throw new Error(pullJson.error || `Pull failed (HTTP ${pullRes.status})`);
+          if (!pullRes.ok || !pullJson?.ok) {
+            throw new Error(buildHttpErrorMessage('Pull failed', pullRes.status, pullJson, rawText));
           }
           return {
             remoteEntities: Array.isArray(pullJson.entities) ? pullJson.entities : [],
@@ -1315,36 +1708,112 @@ export class CloudSyncClient {
         };
 
         const pushEntities = async (entities: CloudSyncEntityRecord[]): Promise<number> => {
-          let count = 0;
-          for (let i = 0; i < entities.length; i += 400) {
-            const chunk = entities.slice(i, i + 400);
-            let pushRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/push`, {
-              method: 'POST',
-              headers: buildHeaders(currentToken),
-              body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
-            });
-            if (pushRes.status === 401 && this.state.refreshToken) {
-              const rotated = await this.refreshSession();
-              if (rotated) {
-                currentToken = rotated;
-                pushRes = await this.fetchFn(`${this.state.serverUrl}/api/sync/push`, {
-                  method: 'POST',
-                  headers: buildHeaders(currentToken),
-                  body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
-                });
-              }
-            }
-            const pushJson = (await pushRes.json()) as { ok?: boolean; accepted?: number; error?: string };
-            if (pushRes.status === 401) {
-              this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
-              throw new Error('Cloud session expired. Please sign in again.');
-            }
-            if (!pushRes.ok || !pushJson.ok) {
-              throw new Error(pushJson.error || `Push failed (HTTP ${pushRes.status})`);
-            }
-            count += pushJson.accepted ?? chunk.length;
+          const priorAckMap = this.state.lastPushCheckpoint?.acknowledgedEntityTimestamps ?? {};
+          const ackedTimestamps: Record<string, number> = { ...priorAckMap };
+          const pendingToPush = entities.filter((ent) => {
+            const key = `${ent.entityType}::${ent.entityKey}`;
+            const ackedTs = priorAckMap[key];
+            return ackedTs === undefined || ent.updatedAtMs > ackedTs;
+          });
+          if (pendingToPush.length === 0) {
+            return 0;
           }
-          return count;
+
+          const totalChunks = Math.ceil(pendingToPush.length / 400);
+          let committedCount = 0;
+          let committedChunks = 0;
+          const acknowledgedEntityKeys: string[] = [];
+
+          for (let i = 0, chunkIdx = 0; i < pendingToPush.length; i += 400, chunkIdx += 1) {
+            const chunk = pendingToPush.slice(i, i + 400);
+            try {
+              let pushRes = await this.fetchWithTimeout(`${this.state.serverUrl}/api/sync/push`, {
+                method: 'POST',
+                headers: buildHeaders(currentToken),
+                body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
+              });
+              if (pushRes.status === 401 && this.state.refreshToken) {
+                const rotated = await this.refreshSession();
+                if (rotated) {
+                  currentToken = rotated;
+                  pushRes = await this.fetchWithTimeout(`${this.state.serverUrl}/api/sync/push`, {
+                    method: 'POST',
+                    headers: buildHeaders(currentToken),
+                    body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
+                  });
+                }
+              }
+              const { data: pushJson, rawText } = await parseJsonResponseSafe<{
+                ok?: boolean;
+                accepted?: number;
+                code?: string;
+                retryAfterSec?: number;
+                error?: string;
+              }>(pushRes);
+              if (pushRes.status === 429) {
+                const retryMs = parseRetryAfterMs(pushRes, pushJson);
+                this.rateLimitedUntilMs = Date.now() + retryMs;
+                const errMsg =
+                  pushJson?.error ||
+                  `Push rate-limited (HTTP 429). Retry in ${Math.max(1, Math.ceil(retryMs / 1_000))}s.`;
+                throw new CloudSyncRateLimitError(errMsg, retryMs);
+              }
+              if (pushRes.status === 401 || isRevokedSession403(pushRes.status, pushJson)) {
+                this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
+                throw new Error('Cloud session expired. Please sign in again.');
+              }
+              if (!pushRes.ok || !pushJson?.ok) {
+                throw new Error(buildHttpErrorMessage('Push failed', pushRes.status, pushJson, rawText));
+              }
+
+              for (const ent of chunk) {
+                const k = `${ent.entityType}::${ent.entityKey}`;
+                acknowledgedEntityKeys.push(k);
+                ackedTimestamps[k] = Math.max(ackedTimestamps[k] ?? 0, ent.updatedAtMs);
+              }
+              committedCount += pushJson.accepted ?? chunk.length;
+              committedChunks += 1;
+
+              // Persist incremental chunk progress so crashes/subsequent failures never lose committed chunks
+              if (committedChunks < totalChunks) {
+                this.state.lastPushCheckpoint = {
+                  committedCount,
+                  totalCount: pendingToPush.length,
+                  committedChunks,
+                  totalChunks,
+                  failedChunkIndex: -1,
+                  acknowledgedEntityKeys: [...acknowledgedEntityKeys],
+                  acknowledgedEntityTimestamps: { ...ackedTimestamps },
+                  checkpointedAtMs: Date.now(),
+                };
+                this.emit(true);
+              }
+            } catch (chunkErr) {
+              // Preserve checkpoint if any earlier chunk landed before failing (and session wasn't logged out)
+              if (committedChunks > 0 && (this.state.token || this.state.refreshToken)) {
+                const checkpoint: CloudSyncPushChunkCheckpoint = {
+                  committedCount,
+                  totalCount: pendingToPush.length,
+                  committedChunks,
+                  totalChunks,
+                  failedChunkIndex: chunkIdx,
+                  acknowledgedEntityKeys: [...acknowledgedEntityKeys],
+                  acknowledgedEntityTimestamps: { ...ackedTimestamps },
+                  checkpointedAtMs: Date.now(),
+                };
+                this.state.lastPushCheckpoint = checkpoint;
+                this.emit(true);
+                const baseMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+                throw new CloudSyncPartialPushError(
+                  `Push failed at chunk ${chunkIdx + 1}/${totalChunks} (${committedChunks} chunk(s) / ${committedCount} entities committed): ${baseMsg}`,
+                  checkpoint,
+                  chunkErr,
+                );
+              }
+              throw chunkErr;
+            }
+          }
+          return committedCount;
         };
 
         const isInitialSessionSync = this.state.lastSyncedAtMs === null;
@@ -1408,6 +1877,7 @@ export class CloudSyncClient {
 
         const syncedAtMs = serverTimeMs;
         this.state.lastSyncedAtMs = syncedAtMs;
+        this.state.lastPushCheckpoint = null;
         this.state.lastSyncError = null;
         this.state.syncing = false;
         this.emit(true);
@@ -1424,10 +1894,13 @@ export class CloudSyncClient {
         this.emit(false);
         throw err;
       } finally {
-        this.inFlightSyncPromise = null;
+        if (this.inFlightSyncPromise === taskRef) {
+          this.inFlightSyncPromise = null;
+        }
       }
     })();
 
+    taskRef = task;
     this.inFlightSyncPromise = task;
     return task;
   }

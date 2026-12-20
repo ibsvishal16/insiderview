@@ -15,6 +15,7 @@ import type {
   VolumeProfileSettings,
 } from '../../types/market';
 import { useAppStore } from '../../store/useAppStore';
+import { alignForexMultiHourBucketOpenMs, isForexNyInstrument } from '../../utils/timeframe';
 
 export interface MultiSessionVolumeProfileHandle {
   requestDraw: () => void;
@@ -89,12 +90,19 @@ function getSessionKey(timestampMs: number): string {
   return `D:${Math.floor(timestampMs / 86_400_000)}`;
 }
 
-function getPeriodicKey(timestampMs: number, period: '1D' | '1W' | '1M' | '4h' | '1h' = '1W'): string {
+function getPeriodicKey(
+  timestampMs: number,
+  period: '1D' | '1W' | '1M' | '4h' | '1h' = '1W',
+  isForexNy = false,
+): string {
   if (period === '1h') {
     return `H1:${Math.floor(timestampMs / 3_600_000)}`;
   }
   if (period === '4h') {
-    return `H4:${Math.floor(timestampMs / 14_400_000)}`;
+    const bucketOpen = isForexNy
+      ? alignForexMultiHourBucketOpenMs(timestampMs, 14_400_000)
+      : Math.floor(timestampMs / 14_400_000) * 14_400_000;
+    return `H4:${bucketOpen}`;
   }
   if (period === '1D') {
     return getSessionKey(timestampMs);
@@ -138,13 +146,23 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
   const groupedSessions = useMemo<CandleSessionGroup[]>(() => {
     if (!isEnabled || !candles || candles.length === 0) return [];
     const selectedPeriod = settings.period ?? '1W';
+    const isForexNy = isForexNyInstrument(
+      instrument
+        ? {
+            symbol: instrument.symbol,
+            provider: instrument.dataProvider,
+            instrumentId: instrument.id,
+            assetCategory: instrument.assetCategory,
+          }
+        : null,
+    );
     const groupsMap = new Map<string, CanonicalCandle[]>();
     for (let i = 0; i < candles.length; i++) {
       const c = candles[i];
       const key =
         mode === 'session'
           ? getSessionKey(c.openTimeMs)
-          : getPeriodicKey(c.openTimeMs, selectedPeriod);
+          : getPeriodicKey(c.openTimeMs, selectedPeriod, isForexNy);
       let arr = groupsMap.get(key);
       if (!arr) {
         arr = [];
@@ -157,7 +175,7 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
       out.push({ id, candles: grpCandles });
     }
     return out;
-  }, [isEnabled, candles, mode, settings.period]);
+  }, [isEnabled, candles, mode, settings.period, instrument]);
 
   const drawOverlay = useCallback(() => {
     const canvas = canvasRef.current;
@@ -173,10 +191,12 @@ export const MultiSessionVolumeProfileOverlay = forwardRef<
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     const w = plotBounds.width;
     const h = plotBounds.height;
+    const targetW = Math.max(1, Math.round(w * dpr));
+    const targetH = Math.max(1, Math.round(h * dpr));
 
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);

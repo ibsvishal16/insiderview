@@ -263,6 +263,9 @@ describe('ISTS-5.3: Cross-Provider OrderBook, Footprint & Order-Flow End-to-End 
   // 3. Trade Classification & Time & Sales
   // -------------------------------------------------------------------------
   it('Workstream 4: Time & Sales interprets aggressorSide strictly from maker flag without inference', async () => {
+    act(() => {
+      useAppStore.setState({ isTimeSalesEnabled: true });
+    });
     render(<TimeSalesPanel isCollapsed={false} />);
     await waitFor(() => {
       expect(backendClient.fetchTimeSales).toHaveBeenCalledWith(

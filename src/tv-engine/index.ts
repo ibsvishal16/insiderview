@@ -26,6 +26,7 @@ export {
   type ChartOptions,
   type ChartRenderContext,
   type ChartRenderHook,
+  type ChartRenderStats,
   type CrosshairLineOptions,
   type HistogramData,
   type HistogramSeriesPartialOptions,
@@ -66,9 +67,14 @@ export {
 } from './webgl2-rect-renderer';
 export { ChartPane } from './pane';
 export {
+  aggregateCandlesByPixelColumn,
   computeCandleGeometryPx,
   computeOptimalCandleBodyWidthPx,
   renderMainLayer,
   renderTopLayer,
+  snapCssPixel,
+  snapDeviceStrokeCenterPx,
+  type CandlePixelLodColumn,
+  type RenderMainLayerResult,
 } from './renderers';
 export { InsiderviewChart, createChart } from './chart';

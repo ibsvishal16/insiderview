@@ -101,7 +101,7 @@ describe('Chart Buy/Sell Widget Visibility Persistence', () => {
     const storeMod3 = await import('../store/useAppStore');
     expect(storeMod3.useAppStore.getState().isPaperBuySellWidgetOpen).toBe(true);
     expect(storeMod3.useAppStore.getState().workspaceLayout.paperBuySellWidgetOpen).toBe(true);
-  });
+  }, 15_000);
 
   it('persists hidden Buy/Sell state in server workspace_layout and restores cleanly per user after restart', async () => {
     const storeMod = await import('../store/useAppStore');

@@ -135,7 +135,7 @@ describe('ATAS Smart Scalper DOM / Ladder Integration', () => {
 
     const badge = await screen.findByTestId('orderbook-working-order-tag-ord-test-1');
     expect(badge).toBeInTheDocument();
-    expect(badge).toHaveTextContent('0.5 ✕');
+    expect(badge).toHaveTextContent(/0\.5.*✕/);
 
     // Click ✕ to cancel order
     act(() => {

@@ -12,7 +12,12 @@
 import type { StorageEngine } from '../storage/storage-engine';
 import type { StoredCandle, StoredFootprintCluster, TimeSalesTick } from '../storage/types';
 import { getTimeframeMs } from '../feeds/market-feed-manager';
-import { alignTimeframeBucketOpenMs } from '../feeds/timeframe-utils';
+import {
+  getForexMultiHourBucketCloseMs,
+  isForexMultiHourIntervalMs,
+  isForexNySeries,
+} from '../feeds/forex-session-utils';
+import { alignTimeframeBucketOpenMs, type BucketScheduleMode } from '../feeds/timeframe-utils';
 import { resolveBinanceTarget } from '../feeds/binance-rest-adapter';
 import { resolveCoinDcxTarget } from '../feeds/coindcx-rest-adapter';
 import { resolveExnessTarget } from '../feeds/exness-rest-adapter';
@@ -102,7 +107,8 @@ export interface DeltaProfileRowDTO {
 
 function roundPrice(value: number, precision: number): number {
   const factor = 10 ** Math.max(0, Math.min(8, precision));
-  return Math.round(value * factor) / factor;
+  const rounded = Math.round(value * factor) / factor;
+  return rounded === 0 ? 0 : rounded;
 }
 
 function chooseAdaptiveTickSize(minPrice: number, maxPrice: number, baseTick: number, targetBins = 24): number {
@@ -388,11 +394,9 @@ export class OrderflowEngine {
   ): FootprintCandleDTO {
     const step = est.tickSize > 0 ? est.tickSize : 0.01;
     const stepPrec = Math.max(pricePrecision, inferPrecisionFromStep(step));
-    const residualScale = Math.max(
-      0,
-      Math.min(1, (est.totalVolume - realBar.totalVolume) / Math.max(1e-9, est.totalVolume)),
-    );
     const realByPrice = new Map<number, FootprintClusterLevelDTO>();
+    let realTotalFromLevels = 0;
+
     for (const rlv of realBar.levels) {
       const snapped = roundPrice(Math.floor(rlv.priceLevel / step + 1e-9) * step, stepPrec);
       const cur = realByPrice.get(snapped);
@@ -405,61 +409,71 @@ export class OrderflowEngine {
         cur.tradeCount += rlv.tradeCount;
         cur.unclassifiedTradeCount += rlv.unclassifiedTradeCount;
       } else {
-        realByPrice.set(snapped, { ...rlv, priceLevel: snapped });
+        const cloned: FootprintClusterLevelDTO = { ...rlv, priceLevel: snapped };
+        cloned.totalVolume = cloned.bidVolume + cloned.askVolume + cloned.unclassifiedVolume;
+        cloned.delta = cloned.askVolume - cloned.bidVolume;
+        realByPrice.set(snapped, cloned);
+      }
+      realTotalFromLevels += rlv.bidVolume + rlv.askVolume + rlv.unclassifiedVolume;
+    }
+
+    const observedRealTotal = Math.max(0, realTotalFromLevels > 0 ? realTotalFromLevels : realBar.totalVolume);
+    const residualScale =
+      est.totalVolume > observedRealTotal
+        ? Math.min(1, (est.totalVolume - observedRealTotal) / Math.max(1e-9, est.totalVolume))
+        : 0;
+    const targetTotalVolume = Math.max(observedRealTotal, est.totalVolume);
+    const remainingGap =
+      residualScale > 0 ? Math.max(0, targetTotalVolume - observedRealTotal) : 0;
+
+    const hybridLevels = new Map<number, FootprintClusterLevelDTO>();
+    // Preserve matching observed real tick price levels untouched (no synthetic 0.35 inflation)
+    for (const [snapped, rlv] of realByPrice.entries()) {
+      hybridLevels.set(snapped, rlv);
+    }
+
+    if (remainingGap > 0) {
+      const unmatchedLevels = est.levels.filter((lv) => !realByPrice.has(lv.priceLevel));
+      let unmatchedEstVol = 0;
+      for (const lv of unmatchedLevels) {
+        unmatchedEstVol += Math.max(0, lv.bidVolume + lv.askVolume + lv.unclassifiedVolume);
+      }
+      if (unmatchedEstVol > 0) {
+        // Distribute only the positive uncovered residual proportionally across unmatched rows so total
+        // blended volume never exceeds max(realBar.totalVolume, est.totalVolume).
+        const unmatchedScale = remainingGap / unmatchedEstVol;
+        for (const lv of unmatchedLevels) {
+          const bid = lv.bidVolume * unmatchedScale;
+          const ask = lv.askVolume * unmatchedScale;
+          const uncl = lv.unclassifiedVolume * unmatchedScale;
+          const total = bid + ask + uncl;
+          if (total <= 0) continue;
+          hybridLevels.set(lv.priceLevel, {
+            priceLevel: lv.priceLevel,
+            bidVolume: bid,
+            askVolume: ask,
+            unclassifiedVolume: uncl,
+            delta: ask - bid,
+            totalVolume: total,
+            tradeCount: Math.max(1, Math.round(lv.tradeCount * Math.min(1, unmatchedScale))),
+            unclassifiedTradeCount: Math.round(lv.unclassifiedTradeCount * Math.min(1, unmatchedScale)),
+          });
+        }
       }
     }
 
-    const hybridLevels = new Map<number, FootprintClusterLevelDTO>();
-    for (const lv of est.levels) {
-      const realMatch = realByPrice.get(lv.priceLevel);
-      if (realMatch) {
-        // Prefer real tick level where present, blending only residual uncovered share
-        const bid = realMatch.bidVolume + lv.bidVolume * residualScale * 0.35;
-        const ask = realMatch.askVolume + lv.askVolume * residualScale * 0.35;
-        const uncl = realMatch.unclassifiedVolume + lv.unclassifiedVolume * residualScale * 0.35;
-        hybridLevels.set(lv.priceLevel, {
-          priceLevel: lv.priceLevel,
-          bidVolume: bid,
-          askVolume: ask,
-          unclassifiedVolume: uncl,
-          delta: ask - bid,
-          totalVolume: bid + ask + uncl,
-          tradeCount: Math.max(realMatch.tradeCount, Math.round(lv.tradeCount * residualScale)),
-          unclassifiedTradeCount: realMatch.unclassifiedTradeCount,
-        });
-      } else {
-        // Keep dense ladder rows filled cleanly from intrabar base (minimum 0.12 visual continuity when residual is tiny)
-        const fillScale = Math.max(0.12, residualScale);
-        const bid = lv.bidVolume * fillScale;
-        const ask = lv.askVolume * fillScale;
-        const uncl = lv.unclassifiedVolume * fillScale;
-        hybridLevels.set(lv.priceLevel, {
-          priceLevel: lv.priceLevel,
-          bidVolume: bid,
-          askVolume: ask,
-          unclassifiedVolume: uncl,
-          delta: ask - bid,
-          totalVolume: bid + ask + uncl,
-          tradeCount: Math.max(1, Math.round(lv.tradeCount * fillScale)),
-          unclassifiedTradeCount: Math.round(lv.unclassifiedTradeCount * fillScale),
-        });
-      }
-    }
-    for (const [snapped, rlv] of realByPrice.entries()) {
-      if (!hybridLevels.has(snapped)) {
-        hybridLevels.set(snapped, rlv);
-      }
-    }
     const sortedLevels = Array.from(hybridLevels.values()).sort((a, b) => b.priceLevel - a.priceLevel);
     let hBid = 0;
     let hAsk = 0;
     let hUncl = 0;
     let hTrades = 0;
+    let hUnclTrades = 0;
     for (const lv of sortedLevels) {
       hBid += lv.bidVolume;
       hAsk += lv.askVolume;
       hUncl += lv.unclassifiedVolume;
       hTrades += lv.tradeCount;
+      hUnclTrades += lv.unclassifiedTradeCount;
     }
     return {
       ...est,
@@ -470,13 +484,34 @@ export class OrderflowEngine {
       totalUnclassifiedVolume: hUncl,
       candleDelta: hAsk - hBid,
       totalVolume: hBid + hAsk + hUncl,
-      tradeCount: Math.max(est.tradeCount, hTrades),
+      tradeCount: hTrades,
+      unclassifiedTradeCount: hUnclTrades,
       provenance,
       completenessStatus: est.completenessStatus,
       hasMissingData: false,
       updatedAtMs: Math.max(est.updatedAtMs, realBar.updatedAtMs),
       levels: sortedLevels,
     };
+  }
+
+  private deduplicateAndSortTicks(ticks: readonly TimeSalesTick[]): TimeSalesTick[] {
+    if (ticks.length <= 1) return [...ticks];
+    const seen = new Set<string>();
+    const deduped: TimeSalesTick[] = [];
+    for (const t of ticks) {
+      if (!t || !Number.isFinite(t.timestampMs) || !Number.isFinite(t.price) || !Number.isFinite(t.qty)) {
+        continue;
+      }
+      const cleanTradeId = typeof t.tradeId === 'string' ? t.tradeId.trim() : '';
+      const key = cleanTradeId
+        ? `id:${t.instrumentId.trim().toUpperCase()}:${cleanTradeId}`
+        : `cmp:${t.instrumentId.trim().toUpperCase()}:${Math.trunc(t.timestampMs)}:${t.price}:${t.qty}:${t.side ?? 'UNKNOWN'}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push(t);
+    }
+    deduped.sort((a, b) => a.timestampMs - b.timestampMs);
+    return deduped;
   }
 
   private buildFootprintCandlesFromTicks(
@@ -1440,9 +1475,7 @@ export class OrderflowEngine {
           if (fetchedSwiss.length > 0) {
             // Persist bulk historical .bi5 ticks directly into DuckDB (bypasses live crash-WAL & 25k buffer cap)
             await this.storage.persistHistoricalTicksBulk(fetchedSwiss);
-            const merged = [...effectiveTicks, ...fetchedSwiss];
-            merged.sort((a, b) => a.timestampMs - b.timestampMs);
-            effectiveTicks = merged;
+            effectiveTicks = this.deduplicateAndSortTicks([...effectiveTicks, ...fetchedSwiss]);
           }
         } catch {
           // Graceful fallback to 1s/1m/5m intrabar footprint if Dukascopy archive is unreachable
@@ -1875,9 +1908,16 @@ export class OrderflowEngine {
           : 0;
       if (startLagMs > Math.min(15_000, Math.max(2_000, tfMs * 0.05))) continue;
       const cacheKey = `${c.instrumentId.toUpperCase()}::${c.timeframe}::${c.candleOpenMs}`;
-      if (this.persistedClusterKeys.has(cacheKey)) continue;
-      if (this.persistedClusterKeys.size >= 4_000) {
-        this.persistedClusterKeys.clear();
+      if (this.persistedClusterKeys.has(cacheKey)) {
+        // Refresh insertion order for true LRU retention
+        this.persistedClusterKeys.delete(cacheKey);
+        this.persistedClusterKeys.add(cacheKey);
+        continue;
+      }
+      while (this.persistedClusterKeys.size >= 4_000) {
+        const oldestKey = this.persistedClusterKeys.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.persistedClusterKeys.delete(oldestKey);
       }
       this.persistedClusterKeys.add(cacheKey);
       toPersist.push(this.packClusterForStorage(c));
@@ -1999,6 +2039,16 @@ export class OrderflowEngine {
     const rangeStartMs = sliceParents[0].openTimeMs;
     const rangeEndMs = sliceParents[sliceParents.length - 1].openTimeMs + parentTfMs;
     const nowMs = Date.now();
+    const parentScheduleMode: BucketScheduleMode = isForexNySeries(meta.instrumentId, meta.provider, meta.productType)
+      ? 'FOREX_NY'
+      : meta.provider === 'FYERS' ||
+          meta.instrumentId.startsWith('FYERS:') ||
+          meta.instrumentId.startsWith('NSE:') ||
+          meta.instrumentId.startsWith('BSE:') ||
+          meta.instrumentId.startsWith('MCX:')
+        ? 'NSE_IST'
+        : 'UTC';
+    const parentTzOffsetMs = parentScheduleMode === 'NSE_IST' ? 19_800_000 : 0;
 
     // 2. Load 1-minute intrabar sub-candles when parent timeframe > 1m
     const subsByParent = new Map<number, StoredCandle[]>();
@@ -2046,7 +2096,13 @@ export class OrderflowEngine {
       }
 
       for (const sc of subByOpen.values()) {
-        const parentOpenMs = Math.floor(sc.openTimeMs / parentTfMs) * parentTfMs;
+        const parentOpenMs = alignTimeframeBucketOpenMs(
+          sc.openTimeMs,
+          parentTf,
+          parentTfMs,
+          parentTzOffsetMs,
+          parentScheduleMode,
+        );
         let arr = subsByParent.get(parentOpenMs);
         if (!arr) {
           arr = [];
@@ -2069,7 +2125,13 @@ export class OrderflowEngine {
         limit: Math.min(50_000, limit * 400),
       });
       for (const t of tickRes.ticks) {
-        const parentOpenMs = Math.floor(t.timestampMs / parentTfMs) * parentTfMs;
+        const parentOpenMs = alignTimeframeBucketOpenMs(
+          t.timestampMs,
+          parentTf,
+          parentTfMs,
+          parentTzOffsetMs,
+          parentScheduleMode,
+        );
         let arr = ticksByParent.get(parentOpenMs);
         if (!arr) {
           arr = [];
@@ -2096,7 +2158,11 @@ export class OrderflowEngine {
       const barTicks = ticksByParent.get(parent.openTimeMs) ?? [];
       const levelsMap = new Map<number, FootprintClusterLevelDTO>();
 
-      const isActiveFormingBar = nowMs >= parent.openTimeMs && nowMs < parent.openTimeMs + parentTfMs;
+      const parentCloseMs =
+        parentScheduleMode === 'FOREX_NY' && isForexMultiHourIntervalMs(parentTfMs)
+          ? getForexMultiHourBucketCloseMs(parent.openTimeMs, parentTfMs)
+          : parent.openTimeMs + parentTfMs;
+      const isActiveFormingBar = nowMs >= parent.openTimeMs && nowMs < parentCloseMs;
       const expectedInnerCount =
         parentTfMs > 60_000
           ? isActiveFormingBar
@@ -2562,8 +2628,9 @@ export class OrderflowEngine {
       };
     }
 
-    const baseTick = Number(fp.tickSize ?? meta.pipSize);
-    const rowStep = baseTick * ticksPerRow;
+    const rawBaseTick = Number(fp.tickSize ?? meta.pipSize);
+    const baseTick = Number.isFinite(rawBaseTick) && rawBaseTick > 0 ? rawBaseTick : meta.pipSize;
+    const rowStep = Math.max(1e-8, baseTick * Math.max(1, ticksPerRow));
     const prec = Math.max(meta.pricePrecision, inferPrecisionFromStep(rowStep));
     const agg = new Map<
       number,
@@ -2572,7 +2639,7 @@ export class OrderflowEngine {
 
     for (const c of candles) {
       for (const lv of c.levels) {
-        const price = roundPrice(Math.floor(lv.priceLevel / rowStep) * rowStep, prec);
+        const price = roundPrice(Math.floor(lv.priceLevel / rowStep + 1e-9) * rowStep, prec);
         let entry = agg.get(price);
         if (!entry) {
           entry = { bidVolume: 0, askVolume: 0, unclassifiedVolume: 0, tradeCount: 0 };

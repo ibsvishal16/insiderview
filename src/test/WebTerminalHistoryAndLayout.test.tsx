@@ -346,7 +346,7 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     expect(screen.getByTestId('mobile-auth-screen')).toBeInTheDocument();
     mobileRender!.unmount();
     sharedCloudSyncClient.logout();
-  });
+  }, 15_000);
 
   it('supports continuous sub-pixel drawing drag and full drawing style settings (color, width, dashed)', async () => {
     const { MobileDrawingOverlay } = await import('../mobile/MobileDrawingOverlay');

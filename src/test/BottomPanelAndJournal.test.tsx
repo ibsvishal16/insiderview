@@ -168,12 +168,13 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     fireEvent.click(screen.getByTestId('chart-widget-buy-btn'));
     expect(useAppStore.getState().liveOrders).toHaveLength(0);
 
-    // 4. Arm live execution directly from chart widget & place live BUY -> routes to Exness liveOrders!
+    // 4. Arm live execution directly from chart widget & place live BUY -> routes to Exness liveOrders (never optimistically marks FILLED before broker confirmation!)
     fireEvent.click(screen.getByTestId('chart-widget-live-arm-btn'));
     fireEvent.click(screen.getByTestId('chart-widget-buy-btn'));
     expect(useAppStore.getState().liveOrders).toHaveLength(1);
     expect(useAppStore.getState().liveOrders[0].broker).toBe('EXNESS');
-    expect(useAppStore.getState().liveOrders[0].status).toBe('FILLED');
+    expect(useAppStore.getState().liveOrders[0].status).toBe('OPEN');
+    expect(useAppStore.getState().liveOrders[0].executionState).toBe('LOCAL_DESK');
 
     // 5. Disconnect account -> chart BUY prompts Broker Connect instead of placing an order
     fireEvent.click(screen.getByTestId('trading-disconnect-btn'));

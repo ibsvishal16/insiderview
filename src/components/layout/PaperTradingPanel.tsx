@@ -76,6 +76,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
   const placePaperOrder = useAppStore((s) => s.placePaperOrder);
   const closePaperPosition = useAppStore((s) => s.closePaperPosition);
   const cancelPaperOrder = useAppStore((s) => s.cancelPaperOrder);
+  const paperOrderNotice = useAppStore((s) => s.paperOrderNotice);
+  const dismissPaperOrderNotice = useAppStore((s) => s.dismissPaperOrderNotice);
   const resetPaperAccount = useAppStore((s) => s.resetPaperAccount);
   const setPaperAccountBalance = useAppStore((s) => s.setPaperAccountBalance);
 
@@ -167,6 +169,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
   const [tpPrice, setTpPrice] = useState<string>('');
   const [confirmReset, setConfirmReset] = useState(false);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
+  const [orderNoticeKind, setOrderNoticeKind] = useState<'error' | 'info' | 'success'>('success');
 
   // Derive Current Price (Replay preserves active replay bar; Live uses latest tick/quote)
   const { basePrice: currentPrice } = resolveRealtimeExecutionPrices({
@@ -210,7 +213,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
     if (qty <= 0) return;
 
     let targetPrice = currentPrice;
-    if (orderType === 'LIMIT' || orderType === 'STOP') {
+    if (orderType === 'LIMIT' || orderType === 'STOP' || orderType === 'STOP_LIMIT') {
       const parsedP = parseFloat(customPrice);
       if (Number.isFinite(parsedP) && parsedP > 0) {
         targetPrice = parsedP;
@@ -222,7 +225,7 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
     const slVal = enableSl && slPrice ? parseFloat(slPrice) : null;
     const tpVal = enableTp && tpPrice ? parseFloat(tpPrice) : null;
 
-    placePaperOrder({
+    const res = placePaperOrder({
       side,
       type: orderType,
       price: targetPrice,
@@ -231,6 +234,22 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
       takeProfit: Number.isFinite(tpVal) ? tpVal : null,
     });
 
+    if (res && !res.ok) {
+      setOrderNoticeKind('error');
+      setOrderNotice(res.reason || 'Order was rejected.');
+      setTimeout(() => setOrderNotice(null), 4500);
+      return;
+    }
+
+    if (res?.isAmo) {
+      setOrderNoticeKind('info');
+      setOrderNotice(res.message || 'AMO queued — will activate when market opens');
+      setTimeout(() => setOrderNotice(null), 4500);
+      setActiveTab('orders');
+      return;
+    }
+
+    setOrderNoticeKind('success');
     setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
     setTimeout(() => setOrderNotice(null), 3500);
 
@@ -569,25 +588,45 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
 
       {/* 3. Panel Body */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '12px' }}>
-        {orderNotice && (
-          <div
-            style={{
-              padding: '8px 10px',
-              borderRadius: '4px',
-              background: 'rgba(34, 197, 94, 0.15)',
-              border: '1px solid #22c55e',
-              color: '#22c55e',
-              marginBottom: 10,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              fontSize: '11px',
-            }}
-          >
-            <CheckCircle2 size={14} />
-            <span>{orderNotice}</span>
-          </div>
-        )}
+        {(() => {
+          const activeNotice = orderNotice
+            ? { kind: orderNoticeKind, text: orderNotice }
+            : paperOrderNotice;
+          if (!activeNotice) return null;
+          const isErr = activeNotice.kind === 'error';
+          const isInfo = activeNotice.kind === 'info';
+          const borderColor = isErr ? '#f23645' : isInfo ? '#f59e0b' : '#22c55e';
+          const bgColor = isErr
+            ? 'rgba(242, 54, 69, 0.14)'
+            : isInfo
+              ? 'rgba(245, 158, 11, 0.14)'
+              : 'rgba(34, 197, 94, 0.15)';
+          return (
+            <div
+              data-testid="paper-panel-order-notice"
+              onClick={() => {
+                setOrderNotice(null);
+                dismissPaperOrderNotice();
+              }}
+              style={{
+                padding: '8px 10px',
+                borderRadius: '4px',
+                background: bgColor,
+                border: `1px solid ${borderColor}`,
+                color: borderColor,
+                marginBottom: 10,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: '11px',
+                cursor: 'pointer',
+              }}
+            >
+              <CheckCircle2 size={14} />
+              <span>{activeNotice.text}</span>
+            </div>
+          );
+        })()}
 
         {/* Tab 1: Order Form */}
         {activeTab === 'trade' && (
@@ -643,8 +682,8 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
             {/* Order Type Selector */}
             <div>
               <div style={{ fontSize: '11px', color: '#787b86', marginBottom: 4 }}>Order Type</div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 4 }}>
-                {(['MARKET', 'LIMIT', 'STOP'] as PaperOrderType[]).map((t) => (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
+                {(['MARKET', 'LIMIT', 'STOP', 'STOP_LIMIT'] as PaperOrderType[]).map((t) => (
                   <button
                     key={t}
                     type="button"
@@ -658,10 +697,11 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       color: orderType === t ? '#2962ff' : '#d1d4dc',
                       fontWeight: 600,
                       cursor: 'pointer',
-                      fontSize: '11px',
+                      fontSize: '10px',
+                      whiteSpace: 'nowrap',
                     }}
                   >
-                    {t}
+                    {t === 'STOP_LIMIT' ? 'STOP LMT' : t}
                   </button>
                 ))}
               </div>
@@ -946,7 +986,14 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       <button
                         type="button"
                         data-testid={`paper-close-pos-${pos.id}`}
-                        onClick={() => closePaperPosition(pos.id)}
+                        onClick={() => {
+                          const closeRes = closePaperPosition(pos.id);
+                          if (closeRes && !closeRes.ok && closeRes.reason) {
+                            setOrderNoticeKind('error');
+                            setOrderNotice(closeRes.reason);
+                            setTimeout(() => setOrderNotice(null), 4500);
+                          }
+                        }}
                         style={{
                           background: 'rgba(242, 54, 69, 0.15)',
                           border: '1px solid #f23645',
@@ -1085,7 +1132,26 @@ export const PaperTradingPanel: React.FC<PaperTradingPanelProps> = ({ isCollapse
                       >
                         {ord.exchange || (ord.instrumentId?.split(':')[0]) || 'EXCHANGE'}
                       </span>
-                      <span style={{ fontSize: '11px', color: '#2962ff' }}>{ord.type}</span>
+                      <span style={{ fontSize: '11px', color: '#2962ff' }}>
+                        {ord.type === 'STOP_LIMIT' ? 'STOP LIMIT' : ord.type}
+                      </span>
+                      {ord.isAmo && (
+                        <span
+                          data-testid={`paper-order-amo-badge-${ord.id}`}
+                          title="After Market Order — queued until market opens"
+                          style={{
+                            fontSize: '9px',
+                            fontWeight: 700,
+                            padding: '1px 5px',
+                            borderRadius: '3px',
+                            background: 'rgba(245, 158, 11, 0.18)',
+                            color: '#f59e0b',
+                            border: '1px solid rgba(245, 158, 11, 0.4)',
+                          }}
+                        >
+                          AMO
+                        </span>
+                      )}
                     </div>
                     <div style={{ fontSize: '11px', color: '#787b86' }}>
                       Qty: {ord.qty} @ {ordCurrSym}{formatPrice(ord.price)} · {formatPaperTradeDateTime(ord.createdAtMs)}

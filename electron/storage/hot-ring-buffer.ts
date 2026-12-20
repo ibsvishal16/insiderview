@@ -7,12 +7,85 @@
  * - Bounded LRU eviction prevents unbounded memory growth across multi-symbol browsing.
  */
 
+import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
+import { isForexCrypto247Symbol, isGapPurelyForexWeekend } from '../feeds/forex-session-utils';
 import type {
   LargeOrderEvent,
   QuoteSnapshot,
   StoredCandle,
   TimeSalesTick,
 } from './types';
+
+function shouldReplaceCachedCandle(existing: StoredCandle, incoming: StoredCandle): boolean {
+  if (existing.isComplete && !incoming.isComplete) {
+    return false;
+  }
+  return incoming.updatedAtMs >= existing.updatedAtMs || (Boolean(incoming.isComplete) && !existing.isComplete);
+}
+
+function hasInteriorRangeGap(
+  candles: readonly StoredCandle[],
+  instrumentId: string,
+  timeframe: string,
+): boolean {
+  if (candles.length < 2) return false;
+  const parsed = parseCanonicalTimeframe(timeframe);
+  const tfMs = getTimeframeDurationMs(timeframe);
+  if (parsed?.unit === 'T' || tfMs <= 0) return false;
+
+  const upperId = instrumentId.trim().toUpperCase();
+  const isExnessForex = upperId.startsWith('EXNESS:') && !isForexCrypto247Symbol(upperId);
+  const isIndian =
+    !isExnessForex &&
+    (upperId.startsWith('FYERS:') ||
+      upperId.startsWith('NSE:') ||
+      upperId.startsWith('BSE:') ||
+      upperId.startsWith('MCX:'));
+  const maxStandardStepMs = Math.max(tfMs * 1.5, tfMs + 1_000);
+
+  for (let i = 1; i < candles.length; i += 1) {
+    const prevMs = candles[i - 1].openTimeMs;
+    const currMs = candles[i].openTimeMs;
+    const diffMs = currMs - prevMs;
+    if (!Number.isFinite(diffMs) || diffMs <= 0) continue;
+    if (diffMs <= maxStandardStepMs) continue;
+
+    if (parsed?.unit === 'M' && diffMs <= (parsed.count * 31 + 5) * 86_400_000) continue;
+    if (parsed?.unit === 'W' && diffMs <= (parsed.count * 7 + (isExnessForex || isIndian ? 7 : 1)) * 86_400_000) {
+      continue;
+    }
+
+    if (isExnessForex) {
+      if (tfMs === 86_400_000) {
+        const prevDow = new Date(prevMs).getUTCDay();
+        const currDow = new Date(currMs).getUTCDay();
+        if (prevDow === 5 && (currDow === 0 || currDow === 1) && diffMs <= 5 * 86_400_000) {
+          continue;
+        }
+      } else {
+        if (isGapPurelyForexWeekend(prevMs, currMs, tfMs, upperId)) continue;
+        const prevHr = new Date(prevMs).getUTCHours();
+        const currHr = new Date(currMs).getUTCHours();
+        if (prevHr >= 17 && (currHr === 22 || currHr === 23 || currHr === 0) && diffMs <= Math.max(tfMs * 2, 130 * 60_000)) {
+          continue;
+        }
+      }
+    }
+
+    if (isIndian) {
+      const prevIstDay = Math.floor((prevMs + 19_800_000) / 86_400_000);
+      const currIstDay = Math.floor((currMs + 19_800_000) / 86_400_000);
+      const maxClosedDays = parsed?.unit === 'D' ? parsed.count + 6 : 6;
+      if (currIstDay > prevIstDay && diffMs <= maxClosedDays * 86_400_000) {
+        continue;
+      }
+    }
+
+    return true;
+  }
+
+  return false;
+}
 
 export class CircularRingBuffer<T> {
   private readonly buffer: Array<T | undefined>;
@@ -190,7 +263,7 @@ export class MarketHotCache {
     }
 
     if (candle.openTimeMs === last.openTimeMs) {
-      if (candle.updatedAtMs >= last.updatedAtMs || (candle.isComplete && !last.isComplete)) {
+      if (shouldReplaceCachedCandle(last, candle)) {
         ring.setAt(ring.size - 1, candle);
       }
       return;
@@ -203,7 +276,7 @@ export class MarketHotCache {
       const mid = (lo + hi) >>> 1;
       const midBar = ring.getAt(mid)!;
       if (midBar.openTimeMs === candle.openTimeMs) {
-        if (candle.updatedAtMs >= midBar.updatedAtMs || (candle.isComplete && !midBar.isComplete)) {
+        if (shouldReplaceCachedCandle(midBar, candle)) {
           ring.setAt(mid, candle);
         }
         return;
@@ -267,7 +340,7 @@ export class MarketHotCache {
         const deduped = new Map<number, StoredCandle>();
         for (const c of sortedBatch) {
           const prev = deduped.get(c.openTimeMs);
-          if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
+          if (!prev || shouldReplaceCachedCandle(prev, c)) {
             deduped.set(c.openTimeMs, c);
           }
         }
@@ -287,7 +360,7 @@ export class MarketHotCache {
       }
       for (const c of sortedBatch) {
         const prev = merged.get(c.openTimeMs);
-        if (!prev || c.updatedAtMs >= prev.updatedAtMs || (c.isComplete && !prev.isComplete)) {
+        if (!prev || shouldReplaceCachedCandle(prev, c)) {
           merged.set(c.openTimeMs, c);
         }
       }
@@ -338,30 +411,33 @@ export class MarketHotCache {
     const key = normalizeSeriesKey(instrumentId, timeframe);
     const ring = this.candleSeries.get(key);
     if (!ring || ring.size === 0 || !ring.hydratedFromDisk) {
+      this.cacheMisses += 1;
       return null;
     }
     const oldest = ring.peekFirst();
     const newest = ring.peekLast();
-    if (!oldest || !newest) return null;
+    if (!oldest || !newest) {
+      this.cacheMisses += 1;
+      return null;
+    }
 
     if (typeof startTimeMs === 'number' && startTimeMs > 0) {
       // If ring hit capacity and oldest bar is still newer than requested start, fall back to DuckDB
       if (oldest.openTimeMs > startTimeMs && ring.size >= ring.capacity) {
+        this.cacheMisses += 1;
         return null;
       }
       if (oldest.openTimeMs > startTimeMs + 1) {
         // Older bars beyond ring's first cached bar might exist in DuckDB unless ring didn't reach capacity
+        this.cacheMisses += 1;
         return null;
       }
     }
     if (typeof endTimeMs === 'number' && endTimeMs > 0 && newest.openTimeMs < endTimeMs - 1) {
       // Newer bars not yet pushed might still exist in DuckDB if ring holds stale tail
+      this.cacheMisses += 1;
       return null;
     }
-
-    this.candleSeries.delete(key);
-    this.candleSeries.set(key, ring);
-    this.cacheHits += 1;
 
     const all = ring.toRecentArray();
     const filtered = all.filter((c) => {
@@ -372,9 +448,20 @@ export class MarketHotCache {
     // For open-start backward pagination (scroll-left with only `endTimeMs`), the hot ring only
     // holds recent bars — if it cannot satisfy `limit`, fall back to DuckDB/Parquet on disk!
     if ((typeof startTimeMs !== 'number' || startTimeMs <= 0) && filtered.length < limit) {
+      this.cacheMisses += 1;
       return null;
     }
-    return filtered.slice(-Math.max(1, limit));
+
+    const resultSlice = filtered.slice(-Math.max(1, limit));
+    if (hasInteriorRangeGap(resultSlice, instrumentId, timeframe)) {
+      this.cacheMisses += 1;
+      return null;
+    }
+
+    this.candleSeries.delete(key);
+    this.candleSeries.set(key, ring);
+    this.cacheHits += 1;
+    return resultSlice;
   }
 
   public hasCandleSeries(instrumentId: string, timeframe: string): boolean {
@@ -542,6 +629,46 @@ export class MarketHotCache {
       this.quotes.set(key, hit);
     }
     return hit;
+  }
+
+  public clearSeries(instrumentId: string, timeframe: string): boolean {
+    const key = normalizeSeriesKey(instrumentId, timeframe);
+    return this.candleSeries.delete(key);
+  }
+
+  /**
+   * Selectively removes specific open timestamps from a cached series while preserving
+   * `hydratedFromDisk` and all remaining valid aligned bars in RAM.
+   */
+  public removeCandleOpenTimes(
+    instrumentId: string,
+    timeframe: string,
+    openTimesMs: readonly number[],
+  ): number {
+    if (openTimesMs.length === 0) return 0;
+    const key = normalizeSeriesKey(instrumentId, timeframe);
+    const ring = this.candleSeries.get(key);
+    if (!ring || ring.size === 0) return 0;
+
+    const dropSet = new Set<number>(openTimesMs.map((t) => Math.trunc(t)));
+    const wasHydrated = ring.hydratedFromDisk;
+    const all = ring.toRecentArray();
+    const kept: StoredCandle[] = [];
+    let removed = 0;
+    for (const c of all) {
+      if (dropSet.has(Math.trunc(c.openTimeMs))) {
+        removed += 1;
+      } else {
+        kept.push(c);
+      }
+    }
+    if (removed === 0) return 0;
+    ring.clear();
+    ring.hydratedFromDisk = wasHydrated;
+    for (const c of kept) {
+      ring.push(c);
+    }
+    return removed;
   }
 
   public clearInstrument(instrumentId: string): void {

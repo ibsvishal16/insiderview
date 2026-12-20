@@ -10,6 +10,7 @@
 
 import type { CandlestickData, UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, CrosshairLegendData } from '../types/market';
+import { mergeCandlePreservingRange } from '../utils/candle-merge';
 
 export interface TransformedCandleResult {
   validCandles: CanonicalCandle[];
@@ -59,12 +60,56 @@ export function isValidCanonicalCandle(candle: unknown): candle is CanonicalCand
   return true;
 }
 
+function resolveCandleFreshnessMs(candle: CanonicalCandle): number {
+  const explicit = (candle as { updatedAtMs?: unknown }).updatedAtMs;
+  if (typeof explicit === 'number' && Number.isFinite(explicit)) {
+    return explicit;
+  }
+  if (typeof candle.ingestedAt === 'string' && candle.ingestedAt) {
+    const parsed = Date.parse(candle.ingestedAt);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return 0;
+}
+
+function mergeBucketCollision(existing: CanonicalCandle, incoming: CanonicalCandle): CanonicalCandle {
+  if (existing.isComplete !== incoming.isComplete) {
+    return mergeCandlePreservingRange(existing, incoming);
+  }
+  const existingFreshMs = resolveCandleFreshnessMs(existing);
+  const incomingFreshMs = resolveCandleFreshnessMs(incoming);
+  if (existingFreshMs > incomingFreshMs) {
+    return mergeCandlePreservingRange(incoming, existing);
+  }
+  return mergeCandlePreservingRange(existing, incoming);
+}
+
 export function extractValidSortedCandles(
   rawCandles: readonly unknown[],
   alreadyValidated = false,
 ): { validCandles: CanonicalCandle[]; rejectedCount: number } {
   if (alreadyValidated) {
-    return { validCandles: rawCandles as CanonicalCandle[], rejectedCount: 0 };
+    const typed = rawCandles as readonly CanonicalCandle[];
+    let isStrictlyAscending = true;
+    let prevSec = 0;
+    for (let i = 0; i < typed.length; i++) {
+      const openMs = typed[i]?.openTimeMs;
+      if (typeof openMs !== 'number' || !Number.isFinite(openMs) || openMs <= 0) {
+        isStrictlyAscending = false;
+        break;
+      }
+      const tSec = Math.floor(openMs / 1000);
+      if (tSec <= prevSec) {
+        isStrictlyAscending = false;
+        break;
+      }
+      prevSec = tSec;
+    }
+    if (isStrictlyAscending) {
+      return { validCandles: typed as CanonicalCandle[], rejectedCount: 0 };
+    }
   }
   const len = rawCandles.length;
   if (len === 0) {
@@ -104,7 +149,7 @@ export function extractValidSortedCandles(
     return { validCandles: fastValid, rejectedCount };
   }
 
-  // Fallback path for out-of-order or duplicate timestamps
+  // Fallback path for out-of-order or duplicate timestamps: merge collisions via mergeCandlePreservingRange
   const dedupedByTimeSec = new Map<number, CanonicalCandle>();
   rejectedCount = 0;
 
@@ -123,7 +168,11 @@ export function extractValidSortedCandles(
       item.volume === null || item.volume === undefined
         ? { ...item, volume: 0, volumeAvailable: false }
         : item;
-    dedupedByTimeSec.set(timeSec, normalizedItem);
+    const existing = dedupedByTimeSec.get(timeSec);
+    dedupedByTimeSec.set(
+      timeSec,
+      existing ? mergeBucketCollision(existing, normalizedItem) : normalizedItem,
+    );
   }
 
   const sortedEntries = Array.from(dedupedByTimeSec.entries()).sort((a, b) => a[0] - b[0]);

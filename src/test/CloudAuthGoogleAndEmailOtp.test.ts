@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleWorkerRequest } from '../../cloudflare/worker/src/index';
 import type { D1DatabaseLike, D1PreparedStatementLike, WorkerEnv } from '../../cloudflare/worker/src/types';
 import { SqliteAppStore } from '../../electron/storage/sqlite-app-store';
@@ -607,5 +607,59 @@ describe('Cloud Auth — 6-Digit Email OTP & Direct Google OAuth 2.0 (PKCE)', ()
     const pollDoneJson = (await pollDone.json()) as { status: string; user: { email: string } };
     expect(pollDoneJson.status).toBe('completed');
     expect(pollDoneJson.user.email).toBe('desktop.trader@gmail.com');
+  });
+
+  it('routes Desktop CloudSyncClient.initGoogleOAuth through window.insiderview.auth.cloudFetch and formats network failures cleanly', async () => {
+    const { CloudSyncClient } = await import('../services/cloudSyncClient');
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const cloudFetchSpy = vi.fn(async (_params: { url: string; method?: string }) => ({
+      ok: true as const,
+      status: 200,
+      statusText: 'OK',
+      headers: { 'content-type': 'application/json' },
+      bodyText: JSON.stringify({
+        ok: true,
+        state: 'desktop_state_xyz',
+        authUrl: 'https://accounts.google.com/o/oauth2/v2/auth?state=desktop_state_xyz',
+        expiresAtMs: Date.now() + 300_000,
+      }),
+    }));
+
+    (globalThis as { window?: unknown }).window = {
+      insiderview: {
+        auth: {
+          cloudFetch: cloudFetchSpy,
+        },
+      },
+    };
+
+    try {
+      const desktopClient = new CloudSyncClient({
+        initialState: { serverUrl: WORKER_ORIGIN },
+      });
+      const init = await desktopClient.initGoogleOAuth('desktop');
+      expect(cloudFetchSpy).toHaveBeenCalledTimes(1);
+      expect(cloudFetchSpy.mock.calls[0]?.[0]).toMatchObject({
+        url: `${WORKER_ORIGIN}/api/auth/google/init`,
+        method: 'POST',
+      });
+      expect(init.state).toBe('desktop_state_xyz');
+
+      const failingWebClient = new CloudSyncClient({
+        initialState: { serverUrl: WORKER_ORIGIN },
+        fetchFn: async () => {
+          throw new TypeError('Failed to fetch');
+        },
+      });
+      await expect(failingWebClient.initGoogleOAuth('web')).rejects.toThrow(
+        /Cannot reach Cloud Auth server/,
+      );
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+    }
   });
 });

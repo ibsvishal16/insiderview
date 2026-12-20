@@ -149,13 +149,13 @@ describe('Phase 2.1 Candlestick Chart Engine & Workspace', () => {
     expect(screen.getByTestId('lightweight-chart-container')).toBeInTheDocument();
     expect(screen.getByTestId('chart-empty-state')).toBeInTheDocument();
     expect(screen.getByTestId('empty-state-title')).toHaveTextContent(
-      'No Historical Candle Data Available',
+      'Waiting for BTCUSDT Market History',
     );
     expect(screen.getByTestId('empty-state-description')).toHaveTextContent(
-      '0 canonical OHLCV candles for BTCUSDT on the 1h timeframe',
+      'No cached OHLCV candles yet for BTCUSDT (1h) in local DuckDB storage',
     );
     expect(screen.getByTestId('ohlc-no-data-label')).toHaveTextContent(
-      'O — · H — · L — · C — (NO HISTORICAL CANDLES IN SQLITE)',
+      'O — · H — · L — · C —',
     );
   });
 

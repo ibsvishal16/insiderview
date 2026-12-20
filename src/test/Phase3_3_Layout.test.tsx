@@ -342,9 +342,9 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(screen.queryByTestId('left-market-panel')).not.toBeInTheDocument();
     expect(screen.getByTestId('left-drawing-toolbar')).toBeInTheDocument();
 
-    // Order Book and Time & Sales tabs are present on unified Right Dock, custom_orderbook remains removed
-    expect(screen.getByTestId('right-dock-tab-orderbook')).toBeInTheDocument();
-    expect(screen.getByTestId('right-dock-tab-timesales')).toBeInTheDocument();
+    // Watchlist, Alerts, and Objects tabs are present on unified Right Dock; legacy book/tape/custom_orderbook tabs stay removed from the dock rail
+    expect(screen.getByTestId('right-dock-tab-watchlist')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-objects')).toBeInTheDocument();
     expect(screen.queryByTestId('right-dock-tab-custom_orderbook')).not.toBeInTheDocument();
 
     // Alerts tab inside unified Right Dock

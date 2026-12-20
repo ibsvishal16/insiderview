@@ -44,6 +44,8 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const [dragTarget, setDragTarget] = useState<DragTarget | null>(null);
+  const [, setViewportSyncTick] = useState(0);
+  const lastViewportSigRef = useRef<string>('');
   const [dismissedHistoryIds, setDismissedHistoryIds] = useState<Set<string>>(() => {
     try {
       const raw = typeof window !== 'undefined' ? window.localStorage?.getItem('insiderview_dismissed_exec_markers') : null;
@@ -144,6 +146,37 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
       }
     };
   }, [controller]);
+
+  // Re-project paper/live positions, orders, SL, and TP lines whenever the
+  // chart price scale transforms (e.g. Log / % / Auto toggle, vertical zoom/pan).
+  const hasOverlayLevels =
+    activePositions.length > 0 ||
+    activeOrders.length > 0 ||
+    (isHistoricalTradeLevelsVisible && activeHistory.length > 0);
+  useEffect(() => {
+    if (!controller || !hasOverlayLevels) return;
+    const syncOverlay = () => {
+      const nextSig =
+        typeof controller.getViewportSyncSignature === 'function'
+          ? controller.getViewportSyncSignature()
+          : `${Date.now()}`;
+      if (nextSig && nextSig === lastViewportSigRef.current) return;
+      lastViewportSigRef.current = nextSig;
+      setViewportSyncTick((t) => (t + 1) % 1_000_000);
+    };
+    const unsubRange =
+      typeof controller.subscribeVisibleRangeChange === 'function'
+        ? controller.subscribeVisibleRangeChange(syncOverlay)
+        : () => {};
+    const unsubAfterPaint =
+      typeof controller.subscribeAfterPaint === 'function'
+        ? controller.subscribeAfterPaint(syncOverlay)
+        : () => {};
+    return () => {
+      unsubRange();
+      unsubAfterPaint();
+    };
+  }, [controller, hasOverlayLevels]);
 
   useEffect(() => {
     if (dragTarget) {
@@ -684,6 +717,21 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
                 <span style={{ color: borderColor }}>
                   {ord.type} {ord.side}
                 </span>
+                {ord.isAmo && (
+                  <span
+                    style={{
+                      color: '#f59e0b',
+                      background: 'rgba(245, 158, 11, 0.18)',
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      padding: '0 4px',
+                      borderRadius: '2px',
+                      fontSize: '9px',
+                      fontWeight: 700,
+                    }}
+                  >
+                    AMO
+                  </span>
+                )}
                 <span>
                   {ord.qty} @ ${formatPrice(ordPrice)}
                 </span>

@@ -21,6 +21,27 @@ import {
 } from './orderflow-kernels';
 import type { OrderflowWorkerRequest, OrderflowWorkerResponse } from './orderflow-compute.worker';
 
+export class OrderflowCancelledError extends Error {
+  public readonly cancelled = true as const;
+
+  constructor(message = 'Orderflow task superseded by newer request') {
+    super(message);
+    this.name = 'OrderflowCancelledError';
+  }
+}
+
+export function isOrderflowCancelledError(err: unknown): err is OrderflowCancelledError {
+  return (
+    err instanceof OrderflowCancelledError ||
+    Boolean(
+      err &&
+        typeof err === 'object' &&
+        ((err as { cancelled?: unknown }).cancelled === true ||
+          (err as { name?: unknown }).name === 'OrderflowCancelledError'),
+    )
+  );
+}
+
 interface PendingJob {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -52,12 +73,18 @@ export class OrderflowWorkerClient {
         if (!job) return;
         this.pending.delete(res.id);
         clearTimeout(job.timer);
-        this.jobsCompleted += 1;
-        this.workerHits += 1;
-        this.lastDurationMs = res.durationMs;
         if (res.ok) {
+          this.jobsCompleted += 1;
+          this.workerHits += 1;
+          this.lastDurationMs = res.durationMs;
           job.resolve(res.result);
+        } else if (res.cancelled) {
+          // Superseded queued task: do not count as completed work or error telemetry
+          job.reject(new OrderflowCancelledError(res.error || 'Superseded by newer request'));
         } else {
+          this.jobsCompleted += 1;
+          this.workerHits += 1;
+          this.lastDurationMs = res.durationMs;
           job.reject(new Error(res.error));
         }
       };

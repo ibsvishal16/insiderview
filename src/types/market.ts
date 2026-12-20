@@ -120,6 +120,8 @@ export interface ChartTabItem {
   chartType: ChartType;
   indicators?: IndicatorConfig[];
   visibleLogicalRange?: { from: number; to: number } | null;
+  priceScaleMode?: PriceScaleModeId;
+  autoScale?: boolean;
   tabType?: 'chart' | 'option-chain' | 'scanner';
   optionChainUnderlying?: string;
   optionChainProvider?: string;
@@ -1290,8 +1292,22 @@ export type RightDockTab =
 
 // Paper Trading Types
 export type PaperOrderSide = 'BUY' | 'SELL';
-export type PaperOrderType = 'MARKET' | 'LIMIT' | 'STOP';
+export type PaperOrderType = 'MARKET' | 'LIMIT' | 'STOP' | 'STOP_LIMIT';
 export type PaperOrderStatus = 'OPEN' | 'FILLED' | 'CANCELLED' | 'REJECTED';
+
+export interface PaperOrderNotice {
+  kind: 'error' | 'info' | 'success';
+  text: string;
+  timestampMs: number;
+}
+
+export interface PaperOrderActionResult {
+  ok: boolean;
+  isAmo?: boolean;
+  orderId?: string;
+  message?: string;
+  reason?: string;
+}
 
 export interface OptionPositionMeta {
   strike: number;
@@ -1326,6 +1342,9 @@ export interface PaperPosition {
   unrealizedPnlPercent: number;
   multiplier?: number;
   isReplay?: boolean;
+  isAmo?: boolean;
+  stopPrice?: number | null;
+  stopTriggered?: boolean;
   currency?: string;
   exchange?: string;
   feesPaid?: number;
@@ -1350,6 +1369,9 @@ export interface PaperOrder {
   fillPrice?: number | null;
   multiplier?: number;
   isReplay?: boolean;
+  isAmo?: boolean;
+  stopPrice?: number | null;
+  stopTriggered?: boolean;
   currency?: string;
   exchange?: string;
   feesPaid?: number;
@@ -1372,6 +1394,9 @@ export interface PaperTradeRecord {
   reason: 'CLOSE_MARKET' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'MANUAL' | 'REPLAY_EXIT' | string;
   multiplier?: number;
   isReplay?: boolean;
+  isAmo?: boolean;
+  stopPrice?: number | null;
+  stopTriggered?: boolean;
   currency?: string;
   exchange?: string;
   feesPaid?: number;
@@ -1415,11 +1440,41 @@ export interface TradingBrokerVerifyResponse {
   summary: TradingBrokerAccountSummary;
 }
 
+export type TradingBrokerOrderErrorCode =
+  | 'ORDER_IN_FLIGHT'
+  | 'DUPLICATE_TAP_GUARD'
+  | 'AMBIGUOUS_TIMEOUT'
+  | 'AUTH_EXPIRED'
+  | 'VALIDATION_ERROR'
+  | 'BROKER_REJECTED';
+
 export interface TradingBrokerOrderResponse {
   ok: boolean;
   broker: LiveBrokerId;
   executionMode: 'BROKER_LIVE' | 'LOCAL_DESK';
+  code?: TradingBrokerOrderErrorCode;
+  reauthRequired?: boolean;
+  ambiguous?: boolean;
   brokerOrderId?: string;
+  clientOrderId?: string;
+  error?: string;
+  message: string;
+}
+
+export interface TradingBrokerOpenOrdersResponse {
+  ok: boolean;
+  broker: LiveBrokerId;
+  code?: TradingBrokerOrderErrorCode;
+  reauthRequired?: boolean;
+  orders: Array<{
+    brokerOrderId: string;
+    clientOrderId?: string;
+    symbol: string;
+    side?: 'BUY' | 'SELL';
+    qty?: number;
+    price?: number;
+    status: string;
+  }>;
   message: string;
 }
 
@@ -1472,7 +1527,16 @@ export interface LiveOrderRecord {
   closedAtMs?: number | null;
   note?: string;
   brokerOrderId?: string;
-  executionState?: 'SUBMITTING' | 'ACCEPTED' | 'LOCAL_DESK' | 'REJECTED' | 'CANCEL_PENDING' | 'CANCELLED';
+  clientOrderId?: string;
+  executionState?:
+    | 'SUBMITTING'
+    | 'ACCEPTED'
+    | 'LOCAL_DESK'
+    | 'REJECTED'
+    | 'CANCEL_PENDING'
+    | 'CANCELLED'
+    | 'AMBIGUOUS_PENDING'
+    | 'AUTH_EXPIRED';
 }
 
 export interface DraftVisualOrder {
@@ -2740,11 +2804,21 @@ export interface InsiderviewBridge {
       price?: number;
       stopLoss?: number | null;
       takeProfit?: number | null;
+      productType?: string;
+      clientOrderId?: string;
+      allowDuplicateTap?: boolean;
     }) => Promise<TradingBrokerOrderResponse>;
+    getOpenOrders?: (broker: LiveBrokerId) => Promise<TradingBrokerOpenOrdersResponse>;
     cancelOrder: (
       broker: LiveBrokerId,
       brokerOrderId: string,
-    ) => Promise<{ ok: boolean; message: string }>;
+    ) => Promise<{
+      ok: boolean;
+      code?: TradingBrokerOrderErrorCode;
+      ambiguous?: boolean;
+      reauthRequired?: boolean;
+      message: string;
+    }>;
     onAuthUpdated?: (callback: (result: TradingBrokerVerifyResponse) => void) => () => void;
   };
   candles: {
@@ -2757,6 +2831,9 @@ export interface InsiderviewBridge {
       endTimeMs?: number;
       autoBackfill?: boolean;
       forceRefresh?: boolean;
+      staleWhileRevalidate?: boolean;
+      priority?: 'high' | 'low';
+      ownerId?: string;
     }) => Promise<{
       instrumentId?: string;
       symbol: string;
@@ -2767,7 +2844,15 @@ export interface InsiderviewBridge {
       hasMoreBefore?: boolean;
       coverage?: CandleCoverageMetadata;
       error?: string;
+      perf?: {
+        path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK';
+        cacheMs: number;
+        reconcileMs: number;
+        networkMs: number;
+        totalMs: number;
+      };
     }>;
+    cancel?: (ownerId: string) => Promise<{ ok: boolean } | void> | void;
   };
   footprint?: {
     get: (params: {
@@ -3100,6 +3185,26 @@ export interface InsiderviewBridge {
       importedKeys: string[];
       workspace: Record<string, { value: Record<string, unknown>; version?: number; updatedAt?: string }>;
     }>;
+    cloudFetch?: (params: {
+      url: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+      timeoutMs?: number;
+    }) => Promise<
+      | {
+          ok: true;
+          status: number;
+          statusText: string;
+          headers: Record<string, string>;
+          bodyText: string;
+        }
+      | {
+          ok: false;
+          timedOut?: boolean;
+          error: string;
+        }
+    >;
   };
   workspace?: {
     getAll: () => Promise<{

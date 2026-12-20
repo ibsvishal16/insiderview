@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
+import { getForexNyRolloverUtcHour, isForexNySeries } from '../feeds/forex-session-utils';
 import type {
   CandleQueryFilter,
   DepthSnapshotQueryFilter,
@@ -53,6 +54,117 @@ const TIMEFRAME_BUCKET_MS: Record<string, number> = {
   '1w': 604_800_000,
   '1W': 604_800_000,
 };
+
+function buildForexNyShiftCaseSql(colExpr: string): string {
+  const maxYear = Math.max(2030, new Date().getUTCFullYear() + 2);
+  const ranges: string[] = [];
+  for (let year = 2015; year <= maxYear; year += 1) {
+    const mar1Dow = new Date(Date.UTC(year, 2, 1)).getUTCDay();
+    const dstStart = Date.UTC(year, 2, 1 + ((7 - mar1Dow) % 7) + 7, 7, 0, 0, 0);
+    const nov1Dow = new Date(Date.UTC(year, 10, 1)).getUTCDay();
+    const dstEnd = Date.UTC(year, 10, 1 + ((7 - nov1Dow) % 7), 6, 0, 0, 0);
+    ranges.push(`(${colExpr} >= ${dstStart} AND ${colExpr} < ${dstEnd})`);
+  }
+  return `CASE WHEN ${ranges.join(' OR ')} THEN 10800000 ELSE 7200000 END`;
+}
+
+function resolveResampleSessionConfig(
+  instrumentId: string,
+  symbol: string | undefined,
+  bucketMs: number,
+  sourceStepMs: number,
+  nowMs: number,
+  customTzOffsetMs?: number,
+): {
+  bucketExprSql: string;
+  alignStartMs: (tsMs: number) => number;
+  buildIsCompleteSql: () => string;
+  boundaryPadMs: number;
+} {
+  const cleanInst = instrumentId.trim().toUpperCase();
+  const symOrId = symbol?.trim() || cleanInst;
+  const expectedBars = Math.max(1, Math.round(bucketMs / sourceStepMs));
+  const hasCustomOffset = typeof customTzOffsetMs === 'number' && Number.isFinite(customTzOffsetMs);
+
+  const isExnessForex =
+    !hasCustomOffset && (isForexNySeries(cleanInst) || isForexNySeries(symOrId));
+  const isIndian =
+    hasCustomOffset
+      ? customTzOffsetMs === 19_800_000
+      : !isExnessForex &&
+        (cleanInst.startsWith('FYERS:') ||
+          cleanInst.startsWith('NSE:') ||
+          cleanInst.startsWith('BSE:') ||
+          cleanInst.startsWith('MCX:'));
+
+  if (isIndian) {
+    const bucketExprSql =
+      bucketMs >= 86_400_000
+        ? `(((open_time_ms + 19800000) // 86400000) * 86400000)`
+        : `(((((open_time_ms + 19800000) // 86400000) * 86400000) + 13500000) + FLOOR((open_time_ms - ((((open_time_ms + 19800000) // 86400000) * 86400000) + 13500000)) / ${bucketMs}.0)::BIGINT * ${bucketMs})`;
+
+    const alignStartMs = (tsMs: number): number => {
+      if (bucketMs >= 86_400_000) {
+        return Math.floor((tsMs + 19_800_000) / 86_400_000) * 86_400_000;
+      }
+      const istMid = Math.floor((tsMs + 19_800_000) / 86_400_000) * 86_400_000;
+      const openUtc = istMid + 13_500_000;
+      return openUtc + Math.floor((tsMs - openUtc) / bucketMs) * bucketMs;
+    };
+
+    const buildIsCompleteSql = (): string => {
+      if (bucketMs >= 86_400_000) {
+        return `(BOOL_AND(is_complete) AND (bucket_open_ms + ${bucketMs}) <= ${nowMs} AND MIN(open_time_ms) <= (bucket_open_ms + 13500000 + ${sourceStepMs}) AND MAX(open_time_ms) >= (bucket_open_ms + 36000000 - ${sourceStepMs}))`;
+      }
+      const istCloseUtc = `((((bucket_open_ms + 19800000) // 86400000) * 86400000) + 36000000)`;
+      return `(BOOL_AND(is_complete) AND (bucket_open_ms + ${bucketMs}) <= ${nowMs} AND MIN(open_time_ms) <= bucket_open_ms AND MAX(open_time_ms) >= LEAST(bucket_open_ms + ${bucketMs} - ${sourceStepMs}, ${istCloseUtc} - ${sourceStepMs}))`;
+    };
+
+    return { bucketExprSql, alignStartMs, buildIsCompleteSql, boundaryPadMs: 0 };
+  }
+
+  if (isExnessForex) {
+    const shiftSql = buildForexNyShiftCaseSql('open_time_ms');
+    const bucketShiftSql = buildForexNyShiftCaseSql('bucket_open_ms');
+    const bucketExprSql =
+      bucketMs >= 86_400_000
+        ? `(((open_time_ms + (${shiftSql})) // 86400000) * 86400000)`
+        : `((((open_time_ms + (${shiftSql})) // ${bucketMs}) * ${bucketMs}) - (${shiftSql}))`;
+
+    const alignStartMs = (tsMs: number): number => {
+      const shiftMs = (24 - getForexNyRolloverUtcHour(tsMs)) * 3_600_000;
+      if (bucketMs >= 86_400_000) {
+        return Math.floor((tsMs + shiftMs) / 86_400_000) * 86_400_000;
+      }
+      return Math.floor((tsMs + shiftMs) / bucketMs) * bucketMs - shiftMs;
+    };
+
+    const buildIsCompleteSql = (): string => {
+      if (bucketMs >= 86_400_000) {
+        return `(BOOL_AND(is_complete) AND (bucket_open_ms + ${bucketMs}) <= ${nowMs} AND MIN(open_time_ms) <= (bucket_open_ms - (${bucketShiftSql})) AND COUNT(*) >= ${expectedBars})`;
+      }
+      return `(BOOL_AND(is_complete) AND (bucket_open_ms + ${bucketMs}) <= ${nowMs} AND MIN(open_time_ms) <= bucket_open_ms AND MAX(open_time_ms) >= (bucket_open_ms + ${bucketMs} - ${sourceStepMs}) AND COUNT(*) >= ${expectedBars})`;
+    };
+
+    return { bucketExprSql, alignStartMs, buildIsCompleteSql, boundaryPadMs: 3_600_000 };
+  }
+
+  const offsetMs = hasCustomOffset ? Math.trunc(customTzOffsetMs!) : 0;
+  const bucketExprSql =
+    offsetMs === 0
+      ? `((open_time_ms // ${bucketMs}) * ${bucketMs})`
+      : `(((open_time_ms + ${offsetMs}) // ${bucketMs}) * ${bucketMs} - ${offsetMs})`;
+
+  const alignStartMs = (tsMs: number): number =>
+    offsetMs === 0
+      ? Math.floor(tsMs / bucketMs) * bucketMs
+      : Math.floor((tsMs + offsetMs) / bucketMs) * bucketMs - offsetMs;
+
+  const buildIsCompleteSql = (): string =>
+    `(BOOL_AND(is_complete) AND (bucket_open_ms + ${bucketMs}) <= ${nowMs} AND MIN(open_time_ms) <= bucket_open_ms AND MAX(open_time_ms) >= (bucket_open_ms + ${bucketMs} - ${sourceStepMs}) AND COUNT(*) >= ${expectedBars})`;
+
+  return { bucketExprSql, alignStartMs, buildIsCompleteSql, boundaryPadMs: 0 };
+}
 
 function sanitizePathSegment(raw: string): string {
   const cleaned = raw
@@ -833,8 +945,11 @@ export class DuckDbMarketStore {
           is_complete = excluded.is_complete,
           source = excluded.source,
           updated_at_ms = excluded.updated_at_ms
-        WHERE excluded.updated_at_ms >= candles.updated_at_ms
-           OR (excluded.is_complete AND NOT candles.is_complete);
+        WHERE (excluded.is_complete OR NOT candles.is_complete)
+          AND (
+            excluded.updated_at_ms >= candles.updated_at_ms
+            OR (excluded.is_complete AND NOT candles.is_complete)
+          );
         ${pruneSql}
         DELETE FROM stage_candles;
       `);
@@ -888,7 +1003,7 @@ export class DuckDbMarketStore {
             SELECT *,
               ROW_NUMBER() OVER (
                 PARTITION BY open_time_ms
-                ORDER BY updated_at_ms DESC
+                ORDER BY is_complete DESC, updated_at_ms DESC
               ) AS rn
             FROM (
               ${baseSelect}
@@ -937,55 +1052,52 @@ export class DuckDbMarketStore {
     });
   }
 
-  /**
-   * Vectorized DuckDB SQL timeframe resampling directly from `1m` bars
-   * (e.g. instant `1m` -> `5m`, `15m`, `30m`, `1h`, `4h`, `1D` without storing duplicate series).
-   */
-  public async resampleCandlesFrom1m(filter: CandleQueryFilter): Promise<StoredCandle[]> {
-    const tf = filter.timeframe.trim();
-    const parsed = parseCanonicalTimeframe(
-      tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf === '1w' ? '1W' : tf,
-    );
-    // Restrict integer-modulus 1m SQL resampling strictly to exact minute multiples <= 1D
-    // (excludes ticks 'T', non-multiple seconds, Thursday-drifting weeks 'W', and 30d-drifting months 'M')
-    if (
-      parsed &&
-      (parsed.unit === 'T' ||
-        parsed.unit === 'W' ||
-        parsed.unit === 'M' ||
-        (parsed.unit === 's' && parsed.durationMs % 60_000 !== 0) ||
-        (parsed.unit === 'D' && parsed.count > 1))
-    ) {
-      return [];
-    }
-    const bucketMs = TIMEFRAME_BUCKET_MS[tf] ?? (tf !== '1m' ? getTimeframeDurationMs(tf) : 60_000);
-    if (!bucketMs || bucketMs <= 60_000 || bucketMs > 86_400_000 || bucketMs % 60_000 !== 0) {
-      return [];
-    }
-
+  private async resampleFromBaseTimeframe(
+    sourceTf: '1m' | '1h',
+    sourceStepMs: number,
+    filter: CandleQueryFilter & { tzOffsetMs?: number },
+    bucketMs: number,
+  ): Promise<StoredCandle[]> {
     const cleanInst = filter.instrumentId.trim().toUpperCase();
     const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 500;
     const limit = Math.max(1, Math.min(50_000, rawLimit));
     const instLit = escapeSqlLiteral(cleanInst);
     const targetTfLit = escapeSqlLiteral(filter.timeframe.trim());
+    const hasStart = typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0;
+    const hasEnd = typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0;
+    const nowMs = Date.now();
+    const session = resolveResampleSessionConfig(
+      cleanInst,
+      filter.symbol,
+      bucketMs,
+      sourceStepMs,
+      nowMs,
+      filter.tzOffsetMs,
+    );
+
+    const innerStartMs = hasStart
+      ? Math.max(0, session.alignStartMs(Math.trunc(filter.startTimeMs!)) - session.boundaryPadMs)
+      : undefined;
+    const innerEndMs = hasEnd
+      ? session.alignStartMs(Math.trunc(filter.endTimeMs!)) + bucketMs - 1 + session.boundaryPadMs
+      : undefined;
 
     return this.withLock(async (conn) => {
-      const globSql = this.getCandleParquetGlobSql(cleanInst, '1m');
-
-      const predicates: string[] = [`instrument_id = '${instLit}'`, `timeframe = '1m'`];
-      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
-        predicates.push(`open_time_ms >= ${Math.trunc(filter.startTimeMs)}`);
+      const globSql = this.getCandleParquetGlobSql(cleanInst, sourceTf);
+      const innerPredicates: string[] = [`instrument_id = '${instLit}'`, `timeframe = '${sourceTf}'`];
+      if (innerStartMs !== undefined) {
+        innerPredicates.push(`open_time_ms >= ${innerStartMs}`);
       }
-      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
-        predicates.push(`open_time_ms <= ${Math.trunc(filter.endTimeMs)}`);
+      if (innerEndMs !== undefined) {
+        innerPredicates.push(`open_time_ms <= ${innerEndMs}`);
       }
-      const whereClause = predicates.join(' AND ');
+      const whereClause = innerPredicates.join(' AND ');
 
-      let raw1mSql = `SELECT * FROM candles WHERE ${whereClause}`;
+      let rawBaseSql = `SELECT * FROM candles WHERE ${whereClause}`;
       if (globSql) {
-        raw1mSql = `
+        rawBaseSql = `
           SELECT * EXCLUDE (rn) FROM (
-            SELECT *, ROW_NUMBER() OVER (PARTITION BY open_time_ms ORDER BY updated_at_ms DESC) AS rn
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY open_time_ms ORDER BY is_complete DESC, updated_at_ms DESC) AS rn
             FROM (
               SELECT * FROM candles WHERE ${whereClause}
               UNION ALL BY NAME
@@ -995,7 +1107,21 @@ export class DuckDbMarketStore {
         `;
       }
 
+      const outerPredicates: string[] = [];
+      if (hasStart) {
+        outerPredicates.push(`bucket_open_ms >= ${Math.trunc(filter.startTimeMs!)}`);
+      }
+      if (hasEnd) {
+        outerPredicates.push(`bucket_open_ms <= ${Math.trunc(filter.endTimeMs!)}`);
+      }
+      const outerHaving = outerPredicates.length > 0 ? `HAVING ${outerPredicates.join(' AND ')}` : '';
+      const isCompleteSql = session.buildIsCompleteSql();
+
       const sql = `
+        WITH bucketed AS (
+          SELECT *, (${session.bucketExprSql})::BIGINT AS bucket_open_ms
+          FROM (${rawBaseSql})
+        )
         SELECT * FROM (
           SELECT
             instrument_id,
@@ -1003,7 +1129,7 @@ export class DuckDbMarketStore {
             ANY_VALUE(provider) AS provider,
             ANY_VALUE(product_type) AS product_type,
             '${targetTfLit}' AS timeframe,
-            ((open_time_ms // ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_open_ms,
+            bucket_open_ms,
             arg_min(open, open_time_ms) AS open,
             MAX(high) AS high,
             MIN(low) AS low,
@@ -1012,11 +1138,12 @@ export class DuckDbMarketStore {
             SUM(buy_volume) AS buy_volume,
             SUM(sell_volume) AS sell_volume,
             SUM(trade_count)::BIGINT AS trade_count,
-            BOOL_AND(is_complete) AS is_complete,
+            ${isCompleteSql} AS is_complete,
             'duckdb_resampled' AS source,
             MAX(updated_at_ms) AS updated_at_ms
-          FROM (${raw1mSql})
+          FROM bucketed
           GROUP BY instrument_id, bucket_open_ms
+          ${outerHaving}
           ORDER BY bucket_open_ms DESC
           LIMIT ${limit}
         )
@@ -1047,96 +1174,46 @@ export class DuckDbMarketStore {
   }
 
   /**
+   * Vectorized DuckDB SQL timeframe resampling directly from `1m` bars
+   * (e.g. instant `1m` -> `5m`, `15m`, `30m`, `1h`, `4h`, `1D` without storing duplicate series).
+   */
+  public async resampleCandlesFrom1m(filter: CandleQueryFilter & { tzOffsetMs?: number }): Promise<StoredCandle[]> {
+    const tf = filter.timeframe.trim();
+    const parsed = parseCanonicalTimeframe(
+      tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf === '1w' ? '1W' : tf,
+    );
+    // Restrict integer-modulus 1m SQL resampling strictly to exact minute multiples <= 1D
+    // (excludes ticks 'T', non-multiple seconds, Thursday-drifting weeks 'W', and 30d-drifting months 'M')
+    if (
+      parsed &&
+      (parsed.unit === 'T' ||
+        parsed.unit === 'W' ||
+        parsed.unit === 'M' ||
+        (parsed.unit === 's' && parsed.durationMs % 60_000 !== 0) ||
+        (parsed.unit === 'D' && parsed.count > 1))
+    ) {
+      return [];
+    }
+    const bucketMs = TIMEFRAME_BUCKET_MS[tf] ?? (tf !== '1m' ? getTimeframeDurationMs(tf) : 60_000);
+    if (!bucketMs || bucketMs <= 60_000 || bucketMs > 86_400_000 || bucketMs % 60_000 !== 0) {
+      return [];
+    }
+
+    return this.resampleFromBaseTimeframe('1m', 60_000, filter, bucketMs);
+  }
+
+  /**
    * Vectorized DuckDB resampling from locally stored `1h` bars for multi-hour timeframes
    * (`2h`, `4h`, `6h`, `8h`, `12h`) so a 2-year `1h` archive serves all higher intraday timeframes in <5ms.
    */
-  public async resampleCandlesFrom1h(filter: CandleQueryFilter): Promise<StoredCandle[]> {
+  public async resampleCandlesFrom1h(filter: CandleQueryFilter & { tzOffsetMs?: number }): Promise<StoredCandle[]> {
     const tf = filter.timeframe.trim();
     const bucketMs = TIMEFRAME_BUCKET_MS[tf] ?? getTimeframeDurationMs(tf);
     if (!bucketMs || bucketMs <= 3_600_000 || bucketMs > 43_200_000 || bucketMs % 3_600_000 !== 0) {
       return [];
     }
 
-    const cleanInst = filter.instrumentId.trim().toUpperCase();
-    const rawLimit = typeof filter.limit === 'number' && Number.isFinite(filter.limit) ? Math.floor(filter.limit) : 500;
-    const limit = Math.max(1, Math.min(50_000, rawLimit));
-    const instLit = escapeSqlLiteral(cleanInst);
-    const targetTfLit = escapeSqlLiteral(tf);
-
-    return this.withLock(async (conn) => {
-      const globSql = this.getCandleParquetGlobSql(cleanInst, '1h');
-      const predicates: string[] = [`instrument_id = '${instLit}'`, `timeframe = '1h'`];
-      if (typeof filter.startTimeMs === 'number' && Number.isFinite(filter.startTimeMs) && filter.startTimeMs > 0) {
-        predicates.push(`open_time_ms >= ${Math.trunc(filter.startTimeMs)}`);
-      }
-      if (typeof filter.endTimeMs === 'number' && Number.isFinite(filter.endTimeMs) && filter.endTimeMs > 0) {
-        predicates.push(`open_time_ms <= ${Math.trunc(filter.endTimeMs)}`);
-      }
-      const whereClause = predicates.join(' AND ');
-
-      let raw1hSql = `SELECT * FROM candles WHERE ${whereClause}`;
-      if (globSql) {
-        raw1hSql = `
-          SELECT * EXCLUDE (rn) FROM (
-            SELECT *, ROW_NUMBER() OVER (PARTITION BY open_time_ms ORDER BY updated_at_ms DESC) AS rn
-            FROM (
-              SELECT * FROM candles WHERE ${whereClause}
-              UNION ALL BY NAME
-              SELECT * FROM read_parquet(${globSql}) WHERE ${whereClause}
-            )
-          ) WHERE rn = 1
-        `;
-      }
-
-      const sql = `
-        SELECT * FROM (
-          SELECT
-            instrument_id,
-            ANY_VALUE(symbol) AS symbol,
-            ANY_VALUE(provider) AS provider,
-            ANY_VALUE(product_type) AS product_type,
-            '${targetTfLit}' AS timeframe,
-            ((open_time_ms // ${bucketMs}) * ${bucketMs})::BIGINT AS bucket_open_ms,
-            arg_min(open, open_time_ms) AS open,
-            MAX(high) AS high,
-            MIN(low) AS low,
-            arg_max(close, open_time_ms) AS close,
-            SUM(volume) AS volume,
-            SUM(buy_volume) AS buy_volume,
-            SUM(sell_volume) AS sell_volume,
-            SUM(trade_count)::BIGINT AS trade_count,
-            BOOL_AND(is_complete) AS is_complete,
-            'duckdb_resampled' AS source,
-            MAX(updated_at_ms) AS updated_at_ms
-          FROM (${raw1hSql})
-          GROUP BY instrument_id, bucket_open_ms
-          ORDER BY bucket_open_ms DESC
-          LIMIT ${limit}
-        )
-        ORDER BY bucket_open_ms ASC;
-      `;
-
-      const reader = await conn.runAndReadAll(sql);
-      return reader.getRowObjects().map((r) => ({
-        instrumentId: String(r.instrument_id),
-        symbol: String(r.symbol),
-        provider: String(r.provider),
-        productType: String(r.product_type),
-        timeframe: String(r.timeframe),
-        openTimeMs: Number(r.bucket_open_ms),
-        open: Number(r.open),
-        high: Number(r.high),
-        low: Number(r.low),
-        close: Number(r.close),
-        volume: Number(r.volume),
-        buyVolume: Number(r.buy_volume ?? 0),
-        sellVolume: Number(r.sell_volume ?? 0),
-        tradeCount: Number(r.trade_count ?? 0),
-        isComplete: Boolean(r.is_complete),
-        source: String(r.source),
-        updatedAtMs: Number(r.updated_at_ms),
-      }));
-    });
+    return this.resampleFromBaseTimeframe('1h', 3_600_000, filter, bucketMs);
   }
 
   // ---------------------------------------------------------------------------
@@ -1978,16 +2055,35 @@ export class DuckDbMarketStore {
         const bucketMs = getTimeframeDurationMs(tf);
         if (!Number.isFinite(bucketMs) || bucketMs <= 60_000 || bucketMs > 86_400_000) continue;
 
+        const shiftSql = buildForexNyShiftCaseSql('open_time_ms');
+        const isMultiHour =
+          bucketMs > 3_600_000 && bucketMs < 86_400_000 && bucketMs % 3_600_000 === 0;
+        const forexSeriesSql = `
+          (provider IN ('EXNESS_API', 'EXNESS', 'SWISSQUOTE', 'DUKASCOPY', 'FOREX', 'OANDA')
+            OR instrument_id LIKE 'EXNESS:%'
+            OR instrument_id LIKE 'SWISSQUOTE:%'
+            OR instrument_id LIKE 'DUKASCOPY:%'
+            OR instrument_id LIKE 'FOREX:%'
+            OR UPPER(product_type) IN ('FOREX', 'FX', 'METALS', 'COMMODITY', 'CFD'))
+          AND UPPER(symbol) NOT IN ('BTCUSD', 'ETHUSD', 'BTCUSDT', 'ETHUSDT', 'SOLUSD', 'SOLUSDT', 'BNBUSD', 'BNBUSDT', 'XRPUSD', 'XRPUSDT')
+          AND UPPER(symbol) NOT LIKE '%USDT'
+          AND UPPER(symbol) NOT LIKE '%USDC'
+          AND UPPER(symbol) NOT LIKE '%INR'
+        `;
+        const offGridPredicate = isMultiHour
+          ? `(timeframe = $tf AND provider <> 'FYERS' AND ((${forexSeriesSql} AND ((open_time_ms + (${shiftSql})) % $bucket) <> 0) OR (NOT (${forexSeriesSql}) AND (open_time_ms % $bucket) <> 0)))`
+          : `timeframe = $tf AND provider <> 'FYERS' AND (open_time_ms % $bucket) <> 0`;
+
         const countRow = (
           await conn.runAndReadAll(
-            `SELECT COUNT(*) AS c FROM candles WHERE timeframe = $tf AND provider <> 'FYERS' AND (open_time_ms % $bucket) <> 0`,
+            `SELECT COUNT(*) AS c FROM candles WHERE ${offGridPredicate}`,
             { tf, bucket: bucketMs },
           )
         ).getRowObjects()[0];
         const badCount = Number(countRow?.c ?? 0);
         if (badCount > 0) {
           await conn.run(
-            `DELETE FROM candles WHERE timeframe = $tf AND provider <> 'FYERS' AND (open_time_ms % $bucket) <> 0`,
+            `DELETE FROM candles WHERE ${offGridPredicate}`,
             { tf, bucket: bucketMs },
           );
           deletedRows += badCount;
@@ -2004,6 +2100,163 @@ export class DuckDbMarketStore {
         this.parquetGlobCache.clear();
       }
       return { deletedRows };
+    });
+  }
+
+  /**
+   * One-time migration: purges stale UTC-aligned multi-hour (`2h/4h/6h/8h/12h`) Forex/CFD
+   * rows (whose timestamps fail DST-aware NY 17:00 rollover alignment) from DuckDB and stale
+   * cold Parquet multi-hour partitions so charts never render mixed `04:00` + `10:00` 4H bars.
+   */
+  public async purgeMisalignedForexMultiHourCandles(): Promise<{ deletedRows: number; deletedParquetFiles: number }> {
+    if (!this.conn) return { deletedRows: 0, deletedParquetFiles: 0 };
+    return this.withLock(async (conn) => {
+      const multiHourBuckets: Array<{ tfs: readonly string[]; bucketMs: number }> = [
+        { tfs: ['2h', '2H'], bucketMs: 7_200_000 },
+        { tfs: ['4h', '4H'], bucketMs: 14_400_000 },
+        { tfs: ['6h', '6H'], bucketMs: 21_600_000 },
+        { tfs: ['8h', '8H'], bucketMs: 28_800_000 },
+        { tfs: ['12h', '12H'], bucketMs: 43_200_000 },
+      ];
+      const shiftSql = buildForexNyShiftCaseSql('open_time_ms');
+      const instRows = (
+        await conn.runAndReadAll(
+          `SELECT DISTINCT instrument_id, symbol, provider, product_type
+           FROM candles
+           WHERE timeframe IN ('2h','2H','4h','4H','6h','6H','8h','8H','12h','12H')`,
+        )
+      ).getRowObjects();
+
+      const forexInstIds = new Set<string>();
+      for (const r of instRows) {
+        const inst = String(r.instrument_id ?? '').trim();
+        const sym = String(r.symbol ?? '').trim();
+        const prov = String(r.provider ?? '').trim();
+        const prod = String(r.product_type ?? '').trim();
+        if (isForexNySeries(inst || sym, prov, prod)) {
+          forexInstIds.add(inst);
+        }
+      }
+
+      let deletedRows = 0;
+      const purgedInstTf = new Set<string>();
+      for (const instId of forexInstIds) {
+        const instLit = escapeSqlLiteral(instId);
+        for (const { tfs, bucketMs } of multiHourBuckets) {
+          const tfList = tfs.map((t) => `'${t}'`).join(', ');
+          const pred = `instrument_id = '${instLit}' AND timeframe IN (${tfList}) AND ((open_time_ms + (${shiftSql})) % ${bucketMs}) <> 0`;
+          const countRow = (
+            await conn.runAndReadAll(`SELECT COUNT(*) AS c FROM candles WHERE ${pred}`)
+          ).getRowObjects()[0];
+          const bad = Number(countRow?.c ?? 0);
+          if (bad > 0) {
+            await conn.run(`DELETE FROM candles WHERE ${pred}`);
+            deletedRows += bad;
+            for (const tf of tfs) {
+              purgedInstTf.add(`${instId}::${tf}`);
+            }
+          }
+        }
+      }
+
+      let deletedParquetFiles = 0;
+      const candlesRoot = path.join(this.parquetRootDir, 'candles');
+      for (const entry of purgedInstTf) {
+        const sepIdx = entry.indexOf('::');
+        if (sepIdx <= 0) continue;
+        const instId = entry.slice(0, sepIdx);
+        const tf = entry.slice(sepIdx + 2);
+        const instDir = resolveContainedSegmentDir(candlesRoot, sanitizePathSegment(instId));
+        if (!instDir) continue;
+        const tfDir = resolveContainedSegmentDir(instDir, sanitizePathSegment(tf));
+        if (!tfDir || !fs.existsSync(tfDir)) continue;
+        const pq = listParquetFilesRecursive(tfDir);
+        for (const fp of pq.files) {
+          try {
+            fs.unlinkSync(fp);
+            deletedParquetFiles += 1;
+          } catch {
+            // Non-fatal
+          }
+        }
+        try {
+          fs.rmSync(tfDir, { recursive: true, force: true });
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      if (deletedRows > 0 || deletedParquetFiles > 0) {
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+        this.cachedDiskUsage = null;
+        this.parquetGlobCache.clear();
+      }
+      return { deletedRows, deletedParquetFiles };
+    });
+  }
+
+  /**
+   * Targeted removal of specific corrupted/off-grid candle timestamps (e.g. legacy UTC 4h rows)
+   * so invalidated series never mix stale UTC buckets with NY-rollover bars.
+   */
+  public async purgeCandlesByOpenTimes(
+    instrumentId: string,
+    timeframe: string,
+    openTimesMs: readonly number[],
+  ): Promise<number> {
+    if (!this.conn || openTimesMs.length === 0) return 0;
+    const normInst = instrumentId.trim().toUpperCase();
+    const cleanTf = timeframe.trim();
+    const validTimes = Array.from(
+      new Set(openTimesMs.filter((t) => typeof t === 'number' && Number.isFinite(t) && t > 0).map((t) => Math.trunc(t))),
+    );
+    if (!normInst || !cleanTf || validTimes.length === 0) return 0;
+
+    return this.withLock(async (conn) => {
+      const instLit = escapeSqlLiteral(normInst);
+      const tfLit = escapeSqlLiteral(cleanTf);
+      let deleted = 0;
+      const chunkSize = 500;
+      for (let i = 0; i < validTimes.length; i += chunkSize) {
+        const chunk = validTimes.slice(i, i + chunkSize).join(', ');
+        const countRow = (
+          await conn.runAndReadAll(
+            `SELECT COUNT(*) AS c FROM candles WHERE instrument_id = '${instLit}' AND timeframe = '${tfLit}' AND open_time_ms IN (${chunk})`,
+          )
+        ).getRowObjects()[0];
+        const cnt = Number(countRow?.c ?? 0);
+        if (cnt > 0) {
+          await conn.run(
+            `DELETE FROM candles WHERE instrument_id = '${instLit}' AND timeframe = '${tfLit}' AND open_time_ms IN (${chunk})`,
+          );
+          deleted += cnt;
+        }
+      }
+
+      // Also drop cold Parquet for this timeframe if off-grid rows were purged so read_parquet cannot resurrect them
+      if (deleted > 0) {
+        const instDir = resolveContainedSegmentDir(path.join(this.parquetRootDir, 'candles'), sanitizePathSegment(normInst));
+        const tfDir = instDir ? resolveContainedSegmentDir(instDir, sanitizePathSegment(cleanTf)) : null;
+        if (tfDir && fs.existsSync(tfDir)) {
+          try {
+            fs.rmSync(tfDir, { recursive: true, force: true });
+          } catch {
+            // Non-fatal
+          }
+        }
+        try {
+          await conn.run('CHECKPOINT;');
+        } catch {
+          // Non-fatal
+        }
+        this.cachedDiskUsage = null;
+        this.parquetGlobCache.clear();
+      }
+      return deleted;
     });
   }
 

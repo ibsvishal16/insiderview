@@ -341,6 +341,21 @@ export const ChartPaperTradingOverlay: React.FC<ChartPaperTradingOverlayProps> =
                 >
                   {ord.side} {ord.type}
                 </span>
+                {ord.isAmo && (
+                  <span
+                    style={{
+                      color: '#f59e0b',
+                      background: 'rgba(245, 158, 11, 0.18)',
+                      border: '1px solid rgba(245, 158, 11, 0.4)',
+                      padding: '1px 4px',
+                      borderRadius: '2px',
+                      fontSize: '8.5px',
+                      fontWeight: 700,
+                    }}
+                  >
+                    AMO
+                  </span>
+                )}
                 <span>{ord.qty} @ {formatPrice(ord.price)}</span>
                 <button
                   type="button"

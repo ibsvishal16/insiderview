@@ -13,7 +13,14 @@ export function isQuoteOrLiveCandleSource(source?: string | null): boolean {
   if (upper.includes('LIVE_QUOTES') || upper.includes('LIVE_WS') || upper.includes('PARTIAL_RECONNECT_GAP')) {
     return true;
   }
-  if (upper === 'FYERS_WS' || upper.startsWith('FYERS_WS_')) {
+  if (
+    upper === 'FYERS_WS' ||
+    upper.startsWith('FYERS_WS_') ||
+    upper === 'BINANCE_WS' ||
+    upper === 'COINDCX_WS' ||
+    upper === 'DUKASCOPY_ECN' ||
+    upper === 'WS'
+  ) {
     return true;
   }
   if (upper.endsWith('_LIVE') || upper.includes('_LIVE_')) {
@@ -51,7 +58,10 @@ export function mergeCandlePreservingRange(
   const prevIsLive = isQuoteOrLiveCandleSource(prev.source);
   const incIsLive = isQuoteOrLiveCandleSource(incoming.source);
 
-  if (!prevIsLive && (incIsLive || !incoming.isComplete)) {
+  // Preserve an incomplete historical/REST bar's authoritative open while a live
+  // or still-incomplete update ticks inside the active window; closing bars
+  // (`incoming.isComplete === true`) fall through so they can promote finality.
+  if (!prevIsLive && !incoming.isComplete) {
     const mergedVol =
       incoming.volume && incoming.volume > 0 ? incoming.volume : prev.volume;
     return {
@@ -91,12 +101,14 @@ export function mergeCandlePreservingRange(
       close: incoming.close,
       volume: mergedVol,
       isComplete: Boolean(prev.isComplete || incoming.isComplete),
+      hasIncompleteVolume: incoming.hasIncompleteVolume ?? (incoming.isComplete ? false : prev.hasIncompleteVolume),
       source: incoming.source,
     };
   }
 
-  // Same-tier update (both live or both historical): keep established open and widen H/L.
-  const keepIncomingOpen = !incIsLive && Boolean(incoming.isComplete);
+  // Same-tier update or closing promotion: preserve established historical open when
+  // promoted by a live close, and allow authoritative closing bars to update OHLC/finality.
+  const keepIncomingOpen = Boolean(incoming.isComplete) && (!incIsLive || prevIsLive);
   return {
     ...prev,
     ...incoming,
@@ -109,6 +121,7 @@ export function mergeCandlePreservingRange(
     sellVolume: Math.max(prev.sellVolume || 0, incoming.sellVolume || 0) || prev.sellVolume || incoming.sellVolume,
     tradeCount: Math.max(prev.tradeCount || 0, incoming.tradeCount || 0) || prev.tradeCount || incoming.tradeCount,
     isComplete: Boolean(prev.isComplete || incoming.isComplete),
+    hasIncompleteVolume: incoming.hasIncompleteVolume ?? (incoming.isComplete ? false : prev.hasIncompleteVolume),
     source: incoming.source || prev.source,
   };
 }

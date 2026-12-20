@@ -157,15 +157,18 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
       },
     });
 
-    // Place XAUUSD @ 2650, then switch active chart to BTCUSDT @ 91,000 (without XAUUSD ticker snapshot)
-    useAppStore.getState().placePaperOrder({
+    // Place XAUUSD @ 2650 during active Friday session, then switch active chart to BTCUSDT @ 91,000 (without XAUUSD ticker snapshot)
+    const fxOpenMs = Date.parse('2026-12-18T10:00:00Z'); // Fri 10:00 UTC (Forex/Metals open)
+    const goldOpen = useAppStore.getState().placePaperOrder({
       instrumentId: 'EXNESS_API:FOREX:XAUUSD',
       symbol: 'XAUUSD',
       side: 'BUY',
       type: 'MARKET',
       qty: 1,
       price: 2650,
+      nowMs: fxOpenMs,
     });
+    expect(goldOpen.ok).toBe(true);
     const goldPosId = useAppStore.getState().paperPositions[0].id;
 
     useAppStore.setState({
@@ -176,7 +179,7 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
           instrumentId: 'BINANCE:SPOT:BTCUSDT',
           symbol: 'BTCUSDT',
           timeframe: '1m',
-          openTimeMs: Date.now(),
+          openTimeMs: fxOpenMs,
           open: 91_000,
           high: 91_000,
           low: 91_000,
@@ -184,17 +187,19 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
           volume: 10,
           isComplete: false,
           source: 'test',
-          ingestedAt: new Date().toISOString(),
+          ingestedAt: new Date(fxOpenMs).toISOString(),
         },
       ],
     });
 
     // Closing XAUUSD without explicit exitPriceOverride must use XAUUSD's currentPrice (2650), NEVER BTCUSDT's 91,000!
-    useAppStore.getState().closePaperPosition(goldPosId);
+    useAppStore.getState().closePaperPosition(goldPosId, undefined, 'CLOSE_MARKET', fxOpenMs + 60_000);
     expect(useAppStore.getState().paperTradeHistory[0].exitPrice).toBe(2650);
 
-    // INR trade realized P&L converts via live USDINR (85.0) into USD account balance (no 85x inflation!)
+    // INR trade realized P&L routes to isolated INR wallet (nse_inr) AND converts accurately to USD via live USDINR (85.0)
     useAppStore.getState().resetPaperAccount(100_000);
+    useAppStore.getState().resetPaperAccount(1_000_000, 'nse_inr');
+    const nseOpenMs = Date.parse('2026-12-18T05:00:00Z'); // Fri 10:30 IST (NSE market open)
     useAppStore.setState({
       tickerSnapshots: {
         'EXNESS_API:FOREX:USDINR': {
@@ -204,20 +209,22 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
           changePercent: 0,
           volume: 1,
           isPartial: false,
-          updatedAtMs: Date.now(),
+          updatedAtMs: nseOpenMs,
         },
       },
     });
-    useAppStore.getState().placePaperOrder({
+    const relOpen = useAppStore.getState().placePaperOrder({
       instrumentId: 'NSE:RELIANCE-EQ',
       symbol: 'NSE:RELIANCE-EQ',
       side: 'BUY',
       type: 'MARKET',
       qty: 100,
       price: 1200,
+      nowMs: nseOpenMs,
     });
+    expect(relOpen.ok).toBe(true);
     const relId = useAppStore.getState().paperPositions[0].id;
-    useAppStore.getState().closePaperPosition(relId, 1285); // +₹8,500 gross (~ +$100 USD minus FYERS fees)
+    useAppStore.getState().closePaperPosition(relId, 1285, 'CLOSE_MARKET', nseOpenMs + 60_000); // +₹8,500 gross (~ +$100 USD minus FYERS fees)
     const relTrade = useAppStore.getState().paperTradeHistory[0];
     expect(relTrade.currency).toBe('INR');
     expect(relTrade.realizedPnl).toBeGreaterThan(8400);
@@ -227,7 +234,10 @@ describe('Deep Broker-Aware P&L Audit — Paper Trading & Live Trading Parity', 
       'USD',
       useAppStore.getState().tickerSnapshots,
     );
-    expect(useAppStore.getState().paperAccount.balance).toBeCloseTo(100_000 + expectedUsdDelta, 2);
+    expect(expectedUsdDelta).toBeCloseTo(relTrade.realizedPnl / 85.0, 2);
+    expect(useAppStore.getState().activePaperAccountId).toBe('nse_inr');
+    expect(useAppStore.getState().paperAccountsById.nse_inr.balance).toBeCloseTo(1_000_000 + relTrade.realizedPnl, 2);
+    expect(useAppStore.getState().paperAccountsById.exness_usd.balance).toBeCloseTo(100_000, 2);
   });
 
   it('evaluates Live Limit fills, Live Unrealized P&L, Live Take-Profit triggers, and imports broker fees into Trading Journal', () => {

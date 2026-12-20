@@ -83,6 +83,9 @@ export interface FeedCandleRequest {
   limit?: number;
   startTimeMs?: number;
   endTimeMs?: number;
+  forceRefresh?: boolean;
+  priority?: 'high' | 'low';
+  signal?: AbortSignal;
 }
 
 export interface FeedTradesRequest {

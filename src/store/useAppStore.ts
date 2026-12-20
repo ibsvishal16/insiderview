@@ -26,6 +26,7 @@ import {
   toV2TimezoneSelection,
 } from '../utils/timezones';
 import { v2Bridge } from '../services/v2-bridge';
+import { getMarketSessionStatus } from '../utils/marketHours';
 import {
   findBestTickerSnapshot,
   isCandleMatchingChart,
@@ -138,6 +139,8 @@ import type {
   StrategyPayoffTemplateId,
   PaperAccount,
   PaperOrder,
+  PaperOrderActionResult,
+  PaperOrderNotice,
   PaperOrderSide,
   PaperOrderType,
   PaperPosition,
@@ -459,13 +462,213 @@ export function loadInitialUiSessionSnapshot(): UiSessionSnapshot | null {
   }
 }
 
+const MAX_SAVED_LOGICAL_RANGES = 100;
+const MAX_TICKER_SNAPSHOTS = 500;
+const MAX_TERMINAL_PAPER_ORDERS = 500;
+const MAX_PAPER_TRADE_HISTORY = 1_000;
+const MAX_PRICE_ALERT_HISTORY = 500;
+
+const STORAGE_WARN_COOLDOWN_MS = 30_000;
+const storageWarnLastLoggedMs = new Map<string, number>();
+
+function logStoragePersistWarning(storageKey: string, err: unknown): void {
+  const now = Date.now();
+  const prev = storageWarnLastLoggedMs.get(storageKey) ?? 0;
+  if (now - prev < STORAGE_WARN_COOLDOWN_MS) return;
+  storageWarnLastLoggedMs.set(storageKey, now);
+  const msg = err instanceof Error ? err.message : String(err);
+  console.warn(`[AppStore] Failed to persist "${storageKey}": ${msg}`);
+}
+
+function tryWriteLocalStorageJson(storageKey: string, value: unknown): void {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(storageKey, JSON.stringify(value));
+    }
+  } catch (err) {
+    logStoragePersistWarning(storageKey, err);
+  }
+}
+
+function isQuotaExceededStorageError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; code?: unknown };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014
+  );
+}
+
+function capLogicalRangesRecord(
+  ranges: Record<string, { from: number; to: number }>,
+  maxEntries = MAX_SAVED_LOGICAL_RANGES,
+): Record<string, { from: number; to: number }> {
+  const keys = Object.keys(ranges);
+  if (keys.length <= maxEntries) return ranges;
+  const keep = keys.slice(-maxEntries);
+  const next: Record<string, { from: number; to: number }> = {};
+  for (let i = 0; i < keep.length; i += 1) {
+    const k = keep[i];
+    next[k] = ranges[k];
+  }
+  return next;
+}
+
+const UI_LIVE_ORDER_IN_FLIGHT = new Set<string>();
+const UI_LIVE_ORDER_RECENT = new Map<string, number>();
+const UI_LIVE_CLOSE_IN_FLIGHT = new Set<string>();
+const LIVE_DUPLICATE_TAP_WINDOW_MS = 1_200;
+
+function buildLiveOrderLockKey(params: {
+  broker: string;
+  symbol: string;
+  side: string;
+  orderType: string;
+  qty: number;
+  price?: number;
+}): string {
+  const sym = String(params.symbol || '').trim().toUpperCase();
+  const pxKey = params.orderType === 'MARKET' ? 'MARKET' : String(Number(params.price ?? 0));
+  return `${params.broker}::${sym}::${params.side}::${params.orderType}::${params.qty}::${pxKey}`;
+}
+
+function createDeterministicLiveClientOrderId(broker: LiveBrokerId, lockKey: string, nowMs = Date.now()): string {
+  const bucket = Math.floor(nowMs / LIVE_DUPLICATE_TAP_WINDOW_MS).toString(36).slice(-5);
+  let hash = 2166136261;
+  for (let i = 0; i < lockKey.length; i += 1) {
+    hash ^= lockKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const hex = (hash >>> 0).toString(36);
+  const pfx = broker === 'FYERS' ? 'ivf' : broker === 'COINDCX' ? 'ivc' : 'ive';
+  return `${pfx}${bucket}${hex}`.replace(/[^a-zA-Z0-9]/g, '').slice(0, 20);
+}
+
+function isLiveOrderTimeoutMessage(msg: string): boolean {
+  return /timeout|timed out|abort|econnreset|etimedout|network|fetch failed|disconnected/i.test(msg);
+}
+
+function reconcileAmbiguousLiveOrder(
+  broker: LiveBrokerId,
+  liveOrderId: string,
+  clientOrderId: string,
+  timeoutMessage: string,
+): void {
+  const getOpenOrders =
+    typeof window !== 'undefined' ? window.insiderview?.tradingBroker?.getOpenOrders : undefined;
+  if (!getOpenOrders) return;
+  void getOpenOrders(broker)
+    .then((syncRes) => {
+      if (!syncRes) return;
+      if (syncRes.reauthRequired || syncRes.code === 'AUTH_EXPIRED') {
+        const st = useAppStore.getState();
+        st.updateLiveOrderExecution(liveOrderId, {
+          executionState: 'AUTH_EXPIRED',
+          status: 'CANCELLED',
+          note: syncRes.message || `${broker} session expired — please re-authenticate before trading.`,
+        });
+        st.bumpTradingBrokerVaultVersion();
+        return;
+      }
+      if (!syncRes.ok) return;
+      const matched = syncRes.orders.find(
+        (o) => o.clientOrderId && o.clientOrderId === clientOrderId,
+      );
+      if (matched) {
+        useAppStore.getState().updateLiveOrderExecution(liveOrderId, {
+          executionState: 'ACCEPTED',
+          brokerOrderId: matched.brokerOrderId || undefined,
+          status: 'OPEN',
+          note: `Confirmed on ${broker} open-orders check after timeout (${timeoutMessage}).`,
+        });
+      } else {
+        useAppStore.getState().updateLiveOrderExecution(liveOrderId, {
+          executionState: 'AMBIGUOUS_PENDING',
+          status: 'OPEN',
+          note: `${timeoutMessage} — open-orders sync found no matching open order; verify filled positions before retrying.`,
+        });
+      }
+    })
+    .catch(() => {
+      // Read-only reconciliation failure leaves AMBIGUOUS_PENDING intact cleanly
+    });
+}
+
+function capPaperOrders(orders: PaperOrder[], maxTerminal = MAX_TERMINAL_PAPER_ORDERS): PaperOrder[] {
+  if (orders.length <= maxTerminal) return orders;
+  let terminalSeen = 0;
+  const next: PaperOrder[] = [];
+  for (let i = 0; i < orders.length; i += 1) {
+    const ord = orders[i];
+    if (ord.status === 'OPEN') {
+      next.push(ord);
+    } else if (terminalSeen < maxTerminal) {
+      next.push(ord);
+      terminalSeen += 1;
+    }
+  }
+  return next.length === orders.length ? orders : next;
+}
+
+function capPaperTradeHistory(
+  history: PaperTradeRecord[],
+  maxEntries = MAX_PAPER_TRADE_HISTORY,
+): PaperTradeRecord[] {
+  return history.length > maxEntries ? history.slice(0, maxEntries) : history;
+}
+
+function capPriceAlerts(alerts: PriceAlertItem[], maxTotal = MAX_PRICE_ALERT_HISTORY): PriceAlertItem[] {
+  if (alerts.length <= maxTotal) return alerts;
+  let activeCount = 0;
+  for (let i = 0; i < alerts.length; i += 1) {
+    if (alerts[i].status === 'ACTIVE') activeCount += 1;
+  }
+  const maxInactive = Math.max(0, maxTotal - activeCount);
+  let inactiveSeen = 0;
+  const next: PriceAlertItem[] = [];
+  for (let i = 0; i < alerts.length; i += 1) {
+    const alert = alerts[i];
+    if (alert.status === 'ACTIVE') {
+      next.push(alert);
+    } else if (inactiveSeen < maxInactive) {
+      next.push(alert);
+      inactiveSeen += 1;
+    }
+  }
+  return next.length === alerts.length ? alerts : next;
+}
+
+interface AlertEvalBaseline {
+  lastEvaluatedPrice?: number;
+  lastEvaluatedBarMs?: number;
+  lastEvaluatedIndicatorValue?: number;
+}
+// Non-UI crossing baselines kept in memory so non-triggering live ticks do not clone Zustand arrays or hit localStorage
+const alertEvalBaselineMap = new Map<string, AlertEvalBaseline>();
+
+function pruneAlertEvalBaselines(alerts: readonly PriceAlertItem[]): void {
+  if (alertEvalBaselineMap.size === 0) return;
+  const liveIds = new Set<string>();
+  for (let i = 0; i < alerts.length; i += 1) {
+    liveIds.add(alerts[i].id);
+  }
+  for (const id of alertEvalBaselineMap.keys()) {
+    if (!liveIds.has(id)) {
+      alertEvalBaselineMap.delete(id);
+    }
+  }
+}
+
 export function persistUiSessionSnapshot(state: AppState): void {
   try {
     if (isPopoutWindowContext()) return;
     if (typeof window === 'undefined' || typeof window.localStorage?.setItem !== 'function') {
       return;
     }
-    const snapshot: UiSessionSnapshot = {
+    const cappedRanges = capLogicalRangesRecord(state.savedLogicalRanges);
+    const buildSnapshot = (ranges: Record<string, { from: number; to: number }>): UiSessionSnapshot => ({
       activeWorkspace: state.activeWorkspace,
       appTheme: state.appTheme,
       multiChartLayout: state.multiChartLayout,
@@ -501,11 +704,28 @@ export function persistUiSessionSnapshot(state: AppState): void {
       oneClickRequireConfirmation: state.oneClickRequireConfirmation,
       v2TimezoneSelection: state.v2TimezoneSelection,
       chartTimezone: state.chartSettings.timezone,
-      savedLogicalRanges: state.savedLogicalRanges,
+      savedLogicalRanges: ranges,
       chartVisibleLogicalRange: state.chartVisibleLogicalRange,
-    };
-    window.localStorage.setItem(UI_SESSION_SNAPSHOT_STORAGE_KEY, JSON.stringify(snapshot));
-  } catch {}
+    });
+    try {
+      window.localStorage.setItem(UI_SESSION_SNAPSHOT_STORAGE_KEY, JSON.stringify(buildSnapshot(cappedRanges)));
+    } catch (err) {
+      logStoragePersistWarning(UI_SESSION_SNAPSHOT_STORAGE_KEY, err);
+      if (isQuotaExceededStorageError(err)) {
+        try {
+          const trimmedRanges = capLogicalRangesRecord(cappedRanges, 20);
+          window.localStorage.setItem(
+            UI_SESSION_SNAPSHOT_STORAGE_KEY,
+            JSON.stringify(buildSnapshot(trimmedRanges)),
+          );
+        } catch (retryErr) {
+          logStoragePersistWarning(UI_SESSION_SNAPSHOT_STORAGE_KEY, retryErr);
+        }
+      }
+    }
+  } catch (err) {
+    logStoragePersistWarning(UI_SESSION_SNAPSHOT_STORAGE_KEY, err);
+  }
 }
 
 export function clearUiSessionSnapshot(): void {
@@ -525,7 +745,7 @@ function loadInitialPriceAlerts(): PriceAlertItem[] {
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
+    const valid = parsed.filter(
       (item) =>
         item &&
         typeof item === 'object' &&
@@ -533,30 +753,34 @@ function loadInitialPriceAlerts(): PriceAlertItem[] {
         typeof item.targetPrice === 'number' &&
         Number.isFinite(item.targetPrice),
     );
+    return capPriceAlerts(valid);
   } catch {
     return [];
   }
 }
 
-let priceAlertsPersistTimer: ReturnType<typeof setTimeout> | null = null;
 function persistPriceAlerts(alerts: PriceAlertItem[]) {
-  if (priceAlertsPersistTimer) {
-    clearTimeout(priceAlertsPersistTimer);
-    priceAlertsPersistTimer = null;
-  }
   try {
-    if (typeof window !== 'undefined') {
-      window.localStorage?.setItem('insiderview_price_alerts', JSON.stringify(alerts));
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      const bounded = capPriceAlerts(alerts);
+      pruneAlertEvalBaselines(bounded);
+      try {
+        window.localStorage.setItem('insiderview_price_alerts', JSON.stringify(bounded));
+      } catch (err) {
+        logStoragePersistWarning('insiderview_price_alerts', err);
+        if (isQuotaExceededStorageError(err)) {
+          try {
+            const trimmed = capPriceAlerts(bounded, 100);
+            window.localStorage.setItem('insiderview_price_alerts', JSON.stringify(trimmed));
+          } catch (retryErr) {
+            logStoragePersistWarning('insiderview_price_alerts', retryErr);
+          }
+        }
+      }
     }
-  } catch {}
-}
-
-function schedulePersistPriceAlerts(alerts: PriceAlertItem[]) {
-  if (priceAlertsPersistTimer) clearTimeout(priceAlertsPersistTimer);
-  priceAlertsPersistTimer = setTimeout(() => {
-    priceAlertsPersistTimer = null;
-    persistPriceAlerts(alerts);
-  }, 1200);
+  } catch (err) {
+    logStoragePersistWarning('insiderview_price_alerts', err);
+  }
 }
 
 function loadInitialFavoriteIndicators(): string[] {
@@ -674,6 +898,7 @@ function loadInitialPaperTrading(): {
           const orders: PaperOrder[] = Array.isArray(parsed.orders)
             ? parsed.orders.map((o: PaperOrder) => ({
                 ...o,
+                isAmo: Boolean(o.isAmo),
                 accountId: resolveDesktopPaperAccountId(o),
               }))
             : [];
@@ -692,8 +917,8 @@ function loadInitialPaperTrading(): {
                 ? parsed.updatedAtMs
                 : 0,
             positions,
-            orders,
-            history,
+            orders: capPaperOrders(orders),
+            history: capPaperTradeHistory(history),
           };
         }
       }
@@ -710,7 +935,6 @@ function loadInitialPaperTrading(): {
   };
 }
 
-let paperTradingPersistTimer: ReturnType<typeof setTimeout> | null = null;
 function persistPaperTrading(
   account: PaperAccount,
   positions: PaperPosition[],
@@ -720,47 +944,50 @@ function persistPaperTrading(
   accountsById?: Record<PaperAccountId, PaperAccount>,
   updatedAtMs?: number,
 ) {
-  if (paperTradingPersistTimer) {
-    clearTimeout(paperTradingPersistTimer);
-    paperTradingPersistTimer = null;
-  }
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
       const resolvedActive: PaperAccountId =
         activePaperAccountId ?? (account.currency === 'INR' ? 'nse_inr' : 'binance_usd');
       const fallbackMap = createDefaultDesktopPaperAccounts();
       fallbackMap[resolvedActive] = account;
       const resolvedMap: Record<PaperAccountId, PaperAccount> = accountsById ?? fallbackMap;
-      window.localStorage.setItem(
-        'insiderview_paper_trading',
+      const boundedOrders = capPaperOrders(orders);
+      const boundedHistory = capPaperTradeHistory(history);
+      const serializePayload = (ord: PaperOrder[], hist: PaperTradeRecord[]) =>
         JSON.stringify({
           account,
           activePaperAccountId: resolvedActive,
           accountsById: resolvedMap,
           updatedAtMs: updatedAtMs ?? Date.now(),
           positions,
-          orders,
-          history,
-        }),
-      );
+          orders: ord,
+          history: hist,
+        });
+      try {
+        window.localStorage.setItem(
+          'insiderview_paper_trading',
+          serializePayload(boundedOrders, boundedHistory),
+        );
+      } catch (err) {
+        logStoragePersistWarning('insiderview_paper_trading', err);
+        if (isQuotaExceededStorageError(err)) {
+          try {
+            window.localStorage.setItem(
+              'insiderview_paper_trading',
+              serializePayload(
+                capPaperOrders(boundedOrders, 100),
+                capPaperTradeHistory(boundedHistory, 200),
+              ),
+            );
+          } catch (retryErr) {
+            logStoragePersistWarning('insiderview_paper_trading', retryErr);
+          }
+        }
+      }
     }
-  } catch {}
-}
-
-function schedulePersistPaperTrading(
-  account: PaperAccount,
-  positions: PaperPosition[],
-  orders: PaperOrder[],
-  history: PaperTradeRecord[],
-  activePaperAccountId?: PaperAccountId,
-  accountsById?: Record<PaperAccountId, PaperAccount>,
-  updatedAtMs?: number,
-) {
-  if (paperTradingPersistTimer) clearTimeout(paperTradingPersistTimer);
-  paperTradingPersistTimer = setTimeout(() => {
-    paperTradingPersistTimer = null;
-    persistPaperTrading(account, positions, orders, history, activePaperAccountId, accountsById, updatedAtMs);
-  }, 1200);
+  } catch (err) {
+    logStoragePersistWarning('insiderview_paper_trading', err);
+  }
 }
 
 const PAPER_BUYSELL_WIDGET_STORAGE_KEY = 'insiderview_paper_buysell_widget_open';
@@ -2142,17 +2369,19 @@ export function sanitizeUserWorkspacePreferences(
         : null,
     savedLogicalRanges:
       raw.savedLogicalRanges && typeof raw.savedLogicalRanges === 'object'
-        ? Object.fromEntries(
-            Object.entries(raw.savedLogicalRanges as Record<string, unknown>).filter(
-              ([, v]) =>
-                v &&
-                typeof v === 'object' &&
-                typeof (v as { from?: unknown }).from === 'number' &&
-                typeof (v as { to?: unknown }).to === 'number' &&
-                Number.isFinite((v as { from: number }).from) &&
-                Number.isFinite((v as { to: number }).to) &&
-                (v as { to: number }).to - (v as { from: number }).from >= 5,
-            ) as [string, { from: number; to: number }][],
+        ? capLogicalRangesRecord(
+            Object.fromEntries(
+              Object.entries(raw.savedLogicalRanges as Record<string, unknown>).filter(
+                ([, v]) =>
+                  v &&
+                  typeof v === 'object' &&
+                  typeof (v as { from?: unknown }).from === 'number' &&
+                  typeof (v as { to?: unknown }).to === 'number' &&
+                  Number.isFinite((v as { from: number }).from) &&
+                  Number.isFinite((v as { to: number }).to) &&
+                  (v as { to: number }).to - (v as { from: number }).from >= 5,
+              ) as [string, { from: number; to: number }][],
+            ),
           )
         : {},
     activeWorkspace:
@@ -2380,6 +2609,156 @@ function buildTickerSnapshot(
   };
 }
 
+function areTickerSnapshotsEqual(
+  a: InstrumentTickerSnapshot | undefined,
+  b: InstrumentTickerSnapshot | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return (
+    a.lastPrice === b.lastPrice &&
+    a.bidPrice === b.bidPrice &&
+    a.askPrice === b.askPrice &&
+    a.changeAbs === b.changeAbs &&
+    a.changePercent === b.changePercent &&
+    a.volume === b.volume &&
+    a.isPartial === b.isPartial
+  );
+}
+
+function collectProtectedTickerKeys(prev: AppState): Set<string> {
+  const protectedSet = new Set<string>();
+  if (prev.selectedInstrumentId) protectedSet.add(prev.selectedInstrumentId);
+  if (prev.selectedSymbol) protectedSet.add(prev.selectedSymbol);
+  for (let i = 0; i < prev.paperPositions.length; i += 1) {
+    const p = prev.paperPositions[i];
+    if (p.instrumentId) protectedSet.add(p.instrumentId);
+    if (p.symbol) protectedSet.add(p.symbol);
+  }
+  for (let i = 0; i < prev.paperOrders.length; i += 1) {
+    const o = prev.paperOrders[i];
+    if (o.status === 'OPEN') {
+      if (o.instrumentId) protectedSet.add(o.instrumentId);
+      if (o.symbol) protectedSet.add(o.symbol);
+    }
+  }
+  const activeWl = prev.watchlists.find((w) => w.id === prev.activeWatchlistId);
+  if (activeWl) {
+    for (let i = 0; i < activeWl.symbols.length; i += 1) {
+      protectedSet.add(activeWl.symbols[i]);
+    }
+  }
+  return protectedSet;
+}
+
+function mergeBoundedTickerSnapshots(
+  prevSnapshots: Record<string, InstrumentTickerSnapshot>,
+  updates: Array<[string, InstrumentTickerSnapshot]>,
+  protectedKeys?: Set<string>,
+  maxEntries = MAX_TICKER_SNAPSHOTS,
+): Record<string, InstrumentTickerSnapshot> {
+  if (updates.length === 0) return prevSnapshots;
+  const next: Record<string, InstrumentTickerSnapshot> = { ...prevSnapshots };
+  const updatedSet = new Set<string>();
+  for (let i = 0; i < updates.length; i += 1) {
+    const [k, snap] = updates[i];
+    if (k in next) {
+      delete next[k];
+    }
+    next[k] = snap;
+    updatedSet.add(k);
+  }
+  const keys = Object.keys(next);
+  if (keys.length <= maxEntries) {
+    return next;
+  }
+  let toRemove = keys.length - maxEntries;
+  for (let i = 0; i < keys.length && toRemove > 0; i += 1) {
+    const k = keys[i];
+    if (updatedSet.has(k) || protectedKeys?.has(k)) continue;
+    delete next[k];
+    toRemove -= 1;
+  }
+  if (toRemove > 0) {
+    const remKeys = Object.keys(next);
+    for (let i = 0; i < remKeys.length && toRemove > 0; i += 1) {
+      const k = remKeys[i];
+      if (updatedSet.has(k)) continue;
+      delete next[k];
+      toRemove -= 1;
+    }
+  }
+  return next;
+}
+
+function hasPaperEvaluationTargetsForTick(state: AppState, targetKey?: string): boolean {
+  const hasPositions = state.paperPositions.length > 0;
+  const hasLiveOrders = state.liveOrders.length > 0;
+  let hasOpenPaperOrder = false;
+  for (let i = 0; i < state.paperOrders.length; i += 1) {
+    if (state.paperOrders[i].status === 'OPEN') {
+      hasOpenPaperOrder = true;
+      break;
+    }
+  }
+  if (!hasPositions && !hasOpenPaperOrder && !hasLiveOrders) {
+    return false;
+  }
+  const effectiveTickTarget = targetKey || state.selectedInstrumentId || state.selectedSymbol;
+  const isDirectOptionTick = Boolean(effectiveTickTarget && isOptionSymbolLike(effectiveTickTarget));
+  for (let i = 0; i < state.paperPositions.length; i += 1) {
+    const pos = state.paperPositions[i];
+    if (
+      doesPaperItemMatchTickTarget(
+        targetKey,
+        pos.instrumentId,
+        pos.symbol,
+        pos.optionDetails,
+        state.selectedInstrumentId,
+        state.selectedSymbol,
+      )
+    ) {
+      return true;
+    }
+  }
+  if (hasOpenPaperOrder) {
+    for (let i = 0; i < state.paperOrders.length; i += 1) {
+      const order = state.paperOrders[i];
+      if (
+        order.status === 'OPEN' &&
+        doesPaperItemMatchTickTarget(
+          targetKey,
+          order.instrumentId,
+          order.symbol,
+          order.optionDetails,
+          state.selectedInstrumentId,
+          state.selectedSymbol,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  if (hasLiveOrders && !isDirectOptionTick) {
+    for (let i = 0; i < state.liveOrders.length; i += 1) {
+      const lo = state.liveOrders[i];
+      if (
+        (lo.status === 'OPEN' || lo.status === 'FILLED') &&
+        doesPaperItemMatchTickTarget(
+          targetKey,
+          lo.instrumentId,
+          lo.symbol,
+          undefined,
+          state.selectedInstrumentId,
+          state.selectedSymbol,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 interface AppState {
   // User authentication state
   authState: 'CHECKING' | 'UNAUTHENTICATED' | 'AUTHENTICATED';
@@ -2411,11 +2790,14 @@ interface AppState {
   activeSticker: string | null;
   chartZoomTrigger: { direction: 'in' | 'out'; timestamp: number } | null;
   magnetEnabled: boolean;
+  magnetMode: 'off' | 'weak' | 'strong';
   drawingsLocked: boolean;
   drawingsHidden: boolean;
   drawings: ChartDrawingObject[];
   drawingsHistory: ChartDrawingObject[][];
   drawingsFuture: ChartDrawingObject[][];
+  drawingsHistoryBySymbol: Record<string, ChartDrawingObject[][]>;
+  drawingsFutureBySymbol: Record<string, ChartDrawingObject[][]>;
   drawingToolDefaults: Partial<Record<DrawingToolType, Partial<DrawingStyleSettings>>>;
   drawingTemplates: DrawingToolTemplate[];
   selectedDrawingId: string | null;
@@ -2525,6 +2907,7 @@ interface AppState {
   isSymbolSearchModalOpen: boolean;
   isHeaderSearchOpen: boolean;
   headerSearchTargetWatchlistId: string | null;
+  headerSearchInitialQuery: string;
 
   // Multi-Tab Chart Workspace State
   chartTabs: ChartTabItem[];
@@ -2601,13 +2984,23 @@ interface AppState {
     type: PaperOrderType;
     qty: number;
     price?: number;
+    stopPrice?: number | null;
     stopLoss?: number | null;
     takeProfit?: number | null;
     entryReferencePrice?: number;
     symbol?: string;
     instrumentId?: string;
     currency?: string;
-  }) => { ok: boolean; routedTo: ConnectedTradingAccount | 'BLOCKED'; reason?: string };
+    nowMs?: number;
+    allowDuplicateTap?: boolean;
+  }) => {
+    ok: boolean;
+    routedTo: ConnectedTradingAccount | 'BLOCKED';
+    isAmo?: boolean;
+    code?: import('../types/market').TradingBrokerOrderErrorCode;
+    message?: string;
+    reason?: string;
+  };
   smartDomAtmConfig: AtmStrategyConfig;
   riskManagerConfig: RiskManagerConfig;
   riskManagerState: RiskManagerState;
@@ -2675,10 +3068,13 @@ interface AppState {
   toggleHistoricalTradeLevels: () => void;
   setHistoricalTradeLevelsVisible: (visible: boolean) => void;
 
+  paperOrderNotice: PaperOrderNotice | null;
+  dismissPaperOrderNotice: () => void;
   placePaperOrder: (order: {
     side: PaperOrderSide;
     type: PaperOrderType;
     price?: number;
+    stopPrice?: number | null;
     qty: number;
     stopLoss?: number | null;
     takeProfit?: number | null;
@@ -2688,12 +3084,14 @@ interface AppState {
     symbol?: string;
     multiplier?: number;
     optionDetails?: OptionPositionMeta;
-  }) => void;
+    nowMs?: number;
+  }) => PaperOrderActionResult;
   closePaperPosition: (
     positionId: string,
     exitPrice?: number,
     reason?: 'CLOSE_MARKET' | 'TAKE_PROFIT' | 'STOP_LOSS' | 'MANUAL' | 'EXPIRED',
-  ) => void;
+    nowMsOverride?: number,
+  ) => PaperOrderActionResult;
   cancelPaperOrder: (orderId: string) => void;
   updatePaperOrderPrice: (orderId: string, newPrice: number) => void;
   updatePaperOrderSlTp: (
@@ -2835,7 +3233,7 @@ interface AppState {
   setSettingsModalOpen: (open: boolean, section?: string | null) => void;
   setExnessSettingsModalOpen: (open: boolean) => void;
   setSymbolSearchModalOpen: (open: boolean) => void;
-  openHeaderSearch: (targetWatchlistId?: string | null) => void;
+  openHeaderSearch: (targetWatchlistId?: string | null, initialQuery?: string) => void;
   closeHeaderSearch: () => void;
   setStreamStatus: (
     state: StreamConnectionState,
@@ -2890,6 +3288,7 @@ interface AppState {
   setActiveSticker: (sticker: string | null) => void;
   triggerChartZoom: (direction: 'in' | 'out') => void;
   toggleMagnet: () => void;
+  setMagnetMode: (mode: 'off' | 'weak' | 'strong') => void;
   toggleDrawingsLocked: () => void;
   toggleDrawingsHidden: () => void;
 
@@ -2964,9 +3363,9 @@ interface AppState {
   setSelectedDrawingId: (drawingId: string | null) => void;
   setEditingDrawingId: (drawingId: string | null) => void;
   updateDrawing: (drawingId: string, points: ChartPoint[]) => void;
-  pushDrawingsHistory: () => void;
-  undoDrawings: () => void;
-  redoDrawings: () => void;
+  pushDrawingsHistory: (scopeInstrumentId?: string) => void;
+  undoDrawings: (scopeInstrumentId?: string) => void;
+  redoDrawings: (scopeInstrumentId?: string) => void;
   updateDrawingObject: (drawingId: string, partial: Partial<ChartDrawingObject>) => void;
   setDrawingToolDefault: (tool: DrawingToolType, settings: Partial<DrawingStyleSettings>) => void;
   resetDrawingToolDefault: (tool: DrawingToolType) => void;
@@ -3347,11 +3746,14 @@ export const useAppStore = create<AppState>((set) => {
   activeSticker: null,
   chartZoomTrigger: null,
   magnetEnabled: initialUiSnapshot?.magnetEnabled ?? false,
+  magnetMode: initialUiSnapshot?.magnetEnabled ? 'weak' : 'off',
   drawingsLocked: initialUiSnapshot?.drawingsLocked ?? false,
   drawingsHidden: initialUiSnapshot?.drawingsHidden ?? false,
   drawings: [],
   drawingsHistory: [],
   drawingsFuture: [],
+  drawingsHistoryBySymbol: {},
+  drawingsFutureBySymbol: {},
   drawingToolDefaults: {},
   drawingTemplates: [],
   selectedDrawingId: null,
@@ -3467,6 +3869,7 @@ export const useAppStore = create<AppState>((set) => {
   isSymbolSearchModalOpen: false,
   isHeaderSearchOpen: false,
   headerSearchTargetWatchlistId: null,
+  headerSearchInitialQuery: '',
   streamState: 'DISCONNECTED',
   streamChannel: null,
   streamError: null,
@@ -3549,6 +3952,8 @@ export const useAppStore = create<AppState>((set) => {
   paperPositions: (() => loadInitialPaperTrading().positions)(),
   paperOrders: (() => loadInitialPaperTrading().orders)(),
   paperTradeHistory: (() => loadInitialPaperTrading().history)(),
+  paperOrderNotice: null,
+  dismissPaperOrderNotice: () => set({ paperOrderNotice: null }),
   isPaperBuySellWidgetOpen: initialPaperBuySellWidgetOpen,
   isHistoricalTradeLevelsVisible: initialHistoricalTradeLevelsVisible,
   paperDefaultQty: initialUiSnapshot?.paperDefaultQty ?? 0.1,
@@ -4063,7 +4468,10 @@ export const useAppStore = create<AppState>((set) => {
         last && typeof last.instrumentId === 'string' ? last.instrumentId.trim() : '';
       const key = rawKey || prev.selectedInstrumentId || prev.selectedSymbol;
       const snap = last && key ? buildTickerSnapshot(key, last) : null;
-      let nextSnapshots = snap ? { ...prev.tickerSnapshots, [key]: snap } : prev.tickerSnapshots;
+      const snapshotUpdates: Array<[string, InstrumentTickerSnapshot]> = [];
+      if (snap && !areTickerSnapshotsEqual(prev.tickerSnapshots[key], snap)) {
+        snapshotUpdates.push([key, snap]);
+      }
       if (
         last &&
         prev.selectedInstrumentId &&
@@ -4071,13 +4479,14 @@ export const useAppStore = create<AppState>((set) => {
         isCandleMatchingChart(last, prev.selectedInstrumentId, prev.selectedSymbol, prev.selectedInstrumentId)
       ) {
         const activeSnap = buildTickerSnapshot(prev.selectedInstrumentId, last);
-        if (activeSnap) {
-          nextSnapshots = {
-            ...nextSnapshots,
-            [prev.selectedInstrumentId]: activeSnap,
-          };
+        if (activeSnap && !areTickerSnapshotsEqual(prev.tickerSnapshots[prev.selectedInstrumentId], activeSnap)) {
+          snapshotUpdates.push([prev.selectedInstrumentId, activeSnap]);
         }
       }
+      const nextSnapshots =
+        snapshotUpdates.length > 0
+          ? mergeBoundedTickerSnapshots(prev.tickerSnapshots, snapshotUpdates, collectProtectedTickerKeys(prev))
+          : prev.tickerSnapshots;
       return {
         candles,
         dataGaps,
@@ -4912,7 +5321,14 @@ export const useAppStore = create<AppState>((set) => {
       return { riskManagerState: next };
     }),
 
-  placeChartRoutedOrder: (order): { ok: boolean; routedTo: ConnectedTradingAccount | 'BLOCKED'; reason?: string } => {
+  placeChartRoutedOrder: (order): {
+    ok: boolean;
+    routedTo: ConnectedTradingAccount | 'BLOCKED';
+    isAmo?: boolean;
+    code?: import('../types/market').TradingBrokerOrderErrorCode;
+    message?: string;
+    reason?: string;
+  } => {
     const state: AppState = useAppStore.getState();
     const acct: ConnectedTradingAccount = state.connectedTradingAccount;
 
@@ -4973,10 +5389,12 @@ export const useAppStore = create<AppState>((set) => {
               });
               smartDomAtmRuntimeMap.delete(fp.id);
             }
-            const cancelledOrders = state.paperOrders.map((o) =>
-              o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o,
+            const cancelledOrders = capPaperOrders(
+              state.paperOrders.map((o) =>
+                o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o,
+              ),
             );
-            const nextHistory = [...flatHistory, ...state.paperTradeHistory];
+            const nextHistory = capPaperTradeHistory([...flatHistory, ...state.paperTradeHistory]);
             const nextAccount: PaperAccount = {
               ...state.paperAccount,
               balance: nextBalance,
@@ -4999,13 +5417,7 @@ export const useAppStore = create<AppState>((set) => {
           } else {
             set({ riskManagerState: lockedState });
           }
-          try {
-            if (typeof window !== 'undefined') {
-              window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(lockedState));
-            }
-          } catch {
-            // Ignore
-          }
+          tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', lockedState);
         }
         return {
           ok: false,
@@ -5025,18 +5437,23 @@ export const useAppStore = create<AppState>((set) => {
     }
 
     if (acct === 'PAPER') {
-      state.placePaperOrder({
+      const paperRes = state.placePaperOrder({
         side: order.side,
         type: order.type,
         qty: order.qty,
         price: order.price,
+        stopPrice: order.stopPrice,
         stopLoss: order.stopLoss,
         takeProfit: order.takeProfit,
         symbol: order.symbol,
         instrumentId: order.instrumentId,
         currency: order.currency,
+        nowMs: order.nowMs,
       });
-      return { ok: true, routedTo: 'PAPER' };
+      if (!paperRes.ok) {
+        return { ok: false, routedTo: 'BLOCKED', reason: paperRes.reason };
+      }
+      return { ok: true, routedTo: 'PAPER', isAmo: paperRes.isAmo, message: paperRes.message };
     }
 
     // Live Broker Account (FYERS / EXNESS)
@@ -5067,6 +5484,40 @@ export const useAppStore = create<AppState>((set) => {
 
     const resolvedSymbol = order.symbol || state.selectedSymbol;
     const resolvedInstrumentId = order.instrumentId || state.selectedInstrumentId || state.selectedSymbol;
+    const normalizedBrokerOrderType: 'MARKET' | 'LIMIT' | 'STOP' =
+      order.type === 'LIMIT' ? 'LIMIT' : order.type === 'STOP' || order.type === 'STOP_LIMIT' ? 'STOP' : 'MARKET';
+    const lockKey = buildLiveOrderLockKey({
+      broker: acct,
+      symbol: resolvedInstrumentId || resolvedSymbol,
+      side: order.side,
+      orderType: normalizedBrokerOrderType,
+      qty: order.qty,
+      price: execPrice,
+    });
+    const nowSubmitMs = Date.now();
+    if (UI_LIVE_ORDER_IN_FLIGHT.has(lockKey)) {
+      return {
+        ok: false,
+        routedTo: 'BLOCKED',
+        code: 'ORDER_IN_FLIGHT',
+        reason: 'Order already submitting — please wait for broker confirmation.',
+      };
+    }
+    const lastRecentMs = UI_LIVE_ORDER_RECENT.get(lockKey);
+    if (
+      !order.allowDuplicateTap &&
+      typeof lastRecentMs === 'number' &&
+      nowSubmitMs - lastRecentMs < LIVE_DUPLICATE_TAP_WINDOW_MS
+    ) {
+      return {
+        ok: false,
+        routedTo: 'BLOCKED',
+        code: 'DUPLICATE_TAP_GUARD',
+        reason: 'Duplicate order tap blocked — wait a moment before submitting the exact same order again.',
+      };
+    }
+
+    const clientOrderId = createDeterministicLiveClientOrderId(acct, lockKey, nowSubmitMs);
     const resolvedCurrency =
       order.currency ||
       (acct === 'FYERS'
@@ -5087,24 +5538,57 @@ export const useAppStore = create<AppState>((set) => {
       takeProfit: order.takeProfit ?? null,
       status: 'OPEN',
       executionState: 'SUBMITTING',
+      clientOrderId,
       currency: resolvedCurrency,
     });
 
     // Dispatch asynchronously to isolated Electron Trading Broker REST Adapter (separate from Chart Data APIs)
     if (typeof window !== 'undefined' && window.insiderview?.tradingBroker?.placeOrder) {
+      UI_LIVE_ORDER_IN_FLIGHT.add(lockKey);
       void window.insiderview.tradingBroker
         .placeOrder({
           broker: acct,
           symbol: resolvedSymbol,
           instrumentId: resolvedInstrumentId,
           side: order.side,
-          orderType: order.type,
+          orderType: normalizedBrokerOrderType,
           qty: order.qty,
           price: execPrice,
           stopLoss: order.stopLoss ?? null,
           takeProfit: order.takeProfit ?? null,
+          clientOrderId,
+          ...(order.allowDuplicateTap ? { allowDuplicateTap: true } : {}),
         })
         .then((result) => {
+          UI_LIVE_ORDER_IN_FLIGHT.delete(lockKey);
+          if (result.ok || result.ambiguous || result.code === 'AMBIGUOUS_TIMEOUT') {
+            if (UI_LIVE_ORDER_RECENT.size >= 128) {
+              const oldest = UI_LIVE_ORDER_RECENT.keys().next().value;
+              if (oldest !== undefined) UI_LIVE_ORDER_RECENT.delete(oldest);
+            }
+            UI_LIVE_ORDER_RECENT.set(lockKey, Date.now());
+          }
+          if (result.reauthRequired || result.code === 'AUTH_EXPIRED') {
+            state.updateLiveOrderExecution(liveOrderId, {
+              executionState: 'AUTH_EXPIRED',
+              brokerOrderId: result.brokerOrderId,
+              note: result.message || `${acct} session expired — please re-authenticate.`,
+              status: 'CANCELLED',
+            });
+            state.bumpTradingBrokerVaultVersion();
+            return;
+          }
+          if (result.ambiguous || result.code === 'AMBIGUOUS_TIMEOUT') {
+            const warnMsg = result.message || 'Broker response timed out — verifying order book before retrying';
+            state.updateLiveOrderExecution(liveOrderId, {
+              executionState: 'AMBIGUOUS_PENDING',
+              brokerOrderId: result.brokerOrderId,
+              note: warnMsg,
+              status: 'OPEN',
+            });
+            reconcileAmbiguousLiveOrder(acct, liveOrderId, result.clientOrderId || clientOrderId, warnMsg);
+            return;
+          }
           state.updateLiveOrderExecution(liveOrderId, {
             executionState: !result.ok
               ? 'REJECTED'
@@ -5117,9 +5601,22 @@ export const useAppStore = create<AppState>((set) => {
           });
         })
         .catch((err) => {
+          UI_LIVE_ORDER_IN_FLIGHT.delete(lockKey);
+          const msg = err instanceof Error ? err.message : String(err);
+          if (isLiveOrderTimeoutMessage(msg)) {
+            UI_LIVE_ORDER_RECENT.set(lockKey, Date.now());
+            const warnMsg = 'Broker response timed out — verifying order book before retrying';
+            state.updateLiveOrderExecution(liveOrderId, {
+              executionState: 'AMBIGUOUS_PENDING',
+              note: `${warnMsg} (${msg})`,
+              status: 'OPEN',
+            });
+            reconcileAmbiguousLiveOrder(acct, liveOrderId, clientOrderId, warnMsg);
+            return;
+          }
           state.updateLiveOrderExecution(liveOrderId, {
             executionState: 'REJECTED',
-            note: err instanceof Error ? err.message : String(err),
+            note: msg,
             status: 'CANCELLED',
           });
         });
@@ -5210,23 +5707,70 @@ export const useAppStore = create<AppState>((set) => {
   cancelLiveOrder: (id) =>
     set((prev) => {
       const target = prev.liveOrders.find((o) => o.id === id && o.status === 'OPEN');
-      if (target?.executionState === 'ACCEPTED') {
+      if (!target) return prev;
+      // Never locally overwrite an order while submission or remote cancellation is already in flight
+      if (target.executionState === 'CANCEL_PENDING' || target.executionState === 'SUBMITTING') {
+        return prev;
+      }
+      if (target.executionState === 'ACCEPTED' || target.executionState === 'AMBIGUOUS_PENDING') {
         if (
           target.brokerOrderId &&
           typeof window !== 'undefined' &&
           window.insiderview?.tradingBroker?.cancelOrder
         ) {
-          void window.insiderview.tradingBroker.cancelOrder(target.broker, target.brokerOrderId).then((result) => {
-            useAppStore.getState().updateLiveOrderExecution(id, result.ok
-              ? { executionState: 'CANCELLED', status: 'CANCELLED', note: result.message }
-              : { executionState: 'ACCEPTED', note: result.message });
-          }).catch((err) => {
-            useAppStore.getState().updateLiveOrderExecution(id, {
-              executionState: 'ACCEPTED',
-              note: err instanceof Error ? err.message : String(err),
+          void window.insiderview.tradingBroker
+            .cancelOrder(target.broker, target.brokerOrderId)
+            .then((result) => {
+              const st = useAppStore.getState();
+              if (result.reauthRequired || result.code === 'AUTH_EXPIRED') {
+                st.updateLiveOrderExecution(id, {
+                  executionState: 'AUTH_EXPIRED',
+                  note: result.message || `${target.broker} session expired — please re-authenticate.`,
+                });
+                st.bumpTradingBrokerVaultVersion();
+                return;
+              }
+              if (result.ambiguous || result.code === 'AMBIGUOUS_TIMEOUT') {
+                const warnMsg =
+                  result.message || 'Broker response timed out — verifying order book before retrying';
+                st.updateLiveOrderExecution(id, {
+                  executionState: 'AMBIGUOUS_PENDING',
+                  note: warnMsg,
+                });
+                if (target.clientOrderId) {
+                  reconcileAmbiguousLiveOrder(target.broker, id, target.clientOrderId, warnMsg);
+                }
+                return;
+              }
+              st.updateLiveOrderExecution(
+                id,
+                result.ok
+                  ? { executionState: 'CANCELLED', status: 'CANCELLED', note: result.message }
+                  : { executionState: 'ACCEPTED', note: result.message },
+              );
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              const st = useAppStore.getState();
+              if (isLiveOrderTimeoutMessage(msg)) {
+                const warnMsg = 'Broker response timed out — verifying order book before retrying';
+                st.updateLiveOrderExecution(id, {
+                  executionState: 'AMBIGUOUS_PENDING',
+                  note: `${warnMsg} (${msg})`,
+                });
+                if (target.clientOrderId) {
+                  reconcileAmbiguousLiveOrder(target.broker, id, target.clientOrderId, warnMsg);
+                }
+                return;
+              }
+              st.updateLiveOrderExecution(id, {
+                executionState: 'ACCEPTED',
+                note: msg,
+              });
             });
-          });
-          const pending = prev.liveOrders.map((o) => o.id === id ? { ...o, executionState: 'CANCEL_PENDING' as const } : o);
+          const pending = prev.liveOrders.map((o) =>
+            o.id === id ? { ...o, executionState: 'CANCEL_PENDING' as const } : o,
+          );
           try {
             if (typeof window !== 'undefined') {
               window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(pending));
@@ -5236,10 +5780,13 @@ export const useAppStore = create<AppState>((set) => {
           }
           return { liveOrders: pending };
         }
-        const note = target.brokerOrderId
-          ? 'Broker cancellation is unavailable in this session.'
-          : 'Broker did not return an order ID; remote cancellation is unavailable.';
-        const unchanged = prev.liveOrders.map((o) => o.id === id ? { ...o, note } : o);
+        const note =
+          target.executionState === 'AMBIGUOUS_PENDING'
+            ? 'Order status is pending broker reconciliation — refresh open orders before cancelling.'
+            : target.brokerOrderId
+              ? 'Broker cancellation is unavailable in this session.'
+              : 'Broker did not return an order ID; remote cancellation is unavailable.';
+        const unchanged = prev.liveOrders.map((o) => (o.id === id ? { ...o, note } : o));
         try {
           if (typeof window !== 'undefined') {
             window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(unchanged));
@@ -5310,8 +5857,14 @@ export const useAppStore = create<AppState>((set) => {
           prev.tickerSnapshots,
         );
 
-        // Dispatch reverse market order to live broker vault if active
-        if (typeof window !== 'undefined' && window.insiderview?.tradingBroker?.placeOrder) {
+        // Dispatch reverse market order to live broker vault if active (deduplicated per position ID)
+        if (
+          typeof window !== 'undefined' &&
+          window.insiderview?.tradingBroker?.placeOrder &&
+          !UI_LIVE_CLOSE_IN_FLIGHT.has(o.id)
+        ) {
+          UI_LIVE_CLOSE_IN_FLIGHT.add(o.id);
+          const closeClientId = createDeterministicLiveClientOrderId(o.broker, `close:${o.id}`, nowMs);
           void window.insiderview.tradingBroker
             .placeOrder({
               broker: o.broker,
@@ -5321,8 +5874,47 @@ export const useAppStore = create<AppState>((set) => {
               orderType: 'MARKET',
               qty: o.qty,
               price: resolvedExit,
+              clientOrderId: closeClientId,
+              allowDuplicateTap: true,
             })
-            .catch(() => {});
+            .then((res) => {
+              const st = useAppStore.getState();
+              if (res?.reauthRequired || res?.code === 'AUTH_EXPIRED') {
+                st.updateLiveOrderExecution(o.id, {
+                  executionState: 'AUTH_EXPIRED',
+                  note: res.message || `${o.broker} session expired while closing position — please re-authenticate.`,
+                });
+                st.bumpTradingBrokerVaultVersion();
+              } else if (res?.ambiguous || res?.code === 'AMBIGUOUS_TIMEOUT') {
+                const warnMsg =
+                  res.message || 'Broker response timed out — verifying order book before retrying';
+                st.updateLiveOrderExecution(o.id, {
+                  executionState: 'AMBIGUOUS_PENDING',
+                  note: warnMsg,
+                });
+                void window.insiderview?.tradingBroker?.getOpenOrders?.(o.broker).catch(() => {});
+              } else if (res && !res.ok) {
+                st.updateLiveOrderExecution(o.id, {
+                  note: res.message || `${o.broker} close order rejected.`,
+                });
+              }
+            })
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              const st = useAppStore.getState();
+              if (isLiveOrderTimeoutMessage(msg)) {
+                st.updateLiveOrderExecution(o.id, {
+                  executionState: 'AMBIGUOUS_PENDING',
+                  note: `Broker response timed out — verifying order book before retrying (${msg})`,
+                });
+                void window.insiderview?.tradingBroker?.getOpenOrders?.(o.broker).catch(() => {});
+              } else {
+                st.updateLiveOrderExecution(o.id, { note: msg });
+              }
+            })
+            .finally(() => {
+              UI_LIVE_CLOSE_IN_FLIGHT.delete(o.id);
+            });
         }
 
         return {
@@ -5558,7 +6150,8 @@ export const useAppStore = create<AppState>((set) => {
   toggleOrderBookEnabled: () => set((prev) => ({ isOrderBookEnabled: !prev.isOrderBookEnabled })),
   toggleTimeSalesEnabled: () => set((prev) => ({ isTimeSalesEnabled: !prev.isTimeSalesEnabled })),
 
-  placePaperOrder: (order) =>
+  placePaperOrder: (order) => {
+    let outcome: PaperOrderActionResult = { ok: true };
     set((prev) => {
       let resolvedOptionDetails = order.optionDetails;
       const targetSymHint = order.symbol || prev.selectedSymbol;
@@ -5681,7 +6274,34 @@ export const useAppStore = create<AppState>((set) => {
       const underlyingSpot = prev.isReplayActive
         ? (nonOptionCandleClose ?? resolvedSpot ?? 50000)
         : (resolvedSpot ?? 50000);
-      const now = prev.isReplayActive && lastCandle ? lastCandle.openTimeMs : Date.now();
+      const explicitNow =
+        typeof order.nowMs === 'number' && Number.isFinite(order.nowMs) && order.nowMs > 0
+          ? order.nowMs
+          : null;
+      const now = explicitNow ?? (prev.isReplayActive && lastCandle ? lastCandle.openTimeMs : Date.now());
+      const sessionInst =
+        prev.instruments.find((i) => i.id === instrumentId || i.symbol === symbol) ??
+        underlyingInst ??
+        null;
+      const sessionStatus = getMarketSessionStatus({
+        symbol,
+        instrumentId,
+        provider: sessionInst?.dataProvider || order.exchange || effectiveSpec.exchangeType,
+        exchange: order.exchange ?? effectiveSpec.exchangeType,
+        assetCategory: sessionInst?.assetCategory,
+        nowMs: now,
+      });
+      const isSessionOpen = prev.isReplayActive || sessionStatus.isOpen;
+
+      if (!isSessionOpen && order.type === 'MARKET') {
+        const rejectReason =
+          sessionStatus.reason ||
+          `Market is closed (${sessionStatus.sessionLabel}). Use Limit/Stop for AMO or enable Replay Mode.`;
+        outcome = { ok: false, reason: rejectReason };
+        return {
+          paperOrderNotice: { kind: 'error', text: rejectReason, timestampMs: now },
+        };
+      }
 
       let marketPrice = underlyingSpot;
       const resolvedCurrency = order.currency ?? spec.currency;
@@ -5716,11 +6336,12 @@ export const useAppStore = create<AppState>((set) => {
 
       const isMarket = order.type === 'MARKET';
       const isExecutableLimit =
+        isSessionOpen &&
         order.type === 'LIMIT' &&
         ((order.side === 'BUY' && targetPrice >= marketPrice) ||
           (order.side === 'SELL' && targetPrice <= marketPrice));
 
-      if (isMarket || isExecutableLimit) {
+      if (isSessionOpen && (isMarket || isExecutableLimit)) {
         let fillPrice: number;
         if (order.price && order.price > 0) {
           fillPrice = order.price;
@@ -5814,7 +6435,7 @@ export const useAppStore = create<AppState>((set) => {
         };
 
         const nextPositions = [newPos, ...prev.paperPositions];
-        const nextOrders = [filledOrder, ...prev.paperOrders];
+        const nextOrders = capPaperOrders([filledOrder, ...prev.paperOrders]);
         const baseTargetAcct =
           orderAccountId === prev.activePaperAccountId
             ? prev.paperAccount
@@ -5848,6 +6469,8 @@ export const useAppStore = create<AppState>((set) => {
           now,
         );
 
+        outcome = { ok: true, isAmo: false, orderId: filledOrder.id };
+
         return {
           paperPositions: nextPositions,
           paperOrders: nextOrders,
@@ -5855,6 +6478,7 @@ export const useAppStore = create<AppState>((set) => {
           paperAccountsById: nextAccountsById,
           paperAccountsUpdatedAtMs: now,
           paperAccount: nextAccount,
+          paperOrderNotice: null,
         };
       }
 
@@ -5878,6 +6502,14 @@ export const useAppStore = create<AppState>((set) => {
         exchange: resolvedExchange,
       });
 
+      const isAmoOrder = !isSessionOpen;
+      const stopLimitTrigger =
+        order.type === 'STOP_LIMIT'
+          ? order.stopPrice && order.stopPrice > 0
+            ? order.stopPrice
+            : targetPrice
+          : null;
+
       const newOrder: PaperOrder = {
         id: `ord-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         instrumentId,
@@ -5885,6 +6517,8 @@ export const useAppStore = create<AppState>((set) => {
         side: order.side,
         type: order.type,
         price: targetPrice,
+        stopPrice: stopLimitTrigger,
+        stopTriggered: false,
         qty,
         status: 'OPEN',
         stopLoss: order.stopLoss ?? null,
@@ -5892,13 +6526,14 @@ export const useAppStore = create<AppState>((set) => {
         createdAtMs: now,
         multiplier,
         isReplay: prev.isReplayActive,
+        isAmo: isAmoOrder,
         currency: resolvedCurrency,
         exchange: resolvedExchange,
         optionDetails: restingOptionDetails,
         accountId: restingAccountId,
       };
 
-      const nextOrders = [newOrder, ...prev.paperOrders];
+      const nextOrders = capPaperOrders([newOrder, ...prev.paperOrders]);
       persistPaperTrading(
         prev.paperAccount,
         prev.paperPositions,
@@ -5909,16 +6544,34 @@ export const useAppStore = create<AppState>((set) => {
         now,
       );
 
+      if (isAmoOrder) {
+        const amoMsg = 'AMO queued — will activate when market opens';
+        outcome = { ok: true, isAmo: true, orderId: newOrder.id, message: amoMsg };
+        return {
+          paperOrders: nextOrders,
+          paperAccountsUpdatedAtMs: now,
+          paperOrderNotice: { kind: 'info', text: amoMsg, timestampMs: now },
+        };
+      }
+
+      outcome = { ok: true, isAmo: false, orderId: newOrder.id };
       return {
         paperOrders: nextOrders,
         paperAccountsUpdatedAtMs: now,
+        paperOrderNotice: null,
       };
-    }),
+    });
+    return outcome;
+  },
 
-  closePaperPosition: (positionId, exitPriceOverride, reason = 'CLOSE_MARKET') =>
+  closePaperPosition: (positionId, exitPriceOverride, reason = 'CLOSE_MARKET', nowMsOverride) => {
+    let outcome: PaperOrderActionResult = { ok: true };
     set((prev) => {
       const pos = prev.paperPositions.find((p) => p.id === positionId);
-      if (!pos) return {};
+      if (!pos) {
+        outcome = { ok: false, reason: 'Position not found' };
+        return {};
+      }
 
       const lastCandle = prev.candles.length > 0 ? prev.candles[prev.candles.length - 1] : null;
       const inst = prev.instruments.find((i) => i.id === pos.instrumentId || i.symbol === pos.symbol);
@@ -5927,7 +6580,29 @@ export const useAppStore = create<AppState>((set) => {
         lastCandle && isCandleMatchingChart(lastCandle, pos.instrumentId, pos.symbol, inst?.id)
           ? lastCandle
           : null;
-      const now = prev.isReplayActive && matchingCandle ? matchingCandle.openTimeMs : Date.now();
+      const explicitCloseNow =
+        typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride) && nowMsOverride > 0
+          ? nowMsOverride
+          : null;
+      const now = explicitCloseNow ?? (prev.isReplayActive && matchingCandle ? matchingCandle.openTimeMs : Date.now());
+
+      const closeSessionStatus = getMarketSessionStatus({
+        symbol: pos.symbol,
+        instrumentId: pos.instrumentId,
+        provider: inst?.dataProvider || pos.exchange,
+        exchange: pos.exchange,
+        assetCategory: inst?.assetCategory,
+        nowMs: now,
+      });
+      if (!prev.isReplayActive && !closeSessionStatus.isOpen && reason !== 'EXPIRED') {
+        const rejectReason =
+          closeSessionStatus.reason ||
+          `Market is closed (${closeSessionStatus.sessionLabel}). Position cannot be closed at market outside trading hours.`;
+        outcome = { ok: false, reason: rejectReason };
+        return {
+          paperOrderNotice: { kind: 'error', text: rejectReason, timestampMs: now },
+        };
+      }
 
       const { spec: effectiveSpec, multiplier: mult } = resolveEffectivePaperSpec({
         instrument: inst,
@@ -6027,7 +6702,7 @@ export const useAppStore = create<AppState>((set) => {
       };
 
       const nextPositions = prev.paperPositions.filter((p) => p.id !== positionId);
-      const nextHistory = [tradeRecord, ...prev.paperTradeHistory];
+      const nextHistory = capPaperTradeHistory([tradeRecord, ...prev.paperTradeHistory]);
       const basePosAccount =
         posAccountId === prev.activePaperAccountId
           ? prev.paperAccount
@@ -6135,8 +6810,10 @@ export const useAppStore = create<AppState>((set) => {
               smartDomAtmRuntimeMap.delete(fp.id);
             }
             finalPositions = [];
-            finalOrders = finalOrders.map((o) => (o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o));
-            finalHistory = [...flatRecords, ...finalHistory];
+            finalOrders = capPaperOrders(
+              finalOrders.map((o) => (o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o)),
+            );
+            finalHistory = capPaperTradeHistory([...flatRecords, ...finalHistory]);
             finalAccount = { ...finalAccount, balance: flatBal, equity: flatBal };
             nextRiskState = {
               ...nextRiskState,
@@ -6148,19 +6825,14 @@ export const useAppStore = create<AppState>((set) => {
           }
         }
       }
-      try {
-        if (typeof window !== 'undefined') {
-          window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(nextRiskState));
-        }
-      } catch {
-        // Ignore
-      }
+      tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', nextRiskState);
 
       const finalAccountsById: Record<PaperAccountId, PaperAccount> = {
         ...nextAccountsById,
         [prev.activePaperAccountId]: finalAccount,
       };
 
+      outcome = { ok: true };
       return {
         paperPositions: finalPositions,
         paperOrders: finalOrders,
@@ -6169,8 +6841,11 @@ export const useAppStore = create<AppState>((set) => {
         paperAccountsUpdatedAtMs: now,
         paperAccount: finalAccount,
         riskManagerState: nextRiskState,
+        paperOrderNotice: null,
       };
-    }),
+    });
+    return outcome;
+  },
 
   cancelPaperOrder: (orderId) =>
     set((prev) => {
@@ -6332,6 +7007,9 @@ export const useAppStore = create<AppState>((set) => {
 
   evaluatePaperOrdersAndPositions: (priceOrCandle, timeMs, targetKey) =>
     set((prev) => {
+      if (!hasPaperEvaluationTargetsForTick(prev, targetKey)) {
+        return {};
+      }
       let closePrice: number;
       let highPrice: number;
       let lowPrice: number;
@@ -6355,14 +7033,22 @@ export const useAppStore = create<AppState>((set) => {
       const isDirectOptionTick = Boolean(effectiveTickTarget && isOptionSymbolLike(effectiveTickTarget));
 
       let positionsChanged = false;
+      let persistentPaperChanged = false;
       let ordersChanged = false;
       let liveOrdersChanged = false;
+      let liveOrdersPersistentChanged = false;
       let accountBalance = prev.paperAccount.balance;
       let addedFeesInAcctCurr = 0;
       const acctCurr = prev.paperAccount.currency || 'USD';
       const newHistory: PaperTradeRecord[] = [];
       const remainingPositions: PaperPosition[] = [];
-      const updatedOrders = [...prev.paperOrders];
+      let updatedOrders = prev.paperOrders;
+      const ensureMutableOrders = () => {
+        if (updatedOrders === prev.paperOrders) {
+          updatedOrders = prev.paperOrders.slice();
+        }
+        return updatedOrders;
+      };
 
       // 1. Evaluate open orders
       for (let i = 0; i < updatedOrders.length; i++) {
@@ -6379,6 +7065,22 @@ export const useAppStore = create<AppState>((set) => {
           )
         ) {
           continue;
+        }
+        const orderInst = prev.instruments.find(
+          (ins) => ins.id === order.instrumentId || ins.symbol === order.symbol,
+        );
+        if (!prev.isReplayActive) {
+          const orderSession = getMarketSessionStatus({
+            symbol: order.symbol,
+            instrumentId: order.instrumentId,
+            provider: orderInst?.dataProvider || order.exchange,
+            exchange: order.exchange,
+            assetCategory: orderInst?.assetCategory,
+            nowMs: now,
+          });
+          if (!orderSession.isOpen) {
+            continue;
+          }
         }
 
         let evalClose = closePrice;
@@ -6418,23 +7120,45 @@ export const useAppStore = create<AppState>((set) => {
         }
 
         let shouldFill = false;
+        let stopTriggeredNow = false;
         if (order.type === 'LIMIT') {
           if (order.side === 'BUY' && evalLow <= order.price) shouldFill = true;
           if (order.side === 'SELL' && evalHigh >= order.price) shouldFill = true;
         } else if (order.type === 'STOP') {
           if (order.side === 'BUY' && evalHigh >= order.price) shouldFill = true;
           if (order.side === 'SELL' && evalLow <= order.price) shouldFill = true;
+        } else if (order.type === 'STOP_LIMIT') {
+          const triggerPx =
+            typeof order.stopPrice === 'number' && Number.isFinite(order.stopPrice) && order.stopPrice > 0
+              ? order.stopPrice
+              : order.price;
+          const isTriggered =
+            Boolean(order.stopTriggered) ||
+            (order.side === 'BUY' ? evalHigh >= triggerPx : evalLow <= triggerPx);
+          if (isTriggered) {
+            if (!order.stopTriggered) stopTriggeredNow = true;
+            if (order.side === 'BUY' && evalLow <= order.price) shouldFill = true;
+            if (order.side === 'SELL' && evalHigh >= order.price) shouldFill = true;
+          }
+        }
+
+        if (!shouldFill && stopTriggeredNow) {
+          ordersChanged = true;
+          persistentPaperChanged = true;
+          ensureMutableOrders()[i] = { ...order, stopTriggered: true };
         }
 
         if (shouldFill) {
           ordersChanged = true;
-          updatedOrders[i] = {
+          persistentPaperChanged = true;
+          ensureMutableOrders()[i] = {
             ...order,
             status: 'FILLED',
             filledAtMs: now,
             fillPrice: order.price,
+            ...(stopTriggeredNow ? { stopTriggered: true } : {}),
           };
-          const inst = prev.instruments.find((ins) => ins.id === order.instrumentId || ins.symbol === order.symbol);
+          const inst = orderInst;
           const { spec, multiplier: mult } = resolveEffectivePaperSpec({
             instrument: inst,
             symbol: order.symbol,
@@ -6533,6 +7257,20 @@ export const useAppStore = create<AppState>((set) => {
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
+        if (!prev.isReplayActive) {
+          const posSession = getMarketSessionStatus({
+            symbol: pos.symbol,
+            instrumentId: pos.instrumentId,
+            provider: inst?.dataProvider || pos.exchange,
+            exchange: pos.exchange,
+            assetCategory: inst?.assetCategory,
+            nowMs: now,
+          });
+          if (!posSession.isOpen) {
+            remainingPositions.push(pos);
+            continue;
+          }
+        }
         const { spec, multiplier: mult } = resolveEffectivePaperSpec({
           instrument: inst,
           symbol: pos.symbol,
@@ -6625,6 +7363,7 @@ export const useAppStore = create<AppState>((set) => {
               pos.entryPrice > 0 ? (settledPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
 
             positionsChanged = true;
+            persistentPaperChanged = true;
             const posCurr = pos.currency ?? spec.currency;
             accountBalance += convertAmountToAccountCurrency(settledPnl, posCurr, acctCurr, prev.tickerSnapshots);
             addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
@@ -6703,6 +7442,7 @@ export const useAppStore = create<AppState>((set) => {
 
         if (closedReason) {
           positionsChanged = true;
+          persistentPaperChanged = true;
           smartDomAtmRuntimeMap.delete(pos.id);
           const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
           const exitFee = calculateOrderFees(spec, exitSide, exitPrice, pos.qty, pos.symbol);
@@ -6774,8 +7514,10 @@ export const useAppStore = create<AppState>((set) => {
             if (atmEval.slChanged && atmEval.nextStopLoss !== null) {
               effectivePos = { ...effectivePos, stopLoss: atmEval.nextStopLoss };
               positionsChanged = true;
+              persistentPaperChanged = true;
             }
             if (atmEval.partialCloseQty > 0 && atmEval.partialCloseQty < effectivePos.qty) {
+              persistentPaperChanged = true;
               const exitSide = effectivePos.side === 'BUY' ? 'SELL' : 'BUY';
               const partialFee = calculateOrderFees(spec, exitSide, closePrice, atmEval.partialCloseQty, effectivePos.symbol);
               const partialMetrics = computePositionPnLMetrics(
@@ -6901,6 +7643,7 @@ export const useAppStore = create<AppState>((set) => {
                 prev.tickerSnapshots,
               );
               liveOrdersChanged = true;
+              liveOrdersPersistentChanged = true;
               clonedLive.push({
                 ...lo,
                 status: 'FILLED',
@@ -6948,6 +7691,7 @@ export const useAppStore = create<AppState>((set) => {
               prev.tickerSnapshots,
             );
             liveOrdersChanged = true;
+            liveOrdersPersistentChanged = true;
             clonedLive.push({
               ...lo,
               status: 'CLOSED',
@@ -6998,12 +7742,8 @@ export const useAppStore = create<AppState>((set) => {
         }
         if (liveOrdersChanged) {
           nextLiveOrders = clonedLive;
-          try {
-            if (typeof window !== 'undefined') {
-              window.localStorage.setItem('insiderview_live_orders_v1', JSON.stringify(nextLiveOrders));
-            }
-          } catch {
-            // Ignore storage quota errors
+          if (liveOrdersPersistentChanged) {
+            tryWriteLocalStorageJson('insiderview_live_orders_v1', nextLiveOrders);
           }
         }
       }
@@ -7104,11 +7844,12 @@ export const useAppStore = create<AppState>((set) => {
             remainingPositions.length = 0;
             for (let oi = 0; oi < updatedOrders.length; oi += 1) {
               if (updatedOrders[oi].status === 'OPEN') {
-                updatedOrders[oi] = { ...updatedOrders[oi], status: 'CANCELLED' };
+                ensureMutableOrders()[oi] = { ...updatedOrders[oi], status: 'CANCELLED' };
                 ordersChanged = true;
               }
             }
             positionsChanged = true;
+            persistentPaperChanged = true;
             totalUnrealized = 0;
             nextRiskState = {
               ...nextRiskState,
@@ -7120,57 +7861,56 @@ export const useAppStore = create<AppState>((set) => {
         }
       }
       if (riskStateChanged) {
-        try {
-          if (typeof window !== 'undefined') {
-            window.localStorage.setItem('insiderview_risk_mgr_state_v1', JSON.stringify(nextRiskState));
-          }
-        } catch {
-          // Ignore
-        }
+        tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', nextRiskState);
       }
 
+      const finalPositions = positionsChanged ? remainingPositions : prev.paperPositions;
+      const finalOrders = ordersChanged ? capPaperOrders(updatedOrders) : prev.paperOrders;
       const nextHistory =
-        newHistory.length > 0 ? [...newHistory, ...prev.paperTradeHistory] : prev.paperTradeHistory;
-      const nextAccount: PaperAccount = {
-        ...prev.paperAccount,
-        balance: accountBalance,
-        equity: accountBalance + totalUnrealized,
-        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr,
-      };
+        newHistory.length > 0
+          ? capPaperTradeHistory([...newHistory, ...prev.paperTradeHistory])
+          : prev.paperTradeHistory;
+      const nextTotalFees = (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr;
+      const nextEquity = accountBalance + totalUnrealized;
+      const accountObjChanged =
+        accountBalance !== prev.paperAccount.balance ||
+        nextEquity !== prev.paperAccount.equity ||
+        nextTotalFees !== (prev.paperAccount.totalFeesPaid ?? 0);
+      const nextAccount: PaperAccount = accountObjChanged
+        ? {
+            ...prev.paperAccount,
+            balance: accountBalance,
+            equity: nextEquity,
+            totalFeesPaid: nextTotalFees,
+          }
+        : prev.paperAccount;
 
-      const nextAccountsById: Record<PaperAccountId, PaperAccount> = {
-        ...prev.paperAccountsById,
-        [prev.activePaperAccountId]: nextAccount,
-      };
-      if (newHistory.length > 0 || ordersChanged) {
+      const nextAccountsById: Record<PaperAccountId, PaperAccount> = accountObjChanged
+        ? {
+            ...prev.paperAccountsById,
+            [prev.activePaperAccountId]: nextAccount,
+          }
+        : prev.paperAccountsById;
+      const hasPersistentPaperMutation = persistentPaperChanged || newHistory.length > 0 || ordersChanged;
+      const updatedStamp = hasPersistentPaperMutation ? Date.now() : undefined;
+      if (hasPersistentPaperMutation) {
         persistPaperTrading(
           nextAccount,
-          remainingPositions,
-          updatedOrders,
+          finalPositions,
+          finalOrders,
           nextHistory,
           prev.activePaperAccountId,
           nextAccountsById,
-          Date.now(),
-        );
-      } else {
-        schedulePersistPaperTrading(
-          nextAccount,
-          remainingPositions,
-          updatedOrders,
-          nextHistory,
-          prev.activePaperAccountId,
-          nextAccountsById,
-          prev.paperAccountsUpdatedAtMs,
+          updatedStamp,
         );
       }
 
       return {
-        paperPositions: remainingPositions,
-        paperOrders: updatedOrders,
-        paperTradeHistory: nextHistory,
-        paperAccountsById: nextAccountsById,
-        paperAccount: nextAccount,
-        ...(newHistory.length > 0 || ordersChanged ? { paperAccountsUpdatedAtMs: Date.now() } : {}),
+        ...(positionsChanged ? { paperPositions: finalPositions } : {}),
+        ...(ordersChanged ? { paperOrders: finalOrders } : {}),
+        ...(newHistory.length > 0 ? { paperTradeHistory: nextHistory } : {}),
+        ...(accountObjChanged ? { paperAccountsById: nextAccountsById, paperAccount: nextAccount } : {}),
+        ...(hasPersistentPaperMutation && updatedStamp !== undefined ? { paperAccountsUpdatedAtMs: updatedStamp } : {}),
         ...(riskStateChanged ? { riskManagerState: nextRiskState } : {}),
         ...(liveOrdersChanged ? { liveOrders: nextLiveOrders } : {}),
       };
@@ -7190,6 +7930,17 @@ export const useAppStore = create<AppState>((set) => {
         chainProviderUpper === 'NSE' ||
         chainProviderUpper === 'FYERS';
       const chainNow = chain.updatedAtMs || Date.now();
+      const chainSession = prev.isReplayActive
+        ? null
+        : getMarketSessionStatus({
+            symbol: chain.underlying,
+            provider: chainProviderUpper || (isIndianChain ? 'FYERS' : 'DERIBIT'),
+            assetCategory: isIndianChain ? 'INDIAN_FNO' : 'CRYPTO_OPTIONS',
+            nowMs: chainNow,
+          });
+      const isChainSessionOpen =
+        prev.isReplayActive ||
+        (String(chain.status || '').toUpperCase() !== 'CLOSED' && (chainSession?.isOpen ?? true));
       const chainExpMs = parseOptionExpiryTimestampMs(chain.selectedExpiry, {
         isIndian: isIndianChain,
         fallbackDteDays: chain.dte,
@@ -7245,12 +7996,26 @@ export const useAppStore = create<AppState>((set) => {
         if (!quote || quote.ltp <= 0) continue;
 
         let shouldFill = false;
-        if (order.type === 'LIMIT') {
-          if (order.side === 'BUY' && quote.ltp <= order.price) shouldFill = true;
-          if (order.side === 'SELL' && quote.ltp >= order.price) shouldFill = true;
-        } else if (order.type === 'STOP') {
-          if (order.side === 'BUY' && quote.ltp >= order.price) shouldFill = true;
-          if (order.side === 'SELL' && quote.ltp <= order.price) shouldFill = true;
+        if (isChainSessionOpen) {
+          if (order.type === 'LIMIT') {
+            if (order.side === 'BUY' && quote.ltp <= order.price) shouldFill = true;
+            if (order.side === 'SELL' && quote.ltp >= order.price) shouldFill = true;
+          } else if (order.type === 'STOP') {
+            if (order.side === 'BUY' && quote.ltp >= order.price) shouldFill = true;
+            if (order.side === 'SELL' && quote.ltp <= order.price) shouldFill = true;
+          } else if (order.type === 'STOP_LIMIT') {
+            const trig =
+              typeof order.stopPrice === 'number' && Number.isFinite(order.stopPrice) && order.stopPrice > 0
+                ? order.stopPrice
+                : order.price;
+            const triggered =
+              Boolean(order.stopTriggered) ||
+              (order.side === 'BUY' ? quote.ltp >= trig : quote.ltp <= trig);
+            if (triggered) {
+              if (order.side === 'BUY' && quote.ltp <= order.price) shouldFill = true;
+              if (order.side === 'SELL' && quote.ltp >= order.price) shouldFill = true;
+            }
+          }
         }
 
         const normalizedQuoteTheta = normalizeSignedOptionTheta(quote.theta);
@@ -7340,6 +8105,10 @@ export const useAppStore = create<AppState>((set) => {
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
+        if (!prev.isReplayActive && !isChainSessionOpen) {
+          remainingPositions.push(pos);
+          continue;
+        }
         const { spec, multiplier: mult } = resolveEffectivePaperSpec({
           instrument: inst,
           symbol: pos.symbol,
@@ -7350,7 +8119,9 @@ export const useAppStore = create<AppState>((set) => {
         });
         const currentOptPrice = quote.ltp;
 
-        const slTp = evaluateOptionSlTpTrigger(pos.side, pos.stopLoss, pos.takeProfit, currentOptPrice);
+        const slTp = isChainSessionOpen
+          ? evaluateOptionSlTpTrigger(pos.side, pos.stopLoss, pos.takeProfit, currentOptPrice)
+          : null;
         if (slTp) {
           const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
           const exitFee = calculateOrderFees(spec, exitSide, slTp.exitPrice, pos.qty, pos.symbol);
@@ -7440,8 +8211,11 @@ export const useAppStore = create<AppState>((set) => {
         acctCurr,
         prev.tickerSnapshots,
       );
+      const nextOrders = ordersChanged ? capPaperOrders(updatedOrders) : prev.paperOrders;
       const nextHistory =
-        newHistory.length > 0 ? [...newHistory, ...prev.paperTradeHistory] : prev.paperTradeHistory;
+        newHistory.length > 0
+          ? capPaperTradeHistory([...newHistory, ...prev.paperTradeHistory])
+          : prev.paperTradeHistory;
       const nextAccount: PaperAccount = {
         ...prev.paperAccount,
         balance: accountBalance,
@@ -7453,35 +8227,29 @@ export const useAppStore = create<AppState>((set) => {
         ...prev.paperAccountsById,
         [prev.activePaperAccountId]: nextAccount,
       };
-      if (newHistory.length > 0 || ordersChanged) {
+      const hasPersistentOptionMutation = newHistory.length > 0 || ordersChanged;
+      const optionUpdatedStamp = hasPersistentOptionMutation ? Date.now() : undefined;
+      if (hasPersistentOptionMutation) {
         persistPaperTrading(
           nextAccount,
           remainingPositions,
-          updatedOrders,
+          nextOrders,
           nextHistory,
           prev.activePaperAccountId,
           nextAccountsById,
-          Date.now(),
-        );
-      } else {
-        schedulePersistPaperTrading(
-          nextAccount,
-          remainingPositions,
-          updatedOrders,
-          nextHistory,
-          prev.activePaperAccountId,
-          nextAccountsById,
-          prev.paperAccountsUpdatedAtMs,
+          optionUpdatedStamp,
         );
       }
 
       return {
         paperPositions: remainingPositions,
-        paperOrders: updatedOrders,
-        paperTradeHistory: nextHistory,
+        ...(ordersChanged ? { paperOrders: nextOrders } : {}),
+        ...(newHistory.length > 0 ? { paperTradeHistory: nextHistory } : {}),
         paperAccountsById: nextAccountsById,
         paperAccount: nextAccount,
-        ...(newHistory.length > 0 || ordersChanged ? { paperAccountsUpdatedAtMs: Date.now() } : {}),
+        ...(hasPersistentOptionMutation && optionUpdatedStamp !== undefined
+          ? { paperAccountsUpdatedAtMs: optionUpdatedStamp }
+          : {}),
       };
     }),
 
@@ -7577,13 +8345,15 @@ export const useAppStore = create<AppState>((set) => {
       if (!seriesKey) {
         return { chartVisibleLogicalRange: sanitizedRange };
       }
-      const updatedRanges = { ...state.savedLogicalRanges };
-      if (sanitizedRange && sanitizedRange.to - sanitizedRange.from >= 5) {
-        updatedRanges[seriesKey] = sanitizedRange;
+      if (!sanitizedRange || sanitizedRange.to - sanitizedRange.from < 5) {
+        return { chartVisibleLogicalRange: sanitizedRange };
       }
+      const updatedRanges = { ...state.savedLogicalRanges };
+      delete updatedRanges[seriesKey];
+      updatedRanges[seriesKey] = sanitizedRange;
       return {
         chartVisibleLogicalRange: sanitizedRange,
-        savedLogicalRanges: updatedRanges,
+        savedLogicalRanges: capLogicalRangesRecord(updatedRanges),
       };
     }),
   updateChartSettings: (partial) =>
@@ -7602,6 +8372,25 @@ export const useAppStore = create<AppState>((set) => {
           prev.currentUser?.id ?? null,
         );
       }
+      const scaleTabChanged =
+        nextSettings.priceScaleMode !== prev.chartSettings.priceScaleMode ||
+        nextSettings.logScale !== prev.chartSettings.logScale ||
+        nextSettings.autoScale !== prev.chartSettings.autoScale;
+      let nextTabsPatch: { chartTabs?: ChartTabItem[] } = {};
+      if (scaleTabChanged && prev.activeTabId && prev.chartTabs.length > 0) {
+        const updatedTabs = prev.chartTabs.map((t) =>
+          t.id === prev.activeTabId
+            ? {
+                ...t,
+                priceScaleMode: nextSettings.priceScaleMode,
+                autoScale: nextSettings.autoScale,
+              }
+            : t,
+        );
+        persistChartTabs(updatedTabs, prev.activeTabId);
+        nextTabsPatch = { chartTabs: updatedTabs };
+      }
+
       const tzChanged = nextSettings.timezone !== prev.chartSettings.timezone;
       if (tzChanged) {
         const activeInst = resolveActiveInstrument(
@@ -7617,10 +8406,12 @@ export const useAppStore = create<AppState>((set) => {
         return {
           chartSettings: nextSettings,
           v2TimezoneSelection: nextV2Tz,
+          ...nextTabsPatch,
         };
       }
       return {
         chartSettings: nextSettings,
+        ...nextTabsPatch,
       };
     }),
   resetChartSettings: () =>
@@ -7913,15 +8704,17 @@ export const useAppStore = create<AppState>((set) => {
   clearActivePythonOverlays: () => set({ activePythonOverlays: [], activePythonMarkers: [] }),
   bumpProviderConfigVersion: () => set((prev) => ({ providerConfigVersion: prev.providerConfigVersion + 1 })),
   setSymbolSearchModalOpen: (isSymbolSearchModalOpen) => set({ isSymbolSearchModalOpen }),
-  openHeaderSearch: (targetWatchlistId = null) =>
+  openHeaderSearch: (targetWatchlistId = null, initialQuery = '') =>
     set({
       isHeaderSearchOpen: true,
       headerSearchTargetWatchlistId: targetWatchlistId,
+      headerSearchInitialQuery: initialQuery,
     }),
   closeHeaderSearch: () =>
     set({
       isHeaderSearchOpen: false,
       headerSearchTargetWatchlistId: null,
+      headerSearchInitialQuery: '',
     }),
   setStreamStatus: (streamState, streamChannel = null, streamError = null) =>
     set((prev) => ({
@@ -7935,17 +8728,20 @@ export const useAppStore = create<AppState>((set) => {
       const rawKey = typeof candle.instrumentId === 'string' ? candle.instrumentId.trim() : '';
       const key = rawKey || prev.selectedInstrumentId || prev.selectedSymbol;
       const snap = key ? buildTickerSnapshot(key, candle) : null;
-      const nextSnapshots = snap ? { ...prev.tickerSnapshots, [key]: snap } : { ...prev.tickerSnapshots };
+      const snapshotUpdates: Array<[string, InstrumentTickerSnapshot]> = [];
+      if (snap && !areTickerSnapshotsEqual(prev.tickerSnapshots[key], snap)) {
+        snapshotUpdates.push([key, snap]);
+      }
       const activeInstId = prev.selectedInstrumentId;
       if (
         activeInstId &&
         activeInstId !== key &&
         isCandleMatchingChart(candle, activeInstId, prev.selectedSymbol, activeInstId)
       ) {
+        matchedActiveKey = activeInstId;
         const activeSnap = buildTickerSnapshot(activeInstId, candle);
-        if (activeSnap) {
-          nextSnapshots[activeInstId] = activeSnap;
-          matchedActiveKey = activeInstId;
+        if (activeSnap && !areTickerSnapshotsEqual(prev.tickerSnapshots[activeInstId], activeSnap)) {
+          snapshotUpdates.push([activeInstId, activeSnap]);
         }
       }
       const isForActiveChart =
@@ -7957,10 +8753,29 @@ export const useAppStore = create<AppState>((set) => {
         (prev.streamState === 'RECONNECTING' ||
           prev.streamState === 'DISCONNECTED' ||
           prev.streamState === 'ERROR');
+      const prevCandle = prev.latestLiveCandle;
+      const sameCandle =
+        prevCandle !== null &&
+        prevCandle.instrumentId === candle.instrumentId &&
+        prevCandle.symbol === candle.symbol &&
+        prevCandle.timeframe === candle.timeframe &&
+        prevCandle.openTimeMs === candle.openTimeMs &&
+        prevCandle.open === candle.open &&
+        prevCandle.high === candle.high &&
+        prevCandle.low === candle.low &&
+        prevCandle.close === candle.close &&
+        prevCandle.volume === candle.volume &&
+        prevCandle.isComplete === candle.isComplete;
+      if (sameCandle && snapshotUpdates.length === 0 && !shouldAutoHealStream) {
+        return prev;
+      }
+      const nextSnapshots =
+        snapshotUpdates.length > 0
+          ? mergeBoundedTickerSnapshots(prev.tickerSnapshots, snapshotUpdates, collectProtectedTickerKeys(prev))
+          : prev.tickerSnapshots;
       return {
-        latestLiveCandle: candle,
-        liveUpdatesCount: prev.liveUpdatesCount + 1,
-        tickerSnapshots: snap || matchedActiveKey ? nextSnapshots : prev.tickerSnapshots,
+        ...(sameCandle ? {} : { latestLiveCandle: candle, liveUpdatesCount: prev.liveUpdatesCount + 1 }),
+        ...(snapshotUpdates.length > 0 ? { tickerSnapshots: nextSnapshots } : {}),
         ...(shouldAutoHealStream
           ? {
               streamState: 'CONNECTED' as const,
@@ -7978,28 +8793,19 @@ export const useAppStore = create<AppState>((set) => {
       if (storeState.candles.length >= 3) {
         storeState.evaluateIndicatorAlerts(targetKey, storeState.candles);
       }
-      storeState.evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
+      if (hasPaperEvaluationTargetsForTick(storeState, targetKey)) {
+        storeState.evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
+      }
     }
   },
   setTickerSnapshot: (key, snapshot) => {
     if (!key || !snapshot) return;
     const prevState = useAppStore.getState();
     const prevSnap = prevState.tickerSnapshots[key];
-    const unchanged =
-      prevSnap &&
-      prevSnap.lastPrice === snapshot.lastPrice &&
-      prevSnap.bidPrice === snapshot.bidPrice &&
-      prevSnap.askPrice === snapshot.askPrice &&
-      prevSnap.changeAbs === snapshot.changeAbs &&
-      prevSnap.changePercent === snapshot.changePercent &&
-      prevSnap.volume === snapshot.volume &&
-      prevSnap.isPartial === snapshot.isPartial;
+    const unchanged = areTickerSnapshotsEqual(prevSnap, snapshot);
     if (!unchanged) {
       set((prev) => {
-        const nextSnapshots: Record<string, InstrumentTickerSnapshot> = {
-          ...prev.tickerSnapshots,
-          [key]: snapshot,
-        };
+        const snapshotUpdates: Array<[string, InstrumentTickerSnapshot]> = [[key, snapshot]];
         const activeInstId = prev.selectedInstrumentId;
         if (
           activeInstId &&
@@ -8024,20 +8830,30 @@ export const useAppStore = create<AppState>((set) => {
             activeInstId,
           )
         ) {
-          nextSnapshots[activeInstId] = {
-            ...snapshot,
-            instrumentId: activeInstId,
-          };
+          snapshotUpdates.push([
+            activeInstId,
+            {
+              ...snapshot,
+              instrumentId: activeInstId,
+            },
+          ]);
         }
         return {
-          tickerSnapshots: nextSnapshots,
+          tickerSnapshots: mergeBoundedTickerSnapshots(
+            prev.tickerSnapshots,
+            snapshotUpdates,
+            collectProtectedTickerKeys(prev),
+          ),
         };
       });
     }
     // Also evaluate price alerts and paper orders/positions for watchlist ticker updates
     if (typeof snapshot.lastPrice === 'number' && snapshot.lastPrice > 0) {
-      useAppStore.getState().evaluatePriceAlerts(key, snapshot.lastPrice);
-      useAppStore.getState().evaluatePaperOrdersAndPositions(snapshot.lastPrice, snapshot.updatedAtMs || Date.now(), key);
+      const storeState = useAppStore.getState();
+      storeState.evaluatePriceAlerts(key, snapshot.lastPrice);
+      if (hasPaperEvaluationTargetsForTick(storeState, key)) {
+        storeState.evaluatePaperOrdersAndPositions(snapshot.lastPrice, snapshot.updatedAtMs || Date.now(), key);
+      }
     }
   },
   setBatchTickerSnapshots: (batch, options) => {
@@ -8051,16 +8867,7 @@ export const useAppStore = create<AppState>((set) => {
       for (let i = 0; i < entries.length; i++) {
         const [key, nextSnap] = entries[i];
         const oldSnap = prevSnaps[key];
-        if (
-          !oldSnap ||
-          oldSnap.lastPrice !== nextSnap.lastPrice ||
-          oldSnap.bidPrice !== nextSnap.bidPrice ||
-          oldSnap.askPrice !== nextSnap.askPrice ||
-          oldSnap.changeAbs !== nextSnap.changeAbs ||
-          oldSnap.changePercent !== nextSnap.changePercent ||
-          oldSnap.volume !== nextSnap.volume ||
-          oldSnap.isPartial !== nextSnap.isPartial
-        ) {
+        if (!areTickerSnapshotsEqual(oldSnap, nextSnap)) {
           changed = true;
           break;
         }
@@ -8068,10 +8875,13 @@ export const useAppStore = create<AppState>((set) => {
     }
     if (changed) {
       set((prev) => {
-        const nextSnapshots: Record<string, InstrumentTickerSnapshot> = {
-          ...prev.tickerSnapshots,
-          ...batch,
-        };
+        const snapshotUpdates: Array<[string, InstrumentTickerSnapshot]> = [];
+        for (let i = 0; i < entries.length; i++) {
+          const [k, s] = entries[i];
+          if (!areTickerSnapshotsEqual(prev.tickerSnapshots[k], s)) {
+            snapshotUpdates.push([k, s]);
+          }
+        }
         const activeInstId = prev.selectedInstrumentId;
         if (activeInstId && !batch[activeInstId]) {
           for (let i = 0; i < entries.length; i++) {
@@ -8098,16 +8908,24 @@ export const useAppStore = create<AppState>((set) => {
                 activeInstId,
               )
             ) {
-              nextSnapshots[activeInstId] = {
+              const mirrored: InstrumentTickerSnapshot = {
                 ...snapshot,
                 instrumentId: activeInstId,
               };
+              if (!areTickerSnapshotsEqual(prev.tickerSnapshots[activeInstId], mirrored)) {
+                snapshotUpdates.push([activeInstId, mirrored]);
+              }
               break;
             }
           }
         }
+        if (snapshotUpdates.length === 0) return prev;
         return {
-          tickerSnapshots: nextSnapshots,
+          tickerSnapshots: mergeBoundedTickerSnapshots(
+            prev.tickerSnapshots,
+            snapshotUpdates,
+            collectProtectedTickerKeys(prev),
+          ),
         };
       });
     }
@@ -8325,10 +9143,10 @@ export const useAppStore = create<AppState>((set) => {
         isFRVPSettingsModalOpen: false,
         frvpSettingsModalTarget: 'frvp',
         chartVisibleLogicalRange: profile.chartVisibleLogicalRange ?? null,
-        savedLogicalRanges: {
+        savedLogicalRanges: capLogicalRangesRecord({
           ...profile.savedLogicalRanges,
           ...(((ws?.chart_logical_range?.value as { savedLogicalRanges?: Record<string, { from: number; to: number }> } | undefined)?.savedLogicalRanges) ?? {}),
-        },
+        }),
         chartTemplates: sanitizeChartTemplates(templatesRaw),
         workspaceLayout: syncedWorkspaceLayout,
         multiChartLayout: resolvedMultiLayout,
@@ -8458,10 +9276,10 @@ export const useAppStore = create<AppState>((set) => {
         isFRVPSettingsModalOpen: false,
         frvpSettingsModalTarget: 'frvp',
         chartVisibleLogicalRange: profile.chartVisibleLogicalRange ?? null,
-        savedLogicalRanges: {
+        savedLogicalRanges: capLogicalRangesRecord({
           ...profile.savedLogicalRanges,
           ...(((ws?.chart_logical_range?.value as { savedLogicalRanges?: Record<string, { from: number; to: number }> } | undefined)?.savedLogicalRanges) ?? {}),
-        },
+        }),
         chartTemplates: sanitizeChartTemplates(templatesRaw),
         workspaceLayout: syncedWorkspaceLayout,
         multiChartLayout: resolvedMultiLayout,
@@ -8495,6 +9313,9 @@ export const useAppStore = create<AppState>((set) => {
   setLegacyImportAvailable: (legacyImportAvailable) => set({ legacyImportAvailable }),
 
   clearAuthSessionAndResetWorkspace: () => {
+    UI_LIVE_ORDER_IN_FLIGHT.clear();
+    UI_LIVE_ORDER_RECENT.clear();
+    UI_LIVE_CLOSE_IN_FLIGHT.clear();
     sharedCloudSyncClient.logout();
     clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
@@ -8530,11 +9351,14 @@ export const useAppStore = create<AppState>((set) => {
       favoriteDrawingTools: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteDrawingTools],
       activeDrawingTool: DEFAULT_USER_WORKSPACE_PREFERENCES.activeDrawingTool,
       magnetEnabled: false,
+      magnetMode: 'off',
       drawingsLocked: false,
       drawingsHidden: false,
       drawings: [],
       drawingsHistory: [],
       drawingsFuture: [],
+      drawingsHistoryBySymbol: {},
+      drawingsFutureBySymbol: {},
       drawingToolDefaults: {},
       drawingTemplates: [],
       selectedDrawingId: null,
@@ -8787,7 +9611,19 @@ export const useAppStore = create<AppState>((set) => {
   setDrawModeLocked: (drawModeLocked) => set({ drawModeLocked }),
   setActiveSticker: (activeSticker) => set({ activeSticker }),
   triggerChartZoom: (direction) => set({ chartZoomTrigger: { direction, timestamp: Date.now() } }),
-  toggleMagnet: () => set((prev) => ({ magnetEnabled: !prev.magnetEnabled })),
+  toggleMagnet: () =>
+    set((prev) => {
+      const nextEnabled = !prev.magnetEnabled;
+      return {
+        magnetEnabled: nextEnabled,
+        magnetMode: nextEnabled ? (prev.magnetMode === 'strong' ? 'strong' : 'weak') : 'off',
+      };
+    }),
+  setMagnetMode: (mode) =>
+    set({
+      magnetMode: mode,
+      magnetEnabled: mode !== 'off',
+    }),
   toggleDrawingsLocked: () => set((prev) => ({ drawingsLocked: !prev.drawingsLocked })),
   toggleDrawingsHidden: () => set((prev) => ({ drawingsHidden: !prev.drawingsHidden })),
 
@@ -9082,6 +9918,21 @@ export const useAppStore = create<AppState>((set) => {
         });
       }
 
+      const restoredScaleSettings =
+        targetTab.priceScaleMode || typeof targetTab.autoScale === 'boolean'
+          ? {
+              chartSettings: sanitizeChartSettings(
+                {
+                  ...(targetTab.priceScaleMode ? { priceScaleMode: targetTab.priceScaleMode } : {}),
+                  ...(typeof targetTab.autoScale === 'boolean'
+                    ? { autoScale: targetTab.autoScale }
+                    : {}),
+                },
+                prev.chartSettings,
+              ),
+            }
+          : {};
+
       return {
         instruments: updatedInstruments,
         activeTabId: tabId,
@@ -9090,6 +9941,7 @@ export const useAppStore = create<AppState>((set) => {
         selectedSymbol: targetTab.symbol,
         selectedExchange: targetExchange !== 'ALL' ? targetExchange : prev.selectedExchange,
         ...exchangeTzSync,
+        ...restoredScaleSettings,
         activeTimeframe: targetTab.timeframe,
         activeChartType: targetTab.chartType,
         candleLoadError: null,
@@ -9177,7 +10029,8 @@ export const useAppStore = create<AppState>((set) => {
     };
 
     set((prev) => {
-      const updated = [newAlert, ...prev.alerts];
+      const updated = capPriceAlerts([newAlert, ...prev.alerts]);
+      pruneAlertEvalBaselines(updated);
       persistPriceAlerts(updated);
       return {
         alerts: updated,
@@ -9190,8 +10043,18 @@ export const useAppStore = create<AppState>((set) => {
   },
 
   updatePriceAlert: (id, updates) => {
+    if (
+      'lastEvaluatedPrice' in updates ||
+      'lastEvaluatedBarMs' in updates ||
+      'lastEvaluatedIndicatorValue' in updates ||
+      'targetPrice' in updates ||
+      'condition' in updates ||
+      updates.status === 'ACTIVE'
+    ) {
+      alertEvalBaselineMap.delete(id);
+    }
     set((prev) => {
-      const updated = prev.alerts.map((a) => (a.id === id ? { ...a, ...updates } : a));
+      const updated = capPriceAlerts(prev.alerts.map((a) => (a.id === id ? { ...a, ...updates } : a)));
       persistPriceAlerts(updated);
       return { alerts: updated };
     });
@@ -9200,6 +10063,7 @@ export const useAppStore = create<AppState>((set) => {
   deletePriceAlert: (id) => {
     // Stop continuous alarm if this alert triggered it
     alertAudioManager.stopAlarm();
+    alertEvalBaselineMap.delete(id);
     set((prev) => {
       const updated = prev.alerts.filter((a) => a.id !== id);
       persistPriceAlerts(updated);
@@ -9212,6 +10076,7 @@ export const useAppStore = create<AppState>((set) => {
   },
 
   togglePriceAlertStatus: (id) => {
+    alertEvalBaselineMap.delete(id);
     set((prev) => {
       const updated: PriceAlertItem[] = prev.alerts.map((a) => {
         if (a.id !== id) return a;
@@ -9231,6 +10096,33 @@ export const useAppStore = create<AppState>((set) => {
   evaluatePriceAlerts: (instrumentId, currentPrice, currentTimeSec) => {
     if (!Number.isFinite(currentPrice) || currentPrice <= 0) return;
     const normInst = instrumentId.trim().toUpperCase();
+    const isIncomingOption = normInst.startsWith('OPTION:');
+    const matchesPriceAlert = (alert: PriceAlertItem) => {
+      if (alert.status !== 'ACTIVE' || alert.sourceKind?.startsWith('indicator_')) {
+        return false;
+      }
+      const alertInstUpper = alert.instrumentId.toUpperCase();
+      const alertSymUpper = alert.symbol.toUpperCase();
+      const isAlertOption = alertInstUpper.startsWith('OPTION:');
+      return (
+        alertInstUpper === normInst ||
+        alertSymUpper === normInst ||
+        (isIncomingOption === isAlertOption &&
+          (normInst.endsWith(`:${alertSymUpper}`) || normInst.includes(alertSymUpper)))
+      );
+    };
+
+    // Fast read-only bailout when zero active price alerts match this instrument
+    const preAlerts = useAppStore.getState().alerts;
+    let hasMatchingAlert = false;
+    for (let i = 0; i < preAlerts.length; i += 1) {
+      if (matchesPriceAlert(preAlerts[i])) {
+        hasMatchingAlert = true;
+        break;
+      }
+    }
+    if (!hasMatchingAlert) return;
+
     const evalSec =
       typeof currentTimeSec === 'number' && Number.isFinite(currentTimeSec)
         ? currentTimeSec
@@ -9238,38 +10130,26 @@ export const useAppStore = create<AppState>((set) => {
     const triggeredDispatches: Array<{ alert: PriceAlertItem; detail?: string }> = [];
 
     set((prev) => {
-      let changed = false;
+      let nextAlerts: PriceAlertItem[] | null = null;
       let toastToTrigger: PriceAlertItem | null = null;
 
-      const nextAlerts = prev.alerts.map((alert) => {
-        // Indicator alerts are evaluated on candle arrays by evaluateIndicatorAlerts
-        if (alert.sourceKind && alert.sourceKind.startsWith('indicator_')) {
-          return alert;
-        }
-        const alertInstUpper = alert.instrumentId.toUpperCase();
-        const alertSymUpper = alert.symbol.toUpperCase();
-        const isIncomingOption = normInst.startsWith('OPTION:');
-        const isAlertOption = alertInstUpper.startsWith('OPTION:');
-        const matchesSymbol =
-          alertInstUpper === normInst ||
-          alertSymUpper === normInst ||
-          (isIncomingOption === isAlertOption &&
-            (normInst.endsWith(`:${alertSymUpper}`) || normInst.includes(alertSymUpper)));
-
-        if (!matchesSymbol || alert.status !== 'ACTIVE') {
-          return alert;
+      for (let i = 0; i < prev.alerts.length; i += 1) {
+        const alert = prev.alerts[i];
+        if (!matchesPriceAlert(alert)) {
+          continue;
         }
 
-        const prevPrice = alert.lastEvaluatedPrice ?? currentPrice;
+        const baseline = alertEvalBaselineMap.get(alert.id);
+        const prevPrice = baseline?.lastEvaluatedPrice ?? alert.lastEvaluatedPrice ?? currentPrice;
         const target =
           alert.sourceKind === 'drawing_trendline' && alert.trendlineAnchor
             ? interpolateTrendlinePriceAtTime(alert.trendlineAnchor, evalSec) ?? alert.targetPrice
             : alert.targetPrice;
 
         const isTriggered = checkConditionTriggered(alert.condition, prevPrice, currentPrice, target);
+        alertEvalBaselineMap.set(alert.id, { ...baseline, lastEvaluatedPrice: currentPrice });
 
         if (isTriggered) {
-          changed = true;
           const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
           const triggeredAlert: PriceAlertItem = {
             ...alert,
@@ -9278,6 +10158,10 @@ export const useAppStore = create<AppState>((set) => {
             triggeredAtMs: Date.now(),
             lastEvaluatedPrice: currentPrice,
           };
+          if (!nextAlerts) {
+            nextAlerts = prev.alerts.slice();
+          }
+          nextAlerts[i] = triggeredAlert;
           if (!toastToTrigger) {
             toastToTrigger = triggeredAlert;
           }
@@ -9288,32 +10172,20 @@ export const useAppStore = create<AppState>((set) => {
                 ? `Trendline @ ${target.toFixed(2)}`
                 : undefined,
           });
-          // Play continuous audio cue in background (up to 1 minute or until dismissed/removed)
           if (alert.playSound) {
             try {
               alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
             } catch {}
           }
-          return triggeredAlert;
         }
-
-        if (alert.lastEvaluatedPrice !== currentPrice) {
-          changed = true;
-          return { ...alert, lastEvaluatedPrice: currentPrice };
-        }
-
-        return alert;
-      });
-
-      if (!changed) return prev;
-      if (toastToTrigger) {
-        persistPriceAlerts(nextAlerts);
-      } else {
-        schedulePersistPriceAlerts(nextAlerts);
       }
 
+      if (!nextAlerts) return prev;
+      const bounded = capPriceAlerts(nextAlerts);
+      persistPriceAlerts(bounded);
+
       return {
-        alerts: nextAlerts,
+        alerts: bounded,
         activeTriggeredAlertToast: toastToTrigger ?? prev.activeTriggeredAlertToast,
       };
     });
@@ -9328,46 +10200,66 @@ export const useAppStore = create<AppState>((set) => {
 
   evaluateIndicatorAlerts: (instrumentId, candles) => {
     if (!Array.isArray(candles) || candles.length < 3) return;
-    const state = useAppStore.getState();
-    // O(1) fast bailout when no active indicator alerts exist
-    const hasActiveIndicatorAlert = state.alerts.some(
-      (a) => a.status === 'ACTIVE' && Boolean(a.sourceKind?.startsWith('indicator_')),
-    );
-    if (!hasActiveIndicatorAlert) return;
-
     const normInst = instrumentId.trim().toUpperCase();
+    const matchesIndicatorAlert = (alert: PriceAlertItem) => {
+      if (alert.status !== 'ACTIVE' || !alert.sourceKind?.startsWith('indicator_')) {
+        return false;
+      }
+      const alertInstUpper = alert.instrumentId.toUpperCase();
+      const alertSymUpper = alert.symbol.toUpperCase();
+      return (
+        alertInstUpper === normInst ||
+        alertSymUpper === normInst ||
+        normInst.endsWith(`:${alertSymUpper}`) ||
+        normInst.includes(alertSymUpper)
+      );
+    };
+
+    const preAlerts = useAppStore.getState().alerts;
+    let hasMatchingIndicatorAlert = false;
+    for (let i = 0; i < preAlerts.length; i += 1) {
+      if (matchesIndicatorAlert(preAlerts[i])) {
+        hasMatchingIndicatorAlert = true;
+        break;
+      }
+    }
+    if (!hasMatchingIndicatorAlert) return;
+
     const lastCandle = candles[candles.length - 1];
     const barMs = lastCandle.openTimeMs;
     const currentPrice = lastCandle.close;
     const triggeredDispatches: Array<{ alert: PriceAlertItem; detail?: string }> = [];
 
     set((prev) => {
-      let changed = false;
+      let nextAlerts: PriceAlertItem[] | null = null;
       let toastToTrigger: PriceAlertItem | null = null;
 
-      const nextAlerts = prev.alerts.map((alert) => {
-        if (alert.status !== 'ACTIVE' || !alert.sourceKind?.startsWith('indicator_')) {
-          return alert;
-        }
-        const alertInstUpper = alert.instrumentId.toUpperCase();
-        const alertSymUpper = alert.symbol.toUpperCase();
-        const matchesSymbol =
-          alertInstUpper === normInst ||
-          alertSymUpper === normInst ||
-          normInst.endsWith(`:${alertSymUpper}`) ||
-          normInst.includes(alertSymUpper);
-        if (!matchesSymbol) return alert;
+      for (let i = 0; i < prev.alerts.length; i += 1) {
+        const alert = prev.alerts[i];
+        if (!matchesIndicatorAlert(alert)) continue;
 
+        const baseline = alertEvalBaselineMap.get(alert.id);
+        const prevBarMs = baseline?.lastEvaluatedBarMs ?? alert.lastEvaluatedBarMs;
         // Bar-level dedup prevents intra-bar alert spam on `every_time` mode
-        if (alert.lastEvaluatedBarMs === barMs && alert.triggeredAtMs && alert.triggeredAtMs >= barMs) {
-          return alert;
+        if (prevBarMs === barMs && alert.triggeredAtMs && alert.triggeredAtMs >= barMs) {
+          continue;
         }
 
-        const evaluation = evaluateIndicatorAlertCondition(alert, candles);
-        if (evaluation.currentValue === null) return alert;
+        const baselineVal = baseline?.lastEvaluatedIndicatorValue ?? alert.lastEvaluatedIndicatorValue;
+        const alertForEval =
+          baselineVal !== alert.lastEvaluatedIndicatorValue
+            ? { ...alert, lastEvaluatedIndicatorValue: baselineVal }
+            : alert;
+        const evaluation = evaluateIndicatorAlertCondition(alertForEval, candles);
+        if (evaluation.currentValue === null) continue;
+
+        alertEvalBaselineMap.set(alert.id, {
+          lastEvaluatedPrice: currentPrice,
+          lastEvaluatedBarMs: barMs,
+          lastEvaluatedIndicatorValue: evaluation.currentValue,
+        });
 
         if (evaluation.triggered) {
-          changed = true;
           const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
           const triggeredAlert: PriceAlertItem = {
             ...alert,
@@ -9378,6 +10270,10 @@ export const useAppStore = create<AppState>((set) => {
             lastEvaluatedIndicatorValue: evaluation.currentValue,
             message: alert.message || `${alert.displayName}: ${evaluation.detail}`,
           };
+          if (!nextAlerts) {
+            nextAlerts = prev.alerts.slice();
+          }
+          nextAlerts[i] = triggeredAlert;
           if (!toastToTrigger) {
             toastToTrigger = triggeredAlert;
           }
@@ -9387,33 +10283,15 @@ export const useAppStore = create<AppState>((set) => {
               alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
             } catch {}
           }
-          return triggeredAlert;
         }
-
-        if (
-          alert.lastEvaluatedIndicatorValue !== evaluation.currentValue ||
-          alert.lastEvaluatedBarMs !== barMs
-        ) {
-          changed = true;
-          return {
-            ...alert,
-            lastEvaluatedPrice: currentPrice,
-            lastEvaluatedBarMs: barMs,
-            lastEvaluatedIndicatorValue: evaluation.currentValue,
-          };
-        }
-        return alert;
-      });
-
-      if (!changed) return prev;
-      if (toastToTrigger) {
-        persistPriceAlerts(nextAlerts);
-      } else {
-        schedulePersistPriceAlerts(nextAlerts);
       }
 
+      if (!nextAlerts) return prev;
+      const bounded = capPriceAlerts(nextAlerts);
+      persistPriceAlerts(bounded);
+
       return {
-        alerts: nextAlerts,
+        alerts: bounded,
         activeTriggeredAlertToast: toastToTrigger ?? prev.activeTriggeredAlertToast,
       };
     });
@@ -9626,13 +10504,66 @@ export const useAppStore = create<AppState>((set) => {
   inspectedAlertEvent: null,
   setInspectedAlertEvent: (inspectedAlertEvent) => set({ inspectedAlertEvent }),
 
-  pushDrawingsHistory: () =>
-    set((prev) => ({
-      drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
-      drawingsFuture: [],
-    })),
-  undoDrawings: () =>
+  pushDrawingsHistory: (scopeInstrumentId) =>
     set((prev) => {
+      const scopeKey = scopeInstrumentId?.trim().toUpperCase();
+      if (!scopeKey) {
+        return {
+          drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
+          drawingsFuture: [],
+        };
+      }
+      const scoped = prev.drawings.filter(
+        (d) => d.instrumentId?.trim().toUpperCase() === scopeKey,
+      );
+      const prevHist = prev.drawingsHistoryBySymbol[scopeKey] ?? [];
+      return {
+        drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
+        drawingsFuture: [],
+        drawingsHistoryBySymbol: {
+          ...prev.drawingsHistoryBySymbol,
+          [scopeKey]: [...prevHist, scoped].slice(-50),
+        },
+        drawingsFutureBySymbol: {
+          ...prev.drawingsFutureBySymbol,
+          [scopeKey]: [],
+        },
+      };
+    }),
+  undoDrawings: (scopeInstrumentId) =>
+    set((prev) => {
+      const scopeKey = scopeInstrumentId?.trim().toUpperCase();
+      if (scopeKey) {
+        const scopedHist = prev.drawingsHistoryBySymbol[scopeKey] ?? [];
+        if (scopedHist.length > 0) {
+          const nextScopedHist = [...scopedHist];
+          const prevScopedDrawings = nextScopedHist.pop()!;
+          const curScopedDrawings = prev.drawings.filter(
+            (d) => d.instrumentId?.trim().toUpperCase() === scopeKey,
+          );
+          const otherDrawings = prev.drawings.filter(
+            (d) => d.instrumentId?.trim().toUpperCase() !== scopeKey,
+          );
+          const merged = [...otherDrawings, ...prevScopedDrawings];
+          const prevScopedFuture = prev.drawingsFutureBySymbol[scopeKey] ?? [];
+          const nextScopedFuture = [curScopedDrawings, ...prevScopedFuture].slice(0, 50);
+          const selectedStillExists = merged.some((d) => d.id === prev.selectedDrawingId);
+          return {
+            drawings: merged,
+            drawingsHistoryBySymbol: {
+              ...prev.drawingsHistoryBySymbol,
+              [scopeKey]: nextScopedHist,
+            },
+            drawingsFutureBySymbol: {
+              ...prev.drawingsFutureBySymbol,
+              [scopeKey]: nextScopedFuture,
+            },
+            selectedDrawingId: selectedStillExists ? prev.selectedDrawingId : null,
+            editingDrawingId: null,
+          };
+        }
+        return prev;
+      }
       if (prev.drawingsHistory.length === 0) return prev;
       const history = [...prev.drawingsHistory];
       const previousDrawings = history.pop()!;
@@ -9646,8 +10577,40 @@ export const useAppStore = create<AppState>((set) => {
         editingDrawingId: null,
       };
     }),
-  redoDrawings: () =>
+  redoDrawings: (scopeInstrumentId) =>
     set((prev) => {
+      const scopeKey = scopeInstrumentId?.trim().toUpperCase();
+      if (scopeKey) {
+        const scopedFuture = prev.drawingsFutureBySymbol[scopeKey] ?? [];
+        if (scopedFuture.length > 0) {
+          const nextScopedFuture = [...scopedFuture];
+          const restoredScoped = nextScopedFuture.shift()!;
+          const curScopedDrawings = prev.drawings.filter(
+            (d) => d.instrumentId?.trim().toUpperCase() === scopeKey,
+          );
+          const otherDrawings = prev.drawings.filter(
+            (d) => d.instrumentId?.trim().toUpperCase() !== scopeKey,
+          );
+          const merged = [...otherDrawings, ...restoredScoped];
+          const prevScopedHist = prev.drawingsHistoryBySymbol[scopeKey] ?? [];
+          const nextScopedHist = [...prevScopedHist, curScopedDrawings].slice(-50);
+          const selectedStillExists = merged.some((d) => d.id === prev.selectedDrawingId);
+          return {
+            drawings: merged,
+            drawingsHistoryBySymbol: {
+              ...prev.drawingsHistoryBySymbol,
+              [scopeKey]: nextScopedHist,
+            },
+            drawingsFutureBySymbol: {
+              ...prev.drawingsFutureBySymbol,
+              [scopeKey]: nextScopedFuture,
+            },
+            selectedDrawingId: selectedStillExists ? prev.selectedDrawingId : null,
+            editingDrawingId: null,
+          };
+        }
+        return prev;
+      }
       if (prev.drawingsFuture.length === 0) return prev;
       const future = [...prev.drawingsFuture];
       const nextDrawings = future.shift()!;
@@ -9662,12 +10625,30 @@ export const useAppStore = create<AppState>((set) => {
       };
     }),
   addDrawing: (drawing) =>
-    set((prev) => ({
-      drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
-      drawingsFuture: [],
-      drawings: [...prev.drawings, drawing],
-      selectedDrawingId: drawing.id,
-    })),
+    set((prev) => {
+      const scopeKey = drawing.instrumentId?.trim().toUpperCase();
+      const scopedPrev = scopeKey
+        ? prev.drawings.filter((d) => d.instrumentId?.trim().toUpperCase() === scopeKey)
+        : null;
+      return {
+        drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
+        drawingsFuture: [],
+        ...(scopeKey && scopedPrev
+          ? {
+              drawingsHistoryBySymbol: {
+                ...prev.drawingsHistoryBySymbol,
+                [scopeKey]: [...(prev.drawingsHistoryBySymbol[scopeKey] ?? []), scopedPrev].slice(-50),
+              },
+              drawingsFutureBySymbol: {
+                ...prev.drawingsFutureBySymbol,
+                [scopeKey]: [],
+              },
+            }
+          : {}),
+        drawings: [...prev.drawings, drawing],
+        selectedDrawingId: drawing.id,
+      };
+    }),
   setSelectedDrawingId: (selectedDrawingId) => set({ selectedDrawingId }),
   setEditingDrawingId: (editingDrawingId) => set({ editingDrawingId }),
   updateDrawing: (drawingId, points) =>
@@ -9680,9 +10661,25 @@ export const useAppStore = create<AppState>((set) => {
     set((prev) => {
       const target = prev.drawings.find((d) => d.id === drawingId);
       if (!target) return prev;
+      const scopeKey = target.instrumentId?.trim().toUpperCase();
+      const scopedPrev = scopeKey
+        ? prev.drawings.filter((d) => d.instrumentId?.trim().toUpperCase() === scopeKey)
+        : null;
       return {
         drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
         drawingsFuture: [],
+        ...(scopeKey && scopedPrev
+          ? {
+              drawingsHistoryBySymbol: {
+                ...prev.drawingsHistoryBySymbol,
+                [scopeKey]: [...(prev.drawingsHistoryBySymbol[scopeKey] ?? []), scopedPrev].slice(-50),
+              },
+              drawingsFutureBySymbol: {
+                ...prev.drawingsFutureBySymbol,
+                [scopeKey]: [],
+              },
+            }
+          : {}),
         drawings: prev.drawings.map((d) => {
           if (d.id !== drawingId) return d;
           const nextTool =
@@ -9755,13 +10752,32 @@ export const useAppStore = create<AppState>((set) => {
       drawingTemplates: prev.drawingTemplates.filter((t) => t.id !== templateId),
     })),
   removeDrawing: (drawingId) =>
-    set((prev) => ({
-      drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
-      drawingsFuture: [],
-      drawings: prev.drawings.filter((d) => d.id !== drawingId),
-      selectedDrawingId: prev.selectedDrawingId === drawingId ? null : prev.selectedDrawingId,
-      editingDrawingId: prev.editingDrawingId === drawingId ? null : prev.editingDrawingId,
-    })),
+    set((prev) => {
+      const target = prev.drawings.find((d) => d.id === drawingId);
+      const scopeKey = target?.instrumentId?.trim().toUpperCase();
+      const scopedPrev = scopeKey
+        ? prev.drawings.filter((d) => d.instrumentId?.trim().toUpperCase() === scopeKey)
+        : null;
+      return {
+        drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
+        drawingsFuture: [],
+        ...(scopeKey && scopedPrev
+          ? {
+              drawingsHistoryBySymbol: {
+                ...prev.drawingsHistoryBySymbol,
+                [scopeKey]: [...(prev.drawingsHistoryBySymbol[scopeKey] ?? []), scopedPrev].slice(-50),
+              },
+              drawingsFutureBySymbol: {
+                ...prev.drawingsFutureBySymbol,
+                [scopeKey]: [],
+              },
+            }
+          : {}),
+        drawings: prev.drawings.filter((d) => d.id !== drawingId),
+        selectedDrawingId: prev.selectedDrawingId === drawingId ? null : prev.selectedDrawingId,
+        editingDrawingId: prev.editingDrawingId === drawingId ? null : prev.editingDrawingId,
+      };
+    }),
   clearDrawings: (targetIdOrSymbol, secondaryKey) =>
     set((prev) => {
       const t1 = targetIdOrSymbol?.trim().toUpperCase();
@@ -9780,9 +10796,24 @@ export const useAppStore = create<AppState>((set) => {
           })
         : [];
       if (nextDrawings.length === prev.drawings.length) return prev;
+      const nextHistBySym = { ...prev.drawingsHistoryBySymbol };
+      const nextFutBySym = { ...prev.drawingsFutureBySymbol };
+      const affectedKeys = new Set<string>();
+      for (const d of prev.drawings) {
+        if (!nextDrawings.includes(d) && d.instrumentId) {
+          affectedKeys.add(d.instrumentId.trim().toUpperCase());
+        }
+      }
+      for (const k of affectedKeys) {
+        const scopedPrev = prev.drawings.filter((d) => d.instrumentId?.trim().toUpperCase() === k);
+        nextHistBySym[k] = [...(nextHistBySym[k] ?? []), scopedPrev].slice(-50);
+        nextFutBySym[k] = [];
+      }
       return {
         drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
         drawingsFuture: [],
+        drawingsHistoryBySymbol: nextHistBySym,
+        drawingsFutureBySymbol: nextFutBySym,
         drawings: nextDrawings,
         selectedDrawingId: null,
         editingDrawingId: null,

@@ -520,7 +520,7 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
     const orderflow = new OrderflowEngine(storage, { fetchSubCandles: fetchSubCandlesMock });
 
     try {
-      // Only 1 latest bar has live ticks — older 719 bars must still backfill & merge for full 30 days
+      // Only 1 latest bar has full real live ticks across the bar's price range — older 719 bars must still backfill & merge for full 30 days
       storage.ingestTimeSales([
         {
           tradeId: 'live-30d-1',
@@ -528,10 +528,43 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
           symbol: 'BTCUSDT',
           provider: 'BINANCE_SPOT',
           timestampMs: nowHour + 5_000,
-          price: 90_050,
-          qty: 12,
-          quoteValue: 1_080_600,
+          price: 90_080,
+          qty: 30,
+          quoteValue: 2_702_400,
           side: 'BUY',
+        },
+        {
+          tradeId: 'live-30d-2',
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE_SPOT',
+          timestampMs: nowHour + 15_000,
+          price: 90_140,
+          qty: 22,
+          quoteValue: 1_983_080,
+          side: 'BUY',
+        },
+        {
+          tradeId: 'live-30d-3',
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE_SPOT',
+          timestampMs: nowHour + 25_000,
+          price: 89_920,
+          qty: 20,
+          quoteValue: 1_798_400,
+          side: 'SELL',
+        },
+        {
+          tradeId: 'live-30d-4',
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE_SPOT',
+          timestampMs: nowHour + 35_000,
+          price: 90_020,
+          qty: 20,
+          quoteValue: 1_800_400,
+          side: 'SELL',
         },
       ]);
       await storage.flushWriteBuffer();
@@ -552,6 +585,7 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
       expect(fpCandles[0].isEstimated).toBe(true);
       expect(fpCandles[719].candleOpenMs).toBe(nowHour);
       expect(fpCandles[719].isEstimated).toBe(false);
+      // 30 + 22 BUY - (20 + 20 SELL) = +12 real tick delta
       expect(fpCandles[719].candleDelta).toBeCloseTo(12);
     } finally {
       await storage.stop();

@@ -16,6 +16,7 @@
  */
 
 import { isSameInstrumentId } from '../cloudSyncClient';
+import { getMarketSessionStatus } from '../../utils/marketHours';
 import {
   calculateIndianBrokerMargin,
   normalizePaperAccountId,
@@ -744,4 +745,122 @@ export function evaluateMobilePositionLive(
     brokerLabel,
     optionAnalytics,
   };
+}
+
+export interface MobilePendingOrderEvalItem {
+  id: string;
+  accountId?: PaperAccountId;
+  instrumentId: string;
+  symbol: string;
+  orderType: 'BUY_LIMIT' | 'BUY_STOP' | 'SELL_LIMIT' | 'SELL_STOP';
+  limitPrice: number;
+  isAmo?: boolean;
+}
+
+export interface MobilePositionSlTpEvalItem {
+  id: string;
+  accountId?: PaperAccountId;
+  instrumentId: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  slPrice?: number | null;
+  tpPrice?: number | null;
+}
+
+export function resolveMobileSessionProviderHint(accountId?: PaperAccountId): {
+  provider?: string;
+  assetCategory?: string;
+} {
+  if (accountId === 'nse_inr') return { provider: 'FYERS', assetCategory: 'INDIAN_FNO' };
+  if (accountId === 'exness_usd') return { provider: 'EXNESS', assetCategory: 'FOREX' };
+  if (accountId === 'coindcx_usd') return { provider: 'COINDCX', assetCategory: 'CRYPTO' };
+  if (accountId === 'binance_usd') return { provider: 'BINANCE', assetCategory: 'CRYPTO' };
+  return {};
+}
+
+/**
+ * Evaluates Mobile pending Limit/Stop/AMO orders and open position SL/TP exits against live quotes
+ * while enforcing market hours (pauses ALL fills and SL/TP triggers when market is closed unless
+ * `isReplayMode` is active).
+ */
+export function evaluateMobilePendingOrdersAndPositions<
+  TPend extends MobilePendingOrderEvalItem,
+  TPos extends MobilePositionSlTpEvalItem,
+>(params: {
+  pendingOrders: readonly TPend[];
+  positions: readonly TPos[];
+  resolveLivePrice: (instrumentId: string) => number | null;
+  nowMs?: number;
+  isReplayMode?: boolean;
+  skipPendingIds?: ReadonlySet<string>;
+  skipPositionIds?: ReadonlySet<string>;
+}): {
+  triggeredOrders: Array<{ ord: TPend; fillPx: number }>;
+  triggeredSlTp: Array<{ pos: TPos; reason: 'SL' | 'TP'; exitPrice: number }>;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const isReplayMode = Boolean(params.isReplayMode);
+  const triggeredOrders: Array<{ ord: TPend; fillPx: number }> = [];
+  const triggeredSlTp: Array<{ pos: TPos; reason: 'SL' | 'TP'; exitPrice: number }> = [];
+
+  for (const ord of params.pendingOrders) {
+    if (params.skipPendingIds?.has(ord.id)) continue;
+    if (!isReplayMode) {
+      const hint = resolveMobileSessionProviderHint(ord.accountId);
+      const sess = getMarketSessionStatus({
+        symbol: ord.symbol,
+        instrumentId: ord.instrumentId,
+        provider: hint.provider,
+        assetCategory: hint.assetCategory,
+        nowMs,
+      });
+      if (!sess.isOpen) continue;
+    }
+    const px = params.resolveLivePrice(ord.instrumentId);
+    if (px === null || !Number.isFinite(px) || px <= 0) continue;
+    const hit =
+      (ord.orderType === 'BUY_LIMIT' && px <= ord.limitPrice) ||
+      (ord.orderType === 'BUY_STOP' && px >= ord.limitPrice) ||
+      (ord.orderType === 'SELL_LIMIT' && px >= ord.limitPrice) ||
+      (ord.orderType === 'SELL_STOP' && px <= ord.limitPrice);
+    if (hit) {
+      triggeredOrders.push({ ord, fillPx: ord.limitPrice });
+    }
+  }
+
+  for (const pos of params.positions) {
+    if (params.skipPositionIds?.has(pos.id)) continue;
+    const hasSl = typeof pos.slPrice === 'number' && Number.isFinite(pos.slPrice) && pos.slPrice > 0;
+    const hasTp = typeof pos.tpPrice === 'number' && Number.isFinite(pos.tpPrice) && pos.tpPrice > 0;
+    if (!hasSl && !hasTp) continue;
+    if (!isReplayMode) {
+      const hint = resolveMobileSessionProviderHint(pos.accountId);
+      const sess = getMarketSessionStatus({
+        symbol: pos.symbol,
+        instrumentId: pos.instrumentId,
+        provider: hint.provider,
+        assetCategory: hint.assetCategory,
+        nowMs,
+      });
+      if (!sess.isOpen) continue;
+    }
+    const px = params.resolveLivePrice(pos.instrumentId);
+    if (px === null || !Number.isFinite(px) || px <= 0) continue;
+
+    if (pos.side === 'LONG') {
+      if (hasSl && px <= pos.slPrice!) {
+        triggeredSlTp.push({ pos, reason: 'SL', exitPrice: pos.slPrice! });
+      } else if (hasTp && px >= pos.tpPrice!) {
+        triggeredSlTp.push({ pos, reason: 'TP', exitPrice: pos.tpPrice! });
+      }
+    } else {
+      if (hasSl && px >= pos.slPrice!) {
+        triggeredSlTp.push({ pos, reason: 'SL', exitPrice: pos.slPrice! });
+      } else if (hasTp && px <= pos.tpPrice!) {
+        triggeredSlTp.push({ pos, reason: 'TP', exitPrice: pos.tpPrice! });
+      }
+    }
+  }
+
+  return { triggeredOrders, triggeredSlTp };
 }

@@ -14,6 +14,8 @@
 
 import type { UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, FootprintCandle } from '../types/market';
+import { getMarketSessionStatus } from '../utils/marketHours';
+import { getUsDstNyRolloverUtcHour } from '../utils/timeframe';
 
 export interface LinePoint {
   time: UTCTimestamp;
@@ -47,8 +49,10 @@ export interface CVDDivergence {
 
 export interface CVDOpts {
   resetOnSession?: boolean; // default: true (resets at session open)
-  sessionTimezone?: string; // 'UTC' | 'Asia/Kolkata' (09:15 IST) | 'America/New_York' | 'Europe/London' | 'Exchange'
+  sessionTimezone?: string; // 'UTC' | 'Asia/Kolkata' (09:15 IST / 09:00 MCX) | 'America/New_York' | 'Europe/London' | 'Forex_NY' | 'Exchange'
   provider?: string;
+  symbol?: string;
+  instrumentId?: string;
   detectDivergence?: boolean; // default: false (signals on chart default off)
   detectHidden?: boolean; // default: true (hidden divergence included when signals are on)
   lookback?: number; // pivot lookback window, default: 5 (range 2 - 15)
@@ -70,7 +74,16 @@ function toUtcSec(openTimeMs: number): UTCTimestamp {
 }
 
 const IST_NSE_OPEN_SHIFT_MS = (3 * 60 + 45) * 60_000; // 09:15 IST = 03:45 UTC
+const IST_MCX_OPEN_SHIFT_MS = (3 * 60 + 30) * 60_000; // 09:00 IST = 03:30 UTC
 const DAY_MS = 86_400_000;
+
+export type SessionDayMode =
+  | 'UTC'
+  | 'NSE'
+  | 'MCX'
+  | 'FOREX_NY'
+  | 'AMERICA_NY'
+  | 'EUROPE_LON';
 
 // Module-level cached Intl formatters & day-bucket string caches (eliminates per-candle GC churn)
 const sessionDayFormatterCache = new Map<string, Intl.DateTimeFormat>();
@@ -101,35 +114,89 @@ function getCachedSessionFormatter(tz: string): Intl.DateTimeFormat | null {
 }
 
 /**
- * Resolves the canonical trading-session day key (`YYYY-MM-DD`) for VWAP and CVD resets.
- * - `'Asia/Kolkata'` (or `'Exchange'` on `FYERS`): resets at NSE/MCX 09:15 IST (03:45 UTC).
- * - `'America/New_York'` / `'Europe/London'`: resets on local exchange midnight.
- * - `'UTC'` (default): resets at 00:00 UTC.
+ * Resolves the canonical session reset mode once per series:
+ * - Explicit `'UTC'` -> `00:00 UTC`
+ * - Explicit `'Asia/Kolkata'` -> `09:00 IST` (MCX) or `09:15 IST` (NSE/BSE)
+ * - Explicit `'Forex_NY'` -> `17:00 America/New_York` (DST-aware)
+ * - Omitted / `'Exchange'` -> auto-detected via `getMarketSessionStatus`:
+ *   - NSE/BSE: `09:15 IST`
+ *   - MCX: `09:00 IST`
+ *   - Forex / Metals / CFDs: `17:00 America/New_York` (21:00Z EDT / 22:00Z EST)
+ *   - Crypto / fallback: `00:00 UTC`
+ */
+export function resolveSessionDayMode(
+  resetTimezone?: string,
+  provider?: string,
+  symbol?: string,
+  instrumentId?: string,
+): SessionDayMode {
+  const trimmedTz = resetTimezone?.trim();
+  const hasMarketContext = Boolean(
+    (provider && provider.trim()) || (symbol && symbol.trim()) || (instrumentId && instrumentId.trim()),
+  );
+
+  if (trimmedTz === 'UTC') return 'UTC';
+  if (trimmedTz === 'Forex_NY') return 'FOREX_NY';
+  if (trimmedTz === 'America/New_York') return 'AMERICA_NY';
+  if (trimmedTz === 'Europe/London') return 'EUROPE_LON';
+  if (trimmedTz === 'Asia/Kolkata') {
+    if (hasMarketContext) {
+      const kind = getMarketSessionStatus({ symbol, provider, instrumentId, nowMs: 1_700_000_000_000 }).marketKind;
+      if (kind === 'MCX') return 'MCX';
+    }
+    return 'NSE';
+  }
+
+  if (!trimmedTz || trimmedTz === 'Exchange') {
+    if (!hasMarketContext) return 'UTC';
+    const kind = getMarketSessionStatus({ symbol, provider, instrumentId, nowMs: 1_700_000_000_000 }).marketKind;
+    if (kind === 'MCX') return 'MCX';
+    if (kind === 'NSE') return 'NSE';
+    if (kind === 'FOREX') return 'FOREX_NY';
+    return 'UTC';
+  }
+
+  return 'UTC';
+}
+
+export function formatSessionDayKeyForMode(timeMs: number, mode: SessionDayMode): string {
+  switch (mode) {
+    case 'NSE':
+      return formatUtcDayIndex(Math.floor((timeMs - IST_NSE_OPEN_SHIFT_MS) / DAY_MS));
+    case 'MCX':
+      return formatUtcDayIndex(Math.floor((timeMs - IST_MCX_OPEN_SHIFT_MS) / DAY_MS));
+    case 'FOREX_NY': {
+      const nyRolloverShiftMs = (24 - getUsDstNyRolloverUtcHour(timeMs)) * 3_600_000;
+      return formatUtcDayIndex(Math.floor((timeMs + nyRolloverShiftMs) / DAY_MS));
+    }
+    case 'AMERICA_NY': {
+      const fmt = getCachedSessionFormatter('America/New_York');
+      if (fmt) return fmt.format(timeMs);
+      return formatUtcDayIndex(Math.floor((timeMs - 5 * 3_600_000) / DAY_MS));
+    }
+    case 'EUROPE_LON': {
+      const fmt = getCachedSessionFormatter('Europe/London');
+      if (fmt) return fmt.format(timeMs);
+      return formatUtcDayIndex(Math.floor(timeMs / DAY_MS));
+    }
+    case 'UTC':
+    default:
+      return formatUtcDayIndex(Math.floor(timeMs / DAY_MS));
+  }
+}
+
+/**
+ * Resolves the canonical trading-session day key (`YYYY-MM-DD`) for VWAP, Pivots, and CVD resets.
  */
 export function getSessionDayKey(
   timeMs: number,
   resetTimezone?: string,
   provider?: string,
+  symbol?: string,
+  instrumentId?: string,
 ): string {
-  const tz =
-    resetTimezone === 'Exchange'
-      ? provider === 'FYERS'
-        ? 'Asia/Kolkata'
-        : 'UTC'
-      : resetTimezone || 'UTC';
-
-  if (tz === 'Asia/Kolkata') {
-    return formatUtcDayIndex(Math.floor((timeMs - IST_NSE_OPEN_SHIFT_MS) / DAY_MS));
-  }
-  if (tz === 'America/New_York' || tz === 'Europe/London') {
-    const fmt = getCachedSessionFormatter(tz);
-    if (fmt) {
-      return fmt.format(timeMs);
-    }
-    const offsetMs = tz === 'America/New_York' ? -5 * 3_600_000 : 0;
-    return formatUtcDayIndex(Math.floor((timeMs + offsetMs) / DAY_MS));
-  }
-  return formatUtcDayIndex(Math.floor(timeMs / DAY_MS));
+  const mode = resolveSessionDayMode(resetTimezone, provider, symbol, instrumentId);
+  return formatSessionDayKeyForMode(timeMs, mode);
 }
 
 /**
@@ -153,8 +220,11 @@ export function computeCVD(
   }
 
   const resetOnSession = options.resetOnSession ?? true;
-  const sessionTimezone = options.sessionTimezone ?? 'UTC';
-  const provider = options.provider;
+  const sessionTimezone = options.sessionTimezone;
+  const provider = options.provider ?? candles[0]?.provider;
+  const symbol = options.symbol ?? candles[0]?.symbol;
+  const instrumentId = options.instrumentId ?? candles[0]?.instrumentId;
+  const sessionDayMode = resolveSessionDayMode(sessionTimezone, provider, symbol, instrumentId);
   const detectDivergence = options.detectDivergence ?? false;
   const detectHidden = options.detectHidden ?? true;
   const lookback = Math.max(2, Math.min(15, options.lookback ?? 5));
@@ -176,7 +246,7 @@ export function computeCVD(
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
     const timeSec = toUtcSec(c.openTimeMs);
-    const currentSessionKey = getSessionDayKey(c.openTimeMs, sessionTimezone, provider);
+    const currentSessionKey = formatSessionDayKeyForMode(c.openTimeMs, sessionDayMode);
     sessionKeys[i] = currentSessionKey;
 
     // Reset at configured session boundary (00:00 UTC or NSE 09:15 IST) if requested

@@ -1130,7 +1130,18 @@ function renderOAuthCallbackHtml(opts: {
               var p = document.getElementById('iv-oauth-msg');
               if (p) p.textContent = ${JSON.stringify(desktopFallbackMsg).replace(/</g, '\\u003c')};
               var btn = document.getElementById('iv-close-btn');
-              if (btn) btn.style.display = 'inline-block';
+              if (btn) {
+                btn.style.display = 'inline-block';
+                btn.addEventListener('click', function(){
+                  tryClose();
+                  setTimeout(function(){
+                    if (!window.closed) {
+                      btn.textContent = 'Close Tab / Alt+F4';
+                      if (p) p.textContent = 'Your browser blocked automatic closing. Click the X at the top-right (or press Alt+F4 / Ctrl+W) and return to Insiderview Desktop.';
+                    }
+                  }, 120);
+                });
+              }
             }, 1600);
           })();
         </script>`

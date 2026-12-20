@@ -36,6 +36,8 @@ export const ChartVisualOrderOverlay: React.FC<ChartVisualOrderOverlayProps> = (
   const [draggingHandle, setDraggingHandle] = useState<
     'box' | 'entry' | 'stopLoss' | 'takeProfit' | 'resizeRight' | 'hud' | null
   >(null);
+  const [, setViewportSyncTick] = useState(0);
+  const lastViewportSigRef = useRef<string>('');
   const [boxOffsetX, setBoxOffsetX] = useState<number | null>(null);
   const [boxWidthOverride, setBoxWidthOverride] = useState<number | null>(null);
   const [hudPos, setHudPos] = useState<{ left: number; top: number } | null>(null);
@@ -91,6 +93,33 @@ export const ChartVisualOrderOverlay: React.FC<ChartVisualOrderOverlayProps> = (
   const spec = getBrokerSpecification(activeBroker, inst, selectedSymbol);
 
   const controller = controllerRef.current;
+
+  // Re-project entry/SL/TP visual handles on scale mode changes (Log / % / Auto) & chart zoom/pan.
+  useEffect(() => {
+    const activeCtrl = controllerRef.current;
+    if (!isVisualOrderActive || !activeCtrl) return;
+    const syncOverlay = () => {
+      const nextSig =
+        typeof activeCtrl.getViewportSyncSignature === 'function'
+          ? activeCtrl.getViewportSyncSignature()
+          : `${Date.now()}`;
+      if (nextSig && nextSig === lastViewportSigRef.current) return;
+      lastViewportSigRef.current = nextSig;
+      setViewportSyncTick((t) => (t + 1) % 1_000_000);
+    };
+    const unsubRange =
+      typeof activeCtrl.subscribeVisibleRangeChange === 'function'
+        ? activeCtrl.subscribeVisibleRangeChange(syncOverlay)
+        : () => {};
+    const unsubAfterPaint =
+      typeof activeCtrl.subscribeAfterPaint === 'function'
+        ? activeCtrl.subscribeAfterPaint(syncOverlay)
+        : () => {};
+    return () => {
+      unsubRange();
+      unsubAfterPaint();
+    };
+  }, [isVisualOrderActive, controller, controllerRef]);
 
   // Initialize draft order if active but null
   useEffect(() => {

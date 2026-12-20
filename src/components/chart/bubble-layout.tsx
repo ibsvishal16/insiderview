@@ -120,6 +120,8 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
   return (
     <svg
       data-testid={testId}
+      shapeRendering="geometricPrecision"
+      textRendering="geometricPrecision"
       onMouseMove={handleSvgMouseMove}
       onMouseLeave={handleSvgMouseLeave}
       style={{
@@ -137,14 +139,14 @@ export const SvgBubbleLayer: React.FC<SvgBubbleLayerProps> = React.memo(({
     >
       <defs>
         <radialGradient id={greenGradId} cx="35%" cy="35%" r="75%">
-          <stop offset="0%" stopColor={resolvedBuyStops[0]} />
-          <stop offset="70%" stopColor={resolvedBuyStops[1]} />
-          <stop offset="100%" stopColor={resolvedBuyStops[2]} />
+          <stop offset="0%" stopColor={resolvedBuyStops[0]} stopOpacity={0.9} />
+          <stop offset="70%" stopColor={resolvedBuyStops[1]} stopOpacity={0.8} />
+          <stop offset="100%" stopColor={resolvedBuyStops[2]} stopOpacity={0.88} />
         </radialGradient>
         <radialGradient id={redGradId} cx="35%" cy="35%" r="75%">
-          <stop offset="0%" stopColor={resolvedSellStops[0]} />
-          <stop offset="70%" stopColor={resolvedSellStops[1]} />
-          <stop offset="100%" stopColor={resolvedSellStops[2]} />
+          <stop offset="0%" stopColor={resolvedSellStops[0]} stopOpacity={0.9} />
+          <stop offset="70%" stopColor={resolvedSellStops[1]} stopOpacity={0.8} />
+          <stop offset="100%" stopColor={resolvedSellStops[2]} stopOpacity={0.88} />
         </radialGradient>
       </defs>
 

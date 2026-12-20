@@ -36,6 +36,7 @@ export {
   calculateSmaPoints,
   calculateVwapPoints,
   calculateVwapSeries,
+  clearIndicatorComputeCache,
   computeIndicatorSeries,
   getIndicatorMeta,
   type ComputedIndicatorSeries,
@@ -66,10 +67,13 @@ export {
   isDrawingVisibleOnTimeframe,
   resolveDrawingFontStack,
   sanitizeDrawingVisibility,
+  snapPointToNearestOhlc,
   snapPriceToNearestOhlc,
   type ChartDrawingObject,
   type ChartPoint,
   type DrawingFontFamily,
+  type MagnetMode,
+  type OhlcSnapResult,
   type DrawingLineStyle,
   type DrawingStyleSettings,
   type DrawingTextAlignH,
@@ -143,6 +147,7 @@ export {
 export {
   VOLUME_BUBBLES_DAY_MS,
   VOLUME_BUBBLES_MIN_LOOKBACK_DAYS,
+  alignBubbleBucketOpenMs,
   computeBubblePercentile,
   computeVolumeBubbles,
   declutterAndPositionBubbles,
@@ -244,5 +249,13 @@ export {
   type StackedDeltaImbalanceZone,
   type TrappedTradersRegime,
 } from './delta-profile';
+
+export {
+  snapCssPixel,
+  snapDeviceStrokeCenterPx,
+  aggregateCandlesByPixelColumn,
+  type CandlePixelLodColumn,
+  type ChartRenderStats,
+} from '../tv-engine';
 
 

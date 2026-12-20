@@ -190,7 +190,9 @@ describe('Object Tree (Desktop + Web + Mobile), CoinDCX INR, Mobile Buy/Sell Hid
         onToggleFavorite={vi.fn()}
       />,
     );
-    expect(container.textContent).toContain('₹1,250.00');
+    // CoinDCX USD-quoted option ($1,250) displays quote in $ and FX-converted INR buy margin ($1,250 * 84.5 = ₹1,05,625.00)
+    expect(container.textContent).toContain('$1250.00');
+    expect(container.textContent).toContain('₹1,05,625.00');
   });
 
   it('renders Desktop Object Tree inside RightMarketDock and lists, locks, toggles visibility, and deletes drawings across charts', () => {

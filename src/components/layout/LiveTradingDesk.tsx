@@ -122,6 +122,65 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
     () => liveOrders.filter((o) => o.status === 'CLOSED' || o.status === 'CANCELLED'),
     [liveOrders],
   );
+  const authExpiredOrder = useMemo(
+    () => liveOrders.find((o) => o.executionState === 'AUTH_EXPIRED') ?? null,
+    [liveOrders],
+  );
+  const ambiguousOrders = useMemo(
+    () => liveOrders.filter((o) => o.executionState === 'AMBIGUOUS_PENDING' && o.status === 'OPEN'),
+    [liveOrders],
+  );
+  const isSubmittingActiveSymbol = useMemo(
+    () =>
+      openOrders.some(
+        (o) =>
+          o.executionState === 'SUBMITTING' &&
+          o.broker === broker &&
+          o.symbol.toUpperCase() === (selectedSymbol || '').toUpperCase(),
+      ),
+    [openOrders, broker, selectedSymbol],
+  );
+  const [reconcilingOrders, setReconcilingOrders] = useState(false);
+
+  const handleVerifyOpenOrders = async (targetBroker: LiveBrokerId) => {
+    const getOpenOrders = window.insiderview?.tradingBroker?.getOpenOrders;
+    if (!getOpenOrders || reconcilingOrders) return;
+    setReconcilingOrders(true);
+    try {
+      const res = await getOpenOrders(targetBroker);
+      if (res?.reauthRequired || res?.code === 'AUTH_EXPIRED') {
+        pushNotice(res.message || `${targetBroker} session expired — please re-authenticate.`);
+        return;
+      }
+      if (res?.ok) {
+        const st = useAppStore.getState();
+        let matchedCount = 0;
+        for (const amb of ambiguousOrders.filter((o) => o.broker === targetBroker)) {
+          const hit = res.orders.find((bo) => amb.clientOrderId && bo.clientOrderId === amb.clientOrderId);
+          if (hit) {
+            matchedCount += 1;
+            st.updateLiveOrderExecution(amb.id, {
+              executionState: 'ACCEPTED',
+              brokerOrderId: hit.brokerOrderId || undefined,
+              status: 'OPEN',
+              note: `Confirmed on ${targetBroker} open-orders sync.`,
+            });
+          }
+        }
+        pushNotice(
+          matchedCount > 0
+            ? `Reconciled ${matchedCount} order(s) on ${targetBroker} order book.`
+            : `${targetBroker} returned ${res.orders.length} active order(s). Verify positions before retrying.`,
+        );
+      } else {
+        pushNotice(res?.message || `Failed to verify ${targetBroker} open orders.`);
+      }
+    } catch (err) {
+      pushNotice(err instanceof Error ? err.message : `Failed to verify ${targetBroker} open orders.`);
+    } finally {
+      setReconcilingOrders(false);
+    }
+  };
 
   const selectedBrokerConnected =
     broker === 'FYERS' ? fyersConnected : broker === 'COINDCX' ? coindcxConnected : exnessConnected;
@@ -389,6 +448,95 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
 
       {/* Live Desk Body */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '10px 14px' }}>
+        {authExpiredOrder && (
+          <div
+            data-testid="live-desk-reauth-banner"
+            style={{
+              marginBottom: 8,
+              padding: '6px 10px',
+              borderRadius: 6,
+              background: 'rgba(239, 68, 68, 0.14)',
+              border: '1px solid rgba(239, 68, 68, 0.45)',
+              color: '#FCA5A5',
+              fontSize: 11,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <AlertTriangle size={13} />
+              <span>
+                {authExpiredOrder.note || `${authExpiredOrder.broker} session expired — re-authenticate before placing orders.`}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="live-desk-reauth-btn"
+              onClick={() => openTradingBrokerLoginModal(authExpiredOrder.broker)}
+              style={{
+                padding: '3px 9px',
+                borderRadius: 5,
+                border: '1px solid rgba(248, 113, 113, 0.6)',
+                background: 'rgba(239, 68, 68, 0.25)',
+                color: '#FFFFFF',
+                fontSize: 10.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              Re-authenticate {authExpiredOrder.broker}
+            </button>
+          </div>
+        )}
+
+        {ambiguousOrders.length > 0 && (
+          <div
+            data-testid="live-desk-ambiguous-banner"
+            style={{
+              marginBottom: 8,
+              padding: '6px 10px',
+              borderRadius: 6,
+              background: 'rgba(245, 158, 11, 0.14)',
+              border: '1px solid rgba(245, 158, 11, 0.45)',
+              color: '#FCD34D',
+              fontSize: 11,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 8,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <AlertTriangle size={13} />
+              <span>
+                Broker response timed out — verifying order book before retrying ({ambiguousOrders.length} pending check)
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="live-desk-verify-orders-btn"
+              disabled={reconcilingOrders}
+              onClick={() => void handleVerifyOpenOrders(ambiguousOrders[0].broker)}
+              style={{
+                padding: '3px 9px',
+                borderRadius: 5,
+                border: '1px solid rgba(251, 191, 36, 0.55)',
+                background: 'rgba(245, 158, 11, 0.22)',
+                color: '#FEF3C7',
+                fontSize: 10.5,
+                fontWeight: 700,
+                cursor: reconcilingOrders ? 'wait' : 'pointer',
+                flexShrink: 0,
+              }}
+            >
+              {reconcilingOrders ? 'Verifying…' : 'Verify Open Orders'}
+            </button>
+          </div>
+        )}
+
         {notice && (
           <div
             data-testid="live-desk-notice"
@@ -689,19 +837,20 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               <button
                 type="submit"
                 data-testid="live-submit-order-btn"
+                disabled={isSubmittingActiveSymbol}
                 style={{
                   padding: '7px 12px',
                   borderRadius: 6,
                   border: 'none',
-                  background: armed ? (side === 'BUY' ? '#059669' : '#DC2626') : '#334155',
+                  background: armed && !isSubmittingActiveSymbol ? (side === 'BUY' ? '#059669' : '#DC2626') : '#334155',
                   color: '#FFFFFF',
                   fontWeight: 700,
                   fontSize: 11.5,
-                  cursor: armed ? 'pointer' : 'not-allowed',
-                  opacity: armed ? 1 : 0.7,
+                  cursor: armed && !isSubmittingActiveSymbol ? 'pointer' : 'not-allowed',
+                  opacity: armed && !isSubmittingActiveSymbol ? 1 : 0.7,
                 }}
               >
-                {side} {selectedSymbol} ({broker})
+                {isSubmittingActiveSymbol ? `Submitting ${selectedSymbol}…` : `${side} ${selectedSymbol} (${broker})`}
               </button>
             </div>
           </form>

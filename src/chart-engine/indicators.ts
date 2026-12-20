@@ -11,7 +11,14 @@
 
 import type { UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, FootprintCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
-import { computeCVD, getSessionDayKey, type CVDCandlePoint, type CVDDivergence } from './cvd';
+import {
+  computeCVD,
+  formatSessionDayKeyForMode,
+  resolveSessionDayMode,
+  type CVDCandlePoint,
+  type CVDDivergence,
+  type SessionDayMode,
+} from './cvd';
 
 export interface IndicatorCatalogItem {
   typeId: IndicatorTypeId;
@@ -437,27 +444,34 @@ export function calculateSmaPoints(
 ): LinePoint[] {
   const p = Math.max(1, Math.min(500, Math.floor(period)));
   if (candles.length < p) return [];
-  const out: LinePoint[] = new Array(candles.length - p + 1);
+  const out: LinePoint[] = [];
   let rolling = 0;
+  let invalidCount = 0;
   for (let i = 0; i < candles.length; i++) {
-    const v = Number.isFinite(candles[i].close) ? candles[i].close : 0;
+    const raw = candles[i].close;
+    const isFin = Number.isFinite(raw);
     if (i >= p - 1 && (i & 511) === 511) {
       rolling = 0;
+      invalidCount = 0;
       for (let k = i - p + 1; k <= i; k++) {
-        rolling += Number.isFinite(candles[k].close) ? candles[k].close : 0;
+        const vk = candles[k].close;
+        if (Number.isFinite(vk)) rolling += vk;
+        else invalidCount++;
       }
     } else {
-      rolling += v;
+      if (isFin) rolling += raw;
+      else invalidCount++;
       if (i >= p) {
-        const oldV = Number.isFinite(candles[i - p].close) ? candles[i - p].close : 0;
-        rolling -= oldV;
+        const oldRaw = candles[i - p].close;
+        if (Number.isFinite(oldRaw)) rolling -= oldRaw;
+        else invalidCount--;
       }
     }
-    if (i >= p - 1) {
-      out[i - p + 1] = {
+    if (i >= p - 1 && invalidCount === 0) {
+      out.push({
         time: toUtcSec(candles[i].openTimeMs),
         value: rolling / p,
-      };
+      });
     }
   }
   return out;
@@ -479,7 +493,8 @@ export function calculateEmaPoints(
       validCount++;
     }
   }
-  let ema = validCount > 0 ? seedSum / validCount : 0;
+  if (validCount === 0) return [];
+  let ema = seedSum / validCount;
   const out: LinePoint[] = new Array(candles.length - p + 1);
   out[0] = { time: toUtcSec(candles[p - 1].openTimeMs), value: ema };
   for (let i = p; i < candles.length; i++) {
@@ -501,48 +516,63 @@ export function calculateBollingerBands(
   const mult = Math.max(0.1, Math.min(10, stdDevMult));
   if (candles.length < p) return { upper: [], basis: [], lower: [] };
 
-  const outLen = candles.length - p + 1;
-  const upper: LinePoint[] = new Array(outLen);
-  const basis: LinePoint[] = new Array(outLen);
-  const lower: LinePoint[] = new Array(outLen);
+  const upper: LinePoint[] = [];
+  const basis: LinePoint[] = [];
+  const lower: LinePoint[] = [];
 
   // O(N) sliding window with periodic local re-anchoring (eliminates catastrophic cancellation & 43k-bar drift)
   let anchor = Number.isFinite(candles[0].close) ? candles[0].close : 0;
   let sum = 0;
   let sumSq = 0;
+  let invalidCount = 0;
 
   for (let i = 0; i < candles.length; i++) {
     if (i >= p - 1 && (i & 511) === 511) {
       anchor = Number.isFinite(candles[i].close) ? candles[i].close : 0;
       sum = 0;
       sumSq = 0;
+      invalidCount = 0;
       for (let k = i - p + 1; k <= i; k++) {
-        const xk = (Number.isFinite(candles[k].close) ? candles[k].close : anchor) - anchor;
-        sum += xk;
-        sumSq += xk * xk;
+        const ck = candles[k].close;
+        if (!Number.isFinite(ck)) {
+          invalidCount++;
+        } else {
+          const xk = ck - anchor;
+          sum += xk;
+          sumSq += xk * xk;
+        }
       }
     } else {
-      const x = (Number.isFinite(candles[i].close) ? candles[i].close : anchor) - anchor;
-      sum += x;
-      sumSq += x * x;
+      const ci = candles[i].close;
+      if (!Number.isFinite(ci)) {
+        invalidCount++;
+      } else {
+        const x = ci - anchor;
+        sum += x;
+        sumSq += x * x;
+      }
 
       if (i >= p) {
-        const old = (Number.isFinite(candles[i - p].close) ? candles[i - p].close : anchor) - anchor;
-        sum -= old;
-        sumSq -= old * old;
+        const cOld = candles[i - p].close;
+        if (!Number.isFinite(cOld)) {
+          invalidCount--;
+        } else {
+          const old = cOld - anchor;
+          sum -= old;
+          sumSq -= old * old;
+        }
       }
     }
 
-    if (i >= p - 1) {
+    if (i >= p - 1 && invalidCount === 0) {
       const meanShifted = sum / p;
       const mean = anchor + meanShifted;
       const variance = Math.max(0, sumSq / p - meanShifted * meanShifted);
       const sd = Math.sqrt(variance);
       const t = toUtcSec(candles[i].openTimeMs);
-      const outIdx = i - p + 1;
-      basis[outIdx] = { time: t, value: mean };
-      upper[outIdx] = { time: t, value: mean + mult * sd };
-      lower[outIdx] = { time: t, value: mean - mult * sd };
+      basis.push({ time: t, value: mean });
+      upper.push({ time: t, value: mean + mult * sd });
+      lower.push({ time: t, value: mean - mult * sd });
     }
   }
   return { upper, basis, lower };
@@ -582,13 +612,12 @@ export function getPriceBySource(c: CanonicalCandle, source?: string): number {
   }
 }
 
-export function getPeriodKey(
+function formatPeriodKeyForMode(
   timeMs: number,
-  period?: string,
-  resetTimezone?: string,
-  provider?: string,
+  period: string | undefined,
+  mode: SessionDayMode,
 ): string {
-  const dayStr = getSessionDayKey(timeMs, resetTimezone, provider);
+  const dayStr = formatSessionDayKeyForMode(timeMs, mode);
   const p = (period || 'Session').toLowerCase();
   if (p === 'weekly') {
     const [yy, mm, dd] = dayStr.split('-').map(Number);
@@ -609,6 +638,18 @@ export function getPeriodKey(
     return `Y-${dayStr.slice(0, 4)}`;
   }
   return dayStr;
+}
+
+export function getPeriodKey(
+  timeMs: number,
+  period?: string,
+  resetTimezone?: string,
+  provider?: string,
+  symbol?: string,
+  instrumentId?: string,
+): string {
+  const mode = resolveSessionDayMode(resetTimezone, provider, symbol, instrumentId);
+  return formatPeriodKeyForMode(timeMs, period, mode);
 }
 
 function runVwapAccumulator(
@@ -686,13 +727,15 @@ function runVwapAccumulator(
       cumVol = nextCumVol;
     }
 
-    if (cumVol > 0) {
-      const vwapVal = vwapMean;
+    // Never emit NaN/Infinity on zero-volume bars: preserve cumulative VWAP when cumVol > 0,
+    // or fallback cleanly to finite typical price with 0 deviation until first positive-volume bar.
+    const vwapVal = cumVol > 0 ? vwapMean : price;
+    if (Number.isFinite(vwapVal)) {
       const t = toUtcSec(c.openTimeMs);
       vwap.push({ time: t, value: vwapVal });
 
       if (hasBands) {
-        const variance = Math.max(0, weightedM2 / cumVol);
+        const variance = cumVol > 0 ? Math.max(0, weightedM2 / cumVol) : 0;
         const sd = Math.sqrt(variance);
 
         if (bands?.band1Enabled) {
@@ -725,13 +768,17 @@ function runVwapAccumulator(
 export function calculateVwapSeries(
   candles: readonly CanonicalCandle[],
   config?: Partial<IndicatorConfig>,
-  context?: { provider?: string },
+  context?: { provider?: string; symbol?: string; instrumentId?: string },
 ): VwapSeriesResult {
   const source = config?.source ?? 'hlc3';
   const period = config?.period ?? 'Session';
   const resetTimezone = config?.resetTimezone;
+  const provider = context?.provider ?? candles[0]?.provider;
+  const symbol = context?.symbol ?? candles[0]?.symbol;
+  const instrumentId = context?.instrumentId ?? candles[0]?.instrumentId;
+  const dayMode = resolveSessionDayMode(resetTimezone, provider, symbol, instrumentId);
   return runVwapAccumulator(candles, source, config?.bands, (c) =>
-    getPeriodKey(c.openTimeMs, period, resetTimezone, context?.provider),
+    formatPeriodKeyForMode(c.openTimeMs, period, dayMode),
   );
 }
 
@@ -823,39 +870,57 @@ export function calculateWmaPoints(
   if (candles.length < p) return [];
 
   const weightSum = (p * (p + 1)) / 2;
-  const out: LinePoint[] = new Array(candles.length - p + 1);
+  const out: LinePoint[] = [];
 
   let plainSum = 0;
   let weightedSum = 0;
+  let invalidCount = 0;
   for (let i = 0; i < p; i++) {
-    const c = Number.isFinite(candles[i].close) ? candles[i].close : 0;
-    plainSum += c;
-    weightedSum += c * (i + 1);
+    const raw = candles[i].close;
+    if (!Number.isFinite(raw)) {
+      invalidCount++;
+    } else {
+      plainSum += raw;
+      weightedSum += raw * (i + 1);
+    }
   }
-  out[0] = {
-    time: toUtcSec(candles[p - 1].openTimeMs),
-    value: weightedSum / weightSum,
-  };
+  if (invalidCount === 0) {
+    out.push({
+      time: toUtcSec(candles[p - 1].openTimeMs),
+      value: weightedSum / weightSum,
+    });
+  }
 
   for (let i = p; i < candles.length; i++) {
     if ((i & 511) === 511) {
       plainSum = 0;
       weightedSum = 0;
+      invalidCount = 0;
       for (let k = 0; k < p; k++) {
-        const ck = Number.isFinite(candles[i - p + 1 + k].close) ? candles[i - p + 1 + k].close : 0;
-        plainSum += ck;
-        weightedSum += ck * (k + 1);
+        const ck = candles[i - p + 1 + k].close;
+        if (!Number.isFinite(ck)) {
+          invalidCount++;
+        } else {
+          plainSum += ck;
+          weightedSum += ck * (k + 1);
+        }
       }
     } else {
-      const c = Number.isFinite(candles[i].close) ? candles[i].close : 0;
-      const leaving = Number.isFinite(candles[i - p].close) ? candles[i - p].close : 0;
+      const cRaw = candles[i].close;
+      const oldRaw = candles[i - p].close;
+      if (!Number.isFinite(cRaw)) invalidCount++;
+      if (!Number.isFinite(oldRaw)) invalidCount--;
+      const c = Number.isFinite(cRaw) ? cRaw : 0;
+      const leaving = Number.isFinite(oldRaw) ? oldRaw : 0;
       weightedSum = weightedSum + p * c - plainSum;
       plainSum = plainSum + c - leaving;
     }
-    out[i - p + 1] = {
-      time: toUtcSec(candles[i].openTimeMs),
-      value: weightedSum / weightSum,
-    };
+    if (invalidCount === 0) {
+      out.push({
+        time: toUtcSec(candles[i].openTimeMs),
+        value: weightedSum / weightSum,
+      });
+    }
   }
   return out;
 }
@@ -1040,16 +1105,19 @@ export function calculateSupertrendSeries(
     let currSupertrend: number;
 
     if (!initialized) {
-      currTrend = c.close > hl2 && c.close >= candles[0].open ? 1 : -1;
-      currSupertrend = currTrend === 1 ? finalLower : finalUpper;
+      // Matches TradingView Pine v5 `ta.supertrend`: initial bar when atr[1] is na starts downtrend (`upperBand`)
+      currTrend = -1;
+      currSupertrend = finalUpper;
       initialized = true;
     } else {
-      const prevClose = candles[i - 1].close;
+      const rawPrevClose = candles[i - 1].close;
+      const prevClose = Number.isFinite(rawPrevClose) ? rawPrevClose : prevFinalUpper;
       finalUpper = basicUpper < prevFinalUpper || prevClose > prevFinalUpper ? basicUpper : prevFinalUpper;
       finalLower = basicLower > prevFinalLower || prevClose < prevFinalLower ? basicLower : prevFinalLower;
 
+      const closeVal = Number.isFinite(c.close) ? c.close : prevClose;
       if (prevTrend === -1) {
-        if (c.close > finalUpper) {
+        if (closeVal > finalUpper) {
           currTrend = 1;
           currSupertrend = finalLower;
         } else {
@@ -1057,7 +1125,7 @@ export function calculateSupertrendSeries(
           currSupertrend = finalUpper;
         }
       } else {
-        if (c.close < finalLower) {
+        if (closeVal < finalLower) {
           currTrend = -1;
           currSupertrend = finalUpper;
         } else {
@@ -1395,7 +1463,7 @@ export interface PivotPointsResult {
 
 export function calculatePivotPoints(
   candles: readonly CanonicalCandle[],
-  options?: { resetTimezone?: string; provider?: string },
+  options?: { resetTimezone?: string; provider?: string; symbol?: string; instrumentId?: string },
 ): PivotPointsResult {
   if (candles.length === 0) {
     return { pivot: [], r1: [], s1: [], r2: [], s2: [] };
@@ -1406,28 +1474,31 @@ export function calculatePivotPoints(
     low: number;
     close: number;
   }
-  const DAY_MS = 86_400_000;
-  const useCustomSession = Boolean(
-    options?.resetTimezone && options.resetTimezone !== 'UTC',
+  const sessionMode = resolveSessionDayMode(
+    options?.resetTimezone,
+    options?.provider ?? candles[0]?.provider,
+    options?.symbol ?? candles[0]?.symbol,
+    options?.instrumentId ?? candles[0]?.instrumentId,
   );
-  const dayStatsMap = new Map<string | number, DayStats>();
-  const daysInOrder: Array<string | number> = [];
-  const candleDayKeys: Array<string | number> = new Array(candles.length);
+  const dayStatsMap = new Map<string, DayStats>();
+  const daysInOrder: string[] = [];
+  const candleDayKeys: string[] = new Array(candles.length);
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
-    const dayKey = useCustomSession
-      ? getSessionDayKey(c.openTimeMs, options?.resetTimezone, options?.provider)
-      : Math.floor(c.openTimeMs / DAY_MS);
+    const dayKey = formatSessionDayKeyForMode(c.openTimeMs, sessionMode);
     candleDayKeys[i] = dayKey;
+    const h = Number.isFinite(c.high) ? c.high : c.close;
+    const l = Number.isFinite(c.low) ? c.low : c.close;
+    const cl = Number.isFinite(c.close) ? c.close : c.open;
     const existing = dayStatsMap.get(dayKey);
     if (!existing) {
-      dayStatsMap.set(dayKey, { high: c.high, low: c.low, close: c.close });
+      dayStatsMap.set(dayKey, { high: h, low: l, close: cl });
       daysInOrder.push(dayKey);
     } else {
-      if (c.high > existing.high) existing.high = c.high;
-      if (c.low < existing.low) existing.low = c.low;
-      existing.close = c.close;
+      if (h > existing.high) existing.high = h;
+      if (l < existing.low) existing.low = l;
+      existing.close = cl;
     }
   }
 
@@ -1751,56 +1822,299 @@ function projectPointsToBaseTimes<T extends { time: UTCTimestamp }>(
   return projected;
 }
 
-export function computeIndicatorSeries(
-  candles: readonly CanonicalCandle[],
-  config: IndicatorConfig,
-  context?: { provider?: string; timeframe?: string },
-): ComputedIndicatorSeries | null {
-  if (!config.enabled || candles.length === 0) {
-    return null;
-  }
-  if (context?.timeframe && !isIndicatorVisibleForTimeframe(config, context.timeframe)) {
-    return null;
-  }
+export type IndicatorComputeContext = {
+  provider?: string;
+  timeframe?: string;
+  symbol?: string;
+  instrumentId?: string;
+  datasetGen?: number;
+};
 
-  // Multi-Timeframe (MTF) higher-timeframe resampling & causal step-projection
-  const mtfTf = config.mtfTimeframe;
-  if (mtfTf && mtfTf !== 'chart' && mtfTf in MTF_TIMEFRAME_DURATION_MS) {
-    const targetMs = MTF_TIMEFRAME_DURATION_MS[mtfTf];
-    const baseMs = inferBaseTimeframeMs(candles, context?.timeframe ?? candles[0]?.timeframe);
-    if (targetMs > baseMs) {
-      const htfCandles = resampleCandlesToMtf(candles, mtfTf);
-      if (htfCandles.length >= 2) {
-        const htfComputed = computeIndicatorSeries(
-          htfCandles,
-          { ...config, mtfTimeframe: 'chart', visibility: undefined },
-          { ...context, timeframe: mtfTf },
-        );
-        if (!htfComputed) return null;
-        return {
-          ...htfComputed,
-          label: `${htfComputed.label} [${mtfTf}]`,
-          lines: htfComputed.lines.map((line) => ({
-            ...line,
-            data: sanitizeLinePoints(projectPointsToBaseTimes(line.data, candles)),
-          })),
-          histograms: htfComputed.histograms?.map((hist) => ({
-            ...hist,
-            data: projectPointsToBaseTimes(hist.data, candles),
-          })),
-          candles: htfComputed.candles?.map((cs) => ({
-            ...cs,
-            data: projectPointsToBaseTimes(cs.data, candles),
-          })),
-        };
-      }
+interface CandleSnap {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+  bv: number;
+  sv: number;
+}
+
+type WindowedCheckpoint =
+  | {
+      kind: 'sma';
+      p: number;
+      source: string;
+      isHeikin: boolean;
+      haSeries?: number[];
+      prevHaOpen: number;
+      prevHaClose: number;
+      rolling: number;
+      invalidCount: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'ema';
+      p: number;
+      k: number;
+      source: string;
+      isHeikin: boolean;
+      prevHaOpen: number;
+      prevHaClose: number;
+      ema: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'wma';
+      p: number;
+      weightSum: number;
+      source: string;
+      isHeikin: boolean;
+      haSeries?: number[];
+      prevHaOpen: number;
+      prevHaClose: number;
+      plainSum: number;
+      weightedSum: number;
+      invalidCount: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'bb';
+      p: number;
+      mult: number;
+      source: string;
+      isHeikin: boolean;
+      haSeries?: number[];
+      prevHaOpen: number;
+      prevHaClose: number;
+      anchor: number;
+      sum: number;
+      sumSq: number;
+      invalidCount: number;
+      upper: LinePoint[];
+      basis: LinePoint[];
+      lower: LinePoint[];
+    }
+  | {
+      kind: 'rsi';
+      p: number;
+      source: string;
+      isHeikin: boolean;
+      prevHaOpen: number;
+      prevHaClose: number;
+      prevCloseVal: number;
+      avgGain: number;
+      avgLoss: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'macd';
+      fast: number;
+      slow: number;
+      signal: number;
+      kf: number;
+      ks: number;
+      ksig: number;
+      source: string;
+      isHeikin: boolean;
+      prevHaOpen: number;
+      prevHaClose: number;
+      fastEma: number;
+      slowEma: number;
+      sigEma: number;
+      prevHistVal: number;
+      macd: LinePoint[];
+      signalLine: LinePoint[];
+      zero: LinePoint[];
+      histogram: HistogramPoint[];
+    }
+  | {
+      kind: 'atr';
+      p: number;
+      atr: number;
+      prevClose: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'supertrend';
+      p: number;
+      mult: number;
+      atr: number;
+      prevClose: number;
+      finalUpper: number;
+      finalLower: number;
+      trend: 1 | -1;
+      supertrend: LinePoint[];
+      upperBand: LinePoint[];
+      lowerBand: LinePoint[];
+    }
+  | {
+      kind: 'vwap';
+      source: string;
+      isHeikin: boolean;
+      period: string;
+      dayMode: SessionDayMode;
+      bands: IndicatorConfig['bands'];
+      currentKey: string;
+      cumVol: number;
+      vwapMean: number;
+      weightedM2: number;
+      prevHaOpen: number;
+      prevHaClose: number;
+      vwap: LinePoint[];
+      upper1: LinePoint[];
+      lower1: LinePoint[];
+      upper2: LinePoint[];
+      lower2: LinePoint[];
+      upper3: LinePoint[];
+      lower3: LinePoint[];
+    }
+  | {
+      kind: 'adx';
+      p: number;
+      smoothedTr: number;
+      smoothedPlusDm: number;
+      smoothedMinusDm: number;
+      adx: number;
+      prevHigh: number;
+      prevLow: number;
+      prevClose: number;
+      adxLine: LinePoint[];
+      plusDi: LinePoint[];
+      minusDi: LinePoint[];
+    }
+  | {
+      kind: 'obv';
+      obv: number;
+      prevClose: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'pivot';
+      sessionMode: SessionDayMode;
+      lastDayKey: string;
+      todayLevels: { p: number; r1: number; s1: number; r2: number; s2: number };
+      pivot: LinePoint[];
+      r1: LinePoint[];
+      s1: LinePoint[];
+      r2: LinePoint[];
+      s2: LinePoint[];
+    }
+  | {
+      kind: 'hma';
+      p: number;
+      suffixLen: number;
+      source: string;
+      isHeikin: boolean;
+      haSeries?: number[];
+      prevHaOpen: number;
+      prevHaClose: number;
+      data: LinePoint[];
+    }
+  | {
+      kind: 'stoch';
+      kp: number;
+      dp: number;
+      sk: number;
+      suffixLen: number;
+      k: LinePoint[];
+      d: LinePoint[];
+    }
+  | {
+      kind: 'ichimoku';
+      tp: number;
+      kp: number;
+      sbp: number;
+      tenkan: LinePoint[];
+      kijun: LinePoint[];
+      spanA: LinePoint[];
+      spanB: LinePoint[];
+      chikou: LinePoint[];
+    }
+  | {
+      kind: 'pace_of_tape';
+      lookback: number;
+      main: LinePoint[];
+      threshold: LinePoint[];
+    }
+  | {
+      kind: 'bar_delta';
+      upColor: string;
+      downColor: string;
+      zeroLine: LinePoint[];
+      candles: CVDCandlePoint[];
+    };
+
+interface IncrementalCacheEntry {
+  sourceLen: number;
+  datasetGen?: number;
+  sampleIndices: number[];
+  sampleSnaps: CandleSnap[];
+  tailSnap: CandleSnap;
+  lastResult: ComputedIndicatorSeries;
+  cp: WindowedCheckpoint;
+}
+
+const MAX_INCREMENTAL_CACHE_ENTRIES = 64;
+const indicatorIncrementalCache = new Map<string, IncrementalCacheEntry>();
+
+export function clearIndicatorComputeCache(): void {
+  indicatorIncrementalCache.clear();
+}
+
+function captureCandleSnap(c: CanonicalCandle): CandleSnap {
+  return {
+    t: c.openTimeMs,
+    o: c.open,
+    h: c.high,
+    l: c.low,
+    c: c.close,
+    v: c.volume,
+    bv: typeof c.buyVolume === 'number' ? c.buyVolume : Number.NaN,
+    sv: typeof c.sellVolume === 'number' ? c.sellVolume : Number.NaN,
+  };
+}
+
+function matchesCandleSnap(c: CanonicalCandle | undefined, snap: CandleSnap): boolean {
+  if (!c) return false;
+  if (
+    c.openTimeMs !== snap.t ||
+    c.open !== snap.o ||
+    c.high !== snap.h ||
+    c.low !== snap.l ||
+    c.close !== snap.c ||
+    c.volume !== snap.v
+  ) {
+    return false;
+  }
+  const bv = typeof c.buyVolume === 'number' ? c.buyVolume : Number.NaN;
+  const sv = typeof c.sellVolume === 'number' ? c.sellVolume : Number.NaN;
+  return (bv === snap.bv || (Number.isNaN(bv) && Number.isNaN(snap.bv))) &&
+    (sv === snap.sv || (Number.isNaN(sv) && Number.isNaN(snap.sv)));
+}
+
+function getPrefixSampleIndices(cpIdx: number): number[] {
+  if (cpIdx <= 0) return [0];
+  const raw = [
+    0,
+    Math.min(1, cpIdx),
+    Math.floor(cpIdx / 3),
+    Math.floor((cpIdx * 2) / 3),
+    Math.max(0, cpIdx - 1),
+    cpIdx,
+  ];
+  const unique: number[] = [];
+  for (const idx of raw) {
+    if (unique.length === 0 || unique[unique.length - 1] !== idx) {
+      unique.push(idx);
     }
   }
-  const color = config.color || '#2962FF';
-  const mainWidth = clampLineWidth(config.lineWidth, 2);
-  const mainStyle = normalizeLineStyle(config.lineStyle, 'solid');
-  const mainDashed = mainStyle === 'dashed' || mainStyle === 'dotted';
-  const typeId: IndicatorTypeId =
+  return unique;
+}
+
+function resolveIndicatorTypeId(config: IndicatorConfig): IndicatorTypeId {
+  return (
     config.typeId ??
     (config.id.startsWith('rsi')
       ? 'rsi'
@@ -1838,7 +2152,1683 @@ export function computeIndicatorSeries(
                                       ? 'pace_of_tape'
                                       : config.id.startsWith('bar_statistics')
                                         ? 'bar_statistics'
-                                        : 'ema');
+                                        : 'ema')
+  );
+}
+
+function isHeikinSource(source?: string): boolean {
+  return source === 'haOpen' || source === 'haHigh' || source === 'haLow' || source === 'haClose';
+}
+
+function extractHaValueAt(
+  c: CanonicalCandle,
+  idx: number,
+  source: string,
+  prevHaOpen: number,
+  prevHaClose: number,
+): { val: number; haOpen: number; haClose: number } {
+  const haClose = (c.open + c.high + c.low + c.close) / 4;
+  const haOpen = idx === 0 ? (c.open + c.close) / 2 : (prevHaOpen + prevHaClose) / 2;
+  const val =
+    source === 'haOpen'
+      ? haOpen
+      : source === 'haHigh'
+        ? Math.max(c.high, haOpen, haClose)
+        : source === 'haLow'
+          ? Math.min(c.low, haOpen, haClose)
+          : haClose;
+  return { val, haOpen, haClose };
+}
+
+function getSourceValAt(candles: readonly CanonicalCandle[], idx: number, source: string, haSeries?: number[]): number {
+  if (haSeries) return haSeries[idx];
+  if (!source || source === 'close') return candles[idx].close;
+  return getPriceBySource(candles[idx], source);
+}
+
+function areRawTimesStrictlyAscendingSec(candles: readonly CanonicalCandle[]): boolean {
+  let prev = -Infinity;
+  for (let i = 0; i < candles.length; i++) {
+    const ms = candles[i].openTimeMs;
+    if (!Number.isFinite(ms)) return false;
+    const sec = Math.floor(ms / 1000);
+    if (sec <= prev) return false;
+    prev = sec;
+  }
+  return true;
+}
+
+function cloneResultWithArrays(res: ComputedIndicatorSeries): ComputedIndicatorSeries {
+  return {
+    ...res,
+    lines: res.lines.map((l) => ({ ...l, data: l.data.slice() })),
+    ...(res.histograms
+      ? { histograms: res.histograms.map((h) => ({ ...h, data: h.data.slice() })) }
+      : {}),
+    ...(res.candles
+      ? { candles: res.candles.map((cs) => ({ ...cs, data: cs.data.slice() })) }
+      : {}),
+  };
+}
+
+function macdHistColor(val: number, prevVal: number): string {
+  return val >= 0
+    ? val >= prevVal
+      ? 'rgba(8, 153, 129, 0.78)'
+      : 'rgba(8, 153, 129, 0.42)'
+    : val <= prevVal
+      ? 'rgba(242, 54, 69, 0.78)'
+      : 'rgba(242, 54, 69, 0.42)';
+}
+
+function computeBarDeltaAt(c: CanonicalCandle): { candle: CVDCandlePoint; zero: LinePoint } {
+  const round6 = (v: number): number => Math.round(v * 1e6) / 1e6;
+  const t = toUtcSec(c.openTimeMs);
+  const cBuyVol = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
+  const cSellVol = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
+  const hasTakerSplit = cBuyVol + cSellVol > 0;
+  let delta = 0;
+  if (hasTakerSplit) {
+    delta = round6(cBuyVol - cSellVol);
+  } else {
+    const range = c.high - c.low;
+    const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
+    delta = range > 0 ? round6(vol * ((c.close - c.open) / range) * 0.65) : 0;
+  }
+  const bodyMax = Math.max(0, delta);
+  const bodyMin = Math.min(0, delta);
+  let maxDelta = bodyMax;
+  let minDelta = bodyMin;
+  const range = c.high - c.low;
+  if (range > 0) {
+    const effVol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
+    const wickBase = Math.max(Math.abs(delta), effVol * 0.28);
+    const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
+    const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
+    maxDelta = round6(bodyMax + upperRatio * wickBase * 0.7);
+    minDelta = round6(bodyMin - lowerRatio * wickBase * 0.7);
+  }
+  return {
+    candle: { time: t, open: 0, high: maxDelta, low: minDelta, close: delta },
+    zero: { time: t, value: 0 },
+  };
+}
+
+function advanceCheckpointAndBuildResult(
+  cp: WindowedCheckpoint,
+  candles: readonly CanonicalCandle[],
+  idx: number,
+  config: IndicatorConfig,
+  commitIntoCheckpoint: boolean,
+): ComputedIndicatorSeries | null {
+  const c = candles[idx];
+  const t = toUtcSec(c.openTimeMs);
+  const color = config.color || '#2962FF';
+  const mainWidth = clampLineWidth(config.lineWidth, 2);
+  const mainStyle = normalizeLineStyle(config.lineStyle, 'solid');
+  const mainDashed = mainStyle === 'dashed' || mainStyle === 'dotted';
+
+  if (cp.kind === 'sma') {
+    let valSrc = 0;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      valSrc = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      valSrc = getSourceValAt(candles, idx, cp.source);
+    }
+
+    let nextRolling = cp.rolling;
+    let nextInvalid = cp.invalidCount;
+    if ((idx & 511) === 511) {
+      nextRolling = 0;
+      nextInvalid = 0;
+      for (let k = idx - cp.p + 1; k < idx; k++) {
+        const vk = getSourceValAt(candles, k, cp.source, cp.haSeries);
+        if (Number.isFinite(vk)) nextRolling += vk;
+        else nextInvalid++;
+      }
+      if (Number.isFinite(valSrc)) nextRolling += valSrc;
+      else nextInvalid++;
+    } else {
+      if (Number.isFinite(valSrc)) nextRolling += valSrc;
+      else nextInvalid++;
+      if (idx >= cp.p) {
+        const oldVal = getSourceValAt(candles, idx - cp.p, cp.source, cp.haSeries);
+        if (Number.isFinite(oldVal)) nextRolling -= oldVal;
+        else nextInvalid--;
+      }
+    }
+    if (nextInvalid !== 0) return null;
+    const pt: LinePoint = { time: t, value: nextRolling / cp.p };
+    if (commitIntoCheckpoint) {
+      cp.rolling = nextRolling;
+      cp.invalidCount = nextInvalid;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      if (cp.haSeries) cp.haSeries.push(valSrc);
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'sma',
+      label: `SMA (${cp.p})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'ema') {
+    let valSrc = 0;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      valSrc = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      valSrc = getSourceValAt(candles, idx, cp.source);
+    }
+    const nextEma = Number.isFinite(valSrc) ? valSrc * cp.k + cp.ema * (1 - cp.k) : cp.ema;
+    if (!Number.isFinite(nextEma)) return null;
+    const pt: LinePoint = { time: t, value: nextEma };
+    if (commitIntoCheckpoint) {
+      cp.ema = nextEma;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'ema',
+      label: `EMA (${cp.p})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'wma') {
+    let valSrc = 0;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      valSrc = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      valSrc = getSourceValAt(candles, idx, cp.source);
+    }
+    let nextPlain = cp.plainSum;
+    let nextWeighted = cp.weightedSum;
+    let nextInvalid = cp.invalidCount;
+    if ((idx & 511) === 511) {
+      nextPlain = 0;
+      nextWeighted = 0;
+      nextInvalid = 0;
+      for (let k = 0; k < cp.p; k++) {
+        const srcIdx = idx - cp.p + 1 + k;
+        const vk = srcIdx === idx ? valSrc : getSourceValAt(candles, srcIdx, cp.source, cp.haSeries);
+        if (!Number.isFinite(vk)) nextInvalid++;
+        else {
+          nextPlain += vk;
+          nextWeighted += vk * (k + 1);
+        }
+      }
+    } else {
+      const oldRaw = getSourceValAt(candles, idx - cp.p, cp.source, cp.haSeries);
+      if (!Number.isFinite(valSrc)) nextInvalid++;
+      if (!Number.isFinite(oldRaw)) nextInvalid--;
+      const cv = Number.isFinite(valSrc) ? valSrc : 0;
+      const leaving = Number.isFinite(oldRaw) ? oldRaw : 0;
+      nextWeighted = nextWeighted + cp.p * cv - nextPlain;
+      nextPlain = nextPlain + cv - leaving;
+    }
+    if (nextInvalid !== 0) return null;
+    const pt: LinePoint = { time: t, value: nextWeighted / cp.weightSum };
+    if (commitIntoCheckpoint) {
+      cp.plainSum = nextPlain;
+      cp.weightedSum = nextWeighted;
+      cp.invalidCount = nextInvalid;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      if (cp.haSeries) cp.haSeries.push(valSrc);
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'wma',
+      label: `WMA (${cp.p})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'bb') {
+    let valSrc = 0;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      valSrc = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      valSrc = getSourceValAt(candles, idx, cp.source);
+    }
+
+    let nextAnchor = cp.anchor;
+    let nextSum = cp.sum;
+    let nextSumSq = cp.sumSq;
+    let nextInvalid = cp.invalidCount;
+    if ((idx & 511) === 511) {
+      nextAnchor = Number.isFinite(valSrc) ? valSrc : 0;
+      nextSum = 0;
+      nextSumSq = 0;
+      nextInvalid = 0;
+      for (let k = idx - cp.p + 1; k <= idx; k++) {
+        const vk = k === idx ? valSrc : getSourceValAt(candles, k, cp.source, cp.haSeries);
+        if (!Number.isFinite(vk)) nextInvalid++;
+        else {
+          const xk = vk - nextAnchor;
+          nextSum += xk;
+          nextSumSq += xk * xk;
+        }
+      }
+    } else {
+      if (!Number.isFinite(valSrc)) nextInvalid++;
+      else {
+        const x = valSrc - nextAnchor;
+        nextSum += x;
+        nextSumSq += x * x;
+      }
+      const cOld = getSourceValAt(candles, idx - cp.p, cp.source, cp.haSeries);
+      if (!Number.isFinite(cOld)) nextInvalid--;
+      else {
+        const old = cOld - nextAnchor;
+        nextSum -= old;
+        nextSumSq -= old * old;
+      }
+    }
+    if (nextInvalid !== 0) return null;
+    const meanShifted = nextSum / cp.p;
+    const mean = nextAnchor + meanShifted;
+    const variance = Math.max(0, nextSumSq / cp.p - meanShifted * meanShifted);
+    const sd = Math.sqrt(variance);
+    const bPt: LinePoint = { time: t, value: mean };
+    const uPt: LinePoint = { time: t, value: mean + cp.mult * sd };
+    const lPt: LinePoint = { time: t, value: mean - cp.mult * sd };
+    if (commitIntoCheckpoint) {
+      cp.anchor = nextAnchor;
+      cp.sum = nextSum;
+      cp.sumSq = nextSumSq;
+      cp.invalidCount = nextInvalid;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      if (cp.haSeries) cp.haSeries.push(valSrc);
+      cp.basis.push(bPt);
+      cp.upper.push(uPt);
+      cp.lower.push(lPt);
+      return null;
+    }
+    const bandWidth = clampLineWidth(config.lineWidth, 1);
+    const nextUpper = cp.upper.slice();
+    const nextBasis = cp.basis.slice();
+    const nextLower = cp.lower.slice();
+    nextUpper.push(uPt);
+    nextBasis.push(bPt);
+    nextLower.push(lPt);
+    return {
+      id: config.id,
+      typeId: 'bb',
+      label: `BB (${cp.p}, ${cp.mult})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'upper', color, lineWidth: bandWidth, lineStyle: mainStyle, dashed: mainDashed, data: nextUpper },
+        { key: 'basis', color, lineWidth: bandWidth, dashed: true, lineStyle: 'dashed', isPrimary: true, data: nextBasis },
+        { key: 'lower', color, lineWidth: bandWidth, lineStyle: mainStyle, dashed: mainDashed, data: nextLower },
+      ],
+    };
+  }
+
+  if (cp.kind === 'rsi') {
+    let valSrc = 0;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      valSrc = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      valSrc = getSourceValAt(candles, idx, cp.source);
+    }
+    const rawDelta = valSrc - cp.prevCloseVal;
+    const delta = Number.isFinite(rawDelta) ? rawDelta : 0;
+    const gain = delta > 0 ? delta : 0;
+    const loss = delta < 0 ? -delta : 0;
+    const nextGain = (cp.avgGain * (cp.p - 1) + gain) / cp.p;
+    const nextLoss = (cp.avgLoss * (cp.p - 1) + loss) / cp.p;
+    const rsiVal = nextLoss === 0 ? (nextGain === 0 ? 50 : 100) : 100 - 100 / (1 + nextGain / nextLoss);
+    if (!Number.isFinite(rsiVal)) return null;
+    const pt: LinePoint = { time: t, value: rsiVal };
+    if (commitIntoCheckpoint) {
+      cp.avgGain = nextGain;
+      cp.avgLoss = nextLoss;
+      cp.prevCloseVal = Number.isFinite(valSrc) ? valSrc : cp.prevCloseVal;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'rsi',
+      label: `RSI (${cp.p})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'macd') {
+    let valSrc = 0;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      valSrc = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      valSrc = getSourceValAt(candles, idx, cp.source);
+    }
+    if (!Number.isFinite(valSrc)) return null;
+    const nextFast = valSrc * cp.kf + cp.fastEma * (1 - cp.kf);
+    const nextSlow = valSrc * cp.ks + cp.slowEma * (1 - cp.ks);
+    const macdVal = nextFast - nextSlow;
+    const nextSig = macdVal * cp.ksig + cp.sigEma * (1 - cp.ksig);
+    const histVal = macdVal - nextSig;
+    const histBar: HistogramPoint = { time: t, value: histVal, color: macdHistColor(histVal, cp.prevHistVal) };
+    const mPt: LinePoint = { time: t, value: macdVal };
+    const sPt: LinePoint = { time: t, value: nextSig };
+    const zPt: LinePoint = { time: t, value: 0 };
+    if (commitIntoCheckpoint) {
+      cp.fastEma = nextFast;
+      cp.slowEma = nextSlow;
+      cp.sigEma = nextSig;
+      cp.prevHistVal = histVal;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      cp.macd.push(mPt);
+      cp.signalLine.push(sPt);
+      cp.zero.push(zPt);
+      cp.histogram.push(histBar);
+      return null;
+    }
+    const nextMacd = cp.macd.slice();
+    const nextSignal = cp.signalLine.slice();
+    const nextZero = cp.zero.slice();
+    const nextHist = cp.histogram.slice();
+    nextMacd.push(mPt);
+    nextSignal.push(sPt);
+    nextZero.push(zPt);
+    nextHist.push(histBar);
+    return {
+      id: config.id,
+      typeId: 'macd',
+      label: `MACD (${cp.fast}, ${cp.slow}, ${cp.signal})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextMacd },
+        { key: 'signal', color: '#F59E0B', lineWidth: 1, lineStyle: 'solid', data: nextSignal },
+        { key: 'zero', color: 'rgba(120, 123, 134, 0.4)', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextZero },
+      ],
+      histograms: [{ key: 'histogram', color: '#089981', data: nextHist }],
+    };
+  }
+
+  if (cp.kind === 'atr') {
+    const rawTr = Math.max(c.high - c.low, Math.abs(c.high - cp.prevClose), Math.abs(c.low - cp.prevClose));
+    const trVal = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
+    const nextAtr = (cp.atr * (cp.p - 1) + trVal) / cp.p;
+    if (!Number.isFinite(nextAtr)) return null;
+    const pt: LinePoint = { time: t, value: nextAtr };
+    if (commitIntoCheckpoint) {
+      cp.atr = nextAtr;
+      cp.prevClose = Number.isFinite(c.close) ? c.close : cp.prevClose;
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'atr',
+      label: `ATR (${cp.p})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'supertrend') {
+    const rawTr = Math.max(c.high - c.low, Math.abs(c.high - cp.prevClose), Math.abs(c.low - cp.prevClose));
+    const trVal = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
+    const nextAtr = (cp.atr * (cp.p - 1) + trVal) / cp.p;
+    const hl2 = (c.high + c.low) / 2;
+    const basicUpper = hl2 + cp.mult * nextAtr;
+    const basicLower = hl2 - cp.mult * nextAtr;
+    if (!Number.isFinite(basicUpper) || !Number.isFinite(basicLower)) return null;
+    const finalUpper =
+      basicUpper < cp.finalUpper || cp.prevClose > cp.finalUpper ? basicUpper : cp.finalUpper;
+    const finalLower =
+      basicLower > cp.finalLower || cp.prevClose < cp.finalLower ? basicLower : cp.finalLower;
+    const closeVal = Number.isFinite(c.close) ? c.close : cp.prevClose;
+    let currTrend: 1 | -1;
+    let currSupertrend: number;
+    if (cp.trend === -1) {
+      if (closeVal > finalUpper) {
+        currTrend = 1;
+        currSupertrend = finalLower;
+      } else {
+        currTrend = -1;
+        currSupertrend = finalUpper;
+      }
+    } else {
+      if (closeVal < finalLower) {
+        currTrend = -1;
+        currSupertrend = finalUpper;
+      } else {
+        currTrend = 1;
+        currSupertrend = finalLower;
+      }
+    }
+    const stPt: LinePoint = { time: t, value: currSupertrend };
+    const uPt: LinePoint = { time: t, value: finalUpper };
+    const lPt: LinePoint = { time: t, value: finalLower };
+    if (commitIntoCheckpoint) {
+      cp.atr = nextAtr;
+      cp.prevClose = closeVal;
+      cp.finalUpper = finalUpper;
+      cp.finalLower = finalLower;
+      cp.trend = currTrend;
+      cp.supertrend.push(stPt);
+      cp.upperBand.push(uPt);
+      cp.lowerBand.push(lPt);
+      return null;
+    }
+    const nextSt = cp.supertrend.slice();
+    const nextU = cp.upperBand.slice();
+    const nextL = cp.lowerBand.slice();
+    nextSt.push(stPt);
+    nextU.push(uPt);
+    nextL.push(lPt);
+    return {
+      id: config.id,
+      typeId: 'supertrend',
+      label: `Supertrend (${cp.p}, ${cp.mult})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextSt },
+        { key: 'upper', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextU },
+        { key: 'lower', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextL },
+      ],
+    };
+  }
+
+  if (cp.kind === 'vwap') {
+    let price: number;
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    if (cp.isHeikin) {
+      const ha = extractHaValueAt(c, idx, cp.source, cp.prevHaOpen, cp.prevHaClose);
+      price = ha.val;
+      nextHaOpen = ha.haOpen;
+      nextHaClose = ha.haClose;
+    } else {
+      price = getPriceBySource(c, cp.source);
+    }
+    if (!Number.isFinite(price)) return null;
+    const key = formatPeriodKeyForMode(c.openTimeMs, cp.period, cp.dayMode);
+    let cumVol = cp.cumVol;
+    let vwapMean = cp.vwapMean;
+    let weightedM2 = cp.weightedM2;
+    if (key !== cp.currentKey) {
+      cumVol = 0;
+      vwapMean = 0;
+      weightedM2 = 0;
+    }
+    const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
+    if (vol > 0) {
+      const nextCumVol = cumVol + vol;
+      const delta = price - vwapMean;
+      vwapMean += (vol / nextCumVol) * delta;
+      weightedM2 += vol * delta * (price - vwapMean);
+      cumVol = nextCumVol;
+    }
+    const vwapVal = cumVol > 0 ? vwapMean : price;
+    if (!Number.isFinite(vwapVal)) return null;
+    const bands = cp.bands;
+    const hasBands = Boolean(bands && (bands.band1Enabled || bands.band2Enabled || bands.band3Enabled));
+    const variance = cumVol > 0 ? Math.max(0, weightedM2 / cumVol) : 0;
+    const sd = hasBands ? Math.sqrt(variance) : 0;
+    const vPt: LinePoint = { time: t, value: vwapVal };
+
+    if (commitIntoCheckpoint) {
+      cp.currentKey = key;
+      cp.cumVol = cumVol;
+      cp.vwapMean = vwapMean;
+      cp.weightedM2 = weightedM2;
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      cp.vwap.push(vPt);
+      if (bands?.band1Enabled) {
+        const m1 = bands.band1Mult ?? 1;
+        cp.upper1.push({ time: t, value: vwapVal + m1 * sd });
+        cp.lower1.push({ time: t, value: vwapVal - m1 * sd });
+      }
+      if (bands?.band2Enabled) {
+        const m2 = bands.band2Mult ?? 2;
+        cp.upper2.push({ time: t, value: vwapVal + m2 * sd });
+        cp.lower2.push({ time: t, value: vwapVal - m2 * sd });
+      }
+      if (bands?.band3Enabled) {
+        const m3 = bands.band3Mult ?? 3;
+        cp.upper3.push({ time: t, value: vwapVal + m3 * sd });
+        cp.lower3.push({ time: t, value: vwapVal - m3 * sd });
+      }
+      return null;
+    }
+
+    const nextVwap = cp.vwap.slice();
+    nextVwap.push(vPt);
+    const lines: ComputedIndicatorSeries['lines'] = [
+      { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextVwap },
+    ];
+    if (bands?.band1Enabled && cp.upper1.length > 0 && cp.lower1.length > 0) {
+      const m1 = bands.band1Mult ?? 1;
+      const b1Style = normalizeLineStyle(bands.band1Style, 'dashed');
+      const b1W = clampLineWidth(bands.band1Width, 1);
+      const u1 = cp.upper1.slice();
+      const l1 = cp.lower1.slice();
+      u1.push({ time: t, value: vwapVal + m1 * sd });
+      l1.push({ time: t, value: vwapVal - m1 * sd });
+      lines.push(
+        { key: 'upper1', color: bands.band1Color || color, lineWidth: b1W, dashed: b1Style !== 'solid', lineStyle: b1Style, data: u1 },
+        { key: 'lower1', color: bands.band1Color || color, lineWidth: b1W, dashed: b1Style !== 'solid', lineStyle: b1Style, data: l1 },
+      );
+    }
+    if (bands?.band2Enabled && cp.upper2.length > 0 && cp.lower2.length > 0) {
+      const m2 = bands.band2Mult ?? 2;
+      const b2Style = normalizeLineStyle(bands.band2Style, 'dashed');
+      const b2W = clampLineWidth(bands.band2Width, 1);
+      const u2 = cp.upper2.slice();
+      const l2 = cp.lower2.slice();
+      u2.push({ time: t, value: vwapVal + m2 * sd });
+      l2.push({ time: t, value: vwapVal - m2 * sd });
+      lines.push(
+        { key: 'upper2', color: bands.band2Color || '#8B5CF6', lineWidth: b2W, dashed: b2Style !== 'solid', lineStyle: b2Style, data: u2 },
+        { key: 'lower2', color: bands.band2Color || '#8B5CF6', lineWidth: b2W, dashed: b2Style !== 'solid', lineStyle: b2Style, data: l2 },
+      );
+    }
+    if (bands?.band3Enabled && cp.upper3.length > 0 && cp.lower3.length > 0) {
+      const m3 = bands.band3Mult ?? 3;
+      const b3Style = normalizeLineStyle(bands.band3Style, 'dashed');
+      const b3W = clampLineWidth(bands.band3Width, 1);
+      const u3 = cp.upper3.slice();
+      const l3 = cp.lower3.slice();
+      u3.push({ time: t, value: vwapVal + m3 * sd });
+      l3.push({ time: t, value: vwapVal - m3 * sd });
+      lines.push(
+        { key: 'upper3', color: bands.band3Color || '#F59E0B', lineWidth: b3W, dashed: b3Style !== 'solid', lineStyle: b3Style, data: u3 },
+        { key: 'lower3', color: bands.band3Color || '#F59E0B', lineWidth: b3W, dashed: b3Style !== 'solid', lineStyle: b3Style, data: l3 },
+      );
+    }
+    return {
+      id: config.id,
+      typeId: 'vwap',
+      label: config.name || `VWAP (${(config.source || 'hlc3').toUpperCase()}, ${config.period || 'Session'})`,
+      pane: 'overlay',
+      lines,
+    };
+  }
+
+  if (cp.kind === 'adx') {
+    const upMove = c.high - cp.prevHigh;
+    const downMove = cp.prevLow - c.low;
+    const pDm = upMove > downMove && upMove > 0 && Number.isFinite(upMove) ? upMove : 0;
+    const mDm = downMove > upMove && downMove > 0 && Number.isFinite(downMove) ? downMove : 0;
+    const rawTr = Math.max(c.high - c.low, Math.abs(c.high - cp.prevClose), Math.abs(c.low - cp.prevClose));
+    const trVal = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
+    const smoothedTr = cp.smoothedTr - cp.smoothedTr / cp.p + trVal;
+    const smoothedPlusDm = cp.smoothedPlusDm - cp.smoothedPlusDm / cp.p + pDm;
+    const smoothedMinusDm = cp.smoothedMinusDm - cp.smoothedMinusDm / cp.p + mDm;
+    const plusDi = smoothedTr === 0 ? 0 : (smoothedPlusDm / smoothedTr) * 100;
+    const minusDi = smoothedTr === 0 ? 0 : (smoothedMinusDm / smoothedTr) * 100;
+    const diSum = plusDi + minusDi;
+    const dx = diSum === 0 ? 0 : (Math.abs(plusDi - minusDi) / diSum) * 100;
+    const nextAdx = (cp.adx * (cp.p - 1) + dx) / cp.p;
+    if (!Number.isFinite(nextAdx)) return null;
+    const adxPt: LinePoint = { time: t, value: nextAdx };
+    const pPt: LinePoint = { time: t, value: plusDi };
+    const mPt: LinePoint = { time: t, value: minusDi };
+    if (commitIntoCheckpoint) {
+      cp.smoothedTr = smoothedTr;
+      cp.smoothedPlusDm = smoothedPlusDm;
+      cp.smoothedMinusDm = smoothedMinusDm;
+      cp.adx = nextAdx;
+      cp.prevHigh = c.high;
+      cp.prevLow = c.low;
+      cp.prevClose = c.close;
+      cp.adxLine.push(adxPt);
+      cp.plusDi.push(pPt);
+      cp.minusDi.push(mPt);
+      return null;
+    }
+    const nextAdxLine = cp.adxLine.slice();
+    const nextPlus = cp.plusDi.slice();
+    const nextMinus = cp.minusDi.slice();
+    nextAdxLine.push(adxPt);
+    nextPlus.push(pPt);
+    nextMinus.push(mPt);
+    return {
+      id: config.id,
+      typeId: 'adx',
+      label: `ADX (${cp.p})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextAdxLine },
+        { key: 'plusDi', color: '#10B981', lineWidth: 1, lineStyle: 'solid', data: nextPlus },
+        { key: 'minusDi', color: '#EF4444', lineWidth: 1, lineStyle: 'solid', data: nextMinus },
+      ],
+    };
+  }
+
+  if (cp.kind === 'obv') {
+    const vol = Number.isFinite(c.volume) ? c.volume : 0;
+    const nextObv = c.close > cp.prevClose ? cp.obv + vol : c.close < cp.prevClose ? cp.obv - vol : cp.obv;
+    const pt: LinePoint = { time: t, value: nextObv };
+    if (commitIntoCheckpoint) {
+      cp.obv = nextObv;
+      cp.prevClose = c.close;
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'obv',
+      label: 'OBV',
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'pivot') {
+    const dayKey = formatSessionDayKeyForMode(c.openTimeMs, cp.sessionMode);
+    if (dayKey !== cp.lastDayKey) return null;
+    const pPt: LinePoint = { time: t, value: cp.todayLevels.p };
+    const r1Pt: LinePoint = { time: t, value: cp.todayLevels.r1 };
+    const s1Pt: LinePoint = { time: t, value: cp.todayLevels.s1 };
+    const r2Pt: LinePoint = { time: t, value: cp.todayLevels.r2 };
+    const s2Pt: LinePoint = { time: t, value: cp.todayLevels.s2 };
+    if (commitIntoCheckpoint) {
+      cp.pivot.push(pPt);
+      cp.r1.push(r1Pt);
+      cp.s1.push(s1Pt);
+      cp.r2.push(r2Pt);
+      cp.s2.push(s2Pt);
+      return null;
+    }
+    const np = cp.pivot.slice();
+    const nr1 = cp.r1.slice();
+    const ns1 = cp.s1.slice();
+    const nr2 = cp.r2.slice();
+    const ns2 = cp.s2.slice();
+    np.push(pPt);
+    nr1.push(r1Pt);
+    ns1.push(s1Pt);
+    nr2.push(r2Pt);
+    ns2.push(s2Pt);
+    return {
+      id: config.id,
+      typeId: 'pivot',
+      label: 'Floor Pivots (P, R1/S1, R2/S2)',
+      pane: 'overlay',
+      lines: [
+        { key: 'pivot', color: color || '#EAB308', lineWidth: mainWidth === 2 ? 1 : mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: np },
+        { key: 'r1', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nr1 },
+        { key: 's1', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: ns1 },
+        { key: 'r2', color: '#DC2626', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nr2 },
+        { key: 's2', color: '#059669', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: ns2 },
+      ],
+    };
+  }
+
+  if (cp.kind === 'hma') {
+    const start = Math.max(0, idx - cp.suffixLen + 1);
+    const sliceCandles: CandleClosePoint[] = new Array(idx - start + 1);
+    let nextHaOpen = cp.prevHaOpen;
+    let nextHaClose = cp.prevHaClose;
+    for (let k = start; k <= idx; k++) {
+      let closeVal: number;
+      if (cp.isHeikin && k === idx) {
+        const ha = extractHaValueAt(candles[k], k, cp.source, cp.prevHaOpen, cp.prevHaClose);
+        closeVal = ha.val;
+        nextHaOpen = ha.haOpen;
+        nextHaClose = ha.haClose;
+      } else {
+        closeVal = getSourceValAt(candles, k, cp.source, cp.haSeries);
+      }
+      sliceCandles[k - start] = { openTimeMs: candles[k].openTimeMs, close: closeVal };
+    }
+    const hmaTail = calculateHmaPoints(sliceCandles, cp.p);
+    if (hmaTail.length === 0) return null;
+    const pt = hmaTail[hmaTail.length - 1];
+    if (commitIntoCheckpoint) {
+      cp.prevHaOpen = nextHaOpen;
+      cp.prevHaClose = nextHaClose;
+      if (cp.haSeries) cp.haSeries.push(sliceCandles[sliceCandles.length - 1].close);
+      cp.data.push(pt);
+      return null;
+    }
+    const nextData = cp.data.slice();
+    nextData.push(pt);
+    return {
+      id: config.id,
+      typeId: 'hma',
+      label: `HMA (${cp.p})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextData },
+      ],
+    };
+  }
+
+  if (cp.kind === 'stoch') {
+    const start = Math.max(0, idx - cp.suffixLen + 1);
+    const stochTail = calculateStochasticSeries(candles.slice(start, idx + 1), cp.kp, cp.dp, cp.sk);
+    if (stochTail.k.length === 0 || stochTail.d.length === 0) return null;
+    const kPt = stochTail.k[stochTail.k.length - 1];
+    const dPt = stochTail.d[stochTail.d.length - 1];
+    if (commitIntoCheckpoint) {
+      cp.k.push(kPt);
+      cp.d.push(dPt);
+      return null;
+    }
+    const nextK = cp.k.slice();
+    const nextD = cp.d.slice();
+    nextK.push(kPt);
+    nextD.push(dPt);
+    return {
+      id: config.id,
+      typeId: 'stoch',
+      label: `Stoch (${cp.kp}, ${cp.dp}, ${cp.sk})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextK },
+        { key: 'signal', color: '#EC4899', lineWidth: 1, lineStyle: 'solid', data: nextD },
+      ],
+    };
+  }
+
+  if (cp.kind === 'ichimoku') {
+    if (commitIntoCheckpoint) return null;
+    const windowMid = (len: number): number => {
+      let lo = Infinity;
+      let hi = -Infinity;
+      const start = Math.max(0, idx - len + 1);
+      for (let i = start; i <= idx; i++) {
+        if (candles[i].low < lo) lo = candles[i].low;
+        if (candles[i].high > hi) hi = candles[i].high;
+      }
+      return (lo + hi) / 2;
+    };
+    const tenkanVal = windowMid(cp.tp);
+    const kijunVal = windowMid(cp.kp);
+    const spanAVal = (tenkanVal + kijunVal) / 2;
+    const spanBVal = windowMid(cp.sbp);
+    const nextTenkan = cp.tenkan.slice();
+    const nextKijun = cp.kijun.slice();
+    const nextSpanA = cp.spanA.slice();
+    const nextSpanB = cp.spanB.slice();
+    const nextChikou = cp.chikou.slice();
+    nextTenkan.push({ time: t, value: tenkanVal });
+    nextKijun.push({ time: t, value: kijunVal });
+    const saLast = nextSpanA[nextSpanA.length - 1];
+    const sbLast = nextSpanB[nextSpanB.length - 1];
+    const chLast = nextChikou[nextChikou.length - 1];
+    if (saLast) nextSpanA[nextSpanA.length - 1] = { time: saLast.time, value: spanAVal };
+    if (sbLast) nextSpanB[nextSpanB.length - 1] = { time: sbLast.time, value: spanBVal };
+    if (chLast) nextChikou[nextChikou.length - 1] = { time: chLast.time, value: c.close };
+    const tenkanColor = color !== '#3B82F6' ? color : '#06B6D4';
+    return {
+      id: config.id,
+      typeId: 'ichimoku',
+      label: `Ichimoku (${cp.tp}, ${cp.kp}, ${cp.sbp})`,
+      pane: 'overlay',
+      lines: [
+        { key: 'tenkan', color: tenkanColor, lineWidth: mainWidth === 2 ? 1 : mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextTenkan },
+        { key: 'kijun', color: '#EC4899', lineWidth: 1, lineStyle: 'solid', data: nextKijun },
+        { key: 'spanA', color: '#10B981', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextSpanA },
+        { key: 'spanB', color: '#EF4444', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextSpanB },
+        { key: 'chikou', color: '#A855F7', lineWidth: 1, lineStyle: 'solid', data: nextChikou },
+      ],
+    };
+  }
+
+  if (cp.kind === 'pace_of_tape') {
+    const start = Math.max(0, idx - cp.lookback);
+    const potTail = calculatePaceOfTapeSeries(candles.slice(start, idx + 1), cp.lookback);
+    if (potTail.main.length === 0) return null;
+    const mPt = potTail.main[potTail.main.length - 1];
+    const tPt = potTail.threshold[potTail.threshold.length - 1];
+    if (commitIntoCheckpoint) {
+      cp.main.push(mPt);
+      cp.threshold.push(tPt);
+      return null;
+    }
+    const nextMain = cp.main.slice();
+    const nextThresh = cp.threshold.slice();
+    nextMain.push(mPt);
+    nextThresh.push(tPt);
+    return {
+      id: config.id,
+      typeId: 'pace_of_tape',
+      label: `Pace of Tape (${cp.lookback})`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'main', color, lineWidth: mainWidth, dashed: mainDashed, lineStyle: mainStyle, isPrimary: true, data: nextMain },
+        { key: 'zero', color: 'rgba(245, 158, 11, 0.55)', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextThresh },
+      ],
+    };
+  }
+
+  if (cp.kind === 'bar_delta') {
+    const bd = computeBarDeltaAt(c);
+    if (commitIntoCheckpoint) {
+      cp.candles.push(bd.candle);
+      cp.zeroLine.push(bd.zero);
+      return null;
+    }
+    const nextCandles = cp.candles.slice();
+    const nextZero = cp.zeroLine.slice();
+    nextCandles.push(bd.candle);
+    nextZero.push(bd.zero);
+    const hasTakerSplit =
+      typeof c.buyVolume === 'number' &&
+      typeof c.sellVolume === 'number' &&
+      c.buyVolume + c.sellVolume > 0;
+    return {
+      id: config.id,
+      typeId: 'bar_delta',
+      label: `Delta (Max/Min Wicks) · ${hasTakerSplit ? 'Real Δ' : 'OHLCV Δ'}`,
+      pane: 'oscillator',
+      lines: [
+        { key: 'zero', color: 'rgba(120, 123, 134, 0.45)', lineWidth: 1, dashed: true, lineStyle: 'dashed', data: nextZero },
+      ],
+      candles: [
+        { key: 'main', upColor: cp.upColor, downColor: cp.downColor, data: nextCandles },
+      ],
+    };
+  }
+
+  return null;
+}
+
+function buildIncrementalCheckpoint(
+  typeId: IndicatorTypeId,
+  candles: readonly CanonicalCandle[],
+  config: IndicatorConfig,
+  context: IndicatorComputeContext | undefined,
+  fullResult: ComputedIndicatorSeries,
+): WindowedCheckpoint | null {
+  const n = candles.length;
+  if (n < 4 || !areRawTimesStrictlyAscendingSec(candles)) return null;
+  const cpIdx = n - 2; // Snapshot right before tail bar `n - 1`
+  const source = config.source ?? 'close';
+  const isHeikin = isHeikinSource(source);
+
+  const computeSourceThrough = (
+    endInclusive: number,
+  ): { pts: CandleClosePoint[]; haSeries?: number[]; prevHaOpen: number; prevHaClose: number } => {
+    if (!isHeikin) {
+      if (!config.source || config.source === 'close') {
+        return { pts: candles.slice(0, endInclusive + 1), prevHaOpen: 0, prevHaClose: 0 };
+      }
+      const pts: CandleClosePoint[] = new Array(endInclusive + 1);
+      for (let i = 0; i <= endInclusive; i++) {
+        pts[i] = { openTimeMs: candles[i].openTimeMs, close: getPriceBySource(candles[i], source) };
+      }
+      return { pts, prevHaOpen: 0, prevHaClose: 0 };
+    }
+    const pts: CandleClosePoint[] = new Array(endInclusive + 1);
+    const haSeries: number[] = new Array(endInclusive + 1);
+    let prevHaOpen = 0;
+    let prevHaClose = 0;
+    for (let i = 0; i <= endInclusive; i++) {
+      const ha = extractHaValueAt(candles[i], i, source, prevHaOpen, prevHaClose);
+      prevHaOpen = ha.haOpen;
+      prevHaClose = ha.haClose;
+      haSeries[i] = ha.val;
+      pts[i] = { openTimeMs: candles[i].openTimeMs, close: ha.val };
+    }
+    return { pts, haSeries, prevHaOpen, prevHaClose };
+  };
+
+  if (typeId === 'sma') {
+    const p = Math.max(1, Math.min(500, Math.floor(config.params?.period ?? 20)));
+    if (n < Math.max(4, p + 1)) return null;
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length !== n - p + 1) return null;
+    const { pts, haSeries, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    let rolling = 0;
+    let invalidCount = 0;
+    for (let i = cpIdx - p + 1; i <= cpIdx; i++) {
+      if (Number.isFinite(pts[i].close)) rolling += pts[i].close;
+      else invalidCount++;
+    }
+    if (invalidCount !== 0) return null;
+    return {
+      kind: 'sma',
+      p,
+      source,
+      isHeikin,
+      ...(isHeikin ? { haSeries } : {}),
+      prevHaOpen,
+      prevHaClose,
+      rolling,
+      invalidCount: 0,
+      data: baseLine.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'ema') {
+    const p = Math.max(1, Math.min(500, Math.floor(config.params?.period ?? 20)));
+    if (n < Math.max(4, p + 1)) return null;
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length !== n - p + 1) return null;
+    const { prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    const dataThroughN2 = baseLine.slice(0, -1);
+    return {
+      kind: 'ema',
+      p,
+      k: 2 / (p + 1),
+      source,
+      isHeikin,
+      prevHaOpen,
+      prevHaClose,
+      ema: dataThroughN2[dataThroughN2.length - 1].value,
+      data: dataThroughN2,
+    };
+  }
+
+  if (typeId === 'wma') {
+    const p = Math.max(1, Math.min(500, Math.floor(config.params?.period ?? 20)));
+    if (n < Math.max(4, p + 1)) return null;
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length !== n - p + 1) return null;
+    const { pts, haSeries, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    let plainSum = 0;
+    let weightedSum = 0;
+    for (let k = 0; k < p; k++) {
+      const vk = pts[cpIdx - p + 1 + k].close;
+      if (!Number.isFinite(vk)) return null;
+      plainSum += vk;
+      weightedSum += vk * (k + 1);
+    }
+    return {
+      kind: 'wma',
+      p,
+      weightSum: (p * (p + 1)) / 2,
+      source,
+      isHeikin,
+      ...(isHeikin ? { haSeries } : {}),
+      prevHaOpen,
+      prevHaClose,
+      plainSum,
+      weightedSum,
+      invalidCount: 0,
+      data: baseLine.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'bb') {
+    const p = Math.max(2, Math.min(500, Math.floor(config.params?.period ?? 20)));
+    const mult = Math.max(0.1, Math.min(10, config.params?.stdDev ?? 2));
+    if (n < Math.max(4, p + 1)) return null;
+    const uLine = fullResult.lines[0]?.data;
+    const bLine = fullResult.lines[1]?.data;
+    const lLine = fullResult.lines[2]?.data;
+    if (!uLine || !bLine || !lLine || bLine.length !== n - p + 1) return null;
+    const { pts, haSeries, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    // Align anchor exactly to the last 512-bar re-anchor block inside 0..cpIdx
+    const reanchorIdx = cpIdx >= p - 1 ? ((cpIdx + 1) & ~511) - 1 : -1;
+    const anchorIdx = reanchorIdx >= p - 1 ? reanchorIdx : 0;
+    const anchor = Number.isFinite(pts[anchorIdx].close) ? pts[anchorIdx].close : 0;
+    let sum = 0;
+    let sumSq = 0;
+    for (let k = cpIdx - p + 1; k <= cpIdx; k++) {
+      const ck = pts[k].close;
+      if (!Number.isFinite(ck)) return null;
+      const xk = ck - anchor;
+      sum += xk;
+      sumSq += xk * xk;
+    }
+    return {
+      kind: 'bb',
+      p,
+      mult,
+      source,
+      isHeikin,
+      ...(isHeikin ? { haSeries } : {}),
+      prevHaOpen,
+      prevHaClose,
+      anchor,
+      sum,
+      sumSq,
+      invalidCount: 0,
+      upper: uLine.slice(0, -1),
+      basis: bLine.slice(0, -1),
+      lower: lLine.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'rsi') {
+    const p = Math.max(2, Math.min(200, Math.floor(config.params?.period ?? 14)));
+    if (n < Math.max(4, p + 2)) return null;
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length !== n - p) return null;
+    const { pts, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    let gainSum = 0;
+    let lossSum = 0;
+    for (let i = 1; i <= p; i++) {
+      const d = pts[i].close - pts[i - 1].close;
+      if (!Number.isFinite(d)) return null;
+      if (d >= 0) gainSum += d;
+      else lossSum += -d;
+    }
+    let avgGain = gainSum / p;
+    let avgLoss = lossSum / p;
+    for (let i = p + 1; i <= cpIdx; i++) {
+      const d = pts[i].close - pts[i - 1].close;
+      const delta = Number.isFinite(d) ? d : 0;
+      avgGain = (avgGain * (p - 1) + (delta > 0 ? delta : 0)) / p;
+      avgLoss = (avgLoss * (p - 1) + (delta < 0 ? -delta : 0)) / p;
+    }
+    return {
+      kind: 'rsi',
+      p,
+      source,
+      isHeikin,
+      prevHaOpen,
+      prevHaClose,
+      prevCloseVal: pts[cpIdx].close,
+      avgGain,
+      avgLoss,
+      data: baseLine.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'macd') {
+    const fast = Math.max(1, Math.min(200, Math.floor(config.params?.fastPeriod ?? 12)));
+    const slow = Math.max(fast + 1, Math.min(500, Math.floor(config.params?.slowPeriod ?? 26)));
+    const signal = Math.max(1, Math.min(100, Math.floor(config.params?.signalPeriod ?? 9)));
+    if (n < Math.max(4, slow + signal)) return null;
+    const mLine = fullResult.lines[0]?.data;
+    const sLine = fullResult.lines[1]?.data;
+    const zLine = fullResult.lines[2]?.data;
+    const hLine = fullResult.histograms?.[0]?.data;
+    if (!mLine || !sLine || !zLine || !hLine || sLine.length === 0) return null;
+    const { pts, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    const fastPts = calculateEmaPoints(pts, fast);
+    const slowPts = calculateEmaPoints(pts, slow);
+    const sThroughN2 = sLine.slice(0, -1);
+    const hThroughN2 = hLine.slice(0, -1);
+    return {
+      kind: 'macd',
+      fast,
+      slow,
+      signal,
+      kf: 2 / (fast + 1),
+      ks: 2 / (slow + 1),
+      ksig: 2 / (signal + 1),
+      source,
+      isHeikin,
+      prevHaOpen,
+      prevHaClose,
+      fastEma: fastPts[fastPts.length - 1].value,
+      slowEma: slowPts[slowPts.length - 1].value,
+      sigEma: sThroughN2[sThroughN2.length - 1].value,
+      prevHistVal: hThroughN2[hThroughN2.length - 1].value,
+      macd: mLine.slice(0, -1),
+      signalLine: sThroughN2,
+      zero: zLine.slice(0, -1),
+      histogram: hThroughN2,
+    };
+  }
+
+  if (typeId === 'atr') {
+    const p = Math.max(1, Math.min(200, Math.floor(config.params?.period ?? 14)));
+    if (n < Math.max(4, p + 1)) return null;
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length !== n - p + 1) return null;
+    const throughN2 = baseLine.slice(0, -1);
+    return {
+      kind: 'atr',
+      p,
+      atr: throughN2[throughN2.length - 1].value,
+      prevClose: candles[cpIdx].close,
+      data: throughN2,
+    };
+  }
+
+  if (typeId === 'supertrend') {
+    const p = Math.max(1, Math.min(100, Math.floor(config.params?.period ?? 10)));
+    const mult = Math.max(0.1, Math.min(10, config.params?.multiplier ?? 3));
+    if (n < Math.max(4, p + 1)) return null;
+    const stL = fullResult.lines[0]?.data;
+    const uL = fullResult.lines[1]?.data;
+    const lL = fullResult.lines[2]?.data;
+    if (!stL || !uL || !lL || stL.length !== n - p + 1) return null;
+    const atrCp = calculateAtrPoints(candles.slice(0, cpIdx + 1), p);
+    const stThroughN2 = stL.slice(0, -1);
+    const uThroughN2 = uL.slice(0, -1);
+    const lThroughN2 = lL.slice(0, -1);
+    const lastStVal = stThroughN2[stThroughN2.length - 1].value;
+    const lastUVal = uThroughN2[uThroughN2.length - 1].value;
+    const lastLVal = lThroughN2[lThroughN2.length - 1].value;
+    const trend: 1 | -1 = lastStVal === lastLVal && lastLVal !== lastUVal ? 1 : -1;
+    return {
+      kind: 'supertrend',
+      p,
+      mult,
+      atr: atrCp[atrCp.length - 1].value,
+      prevClose: candles[cpIdx].close,
+      finalUpper: lastUVal,
+      finalLower: lastLVal,
+      trend,
+      supertrend: stThroughN2,
+      upperBand: uThroughN2,
+      lowerBand: lThroughN2,
+    };
+  }
+
+  if (typeId === 'vwap') {
+    const vSource = config.source ?? 'hlc3';
+    const vIsHeikin = isHeikinSource(vSource);
+    const period = config.period ?? 'Session';
+    const dayMode = resolveSessionDayMode(
+      config.resetTimezone,
+      context?.provider ?? candles[0]?.provider,
+      context?.symbol ?? candles[0]?.symbol,
+      context?.instrumentId ?? candles[0]?.instrumentId,
+    );
+    const mainLine = fullResult.lines[0]?.data;
+    if (!mainLine || mainLine.length !== n) return null;
+
+    let currentKey = '';
+    let cumVol = 0;
+    let vwapMean = 0;
+    let weightedM2 = 0;
+    let prevHaOpen = 0;
+    let prevHaClose = 0;
+    for (let i = 0; i <= cpIdx; i++) {
+      const c = candles[i];
+      let price: number;
+      if (vIsHeikin) {
+        const ha = extractHaValueAt(c, i, vSource, prevHaOpen, prevHaClose);
+        price = ha.val;
+        prevHaOpen = ha.haOpen;
+        prevHaClose = ha.haClose;
+      } else {
+        price = getPriceBySource(c, vSource);
+      }
+      if (!Number.isFinite(price)) return null;
+      const key = formatPeriodKeyForMode(c.openTimeMs, period, dayMode);
+      if (key !== currentKey) {
+        currentKey = key;
+        cumVol = 0;
+        vwapMean = 0;
+        weightedM2 = 0;
+      }
+      const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
+      if (vol > 0) {
+        const nextCumVol = cumVol + vol;
+        const delta = price - vwapMean;
+        vwapMean += (vol / nextCumVol) * delta;
+        weightedM2 += vol * delta * (price - vwapMean);
+        cumVol = nextCumVol;
+      }
+    }
+
+    const lineByKey = new Map(fullResult.lines.map((l) => [l.key, l.data]));
+    return {
+      kind: 'vwap',
+      source: vSource,
+      isHeikin: vIsHeikin,
+      period,
+      dayMode,
+      bands: config.bands,
+      currentKey,
+      cumVol,
+      vwapMean,
+      weightedM2,
+      prevHaOpen,
+      prevHaClose,
+      vwap: mainLine.slice(0, -1),
+      upper1: (lineByKey.get('upper1') ?? []).slice(0, -1),
+      lower1: (lineByKey.get('lower1') ?? []).slice(0, -1),
+      upper2: (lineByKey.get('upper2') ?? []).slice(0, -1),
+      lower2: (lineByKey.get('lower2') ?? []).slice(0, -1),
+      upper3: (lineByKey.get('upper3') ?? []).slice(0, -1),
+      lower3: (lineByKey.get('lower3') ?? []).slice(0, -1),
+    };
+  }
+
+  if (typeId === 'adx') {
+    const p = Math.max(1, Math.min(100, Math.floor(config.params?.period ?? 14)));
+    if (n < Math.max(4, 2 * p + 1)) return null;
+    const adxL = fullResult.lines[0]?.data;
+    const pL = fullResult.lines[1]?.data;
+    const mL = fullResult.lines[2]?.data;
+    if (!adxL || !pL || !mL || adxL.length === 0) return null;
+    let smoothedTr = 0;
+    let smoothedPlusDm = 0;
+    let smoothedMinusDm = 0;
+    for (let i = 1; i <= p; i++) {
+      const c = candles[i];
+      const prev = candles[i - 1];
+      const upMove = c.high - prev.high;
+      const downMove = prev.low - c.low;
+      smoothedPlusDm += upMove > downMove && upMove > 0 && Number.isFinite(upMove) ? upMove : 0;
+      smoothedMinusDm += downMove > upMove && downMove > 0 && Number.isFinite(downMove) ? downMove : 0;
+      const rawTr = Math.max(c.high - c.low, Math.abs(c.high - prev.close), Math.abs(c.low - prev.close));
+      smoothedTr += Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
+    }
+    for (let i = p + 1; i <= cpIdx; i++) {
+      const c = candles[i];
+      const prev = candles[i - 1];
+      const upMove = c.high - prev.high;
+      const downMove = prev.low - c.low;
+      const pDm = upMove > downMove && upMove > 0 && Number.isFinite(upMove) ? upMove : 0;
+      const mDm = downMove > upMove && downMove > 0 && Number.isFinite(downMove) ? downMove : 0;
+      const rawTr = Math.max(c.high - c.low, Math.abs(c.high - prev.close), Math.abs(c.low - prev.close));
+      const trVal = Number.isFinite(rawTr) && rawTr > 0 ? rawTr : 0;
+      smoothedTr = smoothedTr - smoothedTr / p + trVal;
+      smoothedPlusDm = smoothedPlusDm - smoothedPlusDm / p + pDm;
+      smoothedMinusDm = smoothedMinusDm - smoothedMinusDm / p + mDm;
+    }
+    const adxThroughN2 = adxL.slice(0, -1);
+    return {
+      kind: 'adx',
+      p,
+      smoothedTr,
+      smoothedPlusDm,
+      smoothedMinusDm,
+      adx: adxThroughN2[adxThroughN2.length - 1].value,
+      prevHigh: candles[cpIdx].high,
+      prevLow: candles[cpIdx].low,
+      prevClose: candles[cpIdx].close,
+      adxLine: adxThroughN2,
+      plusDi: pL.slice(0, -1),
+      minusDi: mL.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'obv') {
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length !== n) return null;
+    const throughN2 = baseLine.slice(0, -1);
+    return {
+      kind: 'obv',
+      obv: throughN2[throughN2.length - 1].value,
+      prevClose: candles[cpIdx].close,
+      data: throughN2,
+    };
+  }
+
+  if (typeId === 'pivot') {
+    const sessionMode = resolveSessionDayMode(
+      config.resetTimezone,
+      context?.provider ?? candles[0]?.provider,
+      context?.symbol ?? candles[0]?.symbol,
+      context?.instrumentId ?? candles[0]?.instrumentId,
+    );
+    const pL = fullResult.lines[0]?.data;
+    const r1L = fullResult.lines[1]?.data;
+    const s1L = fullResult.lines[2]?.data;
+    const r2L = fullResult.lines[3]?.data;
+    const s2L = fullResult.lines[4]?.data;
+    if (!pL || !r1L || !s1L || !r2L || !s2L || pL.length !== n) return null;
+    const lastDayKey = formatSessionDayKeyForMode(candles[cpIdx].openTimeMs, sessionMode);
+    const firstDayKey = formatSessionDayKeyForMode(candles[0].openTimeMs, sessionMode);
+    if (lastDayKey === firstDayKey) return null; // Single-day dataset still depends on current day high/low
+    if (formatSessionDayKeyForMode(candles[n - 1].openTimeMs, sessionMode) !== lastDayKey) return null;
+    const idxLast = n - 1;
+    return {
+      kind: 'pivot',
+      sessionMode,
+      lastDayKey,
+      todayLevels: {
+        p: pL[idxLast].value,
+        r1: r1L[idxLast].value,
+        s1: s1L[idxLast].value,
+        r2: r2L[idxLast].value,
+        s2: s2L[idxLast].value,
+      },
+      pivot: pL.slice(0, -1),
+      r1: r1L.slice(0, -1),
+      s1: s1L.slice(0, -1),
+      r2: r2L.slice(0, -1),
+      s2: s2L.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'hma') {
+    const p = Math.max(2, Math.min(500, Math.floor(config.params?.period ?? 20)));
+    const sqrtP = Math.max(1, Math.round(Math.sqrt(p)));
+    const suffixLen = p + sqrtP;
+    if (n < Math.max(4, suffixLen + 1)) return null;
+    const baseLine = fullResult.lines[0]?.data;
+    if (!baseLine || baseLine.length < 2) return null;
+    const { haSeries, prevHaOpen, prevHaClose } = computeSourceThrough(cpIdx);
+    return {
+      kind: 'hma',
+      p,
+      suffixLen,
+      source,
+      isHeikin,
+      ...(isHeikin ? { haSeries } : {}),
+      prevHaOpen,
+      prevHaClose,
+      data: baseLine.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'stoch') {
+    const kp = Math.max(1, Math.min(200, Math.floor(config.params?.kPeriod ?? 14)));
+    const dp = Math.max(1, Math.min(50, Math.floor(config.params?.dPeriod ?? 3)));
+    const sk = Math.max(1, Math.min(50, Math.floor(config.params?.smoothK ?? 3)));
+    const suffixLen = kp + dp + sk;
+    if (n < Math.max(4, suffixLen + 1)) return null;
+    const kL = fullResult.lines[0]?.data;
+    const dL = fullResult.lines[1]?.data;
+    if (!kL || !dL || dL.length < 2) return null;
+    return {
+      kind: 'stoch',
+      kp,
+      dp,
+      sk,
+      suffixLen,
+      k: kL.slice(0, -1),
+      d: dL.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'ichimoku') {
+    const tp = Math.max(1, Math.floor(config.params?.tenkanPeriod ?? config.params?.conversionPeriod ?? 9));
+    const kp = Math.max(1, Math.floor(config.params?.kijunPeriod ?? config.params?.basePeriod ?? 26));
+    const sbp = Math.max(1, Math.floor(config.params?.senkouBPeriod ?? config.params?.spanBPeriod ?? 52));
+    if (n < Math.max(4, Math.max(tp, kp, sbp) + 2)) return null;
+    const tenkan = fullResult.lines[0]?.data;
+    const kijun = fullResult.lines[1]?.data;
+    const spanA = fullResult.lines[2]?.data;
+    const spanB = fullResult.lines[3]?.data;
+    const chikou = fullResult.lines[4]?.data;
+    if (!tenkan || !kijun || !spanA || !spanB || !chikou || chikou.length === 0) return null;
+    return {
+      kind: 'ichimoku',
+      tp,
+      kp,
+      sbp,
+      tenkan: tenkan.slice(0, -1),
+      kijun: kijun.slice(0, -1),
+      spanA,
+      spanB,
+      chikou,
+    };
+  }
+
+  if (typeId === 'pace_of_tape') {
+    const lookback = Math.max(5, Math.min(100, Math.round(config.params?.lookback ?? config.params?.period ?? 20)));
+    const mL = fullResult.lines[0]?.data;
+    const tL = fullResult.lines[1]?.data;
+    if (!mL || !tL || mL.length !== n) return null;
+    return {
+      kind: 'pace_of_tape',
+      lookback,
+      main: mL.slice(0, -1),
+      threshold: tL.slice(0, -1),
+    };
+  }
+
+  if (typeId === 'bar_delta') {
+    const cArr = fullResult.candles?.[0]?.data;
+    const zL = fullResult.lines[0]?.data;
+    if (!cArr || !zL || cArr.length !== n) return null;
+    return {
+      kind: 'bar_delta',
+      upColor: config.upColor || '#089981',
+      downColor: config.downColor || '#F23645',
+      zeroLine: zL.slice(0, -1),
+      candles: cArr.slice(0, -1),
+    };
+  }
+
+  return null;
+}
+
+export function computeIndicatorSeries(
+  candles: readonly CanonicalCandle[],
+  config: IndicatorConfig,
+  context?: IndicatorComputeContext,
+): ComputedIndicatorSeries | null {
+  if (!config.enabled || candles.length === 0) {
+    return null;
+  }
+  if (context?.timeframe && !isIndicatorVisibleForTimeframe(config, context.timeframe)) {
+    return null;
+  }
+
+  const mtfTf = config.mtfTimeframe;
+  const isMtfActive = Boolean(mtfTf && mtfTf !== 'chart' && mtfTf in MTF_TIMEFRAME_DURATION_MS);
+  const typeId = resolveIndicatorTypeId(config);
+  if (typeId === 'bar_statistics') {
+    return null;
+  }
+
+  const n = candles.length;
+  const cacheContextProvider = context?.provider ?? candles[0]?.provider ?? '';
+  const cacheContextSymbol = context?.symbol ?? candles[0]?.symbol ?? '';
+  const cacheContextInstId = context?.instrumentId ?? candles[0]?.instrumentId ?? '';
+  const cacheContextTf = context?.timeframe ?? candles[0]?.timeframe ?? '';
+  const cacheKey = isMtfActive
+    ? ''
+    : JSON.stringify([
+        config.id,
+        typeId,
+        config.name ?? '',
+        config.source ?? '',
+        config.period ?? '',
+        config.resetTimezone ?? '',
+        config.plotType ?? '',
+        config.color ?? '',
+        config.lineWidth ?? '',
+        config.lineStyle ?? '',
+        config.upColor ?? '',
+        config.downColor ?? '',
+        config.showName ?? '',
+        config.showLastValue ?? '',
+        config.params ?? null,
+        config.bands
+          ? [
+              config.bands.band1Enabled,
+              config.bands.band1Mult,
+              config.bands.band1Color,
+              config.bands.band1Width,
+              config.bands.band1Style,
+              config.bands.band2Enabled,
+              config.bands.band2Mult,
+              config.bands.band2Color,
+              config.bands.band2Width,
+              config.bands.band2Style,
+              config.bands.band3Enabled,
+              config.bands.band3Mult,
+              config.bands.band3Color,
+              config.bands.band3Width,
+              config.bands.band3Style,
+            ]
+          : null,
+        cacheContextProvider,
+        cacheContextTf,
+        cacheContextInstId || cacheContextSymbol,
+      ]);
+
+  if (!isMtfActive && n >= 4) {
+    const cached = indicatorIncrementalCache.get(cacheKey);
+    if (
+      cached &&
+      (context?.datasetGen === undefined || cached.datasetGen === context.datasetGen)
+    ) {
+      const prefixMatches = cached.sampleIndices.every((idx, sIdx) =>
+        matchesCandleSnap(candles[idx], cached.sampleSnaps[sIdx]),
+      );
+      if (prefixMatches) {
+        if (n === cached.sourceLen) {
+          if (matchesCandleSnap(candles[n - 1], cached.tailSnap)) {
+            return cloneResultWithArrays(cached.lastResult);
+          }
+          const updatedTail = advanceCheckpointAndBuildResult(cached.cp, candles, n - 1, config, false);
+          if (updatedTail) {
+            cached.tailSnap = captureCandleSnap(candles[n - 1]);
+            cached.lastResult = updatedTail;
+            // LRU touch
+            indicatorIncrementalCache.delete(cacheKey);
+            indicatorIncrementalCache.set(cacheKey, cached);
+            return updatedTail;
+          }
+        } else if (
+          n === cached.sourceLen + 1 &&
+          cached.cp.kind !== 'ichimoku' &&
+          matchesCandleSnap(candles[n - 2], cached.tailSnap) &&
+          toUtcSec(candles[n - 1].openTimeMs) > toUtcSec(candles[n - 2].openTimeMs)
+        ) {
+          // Bar rollover: commit formerly live bar `n - 2` into checkpoint in O(1), then evaluate `n - 1`
+          advanceCheckpointAndBuildResult(cached.cp, candles, n - 2, config, true);
+          const updatedRollover = advanceCheckpointAndBuildResult(cached.cp, candles, n - 1, config, false);
+          if (updatedRollover) {
+            const nextIndices = getPrefixSampleIndices(n - 2);
+            cached.sourceLen = n;
+            cached.sampleIndices = nextIndices;
+            cached.sampleSnaps = nextIndices.map((idx) => captureCandleSnap(candles[idx]));
+            cached.tailSnap = captureCandleSnap(candles[n - 1]);
+            cached.lastResult = updatedRollover;
+            indicatorIncrementalCache.delete(cacheKey);
+            indicatorIncrementalCache.set(cacheKey, cached);
+            return updatedRollover;
+          }
+        }
+      }
+    }
+  }
+
+  const fullResult = computeIndicatorSeriesUncached(candles, config, context, typeId);
+  if (!fullResult) return null;
+
+  if (!isMtfActive && n >= 4) {
+    const cp = buildIncrementalCheckpoint(typeId, candles, config, context, fullResult);
+    if (cp) {
+      if (indicatorIncrementalCache.size >= MAX_INCREMENTAL_CACHE_ENTRIES) {
+        const oldestKey = indicatorIncrementalCache.keys().next().value;
+        if (oldestKey !== undefined) indicatorIncrementalCache.delete(oldestKey);
+      }
+      const sampleIndices = getPrefixSampleIndices(n - 2);
+      indicatorIncrementalCache.set(cacheKey, {
+        sourceLen: n,
+        datasetGen: context?.datasetGen,
+        sampleIndices,
+        sampleSnaps: sampleIndices.map((idx) => captureCandleSnap(candles[idx])),
+        tailSnap: captureCandleSnap(candles[n - 1]),
+        lastResult: fullResult,
+        cp,
+      });
+    }
+  }
+
+  return fullResult;
+}
+
+function computeIndicatorSeriesUncached(
+  candles: readonly CanonicalCandle[],
+  config: IndicatorConfig,
+  context: IndicatorComputeContext | undefined,
+  typeId: IndicatorTypeId,
+): ComputedIndicatorSeries | null {
+  // Multi-Timeframe (MTF) higher-timeframe resampling & causal step-projection
+  const mtfTf = config.mtfTimeframe;
+  if (mtfTf && mtfTf !== 'chart' && mtfTf in MTF_TIMEFRAME_DURATION_MS) {
+    const targetMs = MTF_TIMEFRAME_DURATION_MS[mtfTf];
+    const baseMs = inferBaseTimeframeMs(candles, context?.timeframe ?? candles[0]?.timeframe);
+    if (targetMs > baseMs) {
+      const htfCandles = resampleCandlesToMtf(candles, mtfTf);
+      if (htfCandles.length >= 2) {
+        const htfComputed = computeIndicatorSeries(
+          htfCandles,
+          { ...config, mtfTimeframe: 'chart', visibility: undefined },
+          { ...context, timeframe: mtfTf, datasetGen: undefined },
+        );
+        if (!htfComputed) return null;
+        return {
+          ...htfComputed,
+          label: `${htfComputed.label} [${mtfTf}]`,
+          lines: htfComputed.lines.map((line) => ({
+            ...line,
+            data: sanitizeLinePoints(projectPointsToBaseTimes(line.data, candles)),
+          })),
+          histograms: htfComputed.histograms?.map((hist) => ({
+            ...hist,
+            data: projectPointsToBaseTimes(hist.data, candles),
+          })),
+          candles: htfComputed.candles?.map((cs) => ({
+            ...cs,
+            data: projectPointsToBaseTimes(cs.data, candles),
+          })),
+        };
+      }
+    }
+  }
+  const color = config.color || '#2962FF';
+  const mainWidth = clampLineWidth(config.lineWidth, 2);
+  const mainStyle = normalizeLineStyle(config.lineStyle, 'solid');
+  const mainDashed = mainStyle === 'dashed' || mainStyle === 'dotted';
 
   if (typeId === 'sma') {
     const period = config.params?.period ?? 20;
@@ -2115,9 +4105,9 @@ export function computeIndicatorSeries(
     };
   }
   if (typeId === 'ichimoku') {
-    const tenkan = config.params?.tenkanPeriod ?? 9;
-    const kijun = config.params?.kijunPeriod ?? 26;
-    const senkouB = config.params?.senkouBPeriod ?? 52;
+    const tenkan = config.params?.tenkanPeriod ?? config.params?.conversionPeriod ?? 9;
+    const kijun = config.params?.kijunPeriod ?? config.params?.basePeriod ?? 26;
+    const senkouB = config.params?.senkouBPeriod ?? config.params?.spanBPeriod ?? 52;
     const displacement = config.params?.displacement;
     const res = calculateIchimokuSeries(candles, tenkan, kijun, senkouB, displacement);
     const tenkanColor = color !== '#3B82F6' ? color : '#06B6D4';
@@ -2158,6 +4148,8 @@ export function computeIndicatorSeries(
     const res = calculatePivotPoints(candles, {
       resetTimezone: config.resetTimezone,
       provider: context?.provider,
+      symbol: context?.symbol,
+      instrumentId: context?.instrumentId,
     });
     return {
       id: config.id,
@@ -2175,7 +4167,7 @@ export function computeIndicatorSeries(
   }
   if (typeId === 'cvd') {
     const resetOnSession = (config.params?.resetSession ?? 1) === 1;
-    const sessionTimezone = config.resetTimezone || 'UTC';
+    const sessionTimezone = config.resetTimezone;
     const detectDivergence = (config.params?.detectDivergence ?? 0) === 1;
     const detectHidden = (config.params?.detectHidden ?? 1) === 1;
     const lookback = config.params?.lookback ?? 5;
@@ -2186,6 +4178,8 @@ export function computeIndicatorSeries(
       resetOnSession,
       sessionTimezone,
       provider: context?.provider,
+      symbol: context?.symbol,
+      instrumentId: context?.instrumentId,
       detectDivergence,
       detectHidden,
       lookback,

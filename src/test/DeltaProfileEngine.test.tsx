@@ -483,6 +483,7 @@ describe('Delta Profile Settings Modal and Quick Toolbar', () => {
       vdpSettings: { ...DEFAULT_VDP_SETTINGS, enabled: false },
     });
     const { unmount } = render(<IndicatorsModal />);
+    fireEvent.click(screen.getByTestId('indicators-pill-delta_profiles'));
     const dpRow = screen.getByTestId('script-row-delta_profile');
     expect(dpRow).toBeInTheDocument();
     fireEvent.click(dpRow);

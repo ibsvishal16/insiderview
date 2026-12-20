@@ -19,11 +19,22 @@
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
 import { DukascopyBi5TickClient } from './dukascopy-bi5-ticks';
 import {
+  alignForexMultiHourBucketOpenMs,
+  getForexNyTradingDayStartMs,
+  isAlignedForexMultiHourOpenMs,
+  isForexCrypto247Symbol,
   isForexMarketClosedAtMs,
+  isForexMultiHourIntervalMs,
   isGapPurelyForexWeekend,
   sanitizeForexSeriesCandles,
 } from './forex-session-utils';
-import { parseCanonicalTimeframe, resampleStoredCandles } from './timeframe-utils';
+import {
+  type BucketScheduleMode,
+  alignTimeframeBucketOpenMs,
+  computeTimeframeBucketCloseMs,
+  parseCanonicalTimeframe,
+  resampleStoredCandles,
+} from './timeframe-utils';
 import type {
   CatalogInstrument,
   FeedCandleRequest,
@@ -146,7 +157,7 @@ const TIMEFRAME_PLANS: Record<string, TimeframeFetchPlan> = {
   '30m': { dukascopyInterval: '30MIN', binanceInterval: '30m', maxLookbackMs: 365 * 86_400_000, sourceBucketMs: 1_800_000, targetBucketMs: 1_800_000, needsResample: false },
   '1h': { dukascopyInterval: '1HOUR', binanceInterval: '1h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 3_600_000, needsResample: false },
   '2h': { dukascopyInterval: '1HOUR', binanceInterval: '2h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 7_200_000, needsResample: true },
-  '4h': { dukascopyInterval: '4HOUR', binanceInterval: '4h', maxLookbackMs: 1000 * 86_400_000, sourceBucketMs: 14_400_000, targetBucketMs: 14_400_000, needsResample: false },
+  '4h': { dukascopyInterval: '1HOUR', binanceInterval: '4h', maxLookbackMs: 1000 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 14_400_000, needsResample: true },
   '6h': { dukascopyInterval: '1HOUR', binanceInterval: '6h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 21_600_000, needsResample: true },
   '8h': { dukascopyInterval: '1HOUR', binanceInterval: '8h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 28_800_000, needsResample: true },
   '12h': { dukascopyInterval: '1HOUR', binanceInterval: '12h', maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: 43_200_000, needsResample: true },
@@ -198,7 +209,7 @@ function resolveExnessPlan(timeframe: string): TimeframeFetchPlan | null {
   }
   if (unit === 'h') {
     if (count % 4 === 0) {
-      return { dukascopyInterval: '4HOUR', binanceInterval: '4h', binanceSourceBucketMs: 14_400_000, binanceNeedsResample: count !== 4, maxLookbackMs: 1000 * 86_400_000, sourceBucketMs: 14_400_000, targetBucketMs: durationMs, needsResample: count !== 4 };
+      return { dukascopyInterval: '1HOUR', binanceInterval: '4h', binanceSourceBucketMs: 14_400_000, binanceNeedsResample: count !== 4, maxLookbackMs: 1000 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: durationMs, needsResample: count !== 1 };
     }
     return { dukascopyInterval: '1HOUR', binanceInterval: '1h', binanceSourceBucketMs: 3_600_000, binanceNeedsResample: count !== 1, maxLookbackMs: 700 * 86_400_000, sourceBucketMs: 3_600_000, targetBucketMs: durationMs, needsResample: count !== 1 };
   }
@@ -275,8 +286,32 @@ function resampleCandles(
   targetTimeframe: string,
   bucketMs: number,
   nowMs: number,
+  scheduleMode: BucketScheduleMode = 'UTC',
 ): StoredCandle[] {
-  return resampleStoredCandles(candles, targetTimeframe, bucketMs, nowMs, 0);
+  return resampleStoredCandles(candles, targetTimeframe, bucketMs, nowMs, 0, scheduleMode);
+}
+
+function resolveDukascopySourceBucketTiming(
+  openTimeMs: number,
+  sourceTf: string,
+  sourceBucketMs: number,
+  nowMs: number,
+  isForexNy: boolean,
+): { bucketOpenMs: number; isComplete: boolean } {
+  const scheduleMode: BucketScheduleMode = isForexNy ? 'FOREX_NY' : 'UTC';
+  const bucketOpenMs =
+    sourceBucketMs <= 86_400_000
+      ? isForexNy && sourceBucketMs === 86_400_000
+        ? alignTimeframeBucketOpenMs(openTimeMs, '1D', 86_400_000, 0, 'FOREX_NY')
+        : isForexNy && isForexMultiHourIntervalMs(sourceBucketMs)
+          ? alignForexMultiHourBucketOpenMs(openTimeMs, sourceBucketMs)
+          : Math.floor(openTimeMs / sourceBucketMs) * sourceBucketMs
+      : openTimeMs;
+  const closeMs = computeTimeframeBucketCloseMs(bucketOpenMs, sourceTf, sourceBucketMs, scheduleMode);
+  return {
+    bucketOpenMs,
+    isComplete: closeMs < nowMs,
+  };
 }
 
 interface CachedPollEntry {
@@ -304,12 +339,25 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
   >();
   private readonly pollCache = new Map<string, CachedPollEntry>();
   private readonly formingPeriodCache = new Map<string, { periodStartMs: number; candle: StoredCandle; fetchedAtMs: number }>();
+  private readonly recent1mTailCache = new Map<string, { candles: StoredCandle[]; fetchedAtMs: number; startMs: number }>();
+  private readonly closedSourceCache = new Map<
+    string,
+    { candles: StoredCandle[]; latestSourceOpenMs: number; fetchedAtMs: number; maxResampleRows: number }
+  >();
   private readonly inFlightRequests = new Map<string, Promise<StoredCandle[]>>();
+  private readonly inFlight1mTail = new Map<
+    string,
+    { startMs: number; endMs: number; allow15mFallback: boolean; promise: Promise<StoredCandle[]> }
+  >();
+  private readonly inFlightClosedSource = new Map<
+    string,
+    { minRows: number; promise: Promise<StoredCandle[]> }
+  >();
   private readonly swissquoteInFlight = new Map<string, Promise<StoredCandle[] | null>>();
   private readonly swissquoteBboInFlight = new Map<string, Promise<{ bid: number; ask: number } | null>>();
   private dukascopyActiveRequests = 0;
-  private readonly dukascopyHighQueue: Array<() => void> = [];
-  private readonly dukascopyLowQueue: Array<() => void> = [];
+  private readonly dukascopyHighQueue: Array<{ resolve: () => void; reject: (err: unknown) => void; signal?: AbortSignal; cleanup?: () => void }> = [];
+  private readonly dukascopyLowQueue: Array<{ resolve: () => void; reject: (err: unknown) => void; signal?: AbortSignal; cleanup?: () => void }> = [];
   private readonly maxDukascopyConcurrency: number;
   private lastDukascopyRequestStartMs = 0;
   private dukascopyMinLowSpacingMs = 4_200;
@@ -329,6 +377,9 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     this.dukascopy429Streak = 0;
     this.dukascopyCleanStreak = 0;
     this.dukascopyMinLowSpacingMs = 4_200;
+    this.recent1mTailCache.clear();
+    this.closedSourceCache.clear();
+    this.formingPeriodCache.clear();
   }
 
   public getDukascopyRateLimitRemainingMs(nowMs = Date.now()): number {
@@ -386,8 +437,9 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         : DEFAULT_MIN_POLL_INTERVAL_MS;
     this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init));
     this.hasCustomFetchFn = typeof options.fetchFn === 'function';
-    // Strict single-flight serialization against real freeserv.dukascopy.com prevents burst 429 collisions
-    this.maxDukascopyConcurrency = this.hasCustomFetchFn ? 2 : 1;
+    // Allow 2 concurrent requests so high-priority chart switches overlap base OHLC + 1m tail stitch in parallel
+    // while keeping background low-priority sync strictly serialized to avoid burst 429 collisions.
+    this.maxDukascopyConcurrency = 2;
     this.bi5Client = new DukascopyBi5TickClient({
       fetchFn: this.fetchFn,
       timeoutMs: Math.min(8_000, this.timeoutMs),
@@ -823,7 +875,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
 
       if (out.length === 0) return null;
       const finalBars = binanceNeedsResample
-        ? resampleCandles(out, req.timeframe, plan.targetBucketMs, nowMs).slice(-limit)
+        ? resampleCandles(out, req.timeframe, plan.targetBucketMs, nowMs, 'UTC').slice(-limit)
         : out.slice(-limit);
       const last = finalBars[finalBars.length - 1];
       this.lastQuotes.set(target.instrumentId, {
@@ -839,6 +891,9 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
   }
 
   public async fetchCandles(req: FeedCandleRequest): Promise<StoredCandle[]> {
+    if (req.signal?.aborted) {
+      throw this.createAbortError();
+    }
     const target = resolveExnessTarget(req.instrumentId || req.symbol);
     const def = target.definition;
     if (!def) {
@@ -866,13 +921,27 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       req.timeframe === '1M' || req.timeframe === '1W' || req.timeframe === '1w'
         ? Math.max(baseLiveTtlMs, 60_000)
         : baseLiveTtlMs;
-    if (isLivePoll && !def.binanceSpotSymbol) {
+    if (isLivePoll && !def.binanceSpotSymbol && !req.forceRefresh) {
       const cached = this.pollCache.get(cacheKey);
       const isDukaRateLimited = this.getDukascopyRateLimitRemainingMs() > 0;
+      const nowPollMs = Date.now();
+      const expectedDailyOpenMs =
+        plan.targetBucketMs === 86_400_000 && !isForexMarketClosedAtMs(nowPollMs, target.symbol)
+          ? alignTimeframeBucketOpenMs(
+              nowPollMs,
+              req.timeframe,
+              86_400_000,
+              0,
+              isForexCrypto247Symbol(target.symbol) ? 'UTC' : 'FOREX_NY',
+            )
+          : 0;
+      const cachedLastOpenMs = cached && cached.candles.length > 0 ? cached.candles[cached.candles.length - 1].openTimeMs : 0;
+      const staleMissingTodayDaily = expectedDailyOpenMs > 0 && cachedLastOpenMs < expectedDailyOpenMs;
       const cacheFresh =
         cached &&
-        ((effectivePollTtlMs > 0 && Date.now() - cached.fetchedAtMs < effectivePollTtlMs) ||
-          (isDukaRateLimited && Date.now() - cached.fetchedAtMs < 30 * 60_000));
+        !staleMissingTodayDaily &&
+        ((effectivePollTtlMs > 0 && nowPollMs - cached.fetchedAtMs < effectivePollTtlMs) ||
+          (isDukaRateLimited && nowPollMs - cached.fetchedAtMs < 30 * 60_000));
       if (cacheFresh && cached) {
         if (def.swissquotePair && cached.candles.length > 0) {
           const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, cached.candles);
@@ -884,17 +953,21 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       }
     }
 
-    // Deduplicate concurrent identical requests
-    const existingFlight = this.inFlightRequests.get(cacheKey);
+    // Deduplicate concurrent identical requests (when caller does not force refresh or isolate an abortable stream)
+    const existingFlight = !req.forceRefresh && !req.signal ? this.inFlightRequests.get(cacheKey) : undefined;
     if (existingFlight) {
       const res = await existingFlight;
       return res.slice(-limit);
     }
 
     const promise = this.executeFetchCandles(target, def, req, plan, limit, isLivePoll, cacheKey).finally(() => {
-      this.inFlightRequests.delete(cacheKey);
+      if (this.inFlightRequests.get(cacheKey) === promise) {
+        this.inFlightRequests.delete(cacheKey);
+      }
     });
-    this.inFlightRequests.set(cacheKey, promise);
+    if (!req.forceRefresh && !req.signal) {
+      this.inFlightRequests.set(cacheKey, promise);
+    }
     return await promise;
   }
 
@@ -1029,14 +1102,26 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         return null;
       }
 
+      const isForexNy = !isForexCrypto247Symbol(target.symbol);
+      // Do not stitch live ticks onto stale pre-fix off-grid (UTC-midnight) Forex multi-hour cache rows.
+      if (
+        isForexNy &&
+        isForexMultiHourIntervalMs(plan.targetBucketMs) &&
+        !isAlignedForexMultiHourOpenMs(last.openTimeMs, plan.targetBucketMs)
+      ) {
+        return null;
+      }
+
       let currentBucketOpen =
         plan.targetBucketMs <= 86_400_000
-          ? Math.floor(nowMs / plan.targetBucketMs) * plan.targetBucketMs
+          ? isForexNy && (plan.targetBucketMs === 86_400_000 || isForexMultiHourIntervalMs(plan.targetBucketMs))
+            ? alignTimeframeBucketOpenMs(nowMs, timeframe, plan.targetBucketMs, 0, 'FOREX_NY')
+            : Math.floor(nowMs / plan.targetBucketMs) * plan.targetBucketMs
           : last.openTimeMs;
 
       // On Sunday evening after NY 17:00 open, roll live 1D candle onto Monday 00:00 UTC
       // so we never create a tiny 2-hour Sunday daily candle (matches TradingView 5-day NY-close bars).
-      if (plan.targetBucketMs === 86_400_000 && new Date(currentBucketOpen).getUTCDay() === 0) {
+      if (isForexNy && plan.targetBucketMs === 86_400_000 && new Date(currentBucketOpen).getUTCDay() === 0) {
         currentBucketOpen += 86_400_000;
       }
 
@@ -1085,7 +1170,20 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     return sqPromise;
   }
 
-  private async withDukascopySlot<T>(priority: 'high' | 'low', fn: () => Promise<T>): Promise<T> {
+  private createAbortError(): Error {
+    const err = new Error('Exness request aborted (superseded)');
+    err.name = 'AbortError';
+    return err;
+  }
+
+  private async withDukascopySlot<T>(
+    priority: 'high' | 'low',
+    fn: () => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    if (signal?.aborted) {
+      throw this.createAbortError();
+    }
     // Low-priority background sync runs strictly serially (only when 0 active requests) so it NEVER
     // collides with live chart switches or bursts 2 simultaneous connections into freeserv.dukascopy.com.
     const canAcquireNow =
@@ -1096,24 +1194,59 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     if (canAcquireNow) {
       this.dukascopyActiveRequests += 1;
     } else {
-      await new Promise<void>((resolve) => {
-        if (priority === 'high') {
-          this.dukascopyHighQueue.push(resolve);
-        } else {
-          this.dukascopyLowQueue.push(resolve);
+      await new Promise<void>((resolve, reject) => {
+        const queue = priority === 'high' ? this.dukascopyHighQueue : this.dukascopyLowQueue;
+        const entry: { resolve: () => void; reject: (err: unknown) => void; signal?: AbortSignal; cleanup?: () => void } = {
+          resolve: () => {
+            entry.cleanup?.();
+            resolve();
+          },
+          reject: (err: unknown) => {
+            entry.cleanup?.();
+            reject(err);
+          },
+          signal,
+        };
+        if (signal) {
+          const onAbort = () => {
+            const idx = queue.indexOf(entry);
+            if (idx >= 0) {
+              queue.splice(idx, 1);
+              entry.reject(this.createAbortError());
+            }
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          entry.cleanup = () => signal.removeEventListener('abort', onAbort);
         }
+        queue.push(entry);
       });
       // Slot ownership was already transferred atomically by the releasing finally block.
     }
 
+    if (signal?.aborted) {
+      const nextHigh = this.dukascopyHighQueue.shift();
+      if (nextHigh) {
+        nextHigh.resolve();
+      } else if (this.dukascopyActiveRequests === 1 && this.dukascopyLowQueue.length > 0) {
+        this.dukascopyLowQueue.shift()!.resolve();
+      } else {
+        this.dukascopyActiveRequests = Math.max(0, this.dukascopyActiveRequests - 1);
+      }
+      throw this.createAbortError();
+    }
+
     try {
-      // Global polite inter-request pacing against freeserv.dukascopy.com (skipped in unit tests with custom fetchFn)
+      // High-priority chart switches use a brief 150ms stagger so parallel base + 1m tail overlap cleanly;
+      // background low-priority polls preserve strict multi-second AIMD spacing against freeserv.dukascopy.com.
       if (!this.hasCustomFetchFn && this.lastDukascopyRequestStartMs > 0) {
-        const minSpacingMs = priority === 'low' ? this.dukascopyMinLowSpacingMs : 1_100;
+        const minSpacingMs = priority === 'low' ? this.dukascopyMinLowSpacingMs : 150;
         const elapsed = Date.now() - this.lastDukascopyRequestStartMs;
         if (elapsed < minSpacingMs) {
           await new Promise((r) => setTimeout(r, minSpacingMs - elapsed));
         }
+      }
+      if (signal?.aborted) {
+        throw this.createAbortError();
       }
       this.lastDukascopyRequestStartMs = Date.now();
       return await fn();
@@ -1121,10 +1254,10 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       // Atomically hand off the slot to the next eligible waiter without transiently dropping active count
       const nextHigh = this.dukascopyHighQueue.shift();
       if (nextHigh) {
-        nextHigh();
+        nextHigh.resolve();
       } else if (this.dukascopyActiveRequests === 1 && this.dukascopyLowQueue.length > 0) {
         const nextLow = this.dukascopyLowQueue.shift()!;
-        nextLow();
+        nextLow.resolve();
       } else {
         this.dukascopyActiveRequests = Math.max(0, this.dukascopyActiveRequests - 1);
       }
@@ -1138,6 +1271,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     chunkLimit: number;
     priority: 'high' | 'low';
     offerSide?: 'B' | 'A';
+    signal?: AbortSignal;
   }): Promise<Array<[number, number, number, number, number, number]>> {
     const qs = new URLSearchParams({
       path: 'chart/json3',
@@ -1189,8 +1323,13 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       const maxAttempts = this.hasCustomFetchFn ? 1 : 2;
       for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
         for (const baseUrl of orderedUrls) {
+          if (params.signal?.aborted) {
+            throw this.createAbortError();
+          }
           const url = `${baseUrl}/2.0/index.php?${qs.toString()}`;
           const controller = new AbortController();
+          const onCallerAbort = () => controller.abort();
+          params.signal?.addEventListener('abort', onCallerAbort, { once: true });
           const timer = setTimeout(() => controller.abort(), this.timeoutMs);
           try {
             const res = await this.fetchFn(url, {
@@ -1252,6 +1391,9 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
             this.status.endpoint = baseUrl;
             return parsed as Array<[number, number, number, number, number, number]>;
           } catch (err) {
+            if (params.signal?.aborted) {
+              throw this.createAbortError();
+            }
             lastErr = err instanceof Error ? err : new Error(String(err));
             // NEVER retry immediately on HTTP 429 — break cleanly so the cooldown can expire!
             if (this.isRateLimitErrorMessage(lastErr.message) || this.getDukascopyRateLimitRemainingMs() > 0) {
@@ -1262,11 +1404,420 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
             }
           } finally {
             clearTimeout(timer);
+            params.signal?.removeEventListener('abort', onCallerAbort);
           }
         }
       }
       throw lastErr ?? new Error('Exness Dukascopy ECN candle fetch failed');
-    });
+    }, params.signal);
+  }
+
+  private async fetchLive1mStitchCandles(params: {
+    target: ExnessTarget;
+    def: ExnessScriptDefinition;
+    startMs: number;
+    endMs: number;
+    priority: 'high' | 'low';
+    allow15mFallback?: boolean;
+    forceRefresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<StoredCandle[]> {
+    const { target, def, priority } = params;
+    const endMs = params.endMs;
+    // Never pull more than a lightweight 4-hour tail window during active stitch
+    const startMs = Math.max(params.startMs, endMs - 4 * 3_600_000);
+    const plan1m = TIMEFRAME_PLANS['1m'];
+    if (!plan1m || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
+      return [];
+    }
+    if (params.signal?.aborted) {
+      throw this.createAbortError();
+    }
+
+    const cacheKey = target.instrumentId;
+    const tailTtlMs = 15_000;
+    let shared1mBars: StoredCandle[] | null = null;
+    if (!params.forceRefresh) {
+      const cached = this.recent1mTailCache.get(cacheKey);
+      if (
+        cached &&
+        Date.now() - cached.fetchedAtMs < tailTtlMs &&
+        cached.startMs <= startMs
+      ) {
+        shared1mBars = cached.candles;
+      } else {
+        const existingFlight = this.inFlight1mTail.get(cacheKey);
+        if (
+          existingFlight &&
+          existingFlight.startMs <= startMs &&
+          existingFlight.endMs >= endMs - 5_000
+        ) {
+          shared1mBars = await existingFlight.promise;
+        }
+      }
+    }
+
+    // Fetch up to the 4-hour shared tail cap whenever not forceRefresh so subsequent
+    // 15m -> 1h -> 4h -> 1D switches hit recent1mTailCache / inFlight1mTail with zero extra HTTP calls.
+    const desiredSpanMs = !params.forceRefresh
+      ? Math.max(endMs - startMs, 4 * 3_600_000)
+      : endMs - startMs;
+    const lookbackMins = Math.ceil(desiredSpanMs / 60_000) + 5;
+    const chunkLimit = Math.max(10, Math.min(260, lookbackMins));
+    const coveredStartMs = !params.forceRefresh
+      ? Math.min(startMs, endMs - Math.max(0, chunkLimit - 5) * 60_000)
+      : startMs;
+
+    if (shared1mBars === null) {
+      const fetchSharedPromise = (async (): Promise<StoredCandle[]> => {
+        try {
+          const rows = await this.fetchDukascopyChunk({
+            dukascopySymbol: def.dukascopySymbol,
+            dukascopyInterval: '1MIN',
+            endMs,
+            chunkLimit,
+            priority,
+            offerSide: 'B',
+          });
+          const parsed1m = this.parseDukascopyRowsToCandles(
+            rows,
+            target,
+            def,
+            { ...plan1m, binanceSourceBucketMs: 60_000, binanceNeedsResample: false },
+            '1m',
+            endMs,
+            'dukascopy_ecn',
+          );
+          if (parsed1m.length > 0 && !params.forceRefresh) {
+            if (this.recent1mTailCache.size >= 40) {
+              const oldestKey = this.recent1mTailCache.keys().next().value;
+              if (oldestKey !== undefined) this.recent1mTailCache.delete(oldestKey);
+            }
+            const cacheStartMs =
+              parsed1m.length < chunkLimit ? Math.min(coveredStartMs, parsed1m[0].openTimeMs) : parsed1m[0].openTimeMs;
+            this.recent1mTailCache.set(cacheKey, {
+              candles: parsed1m,
+              fetchedAtMs: Date.now(),
+              startMs: cacheStartMs,
+            });
+          }
+          return parsed1m;
+        } catch {
+          return [];
+        }
+      })();
+
+      const flightRecord = {
+        startMs: coveredStartMs,
+        endMs,
+        allow15mFallback: Boolean(params.allow15mFallback),
+        promise: fetchSharedPromise,
+      };
+      if (!params.forceRefresh) {
+        this.inFlight1mTail.set(cacheKey, flightRecord);
+      }
+
+      try {
+        shared1mBars = await fetchSharedPromise;
+      } finally {
+        if (this.inFlight1mTail.get(cacheKey) === flightRecord) {
+          this.inFlight1mTail.delete(cacheKey);
+        }
+      }
+    }
+
+    const filtered1m = shared1mBars.filter((c) => c.openTimeMs >= startMs && c.openTimeMs <= endMs);
+    if (filtered1m.length > 0) {
+      return filtered1m;
+    }
+
+    if (params.allow15mFallback) {
+      const plan15m = TIMEFRAME_PLANS['15m'] ?? plan1m;
+      const limit15m = Math.max(4, Math.min(32, Math.ceil((endMs - startMs) / 900_000) + 4));
+      try {
+        const rows15m = await this.fetchDukascopyChunk({
+          dukascopySymbol: def.dukascopySymbol,
+          dukascopyInterval: '15MIN',
+          endMs,
+          chunkLimit: limit15m,
+          priority,
+          offerSide: 'B',
+        });
+        return this.parseDukascopyRowsToCandles(
+          rows15m,
+          target,
+          def,
+          { ...plan15m, binanceSourceBucketMs: 900_000, binanceNeedsResample: false },
+          '15m',
+          endMs,
+          'dukascopy_ecn',
+        );
+      } catch {
+        return [];
+      }
+    }
+
+    return [];
+  }
+
+  private async fetchSharedDailySessionBars(params: {
+    target: ExnessTarget;
+    def: ExnessScriptDefinition;
+    nowMs: number;
+    sessionStartMs: number;
+    priority: 'high' | 'low';
+    forceRefresh?: boolean;
+  }): Promise<{ parsed1h: StoredCandle[]; tailBars: StoredCandle[] }> {
+    const { target, def, nowMs, sessionStartMs, priority, forceRefresh } = params;
+    const plan1h = TIMEFRAME_PLANS['1h'];
+    if (!plan1h) return { parsed1h: [], tailBars: [] };
+    const hourChunkLimit = Math.max(4, Math.min(32, Math.ceil((nowMs - sessionStartMs) / 3_600_000) + 4));
+    const currentHourOpenMs = Math.floor(nowMs / 3_600_000) * 3_600_000;
+    const closed1hKey = `${target.instrumentId}::1HOUR`;
+
+    const load1h = async (): Promise<StoredCandle[]> => {
+      if (!forceRefresh) {
+        const cached1h = this.closedSourceCache.get(closed1hKey);
+        if (
+          cached1h &&
+          cached1h.maxResampleRows >= hourChunkLimit &&
+          Date.now() - cached1h.fetchedAtMs < 180_000 &&
+          cached1h.latestSourceOpenMs >= currentHourOpenMs - 3 * 3_600_000
+        ) {
+          return cached1h.candles;
+        }
+        const existing1hFlight = this.inFlightClosedSource.get(closed1hKey);
+        if (existing1hFlight && existing1hFlight.minRows >= hourChunkLimit) {
+          return await existing1hFlight.promise;
+        }
+      }
+      const p1h = (async (): Promise<StoredCandle[]> => {
+        try {
+          const raw1hRows = await this.fetchDukascopyChunk({
+            dukascopySymbol: def.dukascopySymbol,
+            dukascopyInterval: '1HOUR',
+            endMs: nowMs,
+            chunkLimit: hourChunkLimit,
+            priority,
+            offerSide: 'B',
+          });
+          const parsed = this.parseDukascopyRowsToCandles(
+            raw1hRows,
+            target,
+            def,
+            { ...plan1h, binanceSourceBucketMs: 3_600_000, binanceNeedsResample: false },
+            '1h',
+            nowMs,
+            'dukascopy_ecn',
+          );
+          if (parsed.length > 0 && !forceRefresh) {
+            const existingCached = this.closedSourceCache.get(closed1hKey);
+            if (!existingCached || existingCached.maxResampleRows <= hourChunkLimit) {
+              this.closedSourceCache.set(closed1hKey, {
+                candles: parsed,
+                latestSourceOpenMs: parsed[parsed.length - 1].openTimeMs,
+                fetchedAtMs: Date.now(),
+                maxResampleRows: hourChunkLimit,
+              });
+            }
+          }
+          return parsed;
+        } catch {
+          return [];
+        }
+      })();
+      const rec = { minRows: hourChunkLimit, promise: p1h };
+      if (!forceRefresh) {
+        this.inFlightClosedSource.set(closed1hKey, rec);
+      }
+      try {
+        return await p1h;
+      } finally {
+        if (this.inFlightClosedSource.get(closed1hKey) === rec) {
+          this.inFlightClosedSource.delete(closed1hKey);
+        }
+      }
+    };
+
+    const optimisticTailStart = Math.max(sessionStartMs, nowMs - 4 * 3_600_000);
+    const [parsed1h, tailBars] = await Promise.all([
+      load1h(),
+      optimisticTailStart <= nowMs
+        ? this.fetchLive1mStitchCandles({
+            target,
+            def,
+            startMs: optimisticTailStart,
+            endMs: nowMs,
+            priority,
+            allow15mFallback: true,
+            forceRefresh,
+          }).catch(() => [] as StoredCandle[])
+        : Promise.resolve([] as StoredCandle[]),
+    ]);
+    return { parsed1h, tailBars };
+  }
+
+  private async synthesizeActiveDailyCandle(
+    candles: StoredCandle[],
+    target: ExnessTarget,
+    def: ExnessScriptDefinition,
+    timeframe: string,
+    nowMs: number,
+    priority: 'high' | 'low',
+    scheduleMode: BucketScheduleMode,
+    prefetched?: { parsed1h: StoredCandle[]; tailBars: StoredCandle[] } | null,
+    forceRefresh?: boolean,
+  ): Promise<StoredCandle[]> {
+    const isForexNy = scheduleMode === 'FOREX_NY';
+    const currentDayOpenMs = alignTimeframeBucketOpenMs(nowMs, timeframe, 86_400_000, 0, scheduleMode);
+    const sessionStartMs = isForexNy
+      ? getForexNyTradingDayStartMs(nowMs)
+      : Math.floor(nowMs / 86_400_000) * 86_400_000;
+    const roundFactor = 10 ** def.pricePrecision;
+    const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+
+    const mergeOrAppend = (formingBar: StoredCandle): StoredCandle[] => {
+      const out = candles.slice();
+      const idx = out.findIndex((c) => c.openTimeMs === currentDayOpenMs);
+      if (idx >= 0) {
+        const existing = out[idx];
+        out[idx] = {
+          ...existing,
+          timeframe,
+          open: existing.open > 0 ? existing.open : formingBar.open,
+          high: snap(Math.max(existing.high, formingBar.high)),
+          low: snap(Math.min(existing.low, formingBar.low)),
+          close: formingBar.close,
+          volume: Math.max(existing.volume, formingBar.volume),
+          isComplete: false,
+          source: 'dukascopy_ecn',
+          updatedAtMs: nowMs,
+        };
+      } else {
+        out.push({ ...formingBar, timeframe, openTimeMs: currentDayOpenMs, isComplete: false, updatedAtMs: nowMs });
+        out.sort((a, b) => a.openTimeMs - b.openTimeMs);
+      }
+      return out;
+    };
+
+    const formingKey = `${target.instrumentId}::1D_ACTIVE`;
+    if (!this.hasCustomFetchFn && !forceRefresh) {
+      const cached = this.formingPeriodCache.get(formingKey);
+      if (cached && cached.periodStartMs === currentDayOpenMs && nowMs - cached.fetchedAtMs < 15_000) {
+        return mergeOrAppend(cached.candle);
+      }
+    }
+
+    const { parsed1h, tailBars: prefetchedTail } =
+      prefetched ??
+      (await this.fetchSharedDailySessionBars({
+        target,
+        def,
+        nowMs,
+        sessionStartMs,
+        priority,
+        forceRefresh,
+      }));
+
+    const session1hMap = new Map<number, StoredCandle>();
+    for (const h of parsed1h) {
+      if (h.openTimeMs >= sessionStartMs && h.openTimeMs <= nowMs) {
+        session1hMap.set(h.openTimeMs, h);
+      }
+    }
+
+    const currentHourOpenMs = Math.floor(nowMs / 3_600_000) * 3_600_000;
+    let latest1hMs = 0;
+    for (const hOpen of session1hMap.keys()) {
+      if (hOpen > latest1hMs) latest1hMs = hOpen;
+    }
+
+    const stitchStartMs =
+      latest1hMs > 0
+        ? Math.max(
+            sessionStartMs,
+            latest1hMs < currentHourOpenMs ? latest1hMs + 3_600_000 : currentHourOpenMs,
+            nowMs - 4 * 3_600_000,
+          )
+        : Math.max(sessionStartMs, nowMs - 4 * 3_600_000);
+
+    let tailBars = prefetchedTail.filter((c) => c.openTimeMs >= stitchStartMs && c.openTimeMs <= nowMs);
+    if (stitchStartMs <= nowMs && tailBars.length === 0 && !prefetched) {
+      try {
+        tailBars = await this.fetchLive1mStitchCandles({
+          target,
+          def,
+          startMs: stitchStartMs,
+          endMs: nowMs,
+          priority,
+          allow15mFallback: true,
+          forceRefresh,
+        });
+      } catch {
+        tailBars = [];
+      }
+    }
+
+    if (tailBars.length > 0) {
+      const tail1h = resampleCandles(tailBars, '1h', 3_600_000, nowMs, scheduleMode);
+      for (const h of tail1h) {
+        if (h.openTimeMs < sessionStartMs || h.openTimeMs > nowMs) continue;
+        const prev = session1hMap.get(h.openTimeMs);
+        if (!prev) {
+          session1hMap.set(h.openTimeMs, { ...h, source: 'dukascopy_ecn' });
+        } else if (h.openTimeMs >= currentHourOpenMs) {
+          session1hMap.set(h.openTimeMs, {
+            ...prev,
+            high: snap(Math.max(prev.high, h.high)),
+            low: snap(Math.min(prev.low, h.low)),
+            close: h.close,
+            volume: Math.max(prev.volume, h.volume),
+          });
+        }
+      }
+    }
+
+    const sessionBars = Array.from(session1hMap.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+    if (sessionBars.length === 0) {
+      return candles;
+    }
+
+    let dHigh = -Infinity;
+    let dLow = Infinity;
+    let dVol = 0;
+    for (const b of sessionBars) {
+      if (b.high > dHigh) dHigh = b.high;
+      if (b.low < dLow) dLow = b.low;
+      if (Number.isFinite(b.volume) && b.volume > 0) dVol += b.volume;
+    }
+
+    const synthDaily: StoredCandle = {
+      instrumentId: target.instrumentId,
+      symbol: target.symbol,
+      provider: target.provider,
+      productType: target.productType,
+      timeframe,
+      openTimeMs: currentDayOpenMs,
+      open: snap(sessionBars[0].open),
+      high: snap(dHigh),
+      low: snap(dLow),
+      close: snap(sessionBars[sessionBars.length - 1].close),
+      volume: dVol,
+      tradeCount: 0,
+      isComplete: false,
+      source: 'dukascopy_ecn',
+      updatedAtMs: nowMs,
+    };
+
+    if (!this.hasCustomFetchFn) {
+      this.formingPeriodCache.set(formingKey, {
+        periodStartMs: currentDayOpenMs,
+        candle: synthDaily,
+        fetchedAtMs: nowMs,
+      });
+    }
+
+    return mergeOrAppend(synthDaily);
   }
 
   private async executeFetchCandles(
@@ -1318,139 +1869,352 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const resampleFactor = plan.needsResample
       ? Math.max(1, Math.ceil(plan.targetBucketMs / Math.max(1, plan.sourceBucketMs)))
       : 1;
-    const totalRequestedSourceBars = isLivePoll
-      ? Math.max(8, limit * resampleFactor + 2)
-      : Math.min(2_000, Math.max(limit * resampleFactor + 4, Math.min(350, limit)));
     // In live network mode fetch up to 800 bars/call (~2.3x fewer HTTP calls & far less 429 burn);
     // keep 350 bars/call under custom fetch mocks so multi-chunk pagination tests exercise paging cleanly.
     const MAX_DUKASCOPY_BARS_PER_CALL = this.hasCustomFetchFn ? 350 : 800;
-    const priority: 'high' | 'low' = isLivePoll ? 'low' : 'high';
+    const isUnboundedRange = (!req.startTimeMs || req.startTimeMs <= 0) && (!req.endTimeMs || req.endTimeMs <= 0);
+    const baseSourceBars = isLivePoll
+      ? Math.max(8, limit * resampleFactor + 2)
+      : Math.min(2_000, Math.max(limit * resampleFactor + 4, Math.min(350, limit)));
+    // Share a canonical single-page 1HOUR fetch budget across 1h / 4h / 1D so rapid timeframe switches
+    // reuse in-flight and closedSourceCache entries without issuing duplicate 1HOUR HTTP calls,
+    // while never truncating deep multi-page history requests (`baseSourceBars > MAX_DUKASCOPY_BARS_PER_CALL`).
+    const totalRequestedSourceBars =
+      limit > 8 &&
+      isUnboundedRange &&
+      !req.forceRefresh &&
+      plan.dukascopyInterval === '1HOUR'
+        ? Math.max(baseSourceBars, Math.min(MAX_DUKASCOPY_BARS_PER_CALL, Math.max(84, limit * 4 + 4)))
+        : baseSourceBars;
+    const priority: 'high' | 'low' = req.priority ?? (isLivePoll ? 'low' : 'high');
+    const currentSourceOpenMs =
+      plan.sourceBucketMs > 0 && plan.sourceBucketMs <= 3_600_000
+        ? Math.floor(nowMs / plan.sourceBucketMs) * plan.sourceBucketMs
+        : 0;
+    const closedCacheKey = `${target.instrumentId}::${plan.dukascopyInterval}`;
+    const closedSourceTtlMs = plan.dukascopyInterval === '1HOUR' ? 180_000 : 45_000;
+    const cachedClosedSource =
+      isUnboundedRange && !req.forceRefresh && plan.sourceBucketMs >= 300_000 && plan.sourceBucketMs <= 3_600_000
+        ? this.closedSourceCache.get(closedCacheKey)
+        : undefined;
+    const canReuseClosedSource =
+      Boolean(cachedClosedSource) &&
+      cachedClosedSource!.maxResampleRows >= totalRequestedSourceBars &&
+      Date.now() - cachedClosedSource!.fetchedAtMs < closedSourceTtlMs &&
+      currentSourceOpenMs > 0 &&
+      cachedClosedSource!.latestSourceOpenMs >= currentSourceOpenMs - plan.sourceBucketMs * 3;
 
-    let lastErr: Error | null = null;
-    const collectedRows: Array<[number, number, number, number, number, number]> = [];
-    let cursorEndMs = endMs;
-    let remainingBars = totalRequestedSourceBars;
-    const maxPages = isLivePoll ? 1 : Math.min(6, Math.max(1, Math.ceil(totalRequestedSourceBars / MAX_DUKASCOPY_BARS_PER_CALL)));
+    const isForexNySeries = !isForexCrypto247Symbol(target.symbol);
+    const scheduleMode: BucketScheduleMode = isForexNySeries ? 'FOREX_NY' : 'UTC';
+    const currentTargetBucketOpenMs =
+      isForexNySeries && isForexMultiHourIntervalMs(plan.targetBucketMs)
+        ? alignForexMultiHourBucketOpenMs(nowMs, plan.targetBucketMs)
+        : Math.floor(nowMs / plan.targetBucketMs) * plan.targetBucketMs;
+    const canParallelSubDailyStitch =
+      (!req.endTimeMs || req.endTimeMs <= 0) &&
+      !isForexMarketClosedAtMs(nowMs, target.symbol) &&
+      plan.targetBucketMs > 60_000 &&
+      plan.targetBucketMs < 86_400_000 &&
+      plan.sourceBucketMs > 60_000 &&
+      plan.sourceBucketMs <= 3_600_000;
+    const canParallelDailySynth =
+      (!req.endTimeMs || req.endTimeMs <= 0) &&
+      !isForexMarketClosedAtMs(nowMs, target.symbol) &&
+      plan.targetBucketMs === 86_400_000;
 
-    for (let page = 0; page < maxPages && remainingBars > 0; page += 1) {
-      const chunkLimit = Math.min(MAX_DUKASCOPY_BARS_PER_CALL, remainingBars);
-      try {
-        const chunkRows = await this.fetchDukascopyChunk({
-          dukascopySymbol: def.dukascopySymbol,
-          dukascopyInterval: plan.dukascopyInterval,
-          endMs: cursorEndMs,
-          chunkLimit,
-          priority,
-        });
-        if (chunkRows.length === 0) {
-          break;
-        }
-        let earliestRowMs = Infinity;
-        for (const row of chunkRows) {
-          if (!Array.isArray(row) || row.length < 5) continue;
-          const rawTs = Number(row[0]);
-          if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
-          const tsMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
-          if (tsMs < earliestRowMs) earliestRowMs = tsMs;
-          collectedRows.push(row);
-        }
-        remainingBars -= chunkRows.length;
-        if (!Number.isFinite(earliestRowMs) || earliestRowMs >= cursorEndMs) {
-          break;
-        }
-        if (req.startTimeMs && req.startTimeMs > 0 && earliestRowMs <= req.startTimeMs) {
-          break;
-        }
-        // Dukascopy returned fewer bars than requested -> reached end of available history
-        if (chunkRows.length < Math.max(1, Math.floor(chunkLimit * 0.75))) {
-          break;
-        }
-        cursorEndMs = earliestRowMs - 1;
-      } catch (err) {
-        lastErr = err instanceof Error ? err : new Error(String(err));
-        // If we already fetched at least one full recent page, return it instead of failing the whole chart switch
-        if (collectedRows.length > 0) {
-          break;
-        }
-        break;
-      }
-    }
+    // Kick off optimistic forming-bar 1MIN stitch (or shared 1HOUR+1MIN daily session bars) in parallel
+    // with the base Dukascopy fetch on live non-poll chart loads so cold/warm switches complete in 1 roundtrip.
+    // On compact live polls or custom test mocks where 1HOUR may already include the active hour, wait for base
+    // bars first so unnecessary 1MIN HTTP requests are avoided when gapToCurrentSourceMs === 0.
+    const optimisticSubDailyStitchStartMs =
+      plan.sourceBucketMs === 3_600_000
+        ? Math.max(currentTargetBucketOpenMs, currentSourceOpenMs - 3_600_000, nowMs - 4 * 3_600_000)
+        : Math.max(currentTargetBucketOpenMs, currentSourceOpenMs, nowMs - 4 * 3_600_000);
+    const optimistic1mPromise: Promise<StoredCandle[]> | null =
+      !isLivePoll &&
+      !this.hasCustomFetchFn &&
+      canParallelSubDailyStitch &&
+      optimisticSubDailyStitchStartMs <= nowMs
+        ? this.fetchLive1mStitchCandles({
+            target,
+            def,
+            startMs: optimisticSubDailyStitchStartMs,
+            endMs: nowMs,
+            priority,
+            allow15mFallback: plan.sourceBucketMs > 900_000,
+            forceRefresh: req.forceRefresh,
+          }).catch(() => [] as StoredCandle[])
+        : null;
 
-    const rawRows = collectedRows.length > 0 || lastErr === null ? collectedRows : null;
+    const dailySessionStartMs = isForexNySeries
+      ? getForexNyTradingDayStartMs(nowMs)
+      : Math.floor(nowMs / 86_400_000) * 86_400_000;
+    const optimisticDailyPromise: Promise<{ parsed1h: StoredCandle[]; tailBars: StoredCandle[] } | null> =
+      !isLivePoll && !this.hasCustomFetchFn && canParallelDailySynth
+        ? this.fetchSharedDailySessionBars({
+            target,
+            def,
+            nowMs,
+            sessionStartMs: dailySessionStartMs,
+            priority,
+            forceRefresh: req.forceRefresh,
+          }).catch(() => null)
+        : Promise.resolve(null);
 
-    if (!rawRows) {
-      const stale = this.pollCache.get(cacheKey);
-      const rateLimited =
-        this.getDukascopyRateLimitRemainingMs() > 0 || (lastErr !== null && this.isRateLimitErrorMessage(lastErr.message));
-      const maxGraceMs = rateLimited ? 30 * 60_000 : 60_000;
-      if (isLivePoll && stale && stale.candles.length > 0 && nowMs - stale.fetchedAtMs < maxGraceMs) {
-        if (def.swissquotePair) {
-          const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, stale.candles);
-          if (ticked && ticked.length > 0) {
-            stale.candles = ticked;
-            this.status.status = 'OK';
-            this.status.lastSyncAt = new Date(nowMs).toISOString();
-            this.status.lastError = null;
-            return ticked.slice(-limit);
+    let rawCandles: StoredCandle[];
+    if (canReuseClosedSource && cachedClosedSource) {
+      rawCandles = cachedClosedSource.candles.map((c) => ({ ...c }));
+    } else {
+      const fetchBaseSourceCandles = async (): Promise<StoredCandle[]> => {
+        let lastErr: Error | null = null;
+        const collectedRows: Array<[number, number, number, number, number, number]> = [];
+        let cursorEndMs = endMs;
+        let remainingBars = totalRequestedSourceBars;
+        const maxPages = isLivePoll ? 1 : Math.min(6, Math.max(1, Math.ceil(totalRequestedSourceBars / MAX_DUKASCOPY_BARS_PER_CALL)));
+
+        for (let page = 0; page < maxPages && remainingBars > 0; page += 1) {
+          if (req.signal?.aborted) {
+            throw this.createAbortError();
+          }
+          const chunkLimit = Math.min(MAX_DUKASCOPY_BARS_PER_CALL, remainingBars);
+          try {
+            const chunkRows = await this.fetchDukascopyChunk({
+              dukascopySymbol: def.dukascopySymbol,
+              dukascopyInterval: plan.dukascopyInterval!,
+              endMs: cursorEndMs,
+              chunkLimit,
+              priority,
+              signal: maxPages > 1 || plan.sourceBucketMs < 3_600_000 ? req.signal : undefined,
+            });
+            if (chunkRows.length === 0) {
+              break;
+            }
+            let earliestRowMs = Infinity;
+            for (const row of chunkRows) {
+              if (!Array.isArray(row) || row.length < 5) continue;
+              const rawTs = Number(row[0]);
+              if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+              const tsMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+              if (tsMs < earliestRowMs) earliestRowMs = tsMs;
+              collectedRows.push(row);
+            }
+            remainingBars -= chunkRows.length;
+            if (!Number.isFinite(earliestRowMs) || earliestRowMs >= cursorEndMs) {
+              break;
+            }
+            if (req.startTimeMs && req.startTimeMs > 0 && earliestRowMs <= req.startTimeMs) {
+              break;
+            }
+            // Dukascopy returned fewer bars than requested -> reached end of available history
+            if (chunkRows.length < Math.max(1, Math.floor(chunkLimit * 0.75))) {
+              break;
+            }
+            cursorEndMs = earliestRowMs - 1;
+          } catch (err) {
+            if (req.signal?.aborted) {
+              throw this.createAbortError();
+            }
+            lastErr = err instanceof Error ? err : new Error(String(err));
+            // If we already fetched at least one full recent page, return it instead of failing the whole chart switch
+            if (collectedRows.length > 0) {
+              break;
+            }
+            break;
           }
         }
-        return stale.candles.slice(-limit);
+
+        const rawRows = collectedRows.length > 0 || lastErr === null ? collectedRows : null;
+        if (!rawRows) {
+          throw lastErr ?? new Error('Exness Dukascopy ECN candle fetch failed');
+        }
+
+        const roundFactor = 10 ** def.pricePrecision;
+        const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+        const dedupedByTs = new Map<number, StoredCandle>();
+
+        for (const row of rawRows) {
+          if (!Array.isArray(row) || row.length < 5) continue;
+          const rawTs = Number(row[0]);
+          const o = Number(row[1]);
+          const h = Number(row[2]);
+          const l = Number(row[3]);
+          const c = Number(row[4]);
+          const rawVol = Number(row[5] ?? 0);
+          if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
+          if (![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
+
+          const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+          const sourceTfLabel = plan.needsResample ? plan.dukascopyInterval! : req.timeframe;
+          const { bucketOpenMs, isComplete } = resolveDukascopySourceBucketTiming(
+            openTimeMs,
+            sourceTfLabel,
+            plan.sourceBucketMs,
+            nowMs,
+            isForexNySeries,
+          );
+
+          const open = snap(o);
+          const close = snap(c);
+          const high = snap(Math.max(o, h, l, c));
+          const low = snap(Math.min(o, h, l, c));
+          const volume = Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
+
+          dedupedByTs.set(bucketOpenMs, {
+            instrumentId: target.instrumentId,
+            symbol: target.symbol,
+            provider: target.provider,
+            productType: target.productType,
+            timeframe: sourceTfLabel,
+            openTimeMs: bucketOpenMs,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            tradeCount: 0,
+            isComplete,
+            source: 'dukascopy_ecn',
+            updatedAtMs: nowMs,
+          });
+        }
+
+        const parsedSource = Array.from(dedupedByTs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+        if (
+          parsedSource.length > 0 &&
+          isUnboundedRange &&
+          !req.forceRefresh &&
+          plan.sourceBucketMs >= 300_000 &&
+          plan.sourceBucketMs <= 3_600_000
+        ) {
+          if (this.closedSourceCache.size >= 60) {
+            const oldestKey = this.closedSourceCache.keys().next().value;
+            if (oldestKey !== undefined) this.closedSourceCache.delete(oldestKey);
+          }
+          this.closedSourceCache.set(closedCacheKey, {
+            candles: parsedSource,
+            latestSourceOpenMs: parsedSource[parsedSource.length - 1].openTimeMs,
+            fetchedAtMs: Date.now(),
+            maxResampleRows: totalRequestedSourceBars,
+          });
+        }
+        return parsedSource;
+      };
+
+      const existingSourceFlight =
+        isUnboundedRange && !req.forceRefresh && plan.sourceBucketMs >= 300_000 && plan.sourceBucketMs <= 3_600_000
+          ? this.inFlightClosedSource.get(closedCacheKey)
+          : undefined;
+      try {
+        if (existingSourceFlight && existingSourceFlight.minRows >= totalRequestedSourceBars) {
+          rawCandles = (await existingSourceFlight.promise).map((c) => ({ ...c }));
+        } else {
+          const basePromise = fetchBaseSourceCandles();
+          const sourceFlightRec = { minRows: totalRequestedSourceBars, promise: basePromise };
+          if (isUnboundedRange && !req.forceRefresh && plan.sourceBucketMs >= 300_000 && plan.sourceBucketMs <= 3_600_000) {
+            this.inFlightClosedSource.set(closedCacheKey, sourceFlightRec);
+          }
+          try {
+            rawCandles = await basePromise;
+          } finally {
+            if (this.inFlightClosedSource.get(closedCacheKey) === sourceFlightRec) {
+              this.inFlightClosedSource.delete(closedCacheKey);
+            }
+          }
+        }
+      } catch (err) {
+        if (req.signal?.aborted) {
+          throw err;
+        }
+        const stale = this.pollCache.get(cacheKey);
+        const lastErr = err instanceof Error ? err : new Error(String(err));
+        const rateLimited =
+          this.getDukascopyRateLimitRemainingMs() > 0 || this.isRateLimitErrorMessage(lastErr.message);
+        const maxGraceMs = rateLimited ? 30 * 60_000 : 60_000;
+        if (isLivePoll && stale && stale.candles.length > 0 && nowMs - stale.fetchedAtMs < maxGraceMs) {
+          if (def.swissquotePair) {
+            const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, stale.candles);
+            if (ticked && ticked.length > 0) {
+              stale.candles = ticked;
+              this.status.status = 'OK';
+              this.status.lastSyncAt = new Date(nowMs).toISOString();
+              this.status.lastError = null;
+              return ticked.slice(-limit);
+            }
+          }
+          return stale.candles.slice(-limit);
+        }
+        this.status.requestsFailed += 1;
+        this.status.status = 'DEGRADED';
+        this.status.lastError = lastErr.message || 'Exness Dukascopy ECN candle fetch failed';
+        throw lastErr;
       }
-      this.status.requestsFailed += 1;
-      this.status.status = 'DEGRADED';
-      this.status.lastError = lastErr?.message ?? 'Exness Dukascopy ECN candle fetch failed';
-      throw lastErr ?? new Error('Exness Dukascopy ECN candle fetch failed');
     }
 
-    const roundFactor = 10 ** def.pricePrecision;
-    const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
-    const dedupedByTs = new Map<number, StoredCandle>();
-
-    for (const row of rawRows) {
-      if (!Array.isArray(row) || row.length < 5) continue;
-      const rawTs = Number(row[0]);
-      const o = Number(row[1]);
-      const h = Number(row[2]);
-      const l = Number(row[3]);
-      const c = Number(row[4]);
-      const rawVol = Number(row[5] ?? 0);
-      if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
-      if (![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
-
-      const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
-      const bucketOpenMs =
-        plan.sourceBucketMs <= 86_400_000
-          ? Math.floor(openTimeMs / plan.sourceBucketMs) * plan.sourceBucketMs
-          : openTimeMs;
-
-      const open = snap(o);
-      const close = snap(c);
-      const high = snap(Math.max(o, h, l, c));
-      const low = snap(Math.min(o, h, l, c));
-      const volume = Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0;
-
-      dedupedByTs.set(bucketOpenMs, {
-        instrumentId: target.instrumentId,
-        symbol: target.symbol,
-        provider: target.provider,
-        productType: target.productType,
-        timeframe: plan.needsResample ? plan.dukascopyInterval : req.timeframe,
-        openTimeMs: bucketOpenMs,
-        open,
-        high,
-        low,
-        close,
-        volume,
-        tradeCount: 0,
-        isComplete: bucketOpenMs + plan.sourceBucketMs <= nowMs,
-        source: 'dukascopy_ecn',
-        updatedAtMs: nowMs,
-      });
+    // Dukascopy freeserv omits the live forming 5MIN/15MIN/30MIN/1HOUR candle while 1MIN streams
+    // in real time. Merge parallel 1MIN stitch bars cleanly BEFORE resampling so USOIL & FX
+    // 15m / 1h / 4h NEVER lag behind on stale closed hours or leak prior 4h block lows/volumes!
+    if (canParallelSubDailyStitch && rawCandles.length > 0) {
+      const latestSourceOpenMs = rawCandles[rawCandles.length - 1].openTimeMs;
+      const gapToCurrentSourceMs = currentSourceOpenMs - latestSourceOpenMs;
+      const maxStitchSpanMs = Math.min(Math.max(plan.targetBucketMs * 2, 2 * 3_600_000), 4 * 3_600_000);
+      if (gapToCurrentSourceMs > 0 && gapToCurrentSourceMs <= maxStitchSpanMs) {
+        const stitchStartMs =
+          plan.sourceBucketMs === 3_600_000
+            ? Math.max(currentTargetBucketOpenMs, latestSourceOpenMs + plan.sourceBucketMs, nowMs - 4 * 3_600_000)
+            : Math.max(currentTargetBucketOpenMs, currentSourceOpenMs, nowMs - 4 * 3_600_000);
+        if (stitchStartMs <= nowMs) {
+          try {
+            let live1mBars = optimistic1mPromise
+              ? (await optimistic1mPromise).filter((c) => c.openTimeMs >= stitchStartMs && c.openTimeMs <= nowMs)
+              : [];
+            if (
+              live1mBars.length === 0 &&
+              (!optimistic1mPromise || stitchStartMs < optimisticSubDailyStitchStartMs)
+            ) {
+              live1mBars = await this.fetchLive1mStitchCandles({
+                target,
+                def,
+                startMs: stitchStartMs,
+                endMs: nowMs,
+                priority,
+                allow15mFallback: plan.sourceBucketMs > 900_000,
+                forceRefresh: req.forceRefresh,
+              });
+            }
+            if (live1mBars.length > 0) {
+              const sourceTfLabel = plan.needsResample ? plan.dukascopyInterval! : req.timeframe;
+              const stitchedSource = resampleCandles(
+                live1mBars,
+                plan.sourceBucketMs === 3_600_000 ? '1h' : req.timeframe,
+                plan.sourceBucketMs,
+                nowMs,
+                scheduleMode,
+              ).map((b) => ({
+                ...b,
+                timeframe: sourceTfLabel,
+                isComplete: b.openTimeMs + plan.sourceBucketMs <= nowMs,
+                source: 'dukascopy_ecn',
+              }));
+              if (stitchedSource.length > 0) {
+                const bySourceTs = new Map<number, StoredCandle>();
+                for (const c of rawCandles) bySourceTs.set(c.openTimeMs, c);
+                for (const s of stitchedSource) {
+                  if (s.openTimeMs > latestSourceOpenMs) {
+                    bySourceTs.set(s.openTimeMs, s);
+                  }
+                }
+                rawCandles = Array.from(bySourceTs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+              }
+            }
+          } catch {
+            // Non-fatal: keep completed Dukascopy source bars cleanly
+          }
+        }
+      }
     }
 
-    const rawCandles = Array.from(dedupedByTs.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
     let finalCandles = plan.needsResample
-      ? resampleCandles(rawCandles, req.timeframe, plan.targetBucketMs, nowMs)
+      ? resampleCandles(rawCandles, req.timeframe, plan.targetBucketMs, nowMs, scheduleMode)
       : rawCandles.map((c) => ({ ...c, timeframe: req.timeframe }));
 
     // Eliminate Forex weekend flat bars (< 1D) and merge tiny 2-hour Sunday daily bars into Monday (1D)
@@ -1468,32 +2232,65 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       finalCandles = finalCandles.filter((c) => c.openTimeMs <= req.endTimeMs!);
     }
 
+    // Dukascopy 1DAY endpoint omits (or lags during) the active trading day while 1HOUR and 1MIN stream live;
+    // synthesize/update today's forming 1D candle across the full NY trading day window (22:00 UTC EST / 21:00 UTC EDT)
+    // using the in-parallel 1HOUR + 1MIN tail so 1D completes in 1 parallel stage.
+    if (canParallelDailySynth) {
+      const prefetchedDaily =
+        !isLivePoll && !this.hasCustomFetchFn ? await optimisticDailyPromise : null;
+      finalCandles = await this.synthesizeActiveDailyCandle(
+        finalCandles,
+        target,
+        def,
+        req.timeframe,
+        nowMs,
+        priority,
+        scheduleMode,
+        prefetchedDaily,
+        req.forceRefresh,
+      );
+    }
+
     // Dukascopy 1WEEK / 1MONTH endpoints only emit completed periods; synthesize the live forming
-    // current week/month candle from Dukascopy 1DAY bars so 1W/1M match TradingView OANDA to the pip!
+    // current week/month candle from Dukascopy 1DAY bars (which already include today's forming 1D bar).
     if (
       (!req.endTimeMs || req.endTimeMs <= 0) &&
       (req.timeframe === '1M' || req.timeframe === '1W' || req.timeframe === '1w') &&
       finalCandles.length > 0
     ) {
-      const nowDate = new Date(nowMs);
-      const currentPeriodStartMs =
-        req.timeframe === '1M'
-          ? Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), 1)
-          : Date.UTC(
-              nowDate.getUTCFullYear(),
-              nowDate.getUTCMonth(),
-              nowDate.getUTCDate() - ((nowDate.getUTCDay() + 6) % 7),
-            );
+      const currentPeriodStartMs = alignTimeframeBucketOpenMs(
+        nowMs,
+        req.timeframe,
+        plan.targetBucketMs,
+        0,
+        scheduleMode,
+      );
       const lastBar = finalCandles[finalCandles.length - 1];
-      if (lastBar.openTimeMs < currentPeriodStartMs) {
+      if (lastBar.openTimeMs < currentPeriodStartMs || !lastBar.isComplete) {
         const formingKey = `${target.instrumentId}::${req.timeframe}`;
-        const cachedForming = this.formingPeriodCache.get(formingKey);
+        const cachedForming = !this.hasCustomFetchFn ? this.formingPeriodCache.get(formingKey) : undefined;
+        const mergePeriodCandle = (synthCandle: StoredCandle) => {
+          if (lastBar.openTimeMs === currentPeriodStartMs) {
+            finalCandles[finalCandles.length - 1] = {
+              ...lastBar,
+              open: lastBar.open > 0 ? lastBar.open : synthCandle.open,
+              high: Math.max(lastBar.high, synthCandle.high),
+              low: Math.min(lastBar.low, synthCandle.low),
+              close: synthCandle.close,
+              volume: Math.max(lastBar.volume, synthCandle.volume),
+              isComplete: false,
+              updatedAtMs: nowMs,
+            };
+          } else {
+            finalCandles.push(synthCandle);
+          }
+        };
         if (
           cachedForming &&
           cachedForming.periodStartMs === currentPeriodStartMs &&
           nowMs - cachedForming.fetchedAtMs < 60_000
         ) {
-          finalCandles.push({ ...cachedForming.candle, updatedAtMs: nowMs });
+          mergePeriodCandle({ ...cachedForming.candle, updatedAtMs: nowMs });
         } else {
           try {
             const dailyBars = await this.fetchCandles({
@@ -1529,12 +2326,14 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
                 source: 'dukascopy_ecn',
                 updatedAtMs: nowMs,
               };
-              this.formingPeriodCache.set(formingKey, {
-                periodStartMs: currentPeriodStartMs,
-                candle: synthCandle,
-                fetchedAtMs: nowMs,
-              });
-              finalCandles.push(synthCandle);
+              if (!this.hasCustomFetchFn) {
+                this.formingPeriodCache.set(formingKey, {
+                  periodStartMs: currentPeriodStartMs,
+                  candle: synthCandle,
+                  fetchedAtMs: nowMs,
+                });
+              }
+              mergePeriodCandle(synthCandle);
             }
           } catch {
             // Non-fatal: keep completed Dukascopy higher-TF bars if daily synthesis fails
@@ -1555,12 +2354,21 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       }
     }
 
-    const latestPrice = finalCandles.length > 0 ? finalCandles[finalCandles.length - 1].close : null;
+    const lastCandle = finalCandles.length > 0 ? finalCandles[finalCandles.length - 1] : null;
+    const latestPrice = lastCandle ? lastCandle.close : null;
     const existingQuote = this.lastQuotes.get(target.instrumentId);
+    const isLastCandleLiveOrRecent =
+      lastCandle !== null &&
+      (!lastCandle.isComplete || nowMs - lastCandle.openTimeMs <= Math.max(plan.targetBucketMs * 1.5, 3_600_000));
+    const hasFreshL1Bbo =
+      existingQuote !== undefined &&
+      existingQuote.bid !== null &&
+      existingQuote.ask !== null &&
+      nowMs - existingQuote.updatedAtMs <= 60_000;
     if (
       latestPrice !== null &&
       (!req.endTimeMs || req.endTimeMs <= 0) &&
-      (!def.swissquotePair || !existingQuote || nowMs - existingQuote.updatedAtMs > 10_000)
+      (!existingQuote || (isLastCandleLiveOrRecent && !hasFreshL1Bbo && (!def.swissquotePair || nowMs - existingQuote.updatedAtMs > 10_000)))
     ) {
       this.lastQuotes.set(target.instrumentId, {
         price: latestPrice,
@@ -1775,10 +2583,14 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       if (!Number.isFinite(rawTs) || rawTs <= 0) continue;
       if (![o, h, l, c].every((v) => Number.isFinite(v) && v > 0)) continue;
       const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
-      const bucketOpenMs =
-        plan.sourceBucketMs <= 86_400_000
-          ? Math.floor(openTimeMs / plan.sourceBucketMs) * plan.sourceBucketMs
-          : openTimeMs;
+      const isForexNy = !isForexCrypto247Symbol(target.symbol);
+      const { bucketOpenMs, isComplete } = resolveDukascopySourceBucketTiming(
+        openTimeMs,
+        timeframe,
+        plan.sourceBucketMs,
+        nowMs,
+        isForexNy,
+      );
       dedupedByTs.set(bucketOpenMs, {
         instrumentId: target.instrumentId,
         symbol: target.symbol,
@@ -1792,7 +2604,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         close: snap(c),
         volume: Number.isFinite(rawVol) && rawVol > 0 ? rawVol : 0,
         tradeCount: 0,
-        isComplete: bucketOpenMs + plan.sourceBucketMs <= nowMs,
+        isComplete,
         source,
         updatedAtMs: nowMs,
       });
@@ -1810,8 +2622,10 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const target = resolveExnessTarget(req.instrumentId || req.symbol);
     const def = target.definition;
     const cached = this.lastQuotes.get(target.instrumentId);
-    const bestBid = cached?.bid ?? cached?.price ?? null;
-    const bestAsk = cached?.ask ?? cached?.price ?? null;
+    // Only report real L1 bid/ask when actual BBO quotes exist; never copy midpoint into both
+    // sides (which previously created fake 0-spread BUY/SELL prices on commodities like USOIL).
+    const bestBid = cached?.bid ?? null;
+    const bestAsk = cached?.ask ?? null;
     const spread =
       bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
     const midpoint =

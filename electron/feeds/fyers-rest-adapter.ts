@@ -32,6 +32,8 @@ import type {
 export interface FyersCredentials {
   appId?: string;
   accessToken?: string;
+  expiresAt?: string | number | null;
+  tokenExpiresAtMs?: number | null;
   fyersId?: string;
   secretKey?: string;
   pin?: string;
@@ -472,7 +474,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
   private readonly onTotpRateLimit?: (untilMs: number, message: string) => void;
   private inFlightTokenRefresh: Promise<string | null> | null = null;
   private inFlightTotpGeneration: Promise<FyersTotpResult> | null = null;
-  private lastTokenRefreshAttemptMs = 0;
+  private nextTokenRefreshRetryAtMs = 0;
   private lastTokenRefreshError: string | null = null;
   private totpCooldownUntilMs = 0;
   private lastRateLimitedFyersId: string | null = null;
@@ -547,14 +549,14 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     this.lastRateLimitedFyersId = null;
     this.consecutiveTotpRateLimits = 0;
     this.lastTokenRefreshError = null;
-    this.lastTokenRefreshAttemptMs = 0;
+    this.nextTokenRefreshRetryAtMs = 0;
   }
 
   public resetCircuitBreakers(): void {
     // Preserve active FYERS TOTP rate-limit cooldown so reconnect/breaker resets
     // never hammer vagator/v2/send_login_otp_v2 and extend FYERS's lockout window.
     if (!this.getTotpCooldownState().blocked) {
-      this.lastTokenRefreshAttemptMs = 0;
+      this.nextTokenRefreshRetryAtMs = 0;
     }
   }
 
@@ -566,7 +568,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     this.inFlightCandleRequests.clear();
     this.centralHubStatusCache = null;
     if (!this.getTotpCooldownState().blocked) {
-      this.lastTokenRefreshAttemptMs = 0;
+      this.nextTokenRefreshRetryAtMs = 0;
     }
   }
 
@@ -773,13 +775,57 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     this.status.lastError = this.dataApiBlockMessage;
   }
 
+  private resolveCredentialExpiryMs(creds: FyersCredentials | null | undefined, token: string): number | null {
+    if (typeof creds?.tokenExpiresAtMs === 'number' && Number.isFinite(creds.tokenExpiresAtMs) && creds.tokenExpiresAtMs > 0) {
+      return creds.tokenExpiresAtMs < 1e12 ? creds.tokenExpiresAtMs * 1000 : creds.tokenExpiresAtMs;
+    }
+    const rawExpiresAt = creds?.expiresAt;
+    if (typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt) && rawExpiresAt > 0) {
+      return rawExpiresAt < 1e12 ? rawExpiresAt * 1000 : rawExpiresAt;
+    }
+    if (typeof rawExpiresAt === 'string' && rawExpiresAt.trim()) {
+      const parsed = Date.parse(rawExpiresAt.trim());
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+    const rawJwt = token.includes(':') ? token.split(':').slice(1).join(':').trim() : token;
+    const jwtParts = rawJwt.split('.');
+    if (jwtParts.length === 3) {
+      try {
+        const b64 = jwtParts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const padded = b64 + '==='.slice((b64.length + 3) % 4);
+        const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as { exp?: unknown };
+        if (typeof payload?.exp === 'number' && Number.isFinite(payload.exp) && payload.exp > 0) {
+          return payload.exp * 1000;
+        }
+      } catch {
+        // Ignore unparseable JWT payloads
+      }
+    }
+    return null;
+  }
+
   private getAuthHeader(): string | null {
     const creds = this.getCredentials?.();
     const appId = normalizeFyersAppId(creds?.appId ?? '');
     const token = creds?.accessToken?.trim() ?? '';
     if (!appId || !token) return null;
+    const expiryMs = this.resolveCredentialExpiryMs(creds, token);
+    // Reject expired tokens (with 15s clock-skew buffer) so auto-refresh or Cloud Hub fallback triggers cleanly
+    if (expiryMs !== null && Date.now() >= expiryMs - 15_000) {
+      return null;
+    }
     // FYERS v3 Authorization header format: `<app_id>:<access_token>`
     return token.includes(':') ? token : `${appId}:${token}`;
+  }
+
+  private isTransientRefreshNetworkError(message: string | null | undefined): boolean {
+    const text = (message ?? '').trim();
+    if (!text) return false;
+    return /(fetch failed|econnreset|econnrefused|etimedout|enotfound|eai_again|timeout|timed out|aborted|network|502|503|504)/i.test(
+      text,
+    );
   }
 
   private isAuthErrorMessage(msg: string): boolean {
@@ -842,8 +888,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       return null;
     }
     const nowMs = Date.now();
-    // 5-minute cooldown between background TOTP retries prevents spamming FYERS login API
-    if (nowMs - this.lastTokenRefreshAttemptMs < 5 * 60_000) return null;
+    if (nowMs < this.nextTokenRefreshRetryAtMs) return null;
     const appId = normalizeFyersAppId(creds?.appId ?? '');
     if (!appId) {
       return null;
@@ -853,25 +898,37 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         'FYERS daily access token expired. Open Account → FYERS Settings to connect via Browser Login or Direct Token.';
       return null;
     }
-    this.lastTokenRefreshAttemptMs = nowMs;
     this.inFlightTokenRefresh = (async () => {
-      const res = await this.generateAccessTokenWithTotp({
-        appId,
-        secretKey: creds.secretKey!,
-        fyersId: creds.fyersId!,
-        pin: creds.pin!,
-        totpKey: creds.totpKey!,
-        redirectUri: creds.redirectUri,
-        source: 'auto',
-      });
-      if (res.success && res.accessToken) {
-        this.lastTokenRefreshError = null;
-        const expiresAtIso = computeNextFyersTokenExpiryIso();
-        this.onTokenRefreshed?.(res.accessToken, expiresAtIso);
-        return `${appId}:${res.accessToken}`;
+      try {
+        const res = await this.generateAccessTokenWithTotp({
+          appId,
+          secretKey: creds.secretKey!,
+          fyersId: creds.fyersId!,
+          pin: creds.pin!,
+          totpKey: creds.totpKey!,
+          redirectUri: creds.redirectUri,
+          source: 'auto',
+        });
+        if (res.success && res.accessToken) {
+          this.lastTokenRefreshError = null;
+          this.nextTokenRefreshRetryAtMs = 0;
+          const expiresAtIso = computeNextFyersTokenExpiryIso();
+          this.onTokenRefreshed?.(res.accessToken, expiresAtIso);
+          return `${appId}:${res.accessToken}`;
+        }
+        const errMsg = res.message || 'Automated FYERS TOTP token refresh failed.';
+        this.lastTokenRefreshError = errMsg;
+        const cooldownMs = this.isTransientRefreshNetworkError(errMsg) ? 15_000 : 5 * 60_000;
+        this.nextTokenRefreshRetryAtMs = Date.now() + cooldownMs;
+        return null;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.lastTokenRefreshError = errMsg || 'Automated FYERS TOTP token refresh failed.';
+        // Transient network errors retry quickly rather than imposing a 5-minute lockout
+        const cooldownMs = this.isTransientRefreshNetworkError(errMsg) ? 15_000 : 5 * 60_000;
+        this.nextTokenRefreshRetryAtMs = Date.now() + cooldownMs;
+        return null;
       }
-      this.lastTokenRefreshError = res.message || 'Automated FYERS TOTP token refresh failed.';
-      return null;
     })().finally(() => {
       this.inFlightTokenRefresh = null;
     });
@@ -2168,9 +2225,33 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         return null;
       }
       const nowMs = Date.now();
-      const mapped: StoredCandle[] = payload.candles
-        .filter((c) => Number.isFinite(c.openTimeMs) && Number.isFinite(c.close) && c.close > 0)
-        .map((c) => ({
+      const mapped: StoredCandle[] = [];
+      for (const c of payload.candles) {
+        if (
+          !c ||
+          !Number.isFinite(c.openTimeMs) ||
+          c.openTimeMs <= 0 ||
+          !Number.isFinite(c.open) ||
+          c.open <= 0 ||
+          !Number.isFinite(c.high) ||
+          c.high <= 0 ||
+          !Number.isFinite(c.low) ||
+          c.low <= 0 ||
+          !Number.isFinite(c.close) ||
+          c.close <= 0 ||
+          c.high < Math.max(c.open, c.close, c.low) ||
+          c.low > Math.min(c.open, c.close, c.high)
+        ) {
+          continue;
+        }
+        const safeVolume =
+          c.volume === undefined || c.volume === null
+            ? 0
+            : Number.isFinite(c.volume) && c.volume >= 0
+              ? c.volume
+              : -1;
+        if (safeVolume < 0) continue;
+        mapped.push({
           instrumentId: target.instrumentId,
           symbol: target.symbol,
           provider: 'FYERS',
@@ -2181,11 +2262,12 @@ export class FyersRestAdapter implements MarketFeedAdapter {
           high: c.high,
           low: c.low,
           close: c.close,
-          volume: Number.isFinite(c.volume) && c.volume >= 0 ? c.volume : 0,
+          volume: safeVolume,
           isComplete: c.isComplete !== false,
           source: 'fyers_cloud_hub',
           updatedAtMs: nowMs,
-        }));
+        });
+      }
       if (mapped.length > 0) {
         const last = mapped[mapped.length - 1];
         this.lastQuotes.set(target.instrumentId, {
@@ -2293,6 +2375,8 @@ export class FyersRestAdapter implements MarketFeedAdapter {
       authHeader = await this.tryAutoRefreshAuthHeader();
     }
 
+    let v3FailureMsg: string | null = null;
+
     // 1. Official FYERS API v3 REST when authenticated (with automatic TOTP token refresh on expiry)
     if (authHeader) {
       try {
@@ -2330,26 +2414,24 @@ export class FyersRestAdapter implements MarketFeedAdapter {
               this.status.lastSyncAt = new Date().toISOString();
               this.status.lastError = null;
               return retryCandles;
-            } catch {
-              // Fall through to error/fallback
+            } catch (retryErr) {
+              const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+              v3FailureMsg = this.lastTokenRefreshError
+                ? `${this.lastTokenRefreshError} (${retryMsg})`
+                : retryMsg;
             }
+          } else {
+            v3FailureMsg = this.lastTokenRefreshError
+              ? `${this.lastTokenRefreshError} (${errMsg})`
+              : errMsg;
           }
-          if (this.lastTokenRefreshError) {
-            const detailedMsg = `${this.lastTokenRefreshError} (${errMsg})`;
-            this.status.requestsFailed += 1;
-            this.status.status = 'DEGRADED';
-            this.status.lastError = detailedMsg;
-            throw new Error(detailedMsg);
-          }
+        } else {
+          v3FailureMsg = errMsg;
         }
-        this.status.requestsFailed += 1;
-        this.status.status = 'DEGRADED';
-        this.status.lastError = errMsg;
-        throw err;
       }
     }
 
-    // 2. Centralized FYERS Auto-Token Cloud Hub fallback (when local Desktop FYERS creds are absent)
+    // 2. Centralized FYERS Auto-Token Cloud Hub fallback (when local Desktop FYERS creds are absent or direct v3 failed)
     if (this.centralCloudWorkerUrl) {
       const cloudBars = await this.fetchCandlesFromCentralCloudHub(target, fyersSymbol, req, limit);
       if (cloudBars && cloudBars.length > 0) {
@@ -2367,6 +2449,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
     const hasConfiguredApp = Boolean(normalizeFyersAppId(this.getCredentials?.()?.appId ?? ''));
     const msg =
       cooldownState.message ||
+      v3FailureMsg ||
       (hasConfiguredApp ? this.lastTokenRefreshError : null) ||
       `Connect your FYERS App ID & Access Token in Account → FYERS Settings to stream ${target.symbol} (${target.productType}).`;
     this.status.requestsFailed += 1;

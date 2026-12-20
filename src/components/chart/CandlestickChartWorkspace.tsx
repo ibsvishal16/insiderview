@@ -18,7 +18,7 @@ import {
   mergeLiveFootprintUpdate,
   registerSharedPriceCoordinateSource,
   resolveDrawingFontStack,
-  snapPriceToNearestOhlc,
+  snapPointToNearestOhlc,
   type ChartDrawingObject,
   type ChartPoint,
   type DrawingToolId,
@@ -75,6 +75,7 @@ import { buildDerivedBarFootprintCandles } from '../../chart-engine/orderflow-ba
 import { formatPipMovement } from '../../utils/pip-calculator';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { buildQuoteTickerSnapshot } from '../../utils/live-price';
+import { matchHotkeyAction } from '../../utils/hotkeyManager';
 // Lazy-loaded configuration modals (BOT-07 / ISTS-4.3 Bundle Optimization)
 const ChartSettingsModal = React.lazy(() =>
   import('./ChartSettingsModal').then((m) => ({ default: m.ChartSettingsModal }))
@@ -628,6 +629,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const activeDrawingTool = useAppStore((s) => s.activeDrawingTool) as DrawingToolId;
   const chartZoomTrigger = useAppStore((s) => s.chartZoomTrigger);
   const magnetEnabled = useAppStore((s) => s.magnetEnabled);
+  const magnetMode = useAppStore((s) => s.magnetMode);
   const drawingsLocked = useAppStore((s) => s.drawingsLocked);
   const drawingsHidden = useAppStore((s) => s.drawingsHidden);
   const drawings = useAppStore((s) => s.drawings);
@@ -749,6 +751,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     hasGap: false,
   });
   const [svgTick, setSvgTick] = useState(0);
+  const [isAutoScaleActive, setIsAutoScaleActive] = useState<boolean>(
+    () => useAppStore.getState().chartSettings.autoScale !== false,
+  );
   const [footprintVersion, setFootprintVersion] = useState(0);
   const [periodAnchorOpens, setPeriodAnchorOpens] = useState<PeriodAnchorOpens>({});
   const intrabar1mAttemptedAtRef = useRef<Map<string, number>>(new Map());
@@ -1172,6 +1177,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     const syncViewportNow = (useFlushSync = false) => {
       syncPlotBounds();
+      setIsAutoScaleActive(controller.isAutoScale());
       chartPricePublisherRef.current();
       controller.invalidateCoordinateCache();
       const nextSig = controller.getViewportSyncSignature();
@@ -1194,6 +1200,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     const bumpSvgIfNeeded = (useFlushSync = false) => {
       syncPlotBounds();
+      setIsAutoScaleActive(controller.isAutoScale());
       chartPricePublisherRef.current();
       historyCheckRef.current();
       controller.invalidateCoordinateCache();
@@ -1372,6 +1379,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         if (isOverPriceScale) {
           const targetPane = controller.getPaneIndexAtY?.(relY) ?? 0;
           controller.resetPriceScale(targetPane);
+          return;
+        }
+        const isOverTimeScale =
+          relY > bounds.top + bounds.height &&
+          relX >= bounds.left &&
+          relX <= bounds.left + bounds.width;
+        if (isOverTimeScale) {
+          controller.cancelKineticPan();
+          void controller.resetView(undefined, 'timeAxis.doubleClick');
           return;
         }
         if (
@@ -1685,8 +1701,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     activeSeriesKeyRef.current = reqSeriesKey;
     setIsLoadingOlderHistory(false);
 
-    // Instant memory cache hit: render immediately with zero flicker or delay
-    const cachedWindow = historicalDataManager.getSeriesWindow(
+    // Instant SWR memory cache hit: render immediately with zero flicker or delay
+    const cachedWindow = historicalDataManager.peekSwrSeriesWindow(
       effectiveInstrumentId || selectedSymbol,
       activeTimeframe,
     );
@@ -1697,6 +1713,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         cachedWindow.coverage ?? null,
         null,
       );
+      setIsLoadingCandles(false);
     } else {
       setIsLoadingCandles(true);
     }
@@ -1743,6 +1760,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     const ownerId = `chart-primary:${activeTabId || 'default'}`;
     const targetIdentifier = effectiveInstrumentId || selectedSymbol;
+    const switchAbort = new AbortController();
 
     // Overlap WS subscription with initial historical load (eliminates serial waterfall)
     if (window.insiderview?.stream) {
@@ -1782,15 +1800,22 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         });
     }
 
+    let cancelIdlePrewarm: (() => void) | null = null;
     void historicalDataManager
       .loadInitialWindow({
         instrumentId: effectiveInstrumentId,
         symbol: selectedSymbol,
         timeframe: activeTimeframe,
         limit: initialLimitOverride,
+        staleWhileRevalidate: true,
+        ownerId,
+        signal: switchAbort.signal,
       })
       .then((result) => {
-        if (!isCancelled && activeSeriesKeyRef.current === reqSeriesKey) {
+        if (!isCancelled && !switchAbort.signal.aborted && activeSeriesKeyRef.current === reqSeriesKey) {
+          if (result.candles.length === 0 && cachedWindow && cachedWindow.candles.length > 0 && !result.error) {
+            return;
+          }
           setCandlesAndGaps(
             result.candles,
             result.gaps,
@@ -1809,6 +1834,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 Math.max(Date.now(), latestLoaded.openTimeMs),
                 effectiveInstrumentId || selectedSymbol,
               );
+            }
+            if (!result.error && typeof window !== 'undefined' && window.insiderview?.candles) {
+              cancelIdlePrewarm = historicalDataManager.scheduleIdleAdjacentPrewarm({
+                instrumentId: effectiveInstrumentId,
+                symbol: selectedSymbol,
+                timeframe: activeTimeframe,
+                limit: initialLimitOverride,
+                isReplayActive: () => useAppStore.getState().isReplayActive,
+              });
             }
           }
         }
@@ -1835,6 +1869,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     return () => {
       isCancelled = true;
+      cancelIdlePrewarm?.();
+      switchAbort.abort();
+      void backendClient.cancelPendingCandleLoads(ownerId);
       void backendClient.flushPendingLogicalRange();
       if (window.insiderview?.stream) {
         void backendClient
@@ -1856,6 +1893,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     setCandlesAndGaps,
     setIsLoadingCandles,
   ]);
+
+  // 2a. Immediately cancel any scheduled or active idle pre-warm when Bar Replay starts
+  useEffect(() => {
+    if (isReplayActive) {
+      historicalDataManager.cancelIdlePrewarm();
+    }
+  }, [isReplayActive]);
 
   // 2a. Derive Daily (1D) anchor opens locally when already viewing 1D candles (never triggers REST)
   useEffect(() => {
@@ -2666,7 +2710,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const historyPageSize = Math.max(250, Math.min(3000, profileBudgets.overlayMaxBars * 4));
     const fpIdentity = effectiveInstrumentId || selectedSymbol;
 
-    const existingSeries = historicalDataManager.getSeriesWindow(fpIdentity, activeTimeframe);
+    const existingSeries = historicalDataManager.peekSwrSeriesWindow(fpIdentity, activeTimeframe);
     if (
       isFootprintActive &&
       (!existingSeries || (existingSeries.hasMoreBefore && existingSeries.candles.length < immediateBars))
@@ -2677,6 +2721,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           symbol: selectedSymbol,
           timeframe: activeTimeframe,
           limit: immediateBars,
+          staleWhileRevalidate: true,
         })
         .then((res) => {
           if (cancelled) return;
@@ -3127,11 +3172,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   useEffect(() => {
     const controller = controllerRef.current;
     if (!controller) {
+      setIsAutoScaleActive(chartSettings.autoScale !== false);
       return;
     }
     controller.applySettings(chartSettings);
+    setIsAutoScaleActive(controller.isAutoScale());
     chartPricePublisherRef.current();
+    svgViewportHostRef.current?.syncNow(false);
     volumeBubblesOverlayRef.current?.syncNow(false);
+    tradingSessionsOverlayRef.current?.syncNow(false);
   }, [chartSettings]);
 
   // 5A. Sync active instrument's native Exchange timezone for 'EXCHANGE' timezone mode
@@ -3392,6 +3441,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       clampInside = false,
       preciseTime = false,
       bypassMagnet = false,
+      ctrlOrMetaHold = false,
     ): { pt: ChartPoint; x: number; y: number } | null => {
       const wrapper = wrapperRef.current;
       const controller = controllerRef.current;
@@ -3414,13 +3464,26 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         }
         return null;
       }
-      const price =
-        magnetEnabled && !bypassMagnet
-          ? snapPriceToNearestOhlc(raw.price, raw.timeSec, candles)
-          : raw.price;
-      return { pt: { timeSec: raw.timeSec, price }, x, y };
+      // TradingView ergonomics: holding Ctrl/Meta while placing/dragging temporarily toggles OHLC magnet
+      // (turns strong OHLC snapping ON when magnet is off, or temporarily suspends magnet when enabled).
+      const effectiveMagnetMode: 'off' | 'weak' | 'strong' = bypassMagnet
+        ? 'off'
+        : ctrlOrMetaHold
+          ? magnetEnabled
+            ? 'off'
+            : 'strong'
+          : magnetEnabled
+            ? magnetMode === 'strong'
+              ? 'strong'
+              : 'weak'
+            : 'off';
+      if (effectiveMagnetMode !== 'off') {
+        const snapped = snapPointToNearestOhlc(raw.price, raw.timeSec, candles, effectiveMagnetMode);
+        return { pt: { timeSec: snapped.timeSec, price: snapped.price }, x, y };
+      }
+      return { pt: { timeSec: raw.timeSec, price: raw.price }, x, y };
     },
-    [candles, magnetEnabled],
+    [candles, magnetEnabled, magnetMode],
   );
 
   const finishActiveDrawing = useCallback(() => {
@@ -3505,8 +3568,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
 
     const isBrushTool = activeDrawingTool === 'brush';
-    const usePreciseTime = isBrushTool || (!magnetEnabled && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp' && activeDrawingTool !== 'avp' && activeDrawingTool !== 'adp' && activeDrawingTool !== 'avwap' && activeDrawingTool !== 'vline');
-    const hit = resolveCanvasPoint(e.clientX, e.clientY, false, usePreciseTime, isBrushTool);
+    const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
+    const usePreciseTime = isBrushTool || (!magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp' && activeDrawingTool !== 'avp' && activeDrawingTool !== 'adp' && activeDrawingTool !== 'avwap' && activeDrawingTool !== 'vline');
+    const hit = resolveCanvasPoint(e.clientX, e.clientY, false, usePreciseTime, isBrushTool, ctrlOrMeta);
     if (!hit) return;
 
     if (activeDrawingTool === 'hline' || activeDrawingTool === 'vline' || activeDrawingTool === 'hray') {
@@ -3722,15 +3786,30 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
+      const activeEl =
+        typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+      const isEditableTarget = (el: HTMLElement | null): boolean => {
+        if (!el) return false;
+        const elTag = el.tagName;
+        if (elTag === 'INPUT' || elTag === 'TEXTAREA' || elTag === 'SELECT') return true;
+        if (el.isContentEditable) return true;
+        return Boolean(
+          el.closest?.('input, textarea, select, [contenteditable="true"], [contenteditable=""]'),
+        );
+      };
       if (
-        tag === 'INPUT' ||
-        tag === 'TEXTAREA' ||
-        tag === 'SELECT' ||
-        target?.isContentEditable
+        isEditableTarget(target) ||
+        (activeEl && activeEl !== document.body && isEditableTarget(activeEl))
       ) {
         if (e.key === 'Escape') {
           setTextDraftPoint(null);
+          if (
+            quickIntervalText !== null &&
+            (target === quickIntervalInputRef.current ||
+              activeEl === quickIntervalInputRef.current)
+          ) {
+            setQuickIntervalText(null);
+          }
         }
         return;
       }
@@ -3741,29 +3820,71 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        const isTargetInput =
-          e.target instanceof HTMLInputElement ||
-          e.target instanceof HTMLTextAreaElement ||
-          (e.target as HTMLElement | null)?.isContentEditable;
+      const st = useAppStore.getState();
+      const hasBlockingDomModal =
+        typeof document !== 'undefined' &&
+        Boolean(
+          document.querySelector('[role="dialog"], [aria-modal="true"], .chart-context-menu'),
+        );
+      const hasBlockingChartModal =
+        st.isSettingsModalOpen ||
+        st.isCommandPaletteOpen ||
+        st.isIndicatorsModalOpen ||
+        st.isHeaderSearchOpen ||
+        st.isSymbolSearchModalOpen ||
+        st.isDeltaProfileSettingsModalOpen ||
+        st.isFRVPSettingsModalOpen ||
+        st.isExnessSettingsModalOpen ||
+        st.isFyersSettingsModalOpen ||
+        st.isUpdateModalOpen ||
+        st.isAboutModalOpen ||
+        st.isPythonStudioOpen ||
+        st.isAiAssistantOpen ||
+        Boolean(st.editingDrawingId) ||
+        hasBlockingDomModal;
 
-        if (!isTargetInput) {
-          const key = e.key.toLowerCase();
-          if (key === 'z') {
-            e.preventDefault();
-            if (e.shiftKey) {
-              useAppStore.getState().redoDrawings();
-            } else {
-              useAppStore.getState().undoDrawings();
-            }
-            return;
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !hasBlockingChartModal) {
+        const key = e.key.toLowerCase();
+        if (key === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            st.redoDrawings(currentInstrumentKey);
+          } else {
+            st.undoDrawings(currentInstrumentKey);
           }
-          if (key === 'y') {
-            e.preventDefault();
-            useAppStore.getState().redoDrawings();
-            return;
-          }
+          return;
         }
+        if (key === 'y') {
+          e.preventDefault();
+          st.redoDrawings(currentInstrumentKey);
+          return;
+        }
+      }
+
+      const isChartInteractive =
+        st.authState !== 'UNAUTHENTICATED' &&
+        st.activeWorkspace === 'chart' &&
+        !hasBlockingChartModal;
+
+      const matchedGlobalHotkey = st.hotkeysEnabled
+        ? matchHotkeyAction(e, st.hotkeyBindings)
+        : null;
+
+      if (
+        isChartInteractive &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.altKey &&
+        e.key.toLowerCase() === 'r' &&
+        (e.shiftKey || !matchedGlobalHotkey)
+      ) {
+        e.preventDefault();
+        const ctrl = controllerRef.current;
+        if (ctrl) {
+          ctrl.cancelKineticPan();
+          void ctrl.resetView(undefined, 'hotkey.resetView');
+        }
+        return;
       }
 
       if (
@@ -3772,8 +3893,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         !e.metaKey &&
         !e.altKey &&
         /^[0-9]$/.test(e.key) &&
-        !useAppStore.getState().isSettingsModalOpen &&
-        useAppStore.getState().authState !== 'UNAUTHENTICATED'
+        isChartInteractive
       ) {
         e.preventDefault();
         setQuickIntervalText(e.key);
@@ -3788,9 +3908,19 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         return;
       }
 
-      if (e.key === 'Enter' && activeDrawingTool === 'path' && draftPoints.length >= 2) {
+      if (
+        quickIntervalText === null &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !e.repeat &&
+        /^[a-zA-Z]$/.test(e.key) &&
+        !matchedGlobalHotkey &&
+        !(e.shiftKey && e.key.toLowerCase() === 'f') &&
+        isChartInteractive
+      ) {
         e.preventDefault();
-        commitPathDraft();
+        st.openHeaderSearch(null, e.key);
         return;
       }
 
@@ -3891,7 +4021,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         targetDrawing.tool !== 'vline');
 
     let rafId: number | null = null;
-    let pendingEv: { clientX: number; clientY: number } | null = null;
+    let pendingEv: { clientX: number; clientY: number; ctrlOrMeta: boolean } | null = null;
 
     const flushDragMove = () => {
       rafId = null;
@@ -3904,10 +4034,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           ev.clientY - dragMove.startClientY,
         );
         if (dist < 3) return;
-        useAppStore.getState().pushDrawingsHistory();
+        useAppStore.getState().pushDrawingsHistory(targetDrawing.instrumentId);
         dragMove.moved = true;
       }
-      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise, isBrush);
+      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise && !ev.ctrlOrMeta, isBrush, ev.ctrlOrMeta);
       if (!hit) return;
       const dt = hit.pt.timeSec - dragMove.startPt.timeSec;
       const dp = hit.pt.price - dragMove.startPt.price;
@@ -3924,7 +4054,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     };
 
     const onWindowMouseMove = (ev: MouseEvent) => {
-      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY, ctrlOrMeta: Boolean(ev.ctrlKey || ev.metaKey) };
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         if (rafId === null) {
           rafId = window.requestAnimationFrame(flushDragMove);
@@ -3972,17 +4102,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         targetDrawing.tool !== 'avwap');
 
     let rafId: number | null = null;
-    let pendingEv: { clientX: number; clientY: number } | null = null;
+    let pendingEv: { clientX: number; clientY: number; ctrlOrMeta: boolean } | null = null;
 
     const flushDragAnchor = () => {
       rafId = null;
       const ev = pendingEv;
       if (!ev) return;
       pendingEv = null;
-      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise, isBrush);
+      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise && !ev.ctrlOrMeta, isBrush, ev.ctrlOrMeta);
       if (!hit) return;
       if (!dragAnchor.moved) {
-        useAppStore.getState().pushDrawingsHistory();
+        useAppStore.getState().pushDrawingsHistory(targetDrawing.instrumentId);
         dragAnchor.moved = true;
       }
       const latest = useAppStore.getState().drawings.find((d) => d.id === dragAnchor.drawingId);
@@ -4032,7 +4162,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     };
 
     const onWindowMouseMove = (ev: MouseEvent) => {
-      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY, ctrlOrMeta: Boolean(ev.ctrlKey || ev.metaKey) };
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         if (rafId === null) {
           rafId = window.requestAnimationFrame(flushDragAnchor);
@@ -4073,17 +4203,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const usePrecise = isBrush || !magnetEnabled;
 
     let rafId: number | null = null;
-    let pendingEv: { clientX: number; clientY: number } | null = null;
+    let pendingEv: { clientX: number; clientY: number; ctrlOrMeta: boolean } | null = null;
 
     const flushBoxResize = () => {
       rafId = null;
       const ev = pendingEv;
       if (!ev) return;
       pendingEv = null;
-      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise, isBrush);
+      const hit = resolveCanvasPoint(ev.clientX, ev.clientY, true, usePrecise && !ev.ctrlOrMeta, isBrush, ev.ctrlOrMeta);
       if (!hit) return;
       if (!dragBoxResize.moved) {
-        useAppStore.getState().pushDrawingsHistory();
+        useAppStore.getState().pushDrawingsHistory(targetDrawing.instrumentId);
         dragBoxResize.moved = true;
       }
 
@@ -4113,7 +4243,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     };
 
     const onWindowMouseMove = (ev: MouseEvent) => {
-      pendingEv = { clientX: ev.clientX, clientY: ev.clientY };
+      pendingEv = { clientX: ev.clientX, clientY: ev.clientY, ctrlOrMeta: Boolean(ev.ctrlKey || ev.metaKey) };
       if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
         if (rafId === null) {
           rafId = window.requestAnimationFrame(flushBoxResize);
@@ -4175,15 +4305,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       }
       return;
     }
+    const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
     const usePrecise =
       !magnetEnabled &&
+      !ctrlOrMeta &&
       activeDrawingTool !== 'frvp' &&
       activeDrawingTool !== 'frdp' &&
       activeDrawingTool !== 'avp' &&
       activeDrawingTool !== 'adp' &&
       activeDrawingTool !== 'avwap' &&
       activeDrawingTool !== 'vline';
-    const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false);
+    const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false, ctrlOrMeta);
     if (!hit) return;
     hoverPointRef.current = hit.pt;
     setHoverPoint(hit.pt);
@@ -4317,9 +4449,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const clientY = e ? e.clientY : start.clientY;
       const dist = Math.hypot(clientX - start.clientX, clientY - start.clientY);
       if (dist >= 6) {
+        const ctrlOrMeta = Boolean(e && (e.ctrlKey || e.metaKey));
         const usePrecise =
-          !magnetEnabled && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
-        const hit = resolveCanvasPoint(clientX, clientY, true, usePrecise, false);
+          !magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
+        const hit = resolveCanvasPoint(clientX, clientY, true, usePrecise, false, ctrlOrMeta);
         const endPt = hit?.pt ?? hoverPointRef.current ?? hoverPoint;
         if (endPt) {
           if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
@@ -4379,9 +4512,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         draftDragStartRef.current = null;
         const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
         if (dist >= 6) {
+          const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
           const usePrecise =
-            !magnetEnabled && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
-          const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false);
+            !magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
+          const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false, ctrlOrMeta);
           const endPt = hit?.pt ?? hoverPointRef.current;
           if (endPt) {
             if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
@@ -9337,13 +9471,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const computed = computeIndicatorSeries(candles, ind, {
         provider: activeInstrument?.dataProvider,
         timeframe: activeTimeframe,
+        symbol: selectedSymbol,
+        instrumentId: effectiveInstrumentId,
       });
       if (computed) {
         map.set(ind.id, computed);
       }
     }
     return map;
-  }, [candles, indicators, activeInstrument?.dataProvider, activeTimeframe]);
+  }, [candles, indicators, activeInstrument?.dataProvider, activeTimeframe, selectedSymbol, effectiveInstrumentId]);
 
   const computeRenderedIndicatorLines = () => {
     const ctrl = controllerRef.current;
@@ -11864,6 +12000,112 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           </div>
           <span className="chart-insiderview-logo-text">Insiderview</span>
         </div>
+
+        {/* Compact TradingView-style Bottom-Right Price-Axis Footer (%, log, A) */}
+        {(() => {
+          const effectiveScaleMode = chartSettings.logScale
+            ? 'logarithmic'
+            : chartSettings.priceScaleMode;
+          const isPercent = effectiveScaleMode === 'percentage';
+          const isLog = effectiveScaleMode === 'logarithmic';
+          const isDarkTheme = appTheme !== 'light';
+          const baseBg = isDarkTheme ? 'rgba(19, 23, 34, 0.92)' : 'rgba(255, 255, 255, 0.94)';
+          const baseBorder = isDarkTheme ? 'rgba(54, 58, 69, 0.85)' : 'rgba(224, 227, 235, 0.95)';
+          const inactiveColor = isDarkTheme ? '#9598A1' : '#5D606B';
+          const activeBg = isDarkTheme ? 'rgba(41, 98, 255, 0.22)' : 'rgba(41, 98, 255, 0.14)';
+          const activeColor = '#2962FF';
+          const btnStyle = (active: boolean): React.CSSProperties => ({
+            background: active ? activeBg : 'transparent',
+            color: active ? activeColor : inactiveColor,
+            border: 'none',
+            borderRadius: 3,
+            padding: '1px 5px',
+            height: 18,
+            minWidth: 18,
+            fontSize: 10,
+            fontWeight: active ? 700 : 600,
+            lineHeight: '16px',
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            letterSpacing: '0.01em',
+            transition: 'background 120ms ease, color 120ms ease',
+          });
+
+          return (
+            <div
+              className="chart-price-scale-footer"
+              data-testid="chart-price-scale-footer"
+              data-interactive-overlay="true"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'absolute',
+                right: 4,
+                bottom: 2,
+                zIndex: 24,
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 2,
+                padding: '1px 3px',
+                borderRadius: 4,
+                background: baseBg,
+                border: `1px solid ${baseBorder}`,
+                pointerEvents: 'auto',
+                userSelect: 'none',
+              }}
+            >
+              <button
+                type="button"
+                data-testid="price-scale-percent-btn"
+                aria-label="Toggle Percentage Price Scale"
+                aria-pressed={isPercent}
+                title="Percentage Scale (%)"
+                style={btnStyle(isPercent)}
+                onClick={() => {
+                  const next = isPercent ? 'regular' : 'percentage';
+                  updateChartSettings({ priceScaleMode: next, logScale: false });
+                }}
+              >
+                %
+              </button>
+              <button
+                type="button"
+                data-testid="price-scale-log-btn"
+                aria-label="Toggle Logarithmic Price Scale"
+                aria-pressed={isLog}
+                title="Logarithmic Scale (Log)"
+                style={btnStyle(isLog)}
+                onClick={() => {
+                  const next = isLog ? 'regular' : 'logarithmic';
+                  updateChartSettings({
+                    priceScaleMode: next,
+                    logScale: next === 'logarithmic',
+                  });
+                }}
+              >
+                log
+              </button>
+              <button
+                type="button"
+                data-testid="price-scale-auto-btn"
+                aria-label="Toggle Auto Price Scale"
+                aria-pressed={isAutoScaleActive}
+                title="Auto Scale (Fits Data to Screen)"
+                style={btnStyle(isAutoScaleActive)}
+                onClick={() => {
+                  const next = !isAutoScaleActive;
+                  controllerRef.current?.setAutoScale(next);
+                  setIsAutoScaleActive(next);
+                  updateChartSettings({ autoScale: next });
+                }}
+              >
+                A
+              </button>
+            </div>
+          );
+        })()}
       </div>
 
       {(() => {

@@ -229,8 +229,12 @@ describe('All 14 Chart Types Audit Fixes & Context-Aware Double-Click Settings',
       sellVolume: 40, // +140 net aggressive buying despite red close < open!
     });
     const realDeltaRes = buildDeltaBars([absorptionCandle], 50);
-    expect(realDeltaRes.bars[0].delta).toBe(140);
-    expect(realDeltaRes.bars[0].isBullish).toBe(true);
+    const totalRealDelta = realDeltaRes.bars.reduce((acc, b) => acc + b.delta, 0);
+    expect(totalRealDelta).toBeCloseTo(140, 6);
+    expect(realDeltaRes.bars.every((b) => b.isBullish)).toBe(true);
+    const singleBarDeltaRes = buildDeltaBars([absorptionCandle], 200);
+    expect(singleBarDeltaRes.bars[0].delta).toBeCloseTo(140, 6);
+    expect(singleBarDeltaRes.bars[0].isBullish).toBe(true);
 
     // 3. Multi-brick Range Bar pro-rates volume & delta across all spawned bricks (zero 0-volume phantom bricks)
     const impulseCandle = mk(0, 100, 115, 100, 115, {

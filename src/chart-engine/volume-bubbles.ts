@@ -20,6 +20,14 @@ import type {
   Timeframe,
   TimeSalesTradeRecord,
 } from '../types/market';
+import {
+  alignForexMultiHourBucketOpenMs,
+  getForexNyTradingDayStartMs,
+  getNominalTimeframeDurationSec,
+  isForexNyInstrument,
+  parseTimeframeInput,
+  type CandleCountdownMarketContext,
+} from '../utils/timeframe';
 
 export const VOLUME_BUBBLES_DAY_MS = 86_400_000;
 export const VOLUME_BUBBLES_MIN_LOOKBACK_DAYS = 30;
@@ -250,6 +258,41 @@ export function inferBubbleCandleIntervalMs(candles: readonly CanonicalCandle[])
   if (diffs.length === 0) return 60_000;
   diffs.sort((a, b) => a - b);
   return diffs[Math.floor(diffs.length / 2)];
+}
+
+/**
+ * Aligns a trade/bubble timestamp to its canonical chart candle open timestamp (ms).
+ * Uses NY 17:00 DST-aware rollover (`21:00 UTC` EDT / `22:00 UTC` EST) for Forex/CFD
+ * multi-hour (`2h/4h/6h/8h/12h`) and `1D` series instead of raw UTC `Math.floor`.
+ */
+export function alignBubbleBucketOpenMs(
+  tsMs: number,
+  timeframe: string | undefined,
+  marketContext?: CandleCountdownMarketContext | string | null,
+): number {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return 0;
+  const parsed = timeframe ? parseTimeframeInput(timeframe) : null;
+  const nominalSec = timeframe ? getNominalTimeframeDurationSec(timeframe) : null;
+  const tfMs = nominalSec && nominalSec > 0 ? nominalSec * 1000 : 60_000;
+
+  if (parsed && isForexNyInstrument(marketContext)) {
+    if (
+      parsed.unit === 'h' &&
+      tfMs > 3_600_000 &&
+      tfMs < 86_400_000 &&
+      tfMs % 3_600_000 === 0
+    ) {
+      return alignForexMultiHourBucketOpenMs(tsMs, tfMs);
+    }
+    if (parsed.unit === 'D' && parsed.count === 1) {
+      const nyStartMs = getForexNyTradingDayStartMs(tsMs);
+      const dt = new Date(nyStartMs);
+      const nextDayUtc = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate() + 1);
+      return new Date(nextDayUtc).getUTCDay() === 6 ? nextDayUtc + 2 * 86_400_000 : nextDayUtc;
+    }
+  }
+
+  return Math.floor(tsMs / tfMs) * tfMs;
 }
 
 /**
@@ -648,6 +691,15 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
     for (const c of sourceCandles) {
       const fp = fpMap.get(c.openTimeMs);
       if (!fp || !Array.isArray(fp.levels) || fp.levels.length === 0) continue;
+      // Strict Bar Replay guard: skip footprint clusters containing trades beyond replayCutoffMs
+      if (
+        replayCutoffMs !== null &&
+        typeof fp.lastTradeMs === 'number' &&
+        Number.isFinite(fp.lastTradeMs) &&
+        fp.lastTradeMs > replayCutoffMs
+      ) {
+        continue;
+      }
       fpCoveredMs.add(c.openTimeMs);
       const minBucket = Math.floor(c.openTimeMs / 60_000) * 60_000;
       if (liveMinuteBuckets.has(minBucket) || liveCoveredOpenMs.has(c.openTimeMs)) continue;
@@ -744,17 +796,75 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
 
       const meanVol = baselineVols.reduce((a, b) => a + b, 0) / baselineVols.length;
       const varVol = baselineVols.reduce((a, b) => a + (b - meanVol) ** 2, 0) / baselineVols.length;
+      const p50Vol = computeBubblePercentile(baselineVols, 0.5);
       const p95Vol = computeBubblePercentile(baselineVols, 0.95);
-      const autoVolThr = Math.max(0.05, meanVol + 2.0 * Math.sqrt(varVol), p95Vol);
-      const effVolThr = minQty > 0 ? minQty : minNotional > 0 ? 0 : autoVolThr;
+      const globalAutoVolThr = Math.max(0.05, meanVol + 2.0 * Math.sqrt(varVol), p95Vol);
 
-      return group.filter((c) => {
+      // Session-adaptive rolling threshold on longer multi-session series (>= 60 bars):
+      // prevents high-volume market open bursts from washing out midday institutional prints
+      // while keeping a gentle global median floor so dead zero-volume bars never false-trigger.
+      const useRollingAdaptive =
+        minQty === 0 && minNotional === 0 && group.length >= 60 && baselineSource === group;
+      const rollingThresholds: number[] | null = useRollingAdaptive ? new Array(group.length) : null;
+      if (rollingThresholds) {
+        const halfWin = 24;
+        const minLocalFloor = Math.max(0.05, p50Vol * 1.35);
+        let winSum = 0;
+        let winSqSum = 0;
+        let winCount = 0;
+        let left = 0;
+        let right = -1;
+        for (let i = 0; i < group.length; i += 1) {
+          const targetRight = Math.min(group.length - 1, i + halfWin);
+          const targetLeft = Math.max(0, i - halfWin);
+          while (right < targetRight) {
+            right += 1;
+            const v = Number(group[right].volume || 0);
+            if (Number.isFinite(v) && v > 0) {
+              winSum += v;
+              winSqSum += v * v;
+              winCount += 1;
+            }
+          }
+          while (left < targetLeft) {
+            const v = Number(group[left].volume || 0);
+            if (Number.isFinite(v) && v > 0) {
+              winSum -= v;
+              winSqSum -= v * v;
+              winCount -= 1;
+            }
+            left += 1;
+          }
+          if (winCount >= 10) {
+            const localMean = winSum / winCount;
+            const localVar = Math.max(0, winSqSum / winCount - localMean * localMean);
+            const localStd = Math.sqrt(localVar);
+            const localThr = Math.max(minLocalFloor, localMean + 2.0 * localStd);
+            rollingThresholds[i] = Math.min(globalAutoVolThr, localThr);
+          } else {
+            rollingThresholds[i] = globalAutoVolThr;
+          }
+        }
+      }
+
+      const matched: CanonicalCandle[] = [];
+      for (let i = 0; i < group.length; i += 1) {
+        const c = group[i];
         const vol = Number(c.volume || 0);
-        if (!Number.isFinite(vol) || vol < effVolThr) return false;
-        if (maxQty > 0 && vol > maxQty) return false;
+        const effVolThr =
+          minQty > 0
+            ? minQty
+            : minNotional > 0
+              ? 0
+              : rollingThresholds
+                ? rollingThresholds[i]
+                : globalAutoVolThr;
+        if (!Number.isFinite(vol) || vol <= 0 || vol < effVolThr) continue;
+        if (maxQty > 0 && vol > maxQty) continue;
+        if (!Number.isFinite(c.close) || c.close <= 0) continue;
         const notional = vol * c.close;
-        if (minNotional > 0 && notional < minNotional) return false;
-        if (minQty === 0 && minNotional === 0 && notional < autoBarNotionalFloor) return false;
+        if (minNotional > 0 && notional < minNotional) continue;
+        if (minQty === 0 && minNotional === 0 && notional < autoBarNotionalFloor) continue;
         if (sideFilter !== 'ALL') {
           const hasTaker =
             typeof c.buyVolume === 'number' &&
@@ -763,10 +873,11 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
             Number.isFinite(c.sellVolume) &&
             c.buyVolume + c.sellVolume > 0;
           const cSide: 'BUY' | 'SELL' = (hasTaker ? c.buyVolume! >= c.sellVolume! : c.close >= c.open) ? 'BUY' : 'SELL';
-          if (cSide !== sideFilter) return false;
+          if (cSide !== sideFilter) continue;
         }
-        return true;
-      });
+        matched.push(c);
+      }
+      return matched;
     };
 
     let matchedSpikes: CanonicalCandle[];
@@ -798,8 +909,15 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
         Number.isFinite(c.sellVolume) &&
         c.buyVolume + c.sellVolume > 0;
       const isBuy = hasTakerSplit ? c.buyVolume! >= c.sellVolume! : c.close >= c.open;
-      const range = Math.max(1e-9, c.high - c.low);
-      const anchorPrice = isBuy ? c.low + range * 0.42 : c.high - range * 0.42;
+      const hasValidHl =
+        Number.isFinite(c.low) && Number.isFinite(c.high) && c.low > 0 && c.high >= c.low;
+      const range = hasValidHl ? Math.max(1e-9, c.high - c.low) : 0;
+      const anchorPrice = hasValidHl
+        ? isBuy
+          ? c.low + range * 0.42
+          : c.high - range * 0.42
+        : c.close;
+      if (!Number.isFinite(anchorPrice) || anchorPrice <= 0) continue;
       historicalRaw.push({
         key: `ohlc:${c.openTimeMs}:${isBuy ? 'BUY' : 'SELL'}`,
         side: isBuy ? 'BUY' : 'SELL',
@@ -932,8 +1050,17 @@ export function resolveBubbleScreenXY(
   price: number,
   precomputedIntervalMs?: number,
   cullOffscreen = false,
-  options?: { isDerivedChart?: boolean; isLivePrint?: boolean; cullMarginPx?: number },
+  options?: {
+    isDerivedChart?: boolean;
+    isLivePrint?: boolean;
+    cullMarginPx?: number;
+    timeframe?: Timeframe;
+    marketContext?: CandleCountdownMarketContext | string | null;
+  },
 ): { x: number; y: number } | null {
+  if (!Number.isFinite(tsMs) || !Number.isFinite(price) || price <= 0) {
+    return null;
+  }
   const width = plotBounds.width > 0 ? plotBounds.width : 800;
   const height = plotBounds.height > 0 ? plotBounds.height : 400;
   const cullMargin = options?.cullMarginPx ?? 48;
@@ -957,8 +1084,14 @@ export function resolveBubbleScreenXY(
       x = controller.timeToCoordinate(Math.floor(containingCandle.openTimeMs / 1000));
     }
     if (x === null || !Number.isFinite(x)) {
-      const directSec = Math.floor(tsMs / 1000);
+      const alignedMs = options?.timeframe
+        ? alignBubbleBucketOpenMs(tsMs, options.timeframe, options.marketContext)
+        : tsMs;
+      const directSec = Math.floor((alignedMs > 0 ? alignedMs : tsMs) / 1000);
       x = controller.timeToCoordinate(directSec);
+      if ((x === null || !Number.isFinite(x)) && alignedMs !== tsMs) {
+        x = controller.timeToCoordinate(Math.floor(tsMs / 1000));
+      }
     }
 
     if ((x === null || !Number.isFinite(x)) && candles.length >= 2) {
@@ -975,6 +1108,7 @@ export function resolveBubbleScreenXY(
       containingCandle &&
       Number.isFinite(containingCandle.low) &&
       Number.isFinite(containingCandle.high) &&
+      containingCandle.low > 0 &&
       containingCandle.high >= containingCandle.low
         ? Math.max(containingCandle.low, Math.min(containingCandle.high, price))
         : price;
@@ -999,7 +1133,8 @@ export function resolveBubbleScreenXY(
 }
 
 /**
- * Position all qualifying visible bubble candidates with O(N) spatial-grid decluttering and viewport culling.
+ * Position all qualifying visible bubble candidates with O(N) spatial-grid decluttering,
+ * perceptual sqrt area scaling (outlier-resistant), and viewport culling.
  */
 export function declutterAndPositionBubbles(
   candidates: readonly BubbleCandidate[],
@@ -1014,31 +1149,50 @@ export function declutterAndPositionBubbles(
     isDerivedChart?: boolean;
     precomputedIntervalMs?: number;
     maxVisibleBubbles?: number;
+    cullOffscreen?: boolean;
+    timeframe?: Timeframe;
+    marketContext?: CandleCountdownMarketContext | string | null;
   },
 ): PositionedBubble[] {
   if (candidates.length === 0) return [];
 
   const { candles, controller, plotBounds } = options;
   const sizeMode: BigTradeSizeMode = options.sizeMode === 'fixed' ? 'fixed' : 'proportional';
-  const minR = Math.max(6, Math.min(20, Math.round(options.minRadius ?? 10)));
-  const maxR = Math.max(minR, Math.min(36, Math.round(options.maxRadius ?? 20)));
+  const rawMinR = Number(options.minRadius);
+  const rawMaxR = Number(options.maxRadius);
+  const minR = Math.max(6, Math.min(20, Math.round(Number.isFinite(rawMinR) ? rawMinR : 10)));
+  const maxR = Math.max(minR, Math.min(36, Math.round(Number.isFinite(rawMaxR) ? rawMaxR : 20)));
   const fixedR = Math.round((minR + maxR) * 0.5);
   const cullMarginPx = Math.max(48, Math.ceil(maxR * 1.45 + 12));
-  const maxVisible = options.maxVisibleBubbles ?? 180;
+  const maxVisible = Math.max(1, Math.round(Number(options.maxVisibleBubbles) || 180));
 
+  const validQtys: number[] = [];
   let maxQty = 1e-9;
   let minObservedQty = Number.POSITIVE_INFINITY;
   for (let i = 0; i < candidates.length; i += 1) {
     const q = candidates[i].qty;
     if (!Number.isFinite(q) || q <= 0) continue;
+    validQtys.push(q);
     if (q > maxQty) maxQty = q;
     if (q < minObservedQty) minObservedQty = q;
   }
+  if (validQtys.length === 0) return [];
   if (!Number.isFinite(minObservedQty)) minObservedQty = 0;
-  const qtySpan = Math.max(1e-9, maxQty - minObservedQty);
+
+  // Robust P95 upper anchor so a single 1000x flash outlier clamps cleanly to maxR
+  // without flattening every other institutional print down to minR.
+  const robustUpperQty =
+    validQtys.length >= 6
+      ? Math.max(minObservedQty + 1e-9, computeBubblePercentile(validQtys, 0.95))
+      : maxQty;
+  const robustSpan = Math.max(1e-9, robustUpperQty - minObservedQty);
 
   const isMultiCandleView = candles.length >= 2;
-  const cullOffscreen = isMultiCandleView && candidates.length > maxVisible;
+  const isDenseSeries = candidates.length > maxVisible || candles.length >= 120;
+  const cullOffscreen =
+    typeof options.cullOffscreen === 'boolean'
+      ? options.cullOffscreen
+      : isMultiCandleView && isDenseSeries;
   const intervalMs =
     options.precomputedIntervalMs ?? (isMultiCandleView ? inferBubbleCandleIntervalMs(candles) : 60_000);
   // Check if candidates are already descending by qty to avoid redundant O(N log N) clone/sort on every pan/zoom frame
@@ -1049,14 +1203,15 @@ export function declutterAndPositionBubbles(
       break;
     }
   }
-  const ordered = isMultiCandleView && !alreadySorted
-    ? [...candidates].sort((a, b) => b.qty - a.qty)
-    : candidates;
-  const logSpan = Math.log1p(qtySpan);
+  const ordered =
+    isMultiCandleView && !alreadySorted
+      ? [...candidates].sort((a, b) => b.qty - a.qty)
+      : candidates;
 
-  // O(1) 2D spatial hash grid for fast proximity decluttering regardless of quantity order
+  // O(1) 2D spatial hash grid for fast proximity decluttering + dense-zoom anti-blob cap
   const cellSize = Math.max(24, maxR * 2);
   const spatialGrid = new Map<string, Array<{ x: number; y: number; r: number }>>();
+  const maxPerDenseCell = isDenseSeries ? 3 : Number.POSITIVE_INFINITY;
   const accepted: PositionedBubble[] = [];
 
   for (let i = 0; i < ordered.length; i += 1) {
@@ -1077,18 +1232,25 @@ export function declutterAndPositionBubbles(
         isDerivedChart: options.isDerivedChart,
         isLivePrint: Boolean(item.isLivePrint),
         cullMarginPx,
+        timeframe: options.timeframe,
+        marketContext: options.marketContext,
       },
     );
-    if (!basePos) {
+    if (!basePos || !Number.isFinite(basePos.x) || !Number.isFinite(basePos.y)) {
       continue;
     }
-    const norm =
-      candidates.length === 1
+
+    // Perceptual area scaling: radius grows with sqrt(normalizedQty), clamped strictly to [minR, maxR].
+    // Scale-invariant across fractional BTC (< 1.0) and large equity share counts (> 100,000).
+    const linearNorm =
+      validQtys.length === 1
         ? 0.5
-        : logSpan > 1e-9
-          ? Math.log1p(Math.max(0, item.qty - minObservedQty)) / logSpan
-          : 0.5;
-    const radius = sizeMode === 'fixed' ? fixedR : Math.round(minR + norm * (maxR - minR));
+        : Math.max(0, Math.min(1, (item.qty - minObservedQty) / robustSpan));
+    const perceptualNorm = Math.sqrt(linearNorm);
+    const radius =
+      sizeMode === 'fixed'
+        ? fixedR
+        : Math.max(minR, Math.min(maxR, Math.round(minR + perceptualNorm * (maxR - minR))));
 
     let drawX = basePos.x;
     let drawY = basePos.y;
@@ -1100,6 +1262,18 @@ export function declutterAndPositionBubbles(
 
     const cx = Math.floor(drawX / cellSize);
     const cy = Math.floor(drawY / cellSize);
+    const centerBucket = spatialGrid.get(`${cx}:${cy}`);
+    // When zoomed far out on dense bars, cap stacked overlapping prints per cell (ordered largest-first)
+    // while never dropping live prints or flagship whale highlights.
+    if (
+      centerBucket &&
+      centerBucket.length >= maxPerDenseCell &&
+      !item.isLivePrint &&
+      !item.isWhale
+    ) {
+      continue;
+    }
+
     for (let dx = -1; dx <= 1; dx += 1) {
       for (let dy = -1; dy <= 1; dy += 1) {
         const bucket = spatialGrid.get(`${cx + dx}:${cy + dy}`);
@@ -1116,6 +1290,10 @@ export function declutterAndPositionBubbles(
           }
         }
       }
+    }
+
+    if (!Number.isFinite(drawX) || !Number.isFinite(drawY)) {
+      continue;
     }
 
     const finalKey = `${Math.floor(drawX / cellSize)}:${Math.floor(drawY / cellSize)}`;

@@ -351,6 +351,18 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     this.setVisibleLogicalRange({ from: -0.5, to: n - 1 + padRight });
   }
 
+  public resetDefaultRightEdge(defaultVisibleBars = 280, rightOffsetBars = 12): void {
+    if (this.masterTimes.length === 0) return;
+    const n = this.masterTimes.length;
+    if (n <= defaultVisibleBars - rightOffsetBars) {
+      this.fitContent();
+      return;
+    }
+    const rightBar = n - 1 + rightOffsetBars;
+    const leftBar = rightBar - (defaultVisibleBars - 1);
+    this.setVisibleLogicalRange({ from: leftBar, to: rightBar });
+  }
+
   public scrollToPosition(position: number): void {
     if (!Number.isFinite(position)) return;
     this.opts.rightOffset = position;
@@ -367,15 +379,21 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     return this.opts.rightOffset;
   }
 
-  public panByPixels(deltaX: number): void {
-    if (!Number.isFinite(deltaX) || deltaX === 0) return;
+  public panByPixels(deltaX: number): number {
+    if (!Number.isFinite(deltaX) || deltaX === 0) return 0;
+    const prevOffset = this.opts.rightOffset;
     const deltaBars = deltaX / Math.max(0.05, this.opts.barSpacing);
     // Dragging right (deltaX > 0) moves bars right => decreases rightOffset;
     // Dragging left (deltaX < 0) moves bars left => increases rightOffset.
     this.opts.rightOffset -= deltaBars;
     this.clampScroll();
+    const appliedOffsetDelta = prevOffset - this.opts.rightOffset;
+    if (Math.abs(appliedOffsetDelta) < 1e-9) {
+      return 0;
+    }
     this.notifyRangeChange();
     this.onChange();
+    return appliedOffsetDelta * Math.max(0.05, this.opts.barSpacing);
   }
 
   public zoomAroundCoordinate(factor: number, anchorX: number): void {
@@ -388,10 +406,14 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     if (Math.abs(nextSpacing - oldSpacing) < 1e-5) return;
 
     const clampedX = Math.max(0, Math.min(this.plotWidth, anchorX));
-    const deltaFromRightBefore = (this.plotWidth - 1 - clampedX) / oldSpacing;
-    const deltaFromRightAfter = (this.plotWidth - 1 - clampedX) / nextSpacing;
+    const lastIdx = this.masterTimes.length - 1;
+    const logicalAtAnchor =
+      this.coordinateToLogical(clampedX) ??
+      lastIdx + this.opts.rightOffset + 0.5 - (this.plotWidth - 1 - clampedX) / oldSpacing;
     this.opts.barSpacing = nextSpacing;
-    this.opts.rightOffset += deltaFromRightAfter - deltaFromRightBefore;
+    // Solve directly from logicalAtAnchor so x === plotWidth - 1 - (lastIdx + rightOffset - logical + 0.5) * barSpacing
+    this.opts.rightOffset =
+      logicalAtAnchor - lastIdx - 0.5 + (this.plotWidth - 1 - clampedX) / nextSpacing;
     this.clampScroll();
     this.notifyRangeChange();
     this.onChange();

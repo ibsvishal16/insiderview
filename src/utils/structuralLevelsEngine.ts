@@ -4,6 +4,8 @@ import {
   type KeyLevelsSettings,
   type OrbDurationMinutes,
 } from '../types/market';
+import { getMarketSessionStatus } from './marketHours';
+import { getUsDstNyRolloverUtcHour } from './timeframe';
 
 export interface HorizontalLevelSegment {
   id: string;
@@ -94,6 +96,7 @@ interface PeriodBucket {
 
 const IST_OFFSET_MS = 5.5 * 3_600_000;
 const NSE_OPEN_OFFSET_MS = (9 * 60 + 15) * 60_000;
+const MCX_OPEN_OFFSET_MS = 9 * 60 * 60_000;
 
 export function sanitizeKeyLevelsSettings(
   raw: Partial<KeyLevelsSettings> | null | undefined,
@@ -129,41 +132,65 @@ export function sanitizeKeyLevelsSettings(
   };
 }
 
-function resolveUseIstSession(
+type StructuralSessionKind = 'UTC' | 'NSE' | 'MCX' | 'FOREX_NY';
+
+function resolveStructuralSessionKind(
   mode: KeyLevelsSettings['sessionMode'],
   provider?: string,
   symbol?: string,
-): boolean {
-  if (mode === 'ist') return true;
-  if (mode === 'utc') return false;
-  const p = (provider || '').toUpperCase();
-  const s = (symbol || '').toUpperCase();
-  return (
-    p.includes('FYERS') ||
-    p.includes('SAMCO') ||
-    p.includes('NSE') ||
-    p.includes('BSE') ||
-    s.startsWith('NSE:') ||
-    s.startsWith('BSE:') ||
-    s.includes('NIFTY') ||
-    s.includes('SENSEX')
-  );
+  instrumentId?: string,
+): StructuralSessionKind {
+  if (mode === 'utc') return 'UTC';
+  if (mode === 'ist') {
+    const kind = getMarketSessionStatus({ provider, symbol, instrumentId, nowMs: 1_700_000_000_000 }).marketKind;
+    return kind === 'MCX' ? 'MCX' : 'NSE';
+  }
+  const hasCtx = Boolean(provider?.trim() || symbol?.trim() || instrumentId?.trim());
+  if (!hasCtx) return 'UTC';
+  const kind = getMarketSessionStatus({ provider, symbol, instrumentId, nowMs: 1_700_000_000_000 }).marketKind;
+  if (kind === 'NSE') return 'NSE';
+  if (kind === 'MCX') return 'MCX';
+  if (kind === 'FOREX') return 'FOREX_NY';
+  return 'UTC';
 }
 
-function getTradingDayKey(tsMs: number, useIst: boolean): { key: string; dayStartMs: number } {
-  const shifted = tsMs + (useIst ? IST_OFFSET_MS : 0);
+function getTradingDayKey(
+  tsMs: number,
+  sessionKind: StructuralSessionKind,
+): { key: string; dayStartMs: number } {
+  if (sessionKind === 'FOREX_NY') {
+    const rolloverHour = getUsDstNyRolloverUtcHour(tsMs);
+    const shiftMs = (24 - rolloverHour) * 3_600_000;
+    const shifted = tsMs + shiftMs;
+    const d = new Date(shifted);
+    const y = d.getUTCFullYear();
+    const m = d.getUTCMonth();
+    const day = d.getUTCDate();
+    const key = `${y}-${String(m + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+    const dayStartMs = Date.UTC(y, m, day) - shiftMs;
+    return { key, dayStartMs };
+  }
+  const isIst = sessionKind === 'NSE' || sessionKind === 'MCX';
+  const openOffset = sessionKind === 'MCX' ? MCX_OPEN_OFFSET_MS : NSE_OPEN_OFFSET_MS;
+  const shifted = tsMs + (isIst ? IST_OFFSET_MS : 0);
   const d = new Date(shifted);
   const y = d.getUTCFullYear();
   const m = d.getUTCMonth();
   const day = d.getUTCDate();
   const key = `${y}-${String(m + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  const midnightUtcMs = Date.UTC(y, m, day) - (useIst ? IST_OFFSET_MS : 0);
-  const dayStartMs = useIst ? midnightUtcMs + NSE_OPEN_OFFSET_MS : midnightUtcMs;
+  const midnightUtcMs = Date.UTC(y, m, day) - (isIst ? IST_OFFSET_MS : 0);
+  const dayStartMs = isIst ? midnightUtcMs + openOffset : midnightUtcMs;
   return { key, dayStartMs };
 }
 
-function getIsoWeekKey(tsMs: number, useIst: boolean): string {
-  const shifted = new Date(tsMs + (useIst ? IST_OFFSET_MS : 0));
+function getIsoWeekKey(tsMs: number, sessionKind: StructuralSessionKind): string {
+  const isIst = sessionKind === 'NSE' || sessionKind === 'MCX';
+  const shiftMs = isIst
+    ? IST_OFFSET_MS
+    : sessionKind === 'FOREX_NY'
+      ? (24 - getUsDstNyRolloverUtcHour(tsMs)) * 3_600_000
+      : 0;
+  const shifted = new Date(tsMs + shiftMs);
   const d = new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()));
   const dayNum = d.getUTCDay() || 7; // Mon=1 .. Sun=7
   d.setUTCDate(d.getUTCDate() + 4 - dayNum);
@@ -172,8 +199,14 @@ function getIsoWeekKey(tsMs: number, useIst: boolean): string {
   return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
-function getMonthKey(tsMs: number, useIst: boolean): string {
-  const shifted = new Date(tsMs + (useIst ? IST_OFFSET_MS : 0));
+function getMonthKey(tsMs: number, sessionKind: StructuralSessionKind): string {
+  const isIst = sessionKind === 'NSE' || sessionKind === 'MCX';
+  const shiftMs = isIst
+    ? IST_OFFSET_MS
+    : sessionKind === 'FOREX_NY'
+      ? (24 - getUsDstNyRolloverUtcHour(tsMs)) * 3_600_000
+      : 0;
+  const shifted = new Date(tsMs + shiftMs);
   return `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, '0')}`;
 }
 
@@ -218,10 +251,11 @@ export function computeStructuralLevels(params: {
     return { levels: [], zones: [], latestSummary: emptySummary };
   }
 
-  const useIst = resolveUseIstSession(
+  const sessionKind = resolveStructuralSessionKind(
     settings.sessionMode,
     params.provider ?? candles[0]?.provider,
     params.symbol ?? candles[0]?.symbol,
+    candles[0]?.instrumentId,
   );
 
   // 1. Single-pass bucket candles into Trading Days, ISO Weeks, and Calendar Months
@@ -235,7 +269,7 @@ export function computeStructuralLevels(params: {
       continue;
     }
     const sec = Math.floor(c.openTimeMs / 1000);
-    const { key: dayKey, dayStartMs } = getTradingDayKey(c.openTimeMs, useIst);
+    const { key: dayKey, dayStartMs } = getTradingDayKey(c.openTimeMs, sessionKind);
     const lastDay = days.length > 0 ? days[days.length - 1] : null;
     if (!lastDay || lastDay.dayKey !== dayKey) {
       days.push({
@@ -257,7 +291,7 @@ export function computeStructuralLevels(params: {
       lastDay.candles.push(c);
     }
 
-    const weekKey = getIsoWeekKey(c.openTimeMs, useIst);
+    const weekKey = getIsoWeekKey(c.openTimeMs, sessionKind);
     const lastWeek = weeks.length > 0 ? weeks[weeks.length - 1] : null;
     if (!lastWeek || lastWeek.key !== weekKey) {
       weeks.push({ key: weekKey, startSec: sec, endSec: sec, high: c.high, low: c.low });
@@ -267,7 +301,7 @@ export function computeStructuralLevels(params: {
       if (c.low < lastWeek.low) lastWeek.low = c.low;
     }
 
-    const monthKey = getMonthKey(c.openTimeMs, useIst);
+    const monthKey = getMonthKey(c.openTimeMs, sessionKind);
     const lastMonth = months.length > 0 ? months[months.length - 1] : null;
     if (!lastMonth || lastMonth.key !== monthKey) {
       months.push({ key: monthKey, startSec: sec, endSec: sec, high: c.high, low: c.low });

@@ -1,9 +1,11 @@
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
 import type { ChartDrawingObject } from '../chart-engine/drawing-tools';
 import {
+  alignForexMultiHourBucketOpenMs,
   getNominalTimeframeDurationSec,
   isCandleSeriesContinuous,
   isForexMarketClosedAt,
+  isForexNyInstrument,
   isTickTimeframe,
   parseTimeframeInput,
 } from '../utils/timeframe';
@@ -346,6 +348,16 @@ export class BackendCommunicationClient {
     return window.insiderview.instruments.providerStatus();
   }
 
+  public async cancelPendingCandleLoads(ownerId: string): Promise<void> {
+    const cleanOwnerId = typeof ownerId === 'string' ? ownerId.trim() : '';
+    if (!cleanOwnerId) return;
+    try {
+      await window.insiderview?.candles?.cancel?.(cleanOwnerId);
+    } catch {
+      // Ignore cancellation IPC errors during unmount/teardown
+    }
+  }
+
   public async fetchCandles(params: {
     instrumentId?: string;
     symbol: string;
@@ -356,6 +368,9 @@ export class BackendCommunicationClient {
     autoBackfill?: boolean;
     forceRefresh?: boolean;
     bypassCache?: boolean;
+    staleWhileRevalidate?: boolean;
+    priority?: 'high' | 'low';
+    ownerId?: string;
   }): Promise<{
     instrumentId?: string;
     symbol: string;
@@ -366,6 +381,13 @@ export class BackendCommunicationClient {
     hasMoreBefore?: boolean;
     coverage?: CandleCoverageMetadata;
     error?: string;
+    perf?: {
+      path: 'SWR_CACHE' | 'CACHE_HIT' | 'COLD_NETWORK';
+      cacheMs: number;
+      reconcileMs: number;
+      networkMs: number;
+      totalMs: number;
+    };
   }> {
     const isRangeQuery =
       params.startTimeMs !== undefined || params.endTimeMs !== undefined;
@@ -599,9 +621,15 @@ export class BackendCommunicationClient {
                   limit: 1000,
                 });
                 if (u1h?.candles && u1h.candles.length > 0) {
+                  const useFxNyMultiHour =
+                    targetMs > 3_600_000 &&
+                    targetMs < 86_400_000 &&
+                    isForexNyInstrument(params.instrumentId || sym);
                   const groups = new Map<number, any[]>();
                   for (const c of u1h.candles) {
-                    const bucket = Math.floor(c.openTimeMs / targetMs) * targetMs;
+                    const bucket = useFxNyMultiHour
+                      ? alignForexMultiHourBucketOpenMs(c.openTimeMs, targetMs)
+                      : Math.floor(c.openTimeMs / targetMs) * targetMs;
                     const arr = groups.get(bucket) || [];
                     arr.push(c);
                     groups.set(bucket, arr);
@@ -699,6 +727,9 @@ export class BackendCommunicationClient {
       endTimeMs?: number;
       autoBackfill?: boolean;
       forceRefresh?: boolean;
+      staleWhileRevalidate?: boolean;
+      priority?: 'high' | 'low';
+      ownerId?: string;
     } = {
       symbol: params.symbol,
       timeframe: params.timeframe,
@@ -718,6 +749,15 @@ export class BackendCommunicationClient {
     }
     if (params.forceRefresh !== undefined) {
       reqPayload.forceRefresh = params.forceRefresh;
+    }
+    if (params.staleWhileRevalidate !== undefined) {
+      reqPayload.staleWhileRevalidate = params.staleWhileRevalidate;
+    }
+    if (params.priority) {
+      reqPayload.priority = params.priority;
+    }
+    if (params.ownerId) {
+      reqPayload.ownerId = params.ownerId;
     }
 
     const resp = await window.insiderview.candles.get(reqPayload);

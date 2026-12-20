@@ -283,7 +283,7 @@ export function resolveRealtimeExecutionPrices(params: {
     currentSnap && typeof currentSnap.askPrice === 'number' && Number.isFinite(currentSnap.askPrice) && currentSnap.askPrice > 0
       ? currentSnap.askPrice
       : undefined;
-  const hasLiveL1Quote = snapBid !== undefined && snapAsk !== undefined && snapAsk >= snapBid;
+  const hasLiveL1Quote = snapBid !== undefined && snapAsk !== undefined && snapAsk > snapBid;
 
   let preferLiveCandle = false;
   if (matchingLive) {
@@ -340,7 +340,7 @@ export function buildQuoteTickerSnapshot(
   const bid = Number(payload.bid);
   const ask = Number(payload.ask);
   const rawMid = Number(payload.mid);
-  const hasBidAsk = Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask >= bid;
+  const hasBidAsk = Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask > bid;
   const midPrice =
     Number.isFinite(rawMid) && rawMid > 0
       ? rawMid

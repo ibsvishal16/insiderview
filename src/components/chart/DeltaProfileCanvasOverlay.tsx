@@ -26,6 +26,11 @@ import type {
   Instrument,
 } from '../../types/market';
 import { getPeriodDurationMinutes, getTimeframeDurationMinutes } from './MultiSessionVolumeProfileOverlay';
+import {
+  alignForexMultiHourBucketOpenMs,
+  isForexNyInstrument,
+  type CandleCountdownMarketContext,
+} from '../../utils/timeframe';
 
 export interface DeltaProfileCanvasHandle {
   requestDraw: () => void;
@@ -56,9 +61,15 @@ function getPeriodicBucketKey(
   period: '1h' | '4h' | '1D' | '1W',
   sessionTimezone?: string,
   provider?: string,
+  marketContext?: CandleCountdownMarketContext | null,
 ): string {
   if (period === '1h') return `H1:${Math.floor(timestampMs / 3_600_000)}`;
-  if (period === '4h') return `H4:${Math.floor(timestampMs / 14_400_000)}`;
+  if (period === '4h') {
+    const bucketOpen = isForexNyInstrument(marketContext ?? (provider ? { provider } : null))
+      ? alignForexMultiHourBucketOpenMs(timestampMs, 14_400_000)
+      : Math.floor(timestampMs / 14_400_000) * 14_400_000;
+    return `H4:${bucketOpen}`;
+  }
   if (period === '1D') return `D:${getSessionDayKey(timestampMs, sessionTimezone, provider)}`;
   const utcDayIdx = Math.floor(timestampMs / 86_400_000);
   return `W:${Math.floor((utcDayIdx + 3) / 7)}`;
@@ -164,12 +175,20 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     if (!isEnabled || scopeMode === 'visible' || candles.length === 0) return [];
     const groupsMap = new Map<string, CanonicalCandle[]>();
     const prov = instrument?.dataProvider;
+    const marketCtx: CandleCountdownMarketContext | null = instrument
+      ? {
+          symbol: instrument.symbol,
+          provider: instrument.dataProvider,
+          instrumentId: instrument.id,
+          assetCategory: instrument.assetCategory,
+        }
+      : null;
     for (let i = 0; i < candles.length; i++) {
       const c = candles[i];
       const key =
         scopeMode === 'session'
           ? `S:${getSessionDayKey(c.openTimeMs, sessionTimezone, prov)}`
-          : getPeriodicBucketKey(c.openTimeMs, periodicInterval, sessionTimezone, prov);
+          : getPeriodicBucketKey(c.openTimeMs, periodicInterval, sessionTimezone, prov, marketCtx);
       let arr = groupsMap.get(key);
       if (!arr) {
         arr = [];
@@ -182,7 +201,17 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       out.push({ id, candles: grp });
     }
     return out;
-  }, [isEnabled, scopeMode, candles, sessionTimezone, periodicInterval, instrument?.dataProvider]);
+  }, [
+    isEnabled,
+    scopeMode,
+    candles,
+    sessionTimezone,
+    periodicInterval,
+    instrument?.dataProvider,
+    instrument?.symbol,
+    instrument?.id,
+    instrument?.assetCategory,
+  ]);
 
   const collectFootprintSlice = useCallback(
     (sliceCandles: readonly CanonicalCandle[]): FootprintCandle[] => {

@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useEffect, useMemo, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { Eye, EyeOff, Settings, X as LucideX } from 'lucide-react';
 import {
   computeIndicatorSeries,
@@ -103,6 +103,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
   }) {
     const latestLiveCandle = useAppStore((s) => s.latestLiveCandle);
     const activeChartType = useAppStore((s) => s.activeChartType);
+    const badgeRef = useRef<HTMLDivElement | null>(null);
     const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
     const [isOnline, setIsOnline] = useState<boolean>(() =>
       typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
@@ -165,18 +166,102 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
         return progress ? `${progress.currentTicks}/${progress.targetTicks} T` : activeTimeframe;
       }
       if (!activeLatestCandle) return null;
-      return formatCandleCloseCountdown(activeTimeframe, activeLatestCandle.openTimeMs, countdownNowMs);
-    }, [isMarketOpen, activeLatestCandle, activeTimeframe, countdownNowMs, selectedSymbol, selectedInstrumentId]);
+      return formatCandleCloseCountdown(activeTimeframe, activeLatestCandle.openTimeMs, countdownNowMs, {
+        symbol: selectedSymbol,
+        provider: activeInstrument?.dataProvider ?? null,
+        instrumentId: selectedInstrumentId ?? null,
+        assetCategory: activeInstrument?.assetCategory ?? null,
+      });
+    }, [isOnline, isMarketOpen, activeLatestCandle, activeTimeframe, countdownNowMs, selectedSymbol, selectedInstrumentId, activeInstrument]);
 
     void svgTick;
+    const isCountdownActive =
+      isCandleVisible &&
+      !usesLogicalOrderflowTimeMap(activeChartType) &&
+      Boolean(candleCountdownText) &&
+      Boolean(activeLatestCandle) &&
+      priceScalePosition !== 'none';
+
+    const syncPropsRef = useRef({
+      activeLatestCandle,
+      plotBounds,
+      priceScalePosition,
+      isCountdownActive,
+    });
+    syncPropsRef.current = {
+      activeLatestCandle,
+      plotBounds,
+      priceScalePosition,
+      isCountdownActive,
+    };
+
+    // Zero-lag same-frame DOM positioning: runs synchronously inside tv-engine's flushPaint
+    // (afterPaint) AND visibleRangeChange so the countdown pill moves on the EXACT same frame
+    // as the canvas price label during mousewheel zoom-in/zoom-out, pan, and price-axis scaling.
+    const activeCtrl = controllerRef.current;
+    useEffect(() => {
+      if (!activeCtrl || !isCountdownActive) return;
+      const syncDomPosition = () => {
+        const el = badgeRef.current;
+        const {
+          activeLatestCandle: curCandle,
+          plotBounds: pb,
+          priceScalePosition: scalePos,
+          isCountdownActive: active,
+        } = syncPropsRef.current;
+        if (!el || !active || !curCandle) return;
+        const py = activeCtrl.priceToCoordinate(curCandle.close);
+        const liveBounds =
+          typeof activeCtrl.getPlotAreaBounds === 'function' ? activeCtrl.getPlotAreaBounds() : pb;
+        const boundsTop = liveBounds.height > 0 ? liveBounds.top : pb.top;
+        const boundsH =
+          liveBounds.height > 0
+            ? liveBounds.height
+            : pb.height > 0
+              ? pb.height
+              : wrapperRef.current?.clientHeight || 400;
+        if (py === null || !Number.isFinite(py) || py < 0 || py > boundsH + 8) {
+          el.style.visibility = 'hidden';
+          return;
+        }
+        const clampedPillCenterY = Math.max(9, Math.min(boundsH - 9, py));
+        const nextTop = Math.min(
+          Math.max(4, boundsTop + boundsH - 21),
+          Math.max(4, Math.round(boundsTop + clampedPillCenterY + 9)),
+        );
+        el.style.visibility = 'visible';
+        el.style.top = `${nextTop}px`;
+        if (scalePos === 'left') {
+          const leftW = (liveBounds.left > 0 ? liveBounds.left : pb.left) || 62;
+          el.style.minWidth = `${Math.max(50, Math.min(92, leftW - 4))}px`;
+        } else {
+          const totalW = wrapperRef.current?.clientWidth || 0;
+          const bLeft = liveBounds.width > 0 ? liveBounds.left : pb.left;
+          const bWidth = liveBounds.width > 0 ? liveBounds.width : pb.width;
+          if (totalW > 0 && bWidth > 0) {
+            const rightW = Math.max(54, Math.min(96, totalW - (bLeft + bWidth)));
+            el.style.minWidth = `${rightW - 4}px`;
+          }
+        }
+      };
+
+      syncDomPosition();
+      const unsubAfterPaint =
+        typeof activeCtrl.subscribeAfterPaint === 'function'
+          ? activeCtrl.subscribeAfterPaint(syncDomPosition)
+          : () => {};
+      const unsubRange =
+        typeof activeCtrl.subscribeVisibleRangeChange === 'function'
+          ? activeCtrl.subscribeVisibleRangeChange(syncDomPosition)
+          : () => {};
+      return () => {
+        unsubAfterPaint();
+        unsubRange();
+      };
+    }, [activeCtrl, isCountdownActive, controllerRef, wrapperRef]);
+
     // Price-driven derived chart types (Renko, Line Break, Range, Volume, Delta bars) do not close on wall-clock timers
-    if (
-      !isCandleVisible ||
-      usesLogicalOrderflowTimeMap(activeChartType) ||
-      !candleCountdownText ||
-      !activeLatestCandle ||
-      priceScalePosition === 'none'
-    ) {
+    if (!isCountdownActive || !activeLatestCandle || !candleCountdownText) {
       return null;
     }
 
@@ -184,7 +269,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     const priceY = ctrl ? ctrl.priceToCoordinate(activeLatestCandle.close) : null;
     if (priceY === null) return null;
     const boundsH = plotBounds.height > 0 ? plotBounds.height : wrapperRef.current?.clientHeight || 400;
-    if (priceY < 0 || priceY > boundsH + 8) return null;
+    const isInitiallyVisible = priceY >= 0 && priceY <= boundsH + 8;
 
     const isLeftOnly = priceScalePosition === 'left';
     const totalW = wrapperRef.current?.clientWidth || 0;
@@ -202,12 +287,14 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
 
     return (
       <div
+        ref={badgeRef}
         data-testid="candle-close-countdown"
         className="candle-close-countdown"
         title={`Candle closes in ${candleCountdownText} (${activeTimeframe})`}
         style={{
           position: 'absolute',
           top: `${topPx}px`,
+          visibility: isInitiallyVisible ? 'visible' : 'hidden',
           ...(isLeftOnly ? { left: '2px' } : { right: '2px' }),
           backgroundColor: badgeBg,
           color: '#FFFFFF',

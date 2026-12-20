@@ -352,6 +352,7 @@ export const TopToolbar: React.FC = () => {
   const watchlists = useAppStore((s) => s.watchlists);
   const isHeaderSearchOpen = useAppStore((s) => s.isHeaderSearchOpen);
   const headerSearchTargetWatchlistId = useAppStore((s) => s.headerSearchTargetWatchlistId);
+  const headerSearchInitialQuery = useAppStore((s) => s.headerSearchInitialQuery);
   const isRefreshingCatalog = useAppStore((s) => s.isRefreshingCatalog);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const activeChartType = useAppStore((s) => s.activeChartType);
@@ -423,21 +424,45 @@ export const TopToolbar: React.FC = () => {
       }
     };
     document.addEventListener('mousedown', onDocDown);
-    document.addEventListener('keydown', onEsc);
+    window.addEventListener('keydown', onEsc);
     return () => {
       document.removeEventListener('mousedown', onDocDown);
-      document.removeEventListener('keydown', onEsc);
+      window.removeEventListener('keydown', onEsc);
     };
   }, [anyMenuOpen, closeHeaderSearch]);
 
   useEffect(() => {
     if (isHeaderSearchOpen) {
-      symbolSearchInputRef.current?.focus();
+      if (headerSearchInitialQuery) {
+        setSymbolQuery(headerSearchInitialQuery);
+      }
+      const el = symbolSearchInputRef.current;
+      if (el) {
+        el.focus();
+        const len = headerSearchInitialQuery ? headerSearchInitialQuery.length : el.value.length;
+        try {
+          el.setSelectionRange(len, len);
+        } catch {
+          // ignore
+        }
+      }
+      requestAnimationFrame(() => {
+        const elLater = symbolSearchInputRef.current;
+        if (elLater) {
+          elLater.focus();
+          const len = elLater.value.length;
+          try {
+            elLater.setSelectionRange(len, len);
+          } catch {
+            // ignore
+          }
+        }
+      });
     } else {
       setSymbolQuery('');
       setPickerInstId(null);
     }
-  }, [isHeaderSearchOpen]);
+  }, [isHeaderSearchOpen, headerSearchInitialQuery]);
 
   const activeInstrument = useMemo(
     () =>

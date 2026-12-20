@@ -44,6 +44,8 @@ export class SqliteAppStore {
   private lastBackupAtMs: number | null = null;
   private backupCount = 0;
   private backupSeq = 0;
+  private txDepth = 0;
+  private txSavepointSeq = 0;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -474,6 +476,60 @@ export class SqliteAppStore {
     return this.db!;
   }
 
+  private safeRollback(db: DatabaseSync): void {
+    try {
+      const inTx = typeof db.isTransaction === 'boolean' ? db.isTransaction : true;
+      if (inTx) {
+        db.exec('ROLLBACK');
+      }
+    } catch {
+      // SQLite may have already auto-rolled back (e.g. SQLITE_FULL / SQLITE_IOERR); preserve original error.
+    }
+  }
+
+  private runInImmediateTransaction<T>(fn: (db: DatabaseSync) => T): T {
+    const db = this.ensureDb();
+    const alreadyInTransaction =
+      typeof db.isTransaction === 'boolean' ? db.isTransaction : this.txDepth > 0;
+
+    if (alreadyInTransaction) {
+      const savepoint = `sp_iv_${(this.txSavepointSeq += 1)}`;
+      db.exec(`SAVEPOINT ${savepoint}`);
+      this.txDepth += 1;
+      try {
+        const result = fn(db);
+        db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+        return result;
+      } catch (err) {
+        try {
+          const stillInTx = typeof db.isTransaction === 'boolean' ? db.isTransaction : true;
+          if (stillInTx) {
+            db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
+            db.exec(`RELEASE SAVEPOINT ${savepoint}`);
+          }
+        } catch {
+          // Preserve original error if SQLite already rolled back the outer transaction.
+        }
+        throw err;
+      } finally {
+        this.txDepth = Math.max(0, this.txDepth - 1);
+      }
+    }
+
+    db.exec('BEGIN IMMEDIATE');
+    this.txDepth += 1;
+    try {
+      const result = fn(db);
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.safeRollback(db);
+      throw err;
+    } finally {
+      this.txDepth = Math.max(0, this.txDepth - 1);
+    }
+  }
+
   private stmt(sql: string): StatementSync {
     const db = this.ensureDb();
     let cached = this.stmtCache.get(sql);
@@ -548,14 +604,19 @@ export class SqliteAppStore {
 
   public close(): void {
     this.stmtCache.clear();
-    if (!this.db) return;
+    const db = this.db;
+    if (!db) return;
     try {
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
-    } catch {
-      // Best-effort WAL checkpoint on close
+      try {
+        db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      } catch {
+        // Best-effort WAL checkpoint on close
+      }
+      db.close();
+    } finally {
+      this.db = null;
+      this.txDepth = 0;
     }
-    this.db.close();
-    this.db = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -643,23 +704,25 @@ export class SqliteAppStore {
     value: Record<string, unknown>,
     category = 'workspace',
   ): { ok: true; key: string; version: number; updatedAtMs: number } {
-    const nowMs = Date.now();
-    const existing = this.stmt('SELECT version FROM user_workspace_kv WHERE key = ?').get(key) as
-      | { version: number }
-      | undefined;
-    const nextVersion = (existing?.version ?? 0) + 1;
+    return this.runInImmediateTransaction(() => {
+      const nowMs = Date.now();
+      const existing = this.stmt('SELECT version FROM user_workspace_kv WHERE key = ?').get(key) as
+        | { version: number }
+        | undefined;
+      const nextVersion = (existing?.version ?? 0) + 1;
 
-    this.stmt(
-      `INSERT INTO user_workspace_kv (key, category, value_json, version, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(key) DO UPDATE SET
-         category = excluded.category,
-         value_json = excluded.value_json,
-         version = excluded.version,
-         updated_at_ms = excluded.updated_at_ms`,
-    ).run(key, category, JSON.stringify(value), nextVersion, nowMs);
+      this.stmt(
+        `INSERT INTO user_workspace_kv (key, category, value_json, version, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           category = excluded.category,
+           value_json = excluded.value_json,
+           version = excluded.version,
+           updated_at_ms = excluded.updated_at_ms`,
+      ).run(key, category, JSON.stringify(value), nextVersion, nowMs);
 
-    return { ok: true, key, version: nextVersion, updatedAtMs: nowMs };
+      return { ok: true, key, version: nextVersion, updatedAtMs: nowMs };
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -790,43 +853,47 @@ export class SqliteAppStore {
     value: Record<string, unknown>,
     category = 'workspace',
   ): { ok: true; key: string; version: number; updatedAtMs: number } {
-    const nowMs = Date.now();
-    const existing = this.stmt(
-      'SELECT version FROM user_scoped_workspace_kv WHERE user_id = ? AND key = ?',
-    ).get(userId, key) as { version: number } | undefined;
-    const nextVersion = (existing?.version ?? 0) + 1;
+    return this.runInImmediateTransaction(() => {
+      const nowMs = Date.now();
+      const existing = this.stmt(
+        'SELECT version FROM user_scoped_workspace_kv WHERE user_id = ? AND key = ?',
+      ).get(userId, key) as { version: number } | undefined;
+      const nextVersion = (existing?.version ?? 0) + 1;
 
-    this.stmt(
-      `INSERT INTO user_scoped_workspace_kv (user_id, key, category, value_json, version, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(user_id, key) DO UPDATE SET
-         category = excluded.category,
-         value_json = excluded.value_json,
-         version = excluded.version,
-         updated_at_ms = excluded.updated_at_ms`,
-    ).run(userId, key, category, JSON.stringify(value), nextVersion, nowMs);
+      this.stmt(
+        `INSERT INTO user_scoped_workspace_kv (user_id, key, category, value_json, version, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(user_id, key) DO UPDATE SET
+           category = excluded.category,
+           value_json = excluded.value_json,
+           version = excluded.version,
+           updated_at_ms = excluded.updated_at_ms`,
+      ).run(userId, key, category, JSON.stringify(value), nextVersion, nowMs);
 
-    return { ok: true, key, version: nextVersion, updatedAtMs: nowMs };
+      return { ok: true, key, version: nextVersion, updatedAtMs: nowMs };
+    });
   }
 
   public importLegacyWorkspaceKeysForUser(
     userId: string,
     importValues: boolean,
   ): { ok: true; imported: boolean; importedKeys: string[]; workspace: Record<string, { value: Record<string, unknown>; version: number; updatedAtMs: number }> } {
-    const importedKeys: string[] = [];
-    if (importValues) {
-      const legacy = this.getAllWorkspaceKeys();
-      for (const [key, entry] of Object.entries(legacy)) {
-        this.saveWorkspaceKeyForUser(userId, key, entry.value, 'workspace');
-        importedKeys.push(key);
+    return this.runInImmediateTransaction(() => {
+      const importedKeys: string[] = [];
+      if (importValues) {
+        const legacy = this.getAllWorkspaceKeys();
+        for (const [key, entry] of Object.entries(legacy)) {
+          this.saveWorkspaceKeyForUser(userId, key, entry.value, 'workspace');
+          importedKeys.push(key);
+        }
       }
-    }
-    return {
-      ok: true,
-      imported: importedKeys.length > 0,
-      importedKeys,
-      workspace: this.getWorkspaceKeysForUser(userId),
-    };
+      return {
+        ok: true,
+        imported: importedKeys.length > 0,
+        importedKeys,
+        workspace: this.getWorkspaceKeysForUser(userId),
+      };
+    });
   }
 
   private createAuthSessionForUser(userId: string, rememberMe: boolean): { rawToken: string; expiresAtIso: string } {
@@ -1509,22 +1576,24 @@ export class SqliteAppStore {
   public saveDrawings(instrumentId: string, timeframe: string, drawings: unknown[]): { version: number; updatedAtMs: number } {
     const cleanInst = instrumentId.trim().toUpperCase();
     const cleanTf = timeframe.trim();
-    const nowMs = Date.now();
-    const prev = this.stmt(
-      'SELECT version FROM chart_drawings WHERE instrument_id = ? AND timeframe = ?',
-    ).get(cleanInst, cleanTf) as { version: number } | undefined;
-    const nextVersion = (prev?.version ?? 0) + 1;
+    return this.runInImmediateTransaction(() => {
+      const nowMs = Date.now();
+      const prev = this.stmt(
+        'SELECT version FROM chart_drawings WHERE instrument_id = ? AND timeframe = ?',
+      ).get(cleanInst, cleanTf) as { version: number } | undefined;
+      const nextVersion = (prev?.version ?? 0) + 1;
 
-    this.stmt(
-      `INSERT INTO chart_drawings (instrument_id, timeframe, drawings_json, version, updated_at_ms)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(instrument_id, timeframe) DO UPDATE SET
-         drawings_json = excluded.drawings_json,
-         version = excluded.version,
-         updated_at_ms = excluded.updated_at_ms`,
-    ).run(cleanInst, cleanTf, JSON.stringify(drawings), nextVersion, nowMs);
+      this.stmt(
+        `INSERT INTO chart_drawings (instrument_id, timeframe, drawings_json, version, updated_at_ms)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(instrument_id, timeframe) DO UPDATE SET
+           drawings_json = excluded.drawings_json,
+           version = excluded.version,
+           updated_at_ms = excluded.updated_at_ms`,
+      ).run(cleanInst, cleanTf, JSON.stringify(drawings), nextVersion, nowMs);
 
-    return { version: nextVersion, updatedAtMs: nowMs };
+      return { version: nextVersion, updatedAtMs: nowMs };
+    });
   }
 
   public getIndicatorConfigs(scopeKey = 'global'): unknown[] {
@@ -1719,7 +1788,7 @@ export class SqliteAppStore {
 
   public upsertInstrumentsBatch(instruments: readonly StoredCatalogInstrument[]): number {
     if (instruments.length === 0) return 0;
-    const db = this.ensureDb();
+    this.ensureDb();
     const now = Date.now();
     const stmt = this.stmt(
       `INSERT INTO instruments_catalog (
@@ -1748,8 +1817,7 @@ export class SqliteAppStore {
         updated_at_ms = excluded.updated_at_ms`,
     );
 
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.runInImmediateTransaction(() => {
       for (const inst of instruments) {
         stmt.run(
           inst.id.trim().toUpperCase(),
@@ -1772,12 +1840,8 @@ export class SqliteAppStore {
           now,
         );
       }
-      db.exec('COMMIT');
       return instruments.length;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   public listInstruments(filter?: {
@@ -1921,17 +1985,12 @@ export class SqliteAppStore {
       'UPDATE instruments_catalog SET is_active = 0, updated_at_ms = ? WHERE id = ?',
     );
     const now = Date.now();
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.runInImmediateTransaction(() => {
       for (const id of staleIds) {
         deactivateStmt.run(now, id);
       }
-      db.exec('COMMIT');
       return staleIds.length;
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
+    });
   }
 
   public stats() {

@@ -483,7 +483,7 @@ describe('Point 3: FootprintLabelSpriteAtlas & hexToRgbaCached', () => {
 // ============================================================================
 
 describe('Point 4: TickTapeJournal & SqliteAppStore Integrity/Auto-Backup', () => {
-  it('recovers ticks across torn trailing lines and rotates safely under concurrent appends', () => {
+  it('recovers ticks across torn trailing lines and rotates safely under concurrent appends', async () => {
     const baseDir = makeTempDir('iv-tick-wal-');
     const journal = new TickTapeJournal({ baseDir });
 
@@ -511,6 +511,7 @@ describe('Point 4: TickTapeJournal & SqliteAppStore Integrity/Auto-Backup', () =
         side: 'SELL',
       },
     ]);
+    await journal.flushPendingAsync();
 
     // Simulate power-loss torn JSON line at EOF
     fs.appendFileSync(journal.activeFilePath, '{"tradeId":"t3","instrumentId":"BINANCE_SP', 'utf8');

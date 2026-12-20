@@ -135,8 +135,8 @@ export const StructuralAndSmcCanvasOverlay = forwardRef<
     if (w <= 0 || h <= 0) return;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetW = Math.floor(w * dpr);
-    const targetH = Math.floor(h * dpr);
+    const targetW = Math.max(1, Math.round(w * dpr));
+    const targetH = Math.max(1, Math.round(h * dpr));
     if (canvas.width !== targetW || canvas.height !== targetH) {
       canvas.width = targetW;
       canvas.height = targetH;
@@ -147,8 +147,9 @@ export const StructuralAndSmcCanvasOverlay = forwardRef<
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
 
     if (!anyActive || candles.length < 2) return;
 

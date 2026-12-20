@@ -123,10 +123,19 @@ export class LiveMarketBus {
   }
 
   public publishCandle(instrumentId: string, timeframe: string, candle: CanonicalCandle): void {
-    if (!instrumentId || !candle) return;
+    if (!instrumentId || !candle || !Number.isFinite(candle.openTimeMs)) return;
     const normInst = normalizeKey(instrumentId);
     const normTf = normalizeTfKey(timeframe);
     const key = `${normInst}::${normTf}`;
+    const prev = this.latestCandles.get(key);
+    if (prev) {
+      if (candle.openTimeMs < prev.openTimeMs) {
+        return;
+      }
+      if (candle.openTimeMs === prev.openTimeMs && prev.isComplete && !candle.isComplete) {
+        return;
+      }
+    }
     this.setBounded(this.latestCandles, key, candle);
     this.candlesPublished += 1;
 
@@ -426,6 +435,8 @@ export class CoalescedCandleFlusher {
   private pending: CanonicalCandle | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastFlushedAtMs = 0;
+  private lastFlushedOpenTimeMs = -Infinity;
+  private lastFlushedIsComplete = false;
   private disposed = false;
 
   constructor(intervalMs: number, onFlush: (candle: CanonicalCandle) => void) {
@@ -433,21 +444,55 @@ export class CoalescedCandleFlusher {
     this.onFlush = onFlush;
   }
 
+  private emitFlush(candle: CanonicalCandle, now: number): void {
+    this.lastFlushedAtMs = now;
+    if (candle.openTimeMs > this.lastFlushedOpenTimeMs) {
+      this.lastFlushedOpenTimeMs = candle.openTimeMs;
+      this.lastFlushedIsComplete = Boolean(candle.isComplete);
+    } else if (candle.openTimeMs === this.lastFlushedOpenTimeMs) {
+      this.lastFlushedIsComplete = Boolean(this.lastFlushedIsComplete || candle.isComplete);
+    }
+    this.onFlush(candle);
+  }
+
   public enqueue(candle: CanonicalCandle): void {
-    if (this.disposed || !candle) return;
+    if (this.disposed || !candle || !Number.isFinite(candle.openTimeMs)) return;
     const now = Date.now();
-    // Rollover guard: if a pending update belongs to an older bar, commit its final close FIRST
-    // and then immediately flush the new rollover bar so neither bar is dropped!
-    if (this.pending && this.pending.openTimeMs !== candle.openTimeMs) {
-      this.flushNow();
-      this.lastFlushedAtMs = now;
-      this.onFlush(candle);
-      return;
+    // Ignore out-of-order updates older than an already flushed or queued bar,
+    // and never downgrade an already finalized update for the same timestamp.
+    if (this.pending) {
+      if (candle.openTimeMs < this.pending.openTimeMs) {
+        return;
+      }
+      if (
+        candle.openTimeMs === this.pending.openTimeMs &&
+        this.pending.isComplete &&
+        !candle.isComplete
+      ) {
+        return;
+      }
+      // Rollover guard: if a pending update belongs to an older bar, commit its final close FIRST
+      // and then immediately flush the new rollover bar so neither bar is dropped!
+      if (candle.openTimeMs > this.pending.openTimeMs) {
+        this.flushNow();
+        this.emitFlush(candle, now);
+        return;
+      }
+    } else {
+      if (candle.openTimeMs < this.lastFlushedOpenTimeMs) {
+        return;
+      }
+      if (
+        candle.openTimeMs === this.lastFlushedOpenTimeMs &&
+        this.lastFlushedIsComplete &&
+        !candle.isComplete
+      ) {
+        return;
+      }
     }
     // Leading edge flushes immediately when idle
     if (!this.timer && now - this.lastFlushedAtMs >= this.intervalMs) {
-      this.lastFlushedAtMs = now;
-      this.onFlush(candle);
+      this.emitFlush(candle, now);
       return;
     }
     this.pending = candle;
@@ -468,8 +513,7 @@ export class CoalescedCandleFlusher {
     if (this.disposed || !this.pending) return;
     const candle = this.pending;
     this.pending = null;
-    this.lastFlushedAtMs = Date.now();
-    this.onFlush(candle);
+    this.emitFlush(candle, Date.now());
   }
 
   public dispose(): void {

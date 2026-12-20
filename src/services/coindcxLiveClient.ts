@@ -152,6 +152,15 @@ export interface CoinDcxPlaceOrderRequest {
 
 export interface CoinDcxPlaceOrderResponse {
   ok: boolean;
+  code?:
+    | 'ORDER_IN_FLIGHT'
+    | 'DUPLICATE_TAP_GUARD'
+    | 'AMBIGUOUS_TIMEOUT'
+    | 'AUTH_EXPIRED'
+    | 'VALIDATION_ERROR'
+    | 'BROKER_REJECTED';
+  ambiguous?: boolean;
+  reauthRequired?: boolean;
   orderId?: string;
   clientOrderId?: string;
   marketType?: CoinDcxMarketType;
@@ -167,6 +176,51 @@ export interface CoinDcxPlaceOrderResponse {
   tpSlAttached?: boolean;
   tpSlWarning?: string;
   error?: string;
+}
+
+const COINDCX_IN_FLIGHT_ORDERS = new Set<string>();
+const COINDCX_RECENT_ORDERS = new Map<string, number>();
+const COINDCX_IN_FLIGHT_EXITS = new Set<string>();
+const COINDCX_IN_FLIGHT_CANCELS = new Set<string>();
+const COINDCX_IN_FLIGHT_TPSL = new Set<string>();
+const COINDCX_DUPLICATE_WINDOW_MS = 1_200;
+
+function buildCoinDcxOrderLockKey(order: CoinDcxPlaceOrderRequest): string {
+  const sym = String(order.pair || order.symbol || '').trim().toUpperCase();
+  const pxKey = order.orderType === 'MARKET' ? 'MARKET' : String(Number(order.price ?? 0));
+  return `${order.marketType}::${sym}::${order.side}::${order.orderType}::${order.quantity}::${pxKey}`;
+}
+
+function buildDeterministicCoinDcxClientOrderId(lockKey: string, nowMs: number): string {
+  const bucket = Math.floor(nowMs / COINDCX_DUPLICATE_WINDOW_MS).toString(36).slice(-5);
+  let hash = 2166136261;
+  for (let i = 0; i < lockKey.length; i += 1) {
+    hash ^= lockKey.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const hash36 = (hash >>> 0).toString(36);
+  return `cdx${bucket}${hash36}`.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+}
+
+function isCoinDcxAmbiguousTimeoutError(err: unknown): boolean {
+  if (!err || (typeof err !== 'object' && typeof err !== 'string')) return false;
+  const name = typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name || '') : '';
+  const msg =
+    typeof err === 'string'
+      ? err
+      : 'message' in err
+        ? String((err as { message?: unknown }).message || '')
+        : String(err);
+  if (name === 'AbortError' || name === 'TimeoutError') return true;
+  return /timeout|timed out|abort|network|fetch failed|reset|disconnected/i.test(msg);
+}
+
+export function resetCoinDcxOrderGuardsForTesting(): void {
+  COINDCX_IN_FLIGHT_ORDERS.clear();
+  COINDCX_RECENT_ORDERS.clear();
+  COINDCX_IN_FLIGHT_EXITS.clear();
+  COINDCX_IN_FLIGHT_CANCELS.clear();
+  COINDCX_IN_FLIGHT_TPSL.clear();
 }
 
 export const COINDCX_API_DASHBOARD_URL = 'https://coindcx.com/api-dashboard';
@@ -482,6 +536,30 @@ export async function submitCoinDcxLiveOrder(
   order: CoinDcxPlaceOrderRequest,
   extraHeaders?: Record<string, string>,
 ): Promise<CoinDcxPlaceOrderResponse> {
+  const lockKey = buildCoinDcxOrderLockKey(order);
+  const nowMs = Date.now();
+  if (COINDCX_IN_FLIGHT_ORDERS.has(lockKey)) {
+    return {
+      ok: false,
+      code: 'ORDER_IN_FLIGHT',
+      error: 'Order already submitting — please wait for broker confirmation.',
+    };
+  }
+  const prevSubmittedAt = COINDCX_RECENT_ORDERS.get(lockKey);
+  if (typeof prevSubmittedAt === 'number' && nowMs - prevSubmittedAt < COINDCX_DUPLICATE_WINDOW_MS) {
+    return {
+      ok: false,
+      code: 'DUPLICATE_TAP_GUARD',
+      error: 'Duplicate order tap blocked — wait a moment before submitting the exact same order again.',
+    };
+  }
+  const clientOrderId =
+    order.clientOrderId && order.clientOrderId.trim()
+      ? order.clientOrderId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36)
+      : buildDeterministicCoinDcxClientOrderId(lockKey, nowMs);
+  const payloadOrder: CoinDcxPlaceOrderRequest = { ...order, clientOrderId };
+
+  COINDCX_IN_FLIGHT_ORDERS.add(lockKey);
   try {
     const res = await fetchCoinDcxJsonWithTimeout<CoinDcxPlaceOrderResponse>(
       `${cleanBase(workerUrl)}/api/coindcx/order`,
@@ -494,24 +572,61 @@ export async function submitCoinDcxLiveOrder(
           ...getClientDeviceHeader(),
           ...(extraHeaders || {}),
         },
-        body: JSON.stringify(order),
+        body: JSON.stringify(payloadOrder),
       },
       16_000,
     );
     const json = res.data || ({} as CoinDcxPlaceOrderResponse);
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ...json,
+        ok: false,
+        code: 'AUTH_EXPIRED',
+        reauthRequired: true,
+        clientOrderId,
+        error: json.error || `Session expired (HTTP ${res.status}). Please re-authenticate before trading.`,
+      };
+    }
+    const ok = Boolean(res.ok && json.ok);
+    if (ok) {
+      if (COINDCX_RECENT_ORDERS.size >= 64) {
+        const oldest = COINDCX_RECENT_ORDERS.keys().next().value;
+        if (oldest !== undefined) COINDCX_RECENT_ORDERS.delete(oldest);
+      }
+      COINDCX_RECENT_ORDERS.set(lockKey, Date.now());
+    }
     return {
       ...json,
-      ok: Boolean(res.ok && json.ok),
+      ok,
+      clientOrderId: json.clientOrderId || clientOrderId,
+      code: ok ? undefined : 'BROKER_REJECTED',
       error: json.error || (!res.ok ? `Order rejected (HTTP ${res.status})` : undefined),
     };
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
+    const msg =
+      err && typeof err === 'object' && 'message' in err
+        ? String((err as { message?: unknown }).message || '')
+        : err instanceof Error
+          ? err.message
+          : '';
+    if (isCoinDcxAmbiguousTimeoutError(err)) {
+      COINDCX_RECENT_ORDERS.set(lockKey, Date.now());
       return {
         ok: false,
-        error: 'Order request timed out — check Open Orders & Positions before retrying to avoid duplicate orders.',
+        code: 'AMBIGUOUS_TIMEOUT',
+        ambiguous: true,
+        clientOrderId,
+        error: 'Broker response timed out — verifying order book before retrying',
       };
     }
-    return { ok: false, error: err instanceof Error ? err.message : 'Network error placing CoinDCX order.' };
+    return {
+      ok: false,
+      code: 'BROKER_REJECTED',
+      clientOrderId,
+      error: msg || 'Network error placing CoinDCX order.',
+    };
+  } finally {
+    COINDCX_IN_FLIGHT_ORDERS.delete(lockKey);
   }
 }
 
@@ -519,7 +634,26 @@ export async function exitCoinDcxLivePosition(
   workerUrl: string,
   authToken: string,
   positionId: string,
-): Promise<{ ok: boolean; message?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  code?: CoinDcxPlaceOrderResponse['code'];
+  ambiguous?: boolean;
+  reauthRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  const cleanId = String(positionId || '').trim();
+  if (!cleanId) {
+    return { ok: false, code: 'VALIDATION_ERROR', error: 'Position ID is required.' };
+  }
+  if (COINDCX_IN_FLIGHT_EXITS.has(cleanId)) {
+    return {
+      ok: false,
+      code: 'ORDER_IN_FLIGHT',
+      error: 'Position exit already submitting — please wait for broker confirmation.',
+    };
+  }
+  COINDCX_IN_FLIGHT_EXITS.add(cleanId);
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/position/exit`,
@@ -531,18 +665,38 @@ export async function exitCoinDcxLivePosition(
           Accept: 'application/json',
           ...getClientDeviceHeader(),
         },
-        body: JSON.stringify({ positionId }),
+        body: JSON.stringify({ positionId: cleanId }),
       },
       15_000,
     );
     const json = res.data;
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        code: 'AUTH_EXPIRED',
+        reauthRequired: true,
+        error: json?.error || `Session expired (HTTP ${res.status}). Please re-authenticate before trading.`,
+      };
+    }
+    const ok = Boolean(res.ok && json?.ok);
     return {
-      ok: Boolean(res.ok && json?.ok),
+      ok,
+      code: ok ? undefined : 'BROKER_REJECTED',
       message: json?.message,
       error: json?.error || (!res.ok ? `Failed to exit position (HTTP ${res.status}).` : undefined),
     };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Failed to exit position.' };
+    if (isCoinDcxAmbiguousTimeoutError(err)) {
+      return {
+        ok: false,
+        code: 'AMBIGUOUS_TIMEOUT',
+        ambiguous: true,
+        error: 'Broker response timed out — verifying order book before retrying',
+      };
+    }
+    return { ok: false, code: 'BROKER_REJECTED', error: err instanceof Error ? err.message : 'Failed to exit position.' };
+  } finally {
+    COINDCX_IN_FLIGHT_EXITS.delete(cleanId);
   }
 }
 
@@ -551,7 +705,23 @@ export async function updateCoinDcxLivePositionTpSl(
   authToken: string,
   params: { positionId: string; pair?: string; slPrice?: number | null; tpPrice?: number | null },
   extraHeaders?: Record<string, string>,
-): Promise<{ ok: boolean; message?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  code?: CoinDcxPlaceOrderResponse['code'];
+  ambiguous?: boolean;
+  reauthRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  const lockKey = `${params.positionId}::${params.slPrice ?? ''}::${params.tpPrice ?? ''}`;
+  if (COINDCX_IN_FLIGHT_TPSL.has(lockKey)) {
+    return {
+      ok: false,
+      code: 'ORDER_IN_FLIGHT',
+      error: 'TP/SL update already submitting — please wait for broker confirmation.',
+    };
+  }
+  COINDCX_IN_FLIGHT_TPSL.add(lockKey);
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/position/tpsl`,
@@ -569,13 +739,33 @@ export async function updateCoinDcxLivePositionTpSl(
       15_000,
     );
     const json = res.data;
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        code: 'AUTH_EXPIRED',
+        reauthRequired: true,
+        error: json?.error || `Session expired (HTTP ${res.status}). Please re-authenticate before trading.`,
+      };
+    }
+    const ok = Boolean(res.ok && json?.ok);
     return {
-      ok: Boolean(res.ok && json?.ok),
+      ok,
+      code: ok ? undefined : 'BROKER_REJECTED',
       message: json?.message,
       error: json?.error || (!res.ok ? `Failed to update TP/SL (HTTP ${res.status}).` : undefined),
     };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Failed to update TP/SL.' };
+    if (isCoinDcxAmbiguousTimeoutError(err)) {
+      return {
+        ok: false,
+        code: 'AMBIGUOUS_TIMEOUT',
+        ambiguous: true,
+        error: 'Broker response timed out — verifying order book before retrying',
+      };
+    }
+    return { ok: false, code: 'BROKER_REJECTED', error: err instanceof Error ? err.message : 'Failed to update TP/SL.' };
+  } finally {
+    COINDCX_IN_FLIGHT_TPSL.delete(lockKey);
   }
 }
 
@@ -584,7 +774,26 @@ export async function cancelCoinDcxLiveOrderRequest(
   authToken: string,
   params: { orderId: string; marketType?: CoinDcxMarketType },
   extraHeaders?: Record<string, string>,
-): Promise<{ ok: boolean; message?: string; error?: string }> {
+): Promise<{
+  ok: boolean;
+  code?: CoinDcxPlaceOrderResponse['code'];
+  ambiguous?: boolean;
+  reauthRequired?: boolean;
+  message?: string;
+  error?: string;
+}> {
+  const cleanId = String(params.orderId || '').trim();
+  if (!cleanId) {
+    return { ok: false, code: 'VALIDATION_ERROR', error: 'Order ID is required to cancel.' };
+  }
+  if (COINDCX_IN_FLIGHT_CANCELS.has(cleanId)) {
+    return {
+      ok: false,
+      code: 'ORDER_IN_FLIGHT',
+      error: 'Cancellation already submitting — please wait for broker confirmation.',
+    };
+  }
+  COINDCX_IN_FLIGHT_CANCELS.add(cleanId);
   try {
     const res = await fetchCoinDcxJsonWithTimeout<{ ok?: boolean; message?: string; error?: string }>(
       `${cleanBase(workerUrl)}/api/coindcx/order/cancel`,
@@ -602,13 +811,33 @@ export async function cancelCoinDcxLiveOrderRequest(
       15_000,
     );
     const json = res.data;
+    if (res.status === 401 || res.status === 403) {
+      return {
+        ok: false,
+        code: 'AUTH_EXPIRED',
+        reauthRequired: true,
+        error: json?.error || `Session expired (HTTP ${res.status}). Please re-authenticate before trading.`,
+      };
+    }
+    const ok = Boolean(res.ok && json?.ok);
     return {
-      ok: Boolean(res.ok && json?.ok),
+      ok,
+      code: ok ? undefined : 'BROKER_REJECTED',
       message: json?.message,
       error: json?.error || (!res.ok ? `Failed to cancel order (HTTP ${res.status}).` : undefined),
     };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Failed to cancel order.' };
+    if (isCoinDcxAmbiguousTimeoutError(err)) {
+      return {
+        ok: false,
+        code: 'AMBIGUOUS_TIMEOUT',
+        ambiguous: true,
+        error: 'Broker response timed out — verifying order book before retrying',
+      };
+    }
+    return { ok: false, code: 'BROKER_REJECTED', error: err instanceof Error ? err.message : 'Failed to cancel order.' };
+  } finally {
+    COINDCX_IN_FLIGHT_CANCELS.delete(cleanId);
   }
 }
 

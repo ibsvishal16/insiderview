@@ -149,13 +149,26 @@ export function computeVolumeProfile(
           ? 'Forex Intra-Candle Derived Volume'
           : 'Real Traded Volume';
 
-  // 1. Determine price extremes
+  const footprintMap = options.footprintCandlesMap;
+
+  // 1. Determine price extremes (expand across valid footprint clusters so out-of-range clusters never pile onto edge rows)
   let minPrice = Infinity;
   let maxPrice = -Infinity;
 
   for (const c of candles) {
     if (Number.isFinite(c.low) && c.low < minPrice && c.low > 0) minPrice = c.low;
     if (Number.isFinite(c.high) && c.high > maxPrice && c.high > 0) maxPrice = c.high;
+    const fpCandle = footprintMap?.get(c.openTimeMs);
+    if (fpCandle?.levels?.length) {
+      for (const lvl of fpCandle.levels) {
+        if (!Number.isFinite(lvl.priceLevel) || lvl.priceLevel <= 0) continue;
+        const bVol = Number.isFinite(lvl.askVolume) && lvl.askVolume > 0 ? lvl.askVolume : 0;
+        const sVol = Number.isFinite(lvl.bidVolume) && lvl.bidVolume > 0 ? lvl.bidVolume : 0;
+        if (bVol + sVol <= 0) continue;
+        if (lvl.priceLevel < minPrice) minPrice = lvl.priceLevel;
+        if (lvl.priceLevel > maxPrice) maxPrice = lvl.priceLevel;
+      }
+    }
   }
 
   if (!Number.isFinite(minPrice) || !Number.isFinite(maxPrice) || maxPrice < minPrice) {
@@ -183,7 +196,6 @@ export function computeVolumeProfile(
   const rowBuyVol = new Float64Array(rowsCount);
   const rowSellVol = new Float64Array(rowsCount);
   const rowTotalVol = new Float64Array(rowsCount);
-  const footprintMap = options.footprintCandlesMap;
   let usedFootprintData = false;
 
   // 3. Distribute volume across price rows for each candle
@@ -193,12 +205,14 @@ export function computeVolumeProfile(
     if (fpCandle && fpCandle.levels && fpCandle.levels.length > 0) {
       let fpDistributed = false;
       for (const lvl of fpCandle.levels) {
-        if (!Number.isFinite(lvl.priceLevel)) continue;
+        if (!Number.isFinite(lvl.priceLevel) || lvl.priceLevel <= 0) continue;
         const bVol = Number.isFinite(lvl.askVolume) && lvl.askVolume > 0 ? lvl.askVolume : 0;
         const sVol = Number.isFinite(lvl.bidVolume) && lvl.bidVolume > 0 ? lvl.bidVolume : 0;
         const tot = bVol + sVol;
         if (tot <= 0) continue;
-        const rIdx = Math.max(0, Math.min(rowsCount - 1, Math.floor((lvl.priceLevel - minPrice) / priceStep)));
+        const rawIdx = Math.floor((lvl.priceLevel - minPrice) / priceStep);
+        if (rawIdx < 0 || rawIdx > rowsCount) continue;
+        const rIdx = rawIdx >= rowsCount ? rowsCount - 1 : rawIdx;
         rowBuyVol[rIdx] += bVol;
         rowSellVol[rIdx] += sVol;
         rowTotalVol[rIdx] += tot;
@@ -252,11 +266,6 @@ export function computeVolumeProfile(
     const buyVol = rawVol * buyFrac;
     const sellVol = rawVol * (1 - buyFrac);
 
-    // Body range vs wick range weighting: 70% volume in body, 30% in wicks
-    const bodyLow = Math.min(cOpen, cClose);
-    const bodyHigh = Math.max(cOpen, cClose);
-    const bodySpan = bodyHigh - bodyLow;
-
     // Find row index range touched by this candle
     const minRowIdx = Math.max(0, Math.min(rowsCount - 1, Math.floor((cLow - minPrice) / priceStep)));
     const maxRowIdx = Math.max(0, Math.min(rowsCount - 1, Math.floor((cHigh - minPrice) / priceStep)));
@@ -269,21 +278,20 @@ export function computeVolumeProfile(
       continue;
     }
 
-    // Normalize weights properly across touched rows (body rows weighted 2.33x vs wick rows, sum(frac) === 1.0)
-    // Eliminates artificial midpoint volume spikes caused by unnormalized division by rowsTouched.
-    let totalWeight = 0;
-    for (let r = minRowIdx; r <= maxRowIdx; r++) {
-      const rowPrice = minPrice + (r + 0.5) * priceStep;
-      const inBody = bodySpan > 0 && rowPrice >= bodyLow && rowPrice <= bodyHigh;
-      totalWeight += inBody ? 0.70 : (bodySpan > 0 ? 0.30 : 1.0);
-    }
-    const invTotalWeight = totalWeight > 0 ? 1 / totalWeight : 1 / rowsTouched;
+    // Normalize body vs wick shares so total body weight = 0.70 and total wick weight = 0.30
+    const shares = computeNormalizedBodyWickShares(
+      minRowIdx,
+      maxRowIdx,
+      minPrice,
+      priceStep,
+      cOpen,
+      cClose,
+    );
 
     for (let r = minRowIdx; r <= maxRowIdx; r++) {
       const rowPrice = minPrice + (r + 0.5) * priceStep;
-      const inBody = bodySpan > 0 && rowPrice >= bodyLow && rowPrice <= bodyHigh;
-      const weight = inBody ? 0.70 : (bodySpan > 0 ? 0.30 : 1.0);
-      const frac = weight * invTotalWeight;
+      const inBody = shares.hasBody && rowPrice >= shares.bodyLow && rowPrice <= shares.bodyHigh;
+      const frac = inBody ? shares.bodyShare : shares.wickShare;
 
       rowBuyVol[r] += buyVol * frac;
       rowSellVol[r] += sellVol * frac;
@@ -622,23 +630,20 @@ export function computeDevelopingPocPath(
           : 1;
     const minRow = Math.max(0, Math.min(rowsCount - 1, Math.floor((c.low - minPrice) / priceStep)));
     const maxRow = Math.max(0, Math.min(rowsCount - 1, Math.floor((c.high - minPrice) / priceStep)));
-    const bodyLow = Math.min(c.open, c.close);
-    const bodyHigh = Math.max(c.open, c.close);
-    const bodySpan = bodyHigh - bodyLow;
-
-    let totalWeight = 0;
-    for (let r = minRow; r <= maxRow; r++) {
-      const rp = minPrice + (r + 0.5) * priceStep;
-      const inBody = bodySpan > 0 && rp >= bodyLow && rp <= bodyHigh;
-      totalWeight += inBody ? 0.7 : bodySpan > 0 ? 0.3 : 1.0;
-    }
-    const invW = totalWeight > 0 ? 1 / totalWeight : 1 / Math.max(1, maxRow - minRow + 1);
+    const shares = computeNormalizedBodyWickShares(
+      minRow,
+      maxRow,
+      minPrice,
+      priceStep,
+      c.open,
+      c.close,
+    );
 
     for (let r = minRow; r <= maxRow; r++) {
       const rp = minPrice + (r + 0.5) * priceStep;
-      const inBody = bodySpan > 0 && rp >= bodyLow && rp <= bodyHigh;
-      const w = inBody ? 0.7 : bodySpan > 0 ? 0.3 : 1.0;
-      const addV = vol * w * invW;
+      const inBody = shares.hasBody && rp >= shares.bodyLow && rp <= shares.bodyHigh;
+      const frac = inBody ? shares.bodyShare : shares.wickShare;
+      const addV = vol * frac;
       rowVol[r] += addV;
       cumTotalVol += addV;
       if (rowVol[r] > maxVol) {
@@ -686,27 +691,154 @@ export function computeDevelopingPocPath(
   return points;
 }
 
+export type VolumeProfileSessionMode = 'AUTO' | 'UTC' | 'NSE_IST' | 'FOREX_NY';
+
+function computeNormalizedBodyWickShares(
+  minRowIdx: number,
+  maxRowIdx: number,
+  minPrice: number,
+  priceStep: number,
+  open: number,
+  close: number,
+): { bodyShare: number; wickShare: number; bodyLow: number; bodyHigh: number; hasBody: boolean } {
+  const bodyLow = Math.min(open, close);
+  const bodyHigh = Math.max(open, close);
+  if (bodyHigh - bodyLow <= 0) {
+    return {
+      bodyShare: 0,
+      wickShare: 1 / Math.max(1, maxRowIdx - minRowIdx + 1),
+      bodyLow,
+      bodyHigh,
+      hasBody: false,
+    };
+  }
+  let bodyRows = 0;
+  let wickRows = 0;
+  for (let r = minRowIdx; r <= maxRowIdx; r++) {
+    const rowPrice = minPrice + (r + 0.5) * priceStep;
+    if (rowPrice >= bodyLow && rowPrice <= bodyHigh) {
+      bodyRows += 1;
+    } else {
+      wickRows += 1;
+    }
+  }
+  const bodyShare = bodyRows > 0 ? (wickRows > 0 ? 0.7 / bodyRows : 1.0 / bodyRows) : 0;
+  const wickShare = wickRows > 0 ? (bodyRows > 0 ? 0.3 / wickRows : 1.0 / wickRows) : 0;
+  return { bodyShare, wickShare, bodyLow, bodyHigh, hasBody: true };
+}
+
+function isUsEasternDstUtcMs(utcMs: number): boolean {
+  const d = new Date(utcMs);
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth();
+  if (m < 2 || m > 10) return false;
+  if (m > 2 && m < 10) return true;
+  if (m === 2) {
+    const firstDow = new Date(Date.UTC(y, 2, 1)).getUTCDay();
+    const firstSun = 1 + ((7 - firstDow) % 7);
+    const secondSun = firstSun + 7;
+    return utcMs >= Date.UTC(y, 2, secondSun, 7, 0, 0, 0);
+  }
+  const firstDow = new Date(Date.UTC(y, 10, 1)).getUTCDay();
+  const firstSun = 1 + ((7 - firstDow) % 7);
+  return utcMs < Date.UTC(y, 10, firstSun, 6, 0, 0, 0);
+}
+
+function resolveDevelopingSessionMode(options: {
+  sessionMode?: VolumeProfileSessionMode;
+  instrumentId?: string;
+  provider?: string;
+  productType?: string;
+}): Exclude<VolumeProfileSessionMode, 'AUTO'> {
+  if (options.sessionMode && options.sessionMode !== 'AUTO') {
+    return options.sessionMode;
+  }
+  const provider = String(options.provider ?? '').trim().toUpperCase();
+  const productType = String(options.productType ?? '').trim().toUpperCase();
+  const instrumentId = String(options.instrumentId ?? '').trim().toUpperCase();
+
+  if (
+    provider.includes('FYERS') ||
+    provider.includes('NSE') ||
+    provider.includes('BSE') ||
+    provider.includes('INDIA') ||
+    instrumentId.startsWith('NSE:') ||
+    instrumentId.startsWith('BSE:') ||
+    instrumentId.startsWith('MCX:') ||
+    instrumentId.endsWith('.NS') ||
+    instrumentId.endsWith('.BO') ||
+    productType === 'EQUITY' ||
+    productType === 'NSE' ||
+    productType === 'INDIAN_EQUITY'
+  ) {
+    return 'NSE_IST';
+  }
+
+  if (
+    provider.includes('EXNESS') ||
+    provider.includes('DUKASCOPY') ||
+    provider.includes('FOREX') ||
+    provider === 'FX' ||
+    instrumentId.startsWith('EXNESS:') ||
+    instrumentId.startsWith('DUKASCOPY:') ||
+    instrumentId.startsWith('FX:') ||
+    productType === 'FOREX' ||
+    productType === 'FX'
+  ) {
+    return 'FOREX_NY';
+  }
+
+  return 'UTC';
+}
+
+function computeSessionDayKey(
+  openTimeMs: number,
+  mode: Exclude<VolumeProfileSessionMode, 'AUTO'>,
+  tzOffsetMs?: number,
+): number {
+  if (typeof tzOffsetMs === 'number' && Number.isFinite(tzOffsetMs)) {
+    return Math.floor((openTimeMs + tzOffsetMs) / 86_400_000);
+  }
+  if (mode === 'NSE_IST') {
+    // IST (+05:30) market open at 09:15 IST === 03:45 UTC (13_500_000 ms)
+    return Math.floor((openTimeMs - 13_500_000) / 86_400_000);
+  }
+  if (mode === 'FOREX_NY') {
+    // DST-aware NY 17:00 rollover: 21:00 UTC in EDT (+3h shift), 22:00 UTC in EST (+2h shift)
+    const rolloverShiftMs = isUsEasternDstUtcMs(openTimeMs) ? 10_800_000 : 7_200_000;
+    return Math.floor((openTimeMs + rolloverShiftMs) / 86_400_000);
+  }
+  return Math.floor(openTimeMs / 86_400_000);
+}
+
 /**
  * ATAS Dynamic Levels:
- * Computes Developing POC / VAH / VAL reset cleanly at each daily UTC session boundary
- * (or across the entire visible range when resetMode === 'visible').
+ * Computes Developing POC / VAH / VAL reset cleanly at each exchange/session boundary
+ * (DST-aware NY 17:00 rollover for Forex, 09:15 IST for Indian equities, UTC midnight for Crypto,
+ * or custom `tzOffsetMs`; across the entire visible range when resetMode === 'visible').
  */
 export function computeSessionDevelopingLevels(
   candles: CanonicalCandle[],
   options: Pick<
     VolumeProfileComputeOptions,
     'rowsCount' | 'rowSize' | 'rowsLayout' | 'pipSize' | 'provider' | 'productType' | 'valueAreaPercent'
-  > & { resetMode?: 'daily' | 'visible' } = {},
+  > & {
+    resetMode?: 'daily' | 'visible';
+    instrumentId?: string;
+    tzOffsetMs?: number;
+    sessionMode?: VolumeProfileSessionMode;
+  } = {},
 ): DevelopingPocPoint[] {
   if (!candles || candles.length < 2) return [];
   if (options.resetMode === 'visible') {
     return computeDevelopingPocPath(candles, options).map((pt) => ({ ...pt, sessionIndex: 0 }));
   }
 
+  const sessionMode = resolveDevelopingSessionMode(options);
   const dayBuckets = new Map<number, CanonicalCandle[]>();
   for (let i = 0; i < candles.length; i += 1) {
     const c = candles[i];
-    const dayKey = Math.floor(c.openTimeMs / 86_400_000);
+    const dayKey = computeSessionDayKey(c.openTimeMs, sessionMode, options.tzOffsetMs);
     let bucket = dayBuckets.get(dayKey);
     if (!bucket) {
       bucket = [];

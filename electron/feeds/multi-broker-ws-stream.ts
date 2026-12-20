@@ -76,10 +76,94 @@ export function isCoinDcxWsNativeTimeframe(timeframe: string): boolean {
   return Boolean(COINDCX_WS_TF_MAP[timeframe.trim()]);
 }
 
+const DEFAULT_MULTI_BROKER_CONNECT_TIMEOUT_MS = 15_000;
+
+interface ParsedWsErrorDetail {
+  message: string;
+  statusCode: number | null;
+  isAuthFailure: boolean;
+  isRateLimited: boolean;
+}
+
+function redactWsSensitiveText(raw: string): string {
+  return raw
+    .replace(/([?&](?:access_token|token|apikey|api_key|secret|signature)=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._:-]+/gi, '$1[REDACTED]')
+    .replace(/\b[A-Z0-9]{6,16}-\d{2,4}:[A-Za-z0-9._-]{8,}\b/g, '[FYERS_TOKEN_REDACTED]')
+    .slice(0, 260);
+}
+
+function sanitizeWsErrorDetail(ev: unknown): ParsedWsErrorDetail {
+  if (!ev || typeof ev !== 'object') {
+    const text = typeof ev === 'string' && ev.trim() ? redactWsSensitiveText(ev.trim()) : 'WebSocket error';
+    const isAuth = /(401|403|unauthorized|invalid token|token expired|authentication failed|could not authenticate)/i.test(text);
+    const isRate = /(429|too many requests|rate limit)/i.test(text);
+    return { message: text, statusCode: null, isAuthFailure: isAuth, isRateLimited: isRate };
+  }
+  const obj = ev as {
+    message?: unknown;
+    error?: unknown;
+    statusCode?: unknown;
+    status?: unknown;
+    code?: unknown;
+    reason?: unknown;
+  };
+  const errObj = obj.error && typeof obj.error === 'object' ? (obj.error as Record<string, unknown>) : null;
+  const rawStatus = obj.statusCode ?? obj.status ?? errObj?.statusCode;
+  const statusCode = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : null;
+  const code = obj.code ?? errObj?.code;
+  const rawMsg =
+    (typeof obj.message === 'string' && obj.message) ||
+    (errObj && typeof errObj.message === 'string' && errObj.message) ||
+    (typeof obj.reason === 'string' && obj.reason) ||
+    'WebSocket error';
+  const prefix = [statusCode ? `HTTP ${statusCode}` : '', code !== undefined && code !== '' ? String(code) : '']
+    .filter(Boolean)
+    .join('/');
+  const combined = redactWsSensitiveText(prefix ? `${prefix}: ${rawMsg}` : rawMsg);
+  const numericCode = typeof code === 'number' ? code : Number(code);
+  const isAuthFailure =
+    statusCode === 401 ||
+    statusCode === 403 ||
+    numericCode === 1008 ||
+    numericCode === 4001 ||
+    numericCode === 4003 ||
+    numericCode === -16 ||
+    numericCode === -17 ||
+    numericCode === -8 ||
+    /(401|403|unauthorized|invalid token|token expired|authentication failed|could not authenticate)/i.test(combined);
+  const isRateLimited =
+    statusCode === 429 || /(429|too many requests|rate limit)/i.test(combined);
+  return { message: combined, statusCode, isAuthFailure, isRateLimited };
+}
+
+function isFyersWsTokenExpired(token: string | null | undefined): boolean {
+  if (!token || typeof token !== 'string') return true;
+  const trimmed = token.trim();
+  if (!trimmed) return true;
+  const rawToken = trimmed.includes(':') ? trimmed.split(':').slice(1).join(':').trim() : trimmed;
+  if (!rawToken) return true;
+  const parts = rawToken.split('.');
+  if (parts.length === 3) {
+    try {
+      const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      const padded = b64 + '==='.slice((b64.length + 3) % 4);
+      const parsed = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as { exp?: unknown };
+      if (typeof parsed?.exp === 'number' && Number.isFinite(parsed.exp)) {
+        return Date.now() >= parsed.exp * 1000 - 10_000;
+      }
+    } catch {
+      // Malformed JWT payload does not crash token check
+    }
+  }
+  return false;
+}
+
 export class CoinDcxWsStreamEngine {
   private readonly callbacks: CoinDcxWsCallbacks;
   private readonly wsCtor: WebSocketCtorLike | null;
   private readonly wsUrl: string;
+  private readonly connectTimeoutMs: number;
   private readonly leases = new Map<string, CoinDcxWsLease>();
   private readonly pairToLease = new Map<string, CoinDcxWsLease>();
   private readonly depthBooks = new Map<
@@ -92,9 +176,11 @@ export class CoinDcxWsStreamEngine {
   private state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' = 'IDLE';
   private joinedChannels = new Set<string>();
   private sentInitialJoinsForSocket = false;
+  private handshakeTimer: NodeJS.Timeout | null = null;
   private pingTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
+  private lastError: string | null = null;
   private hadPreviousConnection = false;
   private stopped = false;
 
@@ -111,6 +197,7 @@ export class CoinDcxWsStreamEngine {
     callbacks: CoinDcxWsCallbacks;
     webSocketCtor?: WebSocketCtorLike | null;
     wsUrl?: string;
+    connectTimeoutMs?: number;
   }) {
     this.callbacks = options.callbacks;
     this.wsCtor =
@@ -120,6 +207,7 @@ export class CoinDcxWsStreamEngine {
           ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
           : null;
     this.wsUrl = options.wsUrl ?? 'wss://stream.coindcx.com/socket.io/?EIO=3&transport=websocket';
+    this.connectTimeoutMs = Math.max(1_000, options.connectTimeoutMs ?? DEFAULT_MULTI_BROKER_CONNECT_TIMEOUT_MS);
   }
 
   public isInstrumentFresh(instrumentId: string, maxAgeMs = 8_000): boolean {
@@ -241,26 +329,48 @@ export class CoinDcxWsStreamEngine {
     };
   }
 
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
   private connect(): void {
     if (this.stopped || !this.wsCtor || this.joinedChannels.size === 0) return;
+    this.clearHandshakeTimer();
     this.state = this.hadPreviousConnection ? 'RECONNECTING' : 'CONNECTING';
     let ws: WsLike;
     try {
       ws = new this.wsCtor(this.wsUrl);
-    } catch {
+    } catch (err) {
+      this.lastError = sanitizeWsErrorDetail(err).message;
       this.scheduleReconnect();
       return;
     }
     this.ws = ws;
     this.sentInitialJoinsForSocket = false;
     const isEio4 = this.wsUrl.includes('EIO=4');
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws !== ws || this.stopped || this.joinedChannels.size === 0) return;
+      this.lastError = `CoinDCX WS connect handshake timed out after ${this.connectTimeoutMs}ms`;
+      console.warn(`[CoinDcxWs] ${this.lastError}`);
+      this.closeSocket();
+      this.scheduleReconnect();
+    }, this.connectTimeoutMs);
+    if (typeof (this.handshakeTimer as { unref?: () => void }).unref === 'function') {
+      (this.handshakeTimer as { unref: () => void }).unref();
+    }
 
     ws.onopen = () => {
       if (this.ws !== ws || this.stopped) return;
+      this.clearHandshakeTimer();
       const wasReconnect = this.hadPreviousConnection;
       this.hadPreviousConnection = true;
       this.state = 'CONNECTED';
       this.reconnectAttempts = 0;
+      this.lastError = null;
       this.lastMessageAtMs = Date.now();
       // On Socket.IO EIO=3 (default CoinDCX endpoint), server auto-joins default namespace;
       // sending join immediately eliminates 1 RTT wait and avoids duplicate joins when `40` arrives.
@@ -283,12 +393,16 @@ export class CoinDcxWsStreamEngine {
       this.handleFrame(typeof ev?.data === 'string' ? ev.data : String(ev?.data ?? ''), now);
     };
 
-    ws.onerror = () => {
-      // Handled via onclose backoff reconnect
+    ws.onerror = (ev) => {
+      if (this.ws !== ws || this.stopped) return;
+      const detail = sanitizeWsErrorDetail(ev);
+      this.lastError = detail.message;
+      console.warn(`[CoinDcxWs] WebSocket error: ${detail.message}`);
     };
 
     ws.onclose = () => {
       if (this.ws !== ws) return;
+      this.clearHandshakeTimer();
       this.closeSocket();
       if (this.stopped || this.joinedChannels.size === 0) {
         this.state = 'IDLE';
@@ -335,6 +449,7 @@ export class CoinDcxWsStreamEngine {
   }
 
   private closeSocket(): void {
+    this.clearHandshakeTimer();
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -708,12 +823,18 @@ export class FyersWsStreamEngine {
   private readonly wsBaseUrl: string;
 
   private readonly fyersSymToLease = new Map<string, FyersWsLease>();
+  private readonly subscribedSymbols = new Set<string>();
   private readonly topicIdToFyersSymbol = new Map<number, string>();
   private readonly lastPriceByInst = new Map<string, number>();
   private readonly lastInstrumentEventMs = new Map<string, number>();
   private ws: WsLike | null = null;
   private activeToken: string | null = null;
+  private rejectedAuthToken: string | null = null;
+  private authPaused = false;
+  private lastError: string | null = null;
   private state: 'IDLE' | 'CONNECTING' | 'CONNECTED' | 'RECONNECTING' = 'IDLE';
+  private readonly connectTimeoutMs: number;
+  private handshakeTimer: NodeJS.Timeout | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempts = 0;
@@ -732,6 +853,7 @@ export class FyersWsStreamEngine {
     getAuthToken?: () => string | null;
     webSocketCtor?: WebSocketCtorLike | null;
     wsBaseUrl?: string;
+    connectTimeoutMs?: number;
   }) {
     this.callbacks = options.callbacks;
     this.getAuthToken = options.getAuthToken;
@@ -742,6 +864,7 @@ export class FyersWsStreamEngine {
           ? ((globalThis as unknown as { WebSocket: WebSocketCtorLike }).WebSocket)
           : null;
     this.wsBaseUrl = options.wsBaseUrl ?? 'wss://socket.fyers.in/hsm/v1-5/prod';
+    this.connectTimeoutMs = Math.max(1_000, options.connectTimeoutMs ?? DEFAULT_MULTI_BROKER_CONNECT_TIMEOUT_MS);
   }
 
   public isInstrumentFresh(instrumentId: string, maxAgeMs = 8_000): boolean {
@@ -752,7 +875,7 @@ export class FyersWsStreamEngine {
   public syncLeases(activeLeases: readonly FyersWsLease[]): void {
     if (this.stopped || !this.wsCtor) return;
     const token = this.getAuthToken?.() ?? null;
-    if (!token) {
+    if (!token || isFyersWsTokenExpired(token)) {
       if (this.reconnectTimer) {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
@@ -760,9 +883,17 @@ export class FyersWsStreamEngine {
       this.closeSocket();
       this.activeToken = null;
       this.fyersSymToLease.clear();
+      this.topicIdToFyersSymbol.clear();
       this.lastPriceByInst.clear();
       this.state = 'IDLE';
       return;
+    }
+
+    if (this.authPaused && token !== this.rejectedAuthToken) {
+      this.authPaused = false;
+      this.rejectedAuthToken = null;
+      this.lastError = null;
+      this.reconnectAttempts = 0;
     }
 
     const prevSymbols = new Set(this.fyersSymToLease.keys());
@@ -771,6 +902,12 @@ export class FyersWsStreamEngine {
     for (const lease of activeLeases) {
       this.fyersSymToLease.set(lease.fyersSymbol.toUpperCase(), lease);
       activeInsts.add(lease.instrumentId.toUpperCase());
+    }
+    // Prune topic_id mappings for removed symbols so stale topic IDs cannot leak or grow unbounded
+    for (const [topicId, mappedSym] of this.topicIdToFyersSymbol.entries()) {
+      if (!this.fyersSymToLease.has(mappedSym)) {
+        this.topicIdToFyersSymbol.delete(topicId);
+      }
     }
     for (const id of this.lastInstrumentEventMs.keys()) {
       if (!activeInsts.has(id)) this.lastInstrumentEventMs.delete(id);
@@ -784,6 +921,13 @@ export class FyersWsStreamEngine {
         clearTimeout(this.reconnectTimer);
         this.reconnectTimer = null;
       }
+      this.closeSocket();
+      this.activeToken = null;
+      this.state = 'IDLE';
+      return;
+    }
+
+    if (this.authPaused && token === this.rejectedAuthToken) {
       this.closeSocket();
       this.activeToken = null;
       this.state = 'IDLE';
@@ -804,13 +948,21 @@ export class FyersWsStreamEngine {
     if (this.state === 'CONNECTED' && this.ws?.send) {
       const removed = Array.from(prevSymbols).filter((s) => !this.fyersSymToLease.has(s));
       if (removed.length > 0) {
+        for (const sym of removed) {
+          this.subscribedSymbols.delete(sym);
+        }
         try {
           this.ws.send(JSON.stringify({ T: 'UNSUB_L2', SLIST: removed, SUB_T: 1 }));
         } catch {
           // Non-fatal
         }
       }
-      this.sendSubscribe();
+      const added = Array.from(this.fyersSymToLease.keys()).filter(
+        (s) => !this.subscribedSymbols.has(s),
+      );
+      if (added.length > 0) {
+        this.sendSubscribe(added);
+      }
     }
   }
 
@@ -821,12 +973,20 @@ export class FyersWsStreamEngine {
       this.reconnectTimer = null;
     }
     const token = this.getAuthToken?.();
-    if (!token) {
+    if (!token || isFyersWsTokenExpired(token)) {
       this.closeSocket();
       this.activeToken = null;
       this.state = 'IDLE';
       return;
     }
+    if (this.authPaused && token === this.rejectedAuthToken) {
+      this.closeSocket();
+      this.activeToken = null;
+      this.state = 'IDLE';
+      return;
+    }
+    this.authPaused = false;
+    this.rejectedAuthToken = null;
     this.closeSocket();
     this.reconnectAttempts = 0;
     this.connect(token);
@@ -840,14 +1000,26 @@ export class FyersWsStreamEngine {
       this.reconnectTimer = null;
     }
     this.fyersSymToLease.clear();
+    this.subscribedSymbols.clear();
+    this.topicIdToFyersSymbol.clear();
     this.lastInstrumentEventMs.clear();
     this.lastPriceByInst.clear();
+    this.activeToken = null;
+    this.rejectedAuthToken = null;
+    this.authPaused = false;
+    this.lastError = null;
     this.state = 'IDLE';
   }
 
   public getTelemetry(): MultiBrokerWsTelemetry['fyers'] {
+    const token = this.getAuthToken?.() ?? null;
     return {
-      enabled: this.wsCtor !== null && !this.stopped && Boolean(this.getAuthToken?.()),
+      enabled:
+        this.wsCtor !== null &&
+        !this.stopped &&
+        Boolean(token) &&
+        !isFyersWsTokenExpired(token) &&
+        !(this.authPaused && token === this.rejectedAuthToken),
       state: this.state,
       activeSymbols: this.fyersSymToLease.size,
       ticksReceived: this.ticksReceived,
@@ -858,8 +1030,25 @@ export class FyersWsStreamEngine {
     };
   }
 
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
   private connect(token: string): void {
-    if (this.stopped || !this.wsCtor) return;
+    if (
+      this.stopped ||
+      !this.wsCtor ||
+      isFyersWsTokenExpired(token) ||
+      (this.authPaused && token === this.rejectedAuthToken)
+    ) {
+      this.activeToken = null;
+      this.state = 'IDLE';
+      return;
+    }
+    this.clearHandshakeTimer();
     this.activeToken = token;
     this.state = this.hadPreviousConnection ? 'RECONNECTING' : 'CONNECTING';
     const sep = this.wsBaseUrl.includes('?') ? '&' : '?';
@@ -869,19 +1058,36 @@ export class FyersWsStreamEngine {
       ws = new this.wsCtor(url);
       // Force ArrayBuffer binary delivery on Node 22 / Electron 35 WebSocket (defaults to 'blob')
       ws.binaryType = 'arraybuffer';
-    } catch {
+    } catch (err) {
+      this.lastError = sanitizeWsErrorDetail(err).message;
       this.scheduleReconnect();
       return;
     }
     this.topicIdToFyersSymbol.clear();
+    this.subscribedSymbols.clear();
     this.ws = ws;
+    this.handshakeTimer = setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws !== ws || this.stopped || this.fyersSymToLease.size === 0) return;
+      this.lastError = `FYERS WS connect handshake timed out after ${this.connectTimeoutMs}ms`;
+      console.warn(`[FyersWs] ${this.lastError}`);
+      this.closeSocket();
+      this.scheduleReconnect();
+    }, this.connectTimeoutMs);
+    if (typeof (this.handshakeTimer as { unref?: () => void }).unref === 'function') {
+      (this.handshakeTimer as { unref: () => void }).unref();
+    }
 
     ws.onopen = () => {
       if (this.ws !== ws || this.stopped) return;
+      this.clearHandshakeTimer();
       const wasReconnect = this.hadPreviousConnection;
       this.hadPreviousConnection = true;
       this.state = 'CONNECTED';
       this.reconnectAttempts = 0;
+      this.authPaused = false;
+      this.rejectedAuthToken = null;
+      this.lastError = null;
       this.lastMessageAtMs = Date.now();
       this.sendSubscribe();
       this.startHeartbeat();
@@ -897,14 +1103,32 @@ export class FyersWsStreamEngine {
       this.handleMessage(ev?.data, now);
     };
 
-    ws.onerror = () => {
-      // Handled in onclose
+    ws.onerror = (ev) => {
+      if (this.ws !== ws || this.stopped) return;
+      const detail = sanitizeWsErrorDetail(ev);
+      this.lastError = detail.message;
+      console.warn(`[FyersWs] WebSocket error: ${detail.message}`);
+      if (detail.isAuthFailure) {
+        this.authPaused = true;
+        this.rejectedAuthToken = token;
+      }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      this.clearHandshakeTimer();
+      const closeDetail = sanitizeWsErrorDetail(ev);
+      if (closeDetail.isAuthFailure) {
+        this.authPaused = true;
+        this.rejectedAuthToken = token;
+        this.lastError = closeDetail.message;
+      }
       this.closeSocket();
-      if (this.stopped || this.fyersSymToLease.size === 0) {
+      if (
+        this.stopped ||
+        this.fyersSymToLease.size === 0 ||
+        (this.authPaused && (this.getAuthToken?.() ?? token) === this.rejectedAuthToken)
+      ) {
         this.state = 'IDLE';
         return;
       }
@@ -912,8 +1136,8 @@ export class FyersWsStreamEngine {
     };
   }
 
-  private sendSubscribe(): void {
-    const symbols = Array.from(this.fyersSymToLease.keys());
+  private sendSubscribe(symbolsOverride?: readonly string[]): void {
+    const symbols = symbolsOverride ? Array.from(symbolsOverride) : Array.from(this.fyersSymToLease.keys());
     if (symbols.length === 0) return;
     try {
       this.ws?.send?.(
@@ -923,6 +1147,9 @@ export class FyersWsStreamEngine {
           SUB_T: 1,
         }),
       );
+      for (const s of symbols) {
+        this.subscribedSymbols.add(s);
+      }
     } catch {
       // Non-fatal
     }
@@ -954,10 +1181,12 @@ export class FyersWsStreamEngine {
   }
 
   private closeSocket(): void {
+    this.clearHandshakeTimer();
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+    this.subscribedSymbols.clear();
     const ws = this.ws;
     this.ws = null;
     if (!ws) return;
@@ -975,7 +1204,12 @@ export class FyersWsStreamEngine {
   private scheduleReconnect(): void {
     if (this.stopped || this.fyersSymToLease.size === 0) return;
     const token = this.getAuthToken?.();
-    if (!token) {
+    if (
+      !token ||
+      isFyersWsTokenExpired(token) ||
+      (this.authPaused && token === this.rejectedAuthToken)
+    ) {
+      this.activeToken = null;
       this.state = 'IDLE';
       return;
     }
@@ -990,7 +1224,13 @@ export class FyersWsStreamEngine {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       const freshToken = this.getAuthToken?.();
-      if (!this.stopped && freshToken && this.fyersSymToLease.size > 0) {
+      if (
+        !this.stopped &&
+        freshToken &&
+        !isFyersWsTokenExpired(freshToken) &&
+        !(this.authPaused && freshToken === this.rejectedAuthToken) &&
+        this.fyersSymToLease.size > 0
+      ) {
         this.connect(freshToken);
       } else {
         // Avoid permanent RECONNECTING deadlock when token expired or leases cleared mid-backoff
@@ -1061,6 +1301,18 @@ export class FyersWsStreamEngine {
     // Register explicit topicId -> fyersSymbol mappings when FYERS HSM acks subscriptions
     if (typeof msg.topic_id === 'number' && typeof (msg.symbol ?? msg.n) === 'string') {
       this.topicIdToFyersSymbol.set(msg.topic_id, String(msg.symbol ?? msg.n).toUpperCase());
+    }
+    // Pause rapid reconnects if FYERS WebSocket pushes an authentication rejection frame
+    if (msg.s === 'error' || msg.type === 'error' || msg.code === -16 || msg.code === -17 || msg.code === -8 || msg.code === 401 || msg.code === 403) {
+      const errDetail = sanitizeWsErrorDetail(msg);
+      this.lastError = errDetail.message;
+      if (errDetail.isAuthFailure) {
+        this.authPaused = true;
+        this.rejectedAuthToken = this.activeToken;
+        this.closeSocket();
+        this.state = 'IDLE';
+      }
+      return;
     }
     const sym = String(msg.symbol ?? msg.n ?? '').toUpperCase();
     const lease = this.fyersSymToLease.get(sym);

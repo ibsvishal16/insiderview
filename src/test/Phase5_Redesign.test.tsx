@@ -239,9 +239,8 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     fireEvent.click(screen.getByTestId('chart-type-star-renko'));
     expect(screen.queryByTestId('chart-type-btn-renko')).not.toBeInTheDocument();
 
-    // Timeframe Dropdown: Seconds, 3m, 2h are all enabled; custom timeframe number + unit builder
+    // Timeframe Dropdown: 3m, 2h, 15m are all enabled; custom timeframe number + unit builder
     fireEvent.click(screen.getByTestId('timeframe-dropdown-btn'));
-    expect(screen.getByTestId('tf-option-1s')).not.toBeDisabled();
     expect(screen.getByTestId('tf-option-3m')).not.toBeDisabled();
     expect(screen.getByTestId('tf-option-2h')).not.toBeDisabled();
     expect(screen.getByTestId('tf-option-15m')).not.toBeDisabled();
@@ -254,8 +253,8 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     fireEvent.click(screen.getByTestId('remove-custom-tf-2h'));
     expect(screen.queryByTestId('remove-custom-tf-2h')).not.toBeInTheDocument();
 
-    // Favoriting 13 timeframes + 1 custom timeframe must render ALL 14 pills inside header quick strip
-    const extraFavs = ['1s', '5s', '15s', '3m', '5m', '30m', '2h', '1W'];
+    // Favoriting all 13 grouped timeframes + 1 custom timeframe must render ALL 14 pills inside header quick strip
+    const extraFavs = ['3m', '5m', '30m', '2h', '6h', '12h', '1W', '1M'];
     for (const tf of extraFavs) {
       fireEvent.click(screen.getByTestId(`tf-star-${tf}`));
     }
@@ -1072,13 +1071,13 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
       expect(screen.getByTestId('timeframe-dropdown-btn')).toBeInTheDocument();
     });
 
-    // 1. Custom Timeframe Builder with number + unit selector (Month, Week, Day, Hour, Second, Minute)
+    // 1. Custom Timeframe Builder with number + unit selector (Month, Week, Day, Hour, Minute)
     fireEvent.click(screen.getByTestId('timeframe-dropdown-btn'));
     fireEvent.change(screen.getByTestId('custom-tf-number'), { target: { value: '10' } });
-    fireEvent.change(screen.getByTestId('custom-tf-unit'), { target: { value: 's' } });
+    fireEvent.change(screen.getByTestId('custom-tf-unit'), { target: { value: 'm' } });
     fireEvent.click(screen.getByTestId('custom-tf-submit'));
-    expect(useAppStore.getState().activeTimeframe).toBe('10s');
-    expect(screen.getByTestId('quick-custom-tf-10s')).toBeInTheDocument();
+    expect(useAppStore.getState().activeTimeframe).toBe('10m');
+    expect(screen.getByTestId('quick-custom-tf-10m')).toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('custom-tf-number'), { target: { value: '2' } });
     fireEvent.change(screen.getByTestId('custom-tf-unit'), { target: { value: 'M' } });

@@ -18,6 +18,7 @@ import {
   CrosshairMode,
   type ChartOptions,
   type ChartRenderHook,
+  type ChartRenderStats,
   type IChartApi,
   type IPaneApi,
   type IPriceScaleApi,
@@ -86,8 +87,10 @@ function deepMergeChartOptions(base: ChartOptions, next: Partial<ChartOptions>):
 export class InsiderviewChart implements IChartApi {
   private readonly container: HTMLElement;
   private readonly rootEl: HTMLDivElement;
+  private readonly baseCanvas: HTMLCanvasElement;
   private readonly mainCanvas: HTMLCanvasElement;
   private readonly topCanvas: HTMLCanvasElement;
+  private baseCtx: CanvasRenderingContext2D | null = null;
   private mainCtx: CanvasRenderingContext2D | null = null;
   private topCtx: CanvasRenderingContext2D | null = null;
   private gpuRenderer: WebGL2RectBatchRenderer | null = null;
@@ -113,12 +116,20 @@ export class InsiderviewChart implements IChartApi {
     price: null,
   };
 
+  private baseDirty = true;
   private mainDirty = true;
   private topDirty = true;
   private rafId: number | null = null;
   private isRemoved = false;
+  private renderStats: ChartRenderStats = {
+    baseRedrawCount: 0,
+    mainRedrawCount: 0,
+    topRedrawCount: 0,
+    lastFrameMs: 0,
+    lastLodColumns: 0,
+  };
 
-  // Interactive gesture state
+  // Interactive gesture & kinetic pan inertia state
   private dragMode: 'none' | 'pan' | 'timeScale' | 'priceScale' | 'paneResize' = 'none';
   private dragStartX = 0;
   private dragStartY = 0;
@@ -129,6 +140,11 @@ export class InsiderviewChart implements IChartApi {
   private dragInitialHeight = 0;
   private dragInitialRange: { from: number; to: number } | null = null;
   private activePinchDist = 0;
+  private panSamples: Array<{ dx: number; tMs: number }> = [];
+  private inertiaRafId: number | null = null;
+  private inertiaVelocityPxPerMs = 0;
+  private inertiaLastFrameMs = 0;
+  private inertiaStartMs = 0;
 
   private readonly boundMouseDown: (e: MouseEvent) => void;
   private readonly boundMouseMove: (e: MouseEvent) => void;
@@ -177,6 +193,10 @@ export class InsiderviewChart implements IChartApi {
           mouseWheel: true,
           pinch: true,
         },
+        kineticScroll: {
+          mouse: false,
+          touch: false,
+        },
       },
       options,
     );
@@ -194,6 +214,8 @@ export class InsiderviewChart implements IChartApi {
     this.rootEl.style.overflow = 'hidden';
     this.rootEl.style.userSelect = 'none';
     this.rootEl.style.touchAction = 'none';
+
+    this.baseCanvas = document.createElement('canvas');
 
     this.mainCanvas = document.createElement('canvas');
     this.mainCanvas.style.position = 'absolute';
@@ -214,6 +236,7 @@ export class InsiderviewChart implements IChartApi {
     this.container.appendChild(this.rootEl);
 
     try {
+      this.baseCtx = this.baseCanvas.getContext('2d');
       this.mainCtx = this.mainCanvas.getContext('2d');
       this.topCtx = this.topCanvas.getContext('2d');
       const gpu = new WebGL2RectBatchRenderer();
@@ -222,6 +245,7 @@ export class InsiderviewChart implements IChartApi {
         gpu.dispose();
       }
     } catch {
+      this.baseCtx = null;
       this.mainCtx = null;
       this.topCtx = null;
       this.gpuRenderer = null;
@@ -229,7 +253,7 @@ export class InsiderviewChart implements IChartApi {
 
     this.timeScaleModel = new TimeScaleModel(this.opts.timeScale ?? {}, () => {
       this.recomputeAutoScales();
-      this.requestPaint(true, true);
+      this.requestPaint(true, true, true);
     });
 
     // Ensure Pane 0 always exists
@@ -248,9 +272,15 @@ export class InsiderviewChart implements IChartApi {
     this.boundTouchStart = (e) => this.handleTouchStart(e);
     this.boundTouchMove = (e) => this.handleTouchMove(e);
     this.boundTouchEnd = () => {
+      const wasPanTouch = this.dragMode === 'pan' && this.dragMoved;
       this.activePinchDist = 0;
       this.dragMode = 'none';
       this.activeTouchId = null;
+      if (wasPanTouch && this.opts.kineticScroll?.touch === true) {
+        this.maybeStartKineticPanFromSamples();
+      } else {
+        this.panSamples.length = 0;
+      }
     };
 
     this.rootEl.addEventListener('mousedown', this.boundMouseDown);
@@ -281,7 +311,7 @@ export class InsiderviewChart implements IChartApi {
         () => {
           this.recomputeLayout();
           this.recomputeAutoScales();
-          this.requestPaint(true, true);
+          this.requestPaint(true, true, true);
         },
       );
       this.panesList.push(pane);
@@ -337,12 +367,16 @@ export class InsiderviewChart implements IChartApi {
     this.rootEl.style.width = `${this.totalWidth}px`;
     this.rootEl.style.height = `${this.totalHeight}px`;
 
+    if (this.baseCanvas.width !== devW) this.baseCanvas.width = devW;
+    if (this.baseCanvas.height !== devH) this.baseCanvas.height = devH;
+
     for (const canvas of [this.mainCanvas, this.topCanvas]) {
       if (canvas.width !== devW) canvas.width = devW;
       if (canvas.height !== devH) canvas.height = devH;
       canvas.style.width = `${this.totalWidth}px`;
       canvas.style.height = `${this.totalHeight}px`;
     }
+    this.baseDirty = true;
   }
 
   private recomputeLayout(): void {
@@ -458,7 +492,7 @@ export class InsiderviewChart implements IChartApi {
     if (fromTimeSec === null || toTimeSec === null) return;
 
     for (const pane of this.panesList) {
-      const boundsByScale = new Map<PriceScaleModel, { min: number; max: number; baseVal: number | null }>();
+      const boundsByScale = new Map<PriceScaleModel, { min: number; max: number; baseVal: number | null; autoScale: boolean }>();
 
       for (const s of pane.getSeriesModels()) {
         if (s.options().visible === false || s.store.length === 0) continue;
@@ -466,10 +500,32 @@ export class InsiderviewChart implements IChartApi {
         if (s.getPriceScaleId() === '__lwc_anchor__') continue;
 
         const scale = s.getPriceScaleModel();
-        if (!scale.isAutoScale()) continue;
+        const isAuto = scale.isAutoScale();
 
         const sLo = s.store.lowerBound(fromTimeSec);
         const sHi = s.store.upperBoundInclusive(toTimeSec);
+        const firstValIdx = Math.min(s.store.length - 1, Math.max(0, sLo));
+        let baseVal: number | null = s.store.closes[firstValIdx];
+        if (!Number.isFinite(baseVal) || Math.abs(baseVal) <= 1e-12) {
+          baseVal = null;
+          const scanEnd = Math.min(s.store.length - 1, Math.max(firstValIdx, sHi));
+          for (let idx = firstValIdx; idx <= scanEnd; idx += 1) {
+            const c = s.store.closes[idx];
+            if (Number.isFinite(c) && Math.abs(c) > 1e-12) {
+              baseVal = c;
+              break;
+            }
+          }
+        }
+
+        if (!isAuto) {
+          // Even when manual vertical range is locked, keep Percentage / IndexedTo100 anchored to first visible bar
+          if (baseVal !== null && !boundsByScale.has(scale)) {
+            boundsByScale.set(scale, { min: 0, max: 0, baseVal, autoScale: false });
+          }
+          continue;
+        }
+
         const mm =
           sLo <= sHi
             ? s.store.getMinMaxInIndexRange(sLo, sHi)
@@ -483,12 +539,10 @@ export class InsiderviewChart implements IChartApi {
           if (base < min) min = base;
           if (base > max) max = base;
         }
-        const firstValIdx = Math.min(s.store.length - 1, Math.max(0, sLo));
-        const baseVal = s.store.closes[firstValIdx];
 
         const cur = boundsByScale.get(scale);
-        if (!cur) {
-          boundsByScale.set(scale, { min, max, baseVal });
+        if (!cur || !cur.autoScale) {
+          boundsByScale.set(scale, { min, max, baseVal: baseVal ?? cur?.baseVal ?? null, autoScale: true });
         } else {
           if (min < cur.min) cur.min = min;
           if (max > cur.max) cur.max = max;
@@ -499,7 +553,9 @@ export class InsiderviewChart implements IChartApi {
         if (b.baseVal !== null && Number.isFinite(b.baseVal)) {
           scale.setBaseValue(b.baseVal);
         }
-        scale.updateAutoRange(b.min, b.max);
+        if (b.autoScale) {
+          scale.updateAutoRange(b.min, b.max);
+        }
       }
 
       // Measure dynamic axis width so large prices (e.g. BTC 98500.00) never clip
@@ -517,8 +573,22 @@ export class InsiderviewChart implements IChartApi {
     }
   }
 
-  private requestPaint(main: boolean, top: boolean): void {
+  private captureScaleStateSignature(): string {
+    let sig = '';
+    for (let i = 0; i < this.panesList.length; i += 1) {
+      const p = this.panesList[i];
+      const r = p.getOrCreatePriceScale('right');
+      const l = p.getOrCreatePriceScale('left');
+      const rv = r.getVisibleRange();
+      const lv = l.getVisibleRange();
+      sig += `${i}:${rv ? `${rv.from},${rv.to}` : 'n'}:${r.width()}:${lv ? `${lv.from},${lv.to}` : 'n'}:${l.width()};`;
+    }
+    return sig;
+  }
+
+  private requestPaint(main: boolean, top: boolean, base = false): void {
     if (this.isRemoved) return;
+    if (base) this.baseDirty = true;
     if (main) this.mainDirty = true;
     if (top) this.topDirty = true;
     if (this.rafId !== null) return;
@@ -535,12 +605,39 @@ export class InsiderviewChart implements IChartApi {
 
   private flushPaint(): void {
     if (this.isRemoved) return;
+    const frameStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const { leftW, rightW, plotLeft, plotWidth, timeAxisH } = this.getAxisMetrics();
     const paintedMain = this.mainDirty;
 
     if (this.mainDirty) {
       this.mainDirty = false;
-      if (this.mainCtx) {
+      const devW = Math.max(1, Math.round(this.totalWidth * this.dpr));
+      const devH = Math.max(1, Math.round(this.totalHeight * this.dpr));
+      if (this.mainCtx && this.baseCtx) {
+        if (this.baseDirty || this.renderStats.baseRedrawCount === 0) {
+          this.baseDirty = false;
+          const baseRes = renderMainLayer({
+            ctx: this.baseCtx,
+            totalWidth: this.totalWidth,
+            totalHeight: this.totalHeight,
+            dpr: this.dpr,
+            plotLeft,
+            plotWidth,
+            rightAxisWidth: rightW,
+            leftAxisWidth: leftW,
+            timeAxisHeight: timeAxisH,
+            panes: this.panesList,
+            timeScale: this.timeScaleModel,
+            chartOptions: this.opts,
+            renderHooks: this.renderHooks,
+            gpuRenderer: this.gpuRenderer,
+            layerMode: 'base',
+          });
+          this.renderStats.baseRedrawCount += 1;
+          this.renderStats.lastLodColumns = baseRes.lodColumnsRendered;
+        }
+        this.mainCtx.clearRect(0, 0, devW, devH);
+        this.mainCtx.drawImage(this.baseCanvas, 0, 0);
         renderMainLayer({
           ctx: this.mainCtx,
           totalWidth: this.totalWidth,
@@ -555,8 +652,32 @@ export class InsiderviewChart implements IChartApi {
           timeScale: this.timeScaleModel,
           chartOptions: this.opts,
           renderHooks: this.renderHooks,
-          gpuRenderer: this.gpuRenderer,
+          gpuRenderer: null,
+          layerMode: 'dynamic',
         });
+        this.renderStats.mainRedrawCount += 1;
+      } else if (this.mainCtx) {
+        this.baseDirty = false;
+        const fullRes = renderMainLayer({
+          ctx: this.mainCtx,
+          totalWidth: this.totalWidth,
+          totalHeight: this.totalHeight,
+          dpr: this.dpr,
+          plotLeft,
+          plotWidth,
+          rightAxisWidth: rightW,
+          leftAxisWidth: leftW,
+          timeAxisHeight: timeAxisH,
+          panes: this.panesList,
+          timeScale: this.timeScaleModel,
+          chartOptions: this.opts,
+          renderHooks: this.renderHooks,
+          gpuRenderer: this.gpuRenderer,
+          layerMode: 'full',
+        });
+        this.renderStats.baseRedrawCount += 1;
+        this.renderStats.mainRedrawCount += 1;
+        this.renderStats.lastLodColumns = fullRes.lodColumnsRendered;
       }
     }
 
@@ -579,8 +700,12 @@ export class InsiderviewChart implements IChartApi {
           crosshair: this.crosshairState,
           renderHooks: this.renderHooks,
         });
+        this.renderStats.topRedrawCount += 1;
       }
     }
+
+    const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - frameStartMs;
+    this.renderStats.lastFrameMs = Number(elapsedMs.toFixed(3));
 
     if (paintedMain) {
       this.timeScaleModel.flushRangeNotifications();
@@ -595,6 +720,85 @@ export class InsiderviewChart implements IChartApi {
     } else {
       this.timeScaleModel.flushRangeNotifications();
     }
+  }
+
+  public getRenderStats(): ChartRenderStats {
+    return { ...this.renderStats };
+  }
+
+  public cancelKineticPan(): void {
+    if (
+      this.inertiaRafId !== null &&
+      typeof window !== 'undefined' &&
+      typeof window.cancelAnimationFrame === 'function'
+    ) {
+      window.cancelAnimationFrame(this.inertiaRafId);
+    }
+    this.inertiaRafId = null;
+    this.inertiaVelocityPxPerMs = 0;
+    this.panSamples.length = 0;
+  }
+
+  private recordPanVelocitySample(dx: number): void {
+    if (!Number.isFinite(dx) || dx === 0) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    this.panSamples.push({ dx, tMs: now });
+    while (this.panSamples.length > 8) {
+      this.panSamples.shift();
+    }
+  }
+
+  private maybeStartKineticPanFromSamples(): void {
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const recent = this.panSamples.filter((s) => now - s.tMs <= 95);
+    this.panSamples.length = 0;
+    if (recent.length < 2) return;
+    const lastSample = recent[recent.length - 1];
+    if (now - lastSample.tMs > 55) return;
+
+    let sumDx = 0;
+    for (let i = 0; i < recent.length; i += 1) {
+      sumDx += recent[i].dx;
+    }
+    const spanMs = Math.max(12, lastSample.tMs - recent[0].tMs);
+    const rawVelocity = sumDx / spanMs;
+    const clampedVel = Math.max(-4.5, Math.min(4.5, rawVelocity));
+    if (Math.abs(clampedVel) < 0.08) return;
+
+    this.cancelKineticPan();
+    this.inertiaVelocityPxPerMs = clampedVel;
+    this.inertiaStartMs = now;
+    this.inertiaLastFrameMs = now;
+
+    if (typeof window === 'undefined' || typeof window.requestAnimationFrame !== 'function') {
+      return;
+    }
+
+    const stepInertia = () => {
+      this.inertiaRafId = null;
+      if (this.isRemoved) return;
+      const frameNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      const dt = Math.max(1, Math.min(48, frameNow - this.inertiaLastFrameMs));
+      this.inertiaLastFrameMs = frameNow;
+      const elapsed = frameNow - this.inertiaStartMs;
+
+      const stepDx = this.inertiaVelocityPxPerMs * dt;
+      const appliedDx = this.timeScaleModel.panByPixels(stepDx);
+      this.inertiaVelocityPxPerMs *= Math.exp(-dt / 95);
+
+      if (
+        Math.abs(appliedDx) < 0.05 ||
+        Math.abs(this.inertiaVelocityPxPerMs) < 0.02 ||
+        elapsed >= 280
+      ) {
+        this.inertiaVelocityPxPerMs = 0;
+        return;
+      }
+
+      this.inertiaRafId = window.requestAnimationFrame(stepInertia);
+    };
+
+    this.inertiaRafId = window.requestAnimationFrame(stepInertia);
   }
 
   // ---------------------------------------------------------------------------
@@ -612,21 +816,31 @@ export class InsiderviewChart implements IChartApi {
       options,
       pane.paneIndex(),
       (scaleId, pIdx) => this.ensurePane(pIdx).getOrCreatePriceScale(scaleId),
-      (_mutatedSeries, wasLiveAppend) => {
+      (_mutatedSeries, wasLiveAppend, wasTailOnlyUpdate) => {
+        if (!wasLiveAppend && !wasTailOnlyUpdate) {
+          this.cancelKineticPan();
+        }
+        const prevSig = this.captureScaleStateSignature();
         this.rebuildMasterTimeAxis(wasLiveAppend);
         this.recomputeLayout();
         this.recomputeAutoScales();
-        this.requestPaint(true, true);
+        const nextSig = this.captureScaleStateSignature();
+        const canSkipBase = Boolean(wasTailOnlyUpdate && !wasLiveAppend && prevSig === nextSig);
+        this.requestPaint(true, !canSkipBase, !canSkipBase);
       },
-      () => {
+      (tailOnly = false) => {
+        if (tailOnly) {
+          this.requestPaint(true, false, false);
+          return;
+        }
         this.recomputeAutoScales();
-        this.requestPaint(true, true);
+        this.requestPaint(true, true, true);
       },
     );
     pane.addSeries(series as SeriesModel<SeriesType>);
     this.allSeries.push(series as SeriesModel<SeriesType>);
     this.recomputeLayout();
-    this.requestPaint(true, true);
+    this.requestPaint(true, true, true);
     return series;
   }
 
@@ -647,7 +861,7 @@ export class InsiderviewChart implements IChartApi {
     this.rebuildMasterTimeAxis(false);
     this.recomputeLayout();
     this.recomputeAutoScales();
-    this.requestPaint(true, true);
+    this.requestPaint(true, true, true);
   }
 
   public applyOptions(options: Partial<ChartOptions>): void {
@@ -668,7 +882,7 @@ export class InsiderviewChart implements IChartApi {
     }
     this.recomputeLayout();
     this.recomputeAutoScales();
-    this.requestPaint(true, true);
+    this.requestPaint(true, true, true);
   }
 
   public options(): Readonly<ChartOptions> {
@@ -678,20 +892,24 @@ export class InsiderviewChart implements IChartApi {
   public resize(width: number, height: number, forceRepaint = false): void {
     const w = Math.max(1, Math.round(width));
     const h = Math.max(1, Math.round(height));
-    if (w === this.totalWidth && h === this.totalHeight && !forceRepaint) {
-      return;
-    }
+    const prevDpr = this.dpr;
+    const sizeUnchanged = w === this.totalWidth && h === this.totalHeight;
     this.totalWidth = w;
     this.totalHeight = h;
+    const nextDpr = this.resolveEffectiveDpr();
+    if (sizeUnchanged && nextDpr === prevDpr && !forceRepaint) {
+      return;
+    }
     this.applyCanvasDimensions();
     this.recomputeLayout();
     this.recomputeAutoScales();
     if (forceRepaint) {
+      this.baseDirty = true;
       this.mainDirty = true;
       this.topDirty = true;
       this.flushPaint();
     } else {
-      this.requestPaint(true, true);
+      this.requestPaint(true, true, true);
     }
   }
 
@@ -775,18 +993,18 @@ export class InsiderviewChart implements IChartApi {
 
   public registerRenderHook(hook: ChartRenderHook): () => void {
     this.renderHooks.push(hook);
-    this.requestPaint(true, true);
+    this.requestPaint(true, true, true);
     return () => {
       const idx = this.renderHooks.indexOf(hook);
       if (idx >= 0) {
         this.renderHooks.splice(idx, 1);
-        this.requestPaint(true, true);
+        this.requestPaint(true, true, true);
       }
     };
   }
 
-  public requestRepaint(main = true, top = false): void {
-    this.requestPaint(main, top);
+  public requestRepaint(main = true, top = false, base = main): void {
+    this.requestPaint(main, top, base);
   }
 
   public takeScreenshot(addTopLayer = true, includeCrosshair = false): HTMLCanvasElement {
@@ -795,6 +1013,7 @@ export class InsiderviewChart implements IChartApi {
     if (!includeCrosshair) {
       this.crosshairState.visible = false;
     }
+    this.baseDirty = true;
     this.mainDirty = true;
     this.topDirty = true;
     this.flushPaint();
@@ -819,6 +1038,7 @@ export class InsiderviewChart implements IChartApi {
 
   public remove(): void {
     this.isRemoved = true;
+    this.cancelKineticPan();
     if (this.rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;
@@ -959,6 +1179,7 @@ export class InsiderviewChart implements IChartApi {
 
   private handleMouseDown(e: MouseEvent): void {
     if (e.button !== 0) return;
+    this.cancelKineticPan();
     const pt = this.getLocalPoint(e);
     const { leftW, rightW, plotLeft, plotWidth, timeAxisH } = this.getAxisMetrics();
     const hit = this.findPaneAtY(pt.y);
@@ -1063,6 +1284,7 @@ export class InsiderviewChart implements IChartApi {
 
     if (this.dragMode === 'pan') {
       if (dx !== 0) {
+        this.recordPanVelocitySample(dx);
         this.timeScaleModel.panByPixels(dx);
       }
     } else if (this.dragMode === 'timeScale') {
@@ -1096,6 +1318,12 @@ export class InsiderviewChart implements IChartApi {
     this.dragMode = 'none';
     this.dragInitialRange = null;
 
+    if (wasMode === 'pan' && wasMoved && this.opts.kineticScroll?.mouse === true) {
+      this.maybeStartKineticPanFromSamples();
+    } else {
+      this.panSamples.length = 0;
+    }
+
     if (wasMode === 'pan' && !wasMoved && this.clickListeners.size > 0) {
       const pt = this.getLocalPoint(e);
       const { plotLeft, plotWidth, timeAxisH } = this.getAxisMetrics();
@@ -1115,12 +1343,18 @@ export class InsiderviewChart implements IChartApi {
   }
 
   private handleDoubleClick(e: MouseEvent): void {
+    this.cancelKineticPan();
     const pt = this.getLocalPoint(e);
     const { leftW, rightW, plotLeft, plotWidth, timeAxisH } = this.getAxisMetrics();
 
     if (timeAxisH > 0 && pt.y >= this.totalHeight - timeAxisH) {
       if (this.isAxisDblClickResetEnabled('time')) {
-        this.timeScaleModel.fitContent();
+        this.timeScaleModel.resetDefaultRightEdge();
+        for (const p of this.panesList) {
+          p.getOrCreatePriceScale('right').setAutoScale(true);
+        }
+        this.recomputeAutoScales();
+        this.requestPaint(true, true, true);
       }
       return;
     }
@@ -1130,6 +1364,8 @@ export class InsiderviewChart implements IChartApi {
         const hit = this.findPaneAtY(pt.y);
         const side = pt.x < plotLeft ? 'left' : 'right';
         this.panesList[hit.paneIndex]?.getOrCreatePriceScale(side).setAutoScale(true);
+        this.recomputeAutoScales();
+        this.requestPaint(true, true, true);
       }
     }
   }
@@ -1140,12 +1376,20 @@ export class InsiderviewChart implements IChartApi {
     if (!allowScale && !allowScroll) return;
 
     e.preventDefault();
+    this.cancelKineticPan();
     const pt = this.getLocalPoint(e);
     const { plotLeft } = this.getAxisMetrics();
     const plotX = pt.x - plotLeft;
 
     if (allowScale && Math.abs(e.deltaY) >= Math.abs(e.deltaX)) {
-      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const modeScale = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
+      const dy = e.deltaY * modeScale;
+      const factor =
+        e.deltaMode === 0 && Math.abs(dy) < 60
+          ? Math.exp(-dy * 0.0022)
+          : dy < 0
+            ? Math.pow(1.12, Math.min(2.5, Math.abs(dy) / 100))
+            : 1 / Math.pow(1.12, Math.min(2.5, Math.abs(dy) / 100));
       this.timeScaleModel.zoomAroundCoordinate(factor, plotX);
     } else if (allowScroll && e.deltaX !== 0) {
       this.timeScaleModel.panByPixels(-e.deltaX);
@@ -1171,6 +1415,7 @@ export class InsiderviewChart implements IChartApi {
     if (e.defaultPrevented) {
       return;
     }
+    this.cancelKineticPan();
     if (e.touches.length >= 2) {
       this.dragMode = 'none';
       this.activeTouchId = null;
@@ -1186,6 +1431,7 @@ export class InsiderviewChart implements IChartApi {
         return;
       }
       this.dragMode = 'pan';
+      this.dragMoved = false;
       this.activeTouchId = e.touches[0].identifier;
       this.dragLastX = e.touches[0].clientX;
     }
@@ -1226,6 +1472,8 @@ export class InsiderviewChart implements IChartApi {
       const dx = touch.clientX - this.dragLastX;
       this.dragLastX = touch.clientX;
       if (dx !== 0) {
+        this.dragMoved = true;
+        this.recordPanVelocitySample(dx);
         this.timeScaleModel.panByPixels(dx);
       }
     }

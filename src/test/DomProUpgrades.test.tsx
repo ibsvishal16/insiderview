@@ -161,6 +161,9 @@ describe('DOM Pro Upgrades (Tick Aggregation, Pulling/Stacking, Traded Vol, Tape
 
   it('reconstructs consecutive same-side fills into Market Sweeps and computes Speed of Tape', async () => {
     const now = 1794950000000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(now);
+    try {
     const sweepTrades: TimeSalesTradeRecord[] = [
       {
         tradeId: 's-1',
@@ -249,5 +252,8 @@ describe('DOM Pro Upgrades (Tick Aggregation, Pulling/Stacking, Traded Vol, Tape
       expect(screen.getByTestId('timesales-row-0')).toHaveTextContent('1.0000');
       expect(screen.queryByTestId('timesales-row-2')).not.toBeInTheDocument();
     });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

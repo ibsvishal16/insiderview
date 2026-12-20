@@ -66,7 +66,7 @@ export const DEFAULT_FOOTPRINT_SETTINGS: Readonly<FootprintDisplaySettings> = Ob
   imbalanceMinVolume: 0,
   imbalanceMinDiff: 0,
   imbalanceMode: 'diagonal',
-  imbalanceIgnoreZeroEdge: false,
+  imbalanceIgnoreZeroEdge: true,
   highlightStackedImbalance: true,
   stackedImbalanceMinLevels: 3,
   stackedBuyColor: '#089981',
@@ -255,7 +255,7 @@ export function sanitizeFootprintSettings(
     imbalanceIgnoreZeroEdge:
       typeof raw.imbalanceIgnoreZeroEdge === 'boolean'
         ? raw.imbalanceIgnoreZeroEdge
-        : fallback.imbalanceIgnoreZeroEdge ?? false,
+        : fallback.imbalanceIgnoreZeroEdge ?? true,
     highlightStackedImbalance:
       typeof raw.highlightStackedImbalance === 'boolean'
         ? raw.highlightStackedImbalance
@@ -685,6 +685,54 @@ export function groupFootprintLevelsByTickStep(
  * - Bid (Sell) Imbalance at `lower`: `lower.bidVolume >= threshold * upper.askVolume`
  * Unclassified volume is NEVER treated as Bid or Ask imbalance.
  */
+function resolveFootprintStep(
+  sortedLevels: readonly FootprintClusterLevel[],
+  tickStep: number,
+): number {
+  let minPositiveGap = Infinity;
+  let positiveGapCount = 0;
+  for (let i = 0; i < sortedLevels.length - 1; i++) {
+    const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
+    if (gap > 1e-9) {
+      positiveGapCount += 1;
+      if (gap < minPositiveGap) {
+        minPositiveGap = gap;
+      }
+    }
+  }
+  if (!Number.isFinite(tickStep) || tickStep <= 0) {
+    return Number.isFinite(minPositiveGap) && minPositiveGap > 0 ? minPositiveGap : 0;
+  }
+  if (positiveGapCount > 0 && Number.isFinite(minPositiveGap)) {
+    const ratioToTick = minPositiveGap / tickStep;
+    const nearestMultiple = Math.round(ratioToTick);
+    // Recognize uniformly stride-binned bars (e.g., prices spaced every 5x tickStep),
+    // without letting a sparse single empty tick hole inflate 1x tickStep bars.
+    if (nearestMultiple >= 2 && Math.abs(ratioToTick - nearestMultiple) <= 0.05) {
+      const tol = minPositiveGap * 0.05;
+      let uniformStrideMatches = 0;
+      let allMultiplesOfStride = true;
+      for (let i = 0; i < sortedLevels.length - 1; i++) {
+        const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
+        if (gap <= 1e-9) continue;
+        const mult = Math.round(gap / minPositiveGap);
+        if (mult < 1 || Math.abs(gap - mult * minPositiveGap) > tol) {
+          allMultiplesOfStride = false;
+          break;
+        }
+        if (mult === 1) uniformStrideMatches += 1;
+      }
+      if (
+        allMultiplesOfStride &&
+        (uniformStrideMatches === positiveGapCount || uniformStrideMatches >= 2)
+      ) {
+        return minPositiveGap;
+      }
+    }
+  }
+  return tickStep;
+}
+
 export function detectDiagonalImbalances(
   sortedLevels: readonly FootprintClusterLevel[],
   tickStep: number,
@@ -699,7 +747,12 @@ export function detectDiagonalImbalances(
   const bidImbalancePrices = new Set<number>();
   const askImbalancePrices = new Set<number>();
   const mode = options?.mode === 'horizontal' ? 'horizontal' : 'diagonal';
-  if (sortedLevels.length < (mode === 'horizontal' ? 1 : 2) || !Number.isFinite(tickStep) || tickStep <= 0) {
+  const effectiveStep = resolveFootprintStep(sortedLevels, tickStep);
+  if (
+    sortedLevels.length < (mode === 'horizontal' ? 1 : 2) ||
+    !Number.isFinite(effectiveStep) ||
+    effectiveStep <= 0
+  ) {
     return { bidImbalancePrices, askImbalancePrices };
   }
 
@@ -709,7 +762,31 @@ export function detectDiagonalImbalances(
     options?.minDiff !== undefined && Number.isFinite(options.minDiff) && options.minDiff > 0
       ? options.minDiff
       : 0;
-  const ignoreZeroEdge = options?.ignoreZeroEdge === true;
+  // Default safely to ignoring zero-opposite edges when no volume/diff gate is set;
+  // preserve explicit `ignoreZeroEdge: false` opt-in with a meaningful-volume noise floor.
+  const ignoreZeroEdge = options?.ignoreZeroEdge !== false;
+
+  let zeroEdgeNoiseFloor = 0;
+  if (!ignoreZeroEdge && minVol === 0 && minDiff === 0) {
+    let sumSide = 0;
+    let countSide = 0;
+    let hasFractionalSide = false;
+    for (let i = 0; i < sortedLevels.length; i++) {
+      const lv = sortedLevels[i];
+      if (lv.bidVolume > 0) {
+        sumSide += lv.bidVolume;
+        countSide += 1;
+        if (lv.bidVolume < 1) hasFractionalSide = true;
+      }
+      if (lv.askVolume > 0) {
+        sumSide += lv.askVolume;
+        countSide += 1;
+        if (lv.askVolume < 1) hasFractionalSide = true;
+      }
+    }
+    const avgSide = countSide > 0 ? sumSide / countSide : 0;
+    zeroEdgeNoiseFloor = hasFractionalSide ? avgSide * 0.25 : Math.max(ratio, avgSide * 0.25);
+  }
 
   const passesImbalance = (dominant: number, opposite: number): boolean => {
     if (dominant <= 0 || dominant < minVol) return false;
@@ -718,7 +795,10 @@ export function detectDiagonalImbalances(
       if (ignoreZeroEdge) {
         return minVol > 0 || minDiff > 0;
       }
-      return true;
+      if (minVol > 0 || minDiff > 0) {
+        return true;
+      }
+      return dominant >= zeroEdgeNoiseFloor;
     }
     return dominant >= ratio * opposite;
   };
@@ -736,15 +816,8 @@ export function detectDiagonalImbalances(
     return { bidImbalancePrices, askImbalancePrices };
   }
 
-  // Diagonal mode: use the effective adjacent step (handles wide-bar stride bins while still rejecting multi-row gaps)
-  let minPositiveGap = Infinity;
-  for (let i = 0; i < sortedLevels.length - 1; i++) {
-    const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
-    if (gap > tickStep * 1e-3 && gap < minPositiveGap) {
-      minPositiveGap = gap;
-    }
-  }
-  const effectiveStep = Number.isFinite(minPositiveGap) && minPositiveGap > tickStep ? minPositiveGap : tickStep;
+  // Diagonal mode: keep adjacency strictly anchored to the bar's base tickStep
+  // so sparse missing price levels cannot stretch effectiveStep across multi-tick gaps.
   const tol = effectiveStep * 0.05;
 
   for (let i = 0; i < sortedLevels.length - 1; i++) {
@@ -776,20 +849,12 @@ export function detectStackedImbalances(
   candleOpenMs = 0,
 ): StackedImbalanceZone[] {
   const zones: StackedImbalanceZone[] = [];
-  if (sortedLevels.length < minLevels || !Number.isFinite(tickStep) || tickStep <= 0) {
+  const effectiveStep = resolveFootprintStep(sortedLevels, tickStep);
+  if (sortedLevels.length < minLevels || !Number.isFinite(effectiveStep) || effectiveStep <= 0) {
     return zones;
   }
 
   const minCount = Math.max(2, Math.round(minLevels));
-  // Compute effective adjacent step matching detectDiagonalImbalances so stride-binned bars stack cleanly
-  let minPositiveGap = Infinity;
-  for (let i = 0; i < sortedLevels.length - 1; i++) {
-    const gap = sortedLevels[i + 1].priceLevel - sortedLevels[i].priceLevel;
-    if (gap > tickStep * 1e-3 && gap < minPositiveGap) {
-      minPositiveGap = gap;
-    }
-  }
-  const effectiveStep = Number.isFinite(minPositiveGap) && minPositiveGap > tickStep ? minPositiveGap : tickStep;
   const tol = effectiveStep * 0.05;
   let currentRun: number[] = [];
 
@@ -1423,16 +1488,36 @@ export function mergeLiveFootprintUpdate(
   // If an incremental delta-only event omits `incoming.levels`, preserve existing levels and apply `event.cluster`.
   // Also protect full intrabar/OHLCV candles from being wiped by tiny partial live trade slices.
   const levelsByPrice = new Map<number, FootprintClusterLevel>();
+  const isEstimatedToRealUpgrade = Boolean(
+    existing &&
+      existing.isEstimated &&
+      !incoming.isEstimated &&
+      incoming.levels &&
+      incoming.levels.length > 0 &&
+      (incoming.isComplete ||
+        incoming.levels.length >= 2 ||
+        incoming.totalVolume >= existing.totalVolume * 0.25),
+  );
   const isLegitimateRebin = Boolean(
     existing &&
       existing.tickSize > 0 &&
       incoming.tickSize > existing.tickSize * 1.45 &&
       incoming.totalVolume >= existing.totalVolume * 0.8 &&
-      incoming.levels.length >= 3,
+      (incoming.levels.length >= 3 || incoming.isComplete),
+  );
+  const isAuthoritativeRealReplacement = Boolean(
+    existing &&
+      !incoming.isEstimated &&
+      incoming.isComplete &&
+      incoming.levels &&
+      incoming.levels.length > 0 &&
+      incoming.totalVolume >= existing.totalVolume * 0.8,
   );
   const isPartialIncoming = Boolean(
     existing &&
+      !isEstimatedToRealUpgrade &&
       !isLegitimateRebin &&
+      !isAuthoritativeRealReplacement &&
       existing.levels.length >= 3 &&
       incoming.levels &&
       incoming.levels.length > 0 &&
@@ -1497,9 +1582,15 @@ export function mergeLiveFootprintUpdate(
     candleMap.set(openMs, {
       ...existing,
       tickSize: existing.tickSize,
-      lastTradeMs: Math.max(existing.lastTradeMs ?? 0, incoming.lastTradeMs ?? 0),
-      updatedAtMs: Math.max(existing.updatedAtMs ?? 0, incoming.updatedAtMs ?? 0),
-      isComplete: existing.isComplete || incoming.isComplete,
+      lastTradeMs: mergedAnyPartialLevel
+        ? Math.max(existing.lastTradeMs ?? 0, incoming.lastTradeMs ?? 0)
+        : existing.lastTradeMs,
+      updatedAtMs: mergedAnyPartialLevel
+        ? Math.max(existing.updatedAtMs ?? 0, incoming.updatedAtMs ?? 0)
+        : existing.updatedAtMs,
+      isComplete: mergedAnyPartialLevel
+        ? existing.isComplete || incoming.isComplete
+        : existing.isComplete,
       totalBidVolume: mergedAnyPartialLevel ? sumBid : existing.totalBidVolume,
       totalAskVolume: mergedAnyPartialLevel ? sumAsk : existing.totalAskVolume,
       totalUnclassifiedVolume: mergedAnyPartialLevel ? sumUncl : existing.totalUnclassifiedVolume,

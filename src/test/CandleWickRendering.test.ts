@@ -32,7 +32,7 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
 
   it('renders centered hairline wicks and slim bodies directly on the native Canvas2D engine', () => {
     const container = document.createElement('div');
-    Object.defineProperty(container, 'clientWidth', { value: 960, configurable: true });
+    Object.defineProperty(container, 'clientWidth', { value: 1200, configurable: true });
     Object.defineProperty(container, 'clientHeight', { value: 600, configurable: true });
     document.body.appendChild(container);
 
@@ -72,7 +72,7 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
     });
 
     try {
-      const chart = createChart(container, { width: 960, height: 600 });
+      const chart = createChart(container, { width: 1200, height: 600 });
       const series = chart.addSeries(CandlestickSeries, {
         upColor: '#089981',
         downColor: '#F23645',
@@ -92,12 +92,12 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
       ]);
       chart.timeScale().applyOptions({ barSpacing: 40 });
       fillRectCalls.length = 0;
-      chart.resize(960, 600, true);
+      chart.resize(1200, 600, true);
 
       const mainCanvas = container.querySelector('canvas');
       expect(mainCanvas).not.toBeNull();
-      // 2x supersampling floor guarantees crisp 2x backing canvas even on 1x displays
-      expect(mainCanvas!.width).toBe(960 * 2);
+      // Desktop (>960px) 2x supersampling floor guarantees crisp 2x backing canvas even on 1x displays
+      expect(mainCanvas!.width).toBe(1200 * 2);
       expect(mainCanvas!.height).toBe(600 * 2);
 
       const redRects = fillRectCalls.filter((r) => r.fillStyle === '#F23645');

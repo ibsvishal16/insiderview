@@ -102,7 +102,7 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
     expect(state.chartTabs.length).toBeGreaterThanOrEqual(4);
   });
 
-  it('renders multi-chart split screen grid in ChartViewportSlot with active and secondary slots', () => {
+  it('renders multi-chart split screen grid in ChartViewportSlot with active and secondary slots', async () => {
     act(() => {
       useAppStore.getState().setMultiChartLayout('2h');
     });
@@ -114,19 +114,19 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
     expect(grid).toHaveAttribute('data-layout-mode', '2h');
 
     // Slot 0 is active (renders CandlestickChartWorkspace)
-    // Slot 1 is secondary (renders SecondaryChartSlot)
-    expect(screen.getByTestId('multi-chart-slot-1')).toBeInTheDocument();
+    // Slot 1 is secondary (lazy-loaded SecondaryChartSlot)
+    expect(await screen.findByTestId('multi-chart-slot-1')).toBeInTheDocument();
     expect(screen.getByTestId('slot-header-1')).toBeInTheDocument();
   });
 
-  it('clicking a secondary chart slot activates it as the active tab', () => {
+  it('clicking a secondary chart slot activates it as the active tab', async () => {
     act(() => {
       useAppStore.getState().setMultiChartLayout('2h');
     });
 
     render(<ChartViewportSlot />);
 
-    const secondSlot = screen.getByTestId('multi-chart-slot-1');
+    const secondSlot = await screen.findByTestId('multi-chart-slot-1');
     const tabs = useAppStore.getState().chartTabs;
     const secondTabId = tabs[1].id;
 
@@ -151,7 +151,7 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
     expect(drawingsSvg).toHaveAttribute('data-active-tool', 'box');
   });
 
-  it('renders multi-chart grid, secondary slot header, and layout picker with Light Mode friendly colors', () => {
+  it('renders multi-chart grid, secondary slot header, and layout picker with Light Mode friendly colors', async () => {
     act(() => {
       useAppStore.setState({ appTheme: 'light' });
       useAppStore.getState().setMultiChartLayout('2h');
@@ -166,7 +166,7 @@ describe('Option 5: Multi-Chart Layouts (Split Screen 2x / 4x)', () => {
     render(<ChartViewportSlot />);
     const grid = screen.getByTestId('multi-chart-grid');
     expect(grid.style.background).not.toBe('rgb(11, 14, 20)');
-    const slot1 = screen.getByTestId('multi-chart-slot-1');
+    const slot1 = await screen.findByTestId('multi-chart-slot-1');
     expect(slot1.style.background).toBe('rgb(255, 255, 255)');
     const slot1Badge = screen.getByTestId('slot-badge-1');
     expect(slot1Badge.style.color).toBe('rgb(30, 41, 59)');

@@ -99,10 +99,12 @@ export const FixedRangeVolumeProfileOverlay: React.FC<FixedRangeVolumeProfileOve
     const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     const w = plotBounds.width;
     const h = plotBounds.height;
+    const targetW = Math.max(1, Math.round(w * dpr));
+    const targetH = Math.max(1, Math.round(h * dpr));
 
-    if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-      canvas.width = Math.floor(w * dpr);
-      canvas.height = Math.floor(h * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
     }
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);

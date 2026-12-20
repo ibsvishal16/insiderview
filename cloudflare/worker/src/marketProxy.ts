@@ -17,6 +17,96 @@ import {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+const DEFAULT_UPSTREAM_TIMEOUT_MS = 10_000;
+const MAX_UPSTREAM_429_COOLDOWN_MS = 60_000;
+const DEFAULT_UPSTREAM_429_COOLDOWN_MS = 15_000;
+
+const upstreamCooldownUntilMs = new Map<string, number>();
+
+function resolveUpstreamKey(url: string, explicitKey?: string): string {
+  if (explicitKey) return explicitKey;
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch {
+    return 'unknown';
+  }
+}
+
+function parseRetryAfterMs(headerVal: string | null | undefined): number {
+  if (!headerVal) return DEFAULT_UPSTREAM_429_COOLDOWN_MS;
+  const trimmed = headerVal.trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(MAX_UPSTREAM_429_COOLDOWN_MS, Math.max(1_000, Math.ceil(sec * 1_000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) {
+      return Math.min(MAX_UPSTREAM_429_COOLDOWN_MS, Math.max(1_000, delta));
+    }
+  }
+  return DEFAULT_UPSTREAM_429_COOLDOWN_MS;
+}
+
+async function fetchWithTimeout(
+  fetchFn: FetchLike,
+  url: string,
+  init: RequestInit = {},
+  options?: { timeoutMs?: number; upstreamKey?: string },
+): Promise<Response> {
+  const upstreamKey = resolveUpstreamKey(url, options?.upstreamKey);
+  const nowMs = Date.now();
+  const blockedUntil = upstreamCooldownUntilMs.get(upstreamKey) ?? 0;
+  if (blockedUntil > nowMs) {
+    const waitSec = Math.max(1, Math.ceil((blockedUntil - nowMs) / 1_000));
+    throw new Error(`${upstreamKey} HTTP 429 rate-limit cooldown active (${waitSec}s remaining)`);
+  } else if (blockedUntil > 0) {
+    upstreamCooldownUntilMs.delete(upstreamKey);
+  }
+
+  const timeoutMs = Math.max(500, options?.timeoutMs ?? DEFAULT_UPSTREAM_TIMEOUT_MS);
+  const externalSignal = init.signal;
+  if (externalSignal?.aborted) {
+    throw new Error(`${upstreamKey} fetch aborted`);
+  }
+
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let onExternalAbort: (() => void) | null = null;
+  if (controller && externalSignal) {
+    onExternalAbort = () => controller.abort();
+    if (typeof externalSignal.addEventListener === 'function') {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  if (timer && typeof (timer as unknown as { unref?: () => void }).unref === 'function') {
+    (timer as unknown as { unref: () => void }).unref();
+  }
+
+  try {
+    const res = await fetchFn(url, {
+      ...init,
+      signal: controller ? controller.signal : externalSignal,
+    });
+    if (res.status === 429) {
+      const retryMs = parseRetryAfterMs(res.headers?.get?.('Retry-After'));
+      upstreamCooldownUntilMs.set(upstreamKey, Date.now() + retryMs);
+      if (upstreamCooldownUntilMs.size > 64) {
+        const firstKey = upstreamCooldownUntilMs.keys().next().value;
+        if (firstKey) upstreamCooldownUntilMs.delete(firstKey);
+      }
+    }
+    return res;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal && onExternalAbort && typeof externalSignal.removeEventListener === 'function') {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
 export interface CloudCatalogEntry {
   id: string;
   symbol: string;
@@ -118,9 +208,9 @@ const DUKASCOPY_INTERVAL_MAP: Record<string, { interval: string; tfMs: number; a
   '30m': { interval: '30MIN', tfMs: 1_800_000 },
   '1h': { interval: '1HOUR', tfMs: 3_600_000 },
   '2h': { interval: '1HOUR', tfMs: 3_600_000, aggregateMs: 7_200_000 },
-  '4h': { interval: '4HOUR', tfMs: 14_400_000 },
+  '4h': { interval: '1HOUR', tfMs: 3_600_000, aggregateMs: 14_400_000 },
   '6h': { interval: '1HOUR', tfMs: 3_600_000, aggregateMs: 21_600_000 },
-  '8h': { interval: '4HOUR', tfMs: 14_400_000, aggregateMs: 28_800_000 },
+  '8h': { interval: '1HOUR', tfMs: 3_600_000, aggregateMs: 28_800_000 },
   '12h': { interval: '1HOUR', tfMs: 3_600_000, aggregateMs: 43_200_000 },
   '1D': { interval: '1DAY', tfMs: 86_400_000 },
   '1d': { interval: '1DAY', tfMs: 86_400_000 },
@@ -197,8 +287,59 @@ function snapToMondayUtcMs(midnightUtcMs: number): number {
   return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + diffToMon);
 }
 
+const CLOUD_NATIVE_TFS = new Set<string>([
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '6h',
+  '8h',
+  '12h',
+  '1D',
+  '1d',
+  '1W',
+  '1w',
+  '1M',
+  '12M',
+]);
+
+function parseCloudCustomTf(tf: string): { count: number; unit: 'm' | 'h' | 'D' | 'W' | 'M' } | null {
+  const m = /^([1-9][0-9]{0,3})([mhDWMd])$/.exec(tf.trim());
+  if (!m) return null;
+  const count = Number(m[1]);
+  const rawUnit = m[2];
+  const unit = rawUnit === 'd' ? 'D' : (rawUnit as 'm' | 'h' | 'D' | 'W' | 'M');
+  const maxByUnit: Record<string, number> = { m: 1440, h: 168, D: 365, W: 52, M: 60 };
+  if (!Number.isInteger(count) || count < 1 || count > maxByUnit[unit]) return null;
+  return { count, unit };
+}
+
+function resolveCloudBaseTfPlan(tf: string): { baseTf: string; needsResample: boolean; multiplier: number } {
+  const norm = tf.trim();
+  if (CLOUD_NATIVE_TFS.has(norm)) {
+    return { baseTf: norm, needsResample: false, multiplier: 1 };
+  }
+  const parsed = parseCloudCustomTf(norm);
+  if (!parsed) return { baseTf: '1h', needsResample: false, multiplier: 1 };
+  if (parsed.unit === 'm') {
+    if (parsed.count % 30 === 0) return { baseTf: '30m', needsResample: true, multiplier: parsed.count / 30 };
+    if (parsed.count % 15 === 0) return { baseTf: '15m', needsResample: true, multiplier: parsed.count / 15 };
+    if (parsed.count % 5 === 0) return { baseTf: '5m', needsResample: true, multiplier: parsed.count / 5 };
+    return { baseTf: '1m', needsResample: true, multiplier: parsed.count };
+  }
+  if (parsed.unit === 'h') return { baseTf: '1h', needsResample: true, multiplier: parsed.count };
+  if (parsed.unit === 'D') return { baseTf: '1D', needsResample: true, multiplier: parsed.count };
+  if (parsed.unit === 'W') return { baseTf: '1W', needsResample: true, multiplier: parsed.count };
+  return { baseTf: '1M', needsResample: true, multiplier: parsed.count };
+}
+
 function cloudTfToMs(tf: string): number {
-  switch (tf.trim()) {
+  const norm = tf.trim();
+  switch (norm) {
     case '1m': return 60_000;
     case '3m': return 180_000;
     case '5m': return 300_000;
@@ -216,7 +357,15 @@ function cloudTfToMs(tf: string): number {
     case '1w': return 604_800_000;
     case '1M': return 2_592_000_000;
     case '12M': return 31_536_000_000;
-    default: return 3_600_000;
+    default: {
+      const parsed = parseCloudCustomTf(norm);
+      if (!parsed) return 3_600_000;
+      if (parsed.unit === 'm') return parsed.count * 60_000;
+      if (parsed.unit === 'h') return parsed.count * 3_600_000;
+      if (parsed.unit === 'D') return parsed.count * 86_400_000;
+      if (parsed.unit === 'W') return parsed.count * 604_800_000;
+      return parsed.count * 2_592_000_000;
+    }
   }
 }
 
@@ -226,48 +375,75 @@ function alignMobileBucketMs(
   kind: 'CRYPTO_UTC' | 'FOREX_NY' | 'NSE_IST',
 ): number {
   const norm = tf.trim();
+  const parsed = parseCloudCustomTf(norm);
   const tfMs = cloudTfToMs(norm);
+  const isMonth = parsed?.unit === 'M';
+  const monthCount = isMonth ? parsed.count : 1;
+  const isWeek = parsed?.unit === 'W' || norm === '1w';
+  const weekCount = parsed?.unit === 'W' ? parsed.count : 1;
+  const isDay = parsed?.unit === 'D' || norm === '1d';
+  const dayCount = parsed?.unit === 'D' ? parsed.count : 1;
+  const isMultiHour = parsed?.unit === 'h' && tfMs > 3_600_000 && tfMs < 86_400_000;
 
   if (kind === 'NSE_IST') {
     const ist = new Date(tsMs + IST_OFFSET_MS);
     const istMid = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate());
     const openUtc = istMid - IST_OFFSET_MS + (9 * 60 + 15) * 60_000;
     const closeUtc = istMid - IST_OFFSET_MS + (15 * 60 + 30) * 60_000;
-    if (norm === '12M') return Date.UTC(ist.getUTCFullYear(), 0, 1);
-    if (norm === '1M') return Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), 1);
-    if (norm === '1W' || norm === '1w') return snapToMondayUtcMs(istMid);
-    if (norm === '1D' || norm === '1d') return istMid;
-    if (norm === '8h' || norm === '12h') return openUtc;
+    if (isMonth) {
+      const bm = Math.floor(ist.getUTCMonth() / monthCount) * monthCount;
+      return Date.UTC(ist.getUTCFullYear(), bm, 1);
+    }
+    if (isWeek) {
+      const mon = snapToMondayUtcMs(istMid);
+      if (weekCount === 1) return mon;
+      const span = weekCount * 604_800_000;
+      return Math.floor((mon - MONDAY_EPOCH_MS) / span) * span + MONDAY_EPOCH_MS;
+    }
+    if (isDay) {
+      if (dayCount === 1) return istMid;
+      const span = dayCount * 86_400_000;
+      return Math.floor(istMid / span) * span;
+    }
+    if (tfMs >= 7 * 3_600_000 && tfMs < 86_400_000) return openUtc;
     if (tsMs <= openUtc) return openUtc;
     const clampedTs = tsMs >= closeUtc ? closeUtc - 1 : tsMs;
     return openUtc + Math.floor((clampedTs - openUtc) / tfMs) * tfMs;
   }
 
   if (kind === 'FOREX_NY') {
-    if (norm === '12M') {
+    if (isMonth) {
       const td = new Date(getMobileForexNyTradingDateMs(tsMs));
-      return Date.UTC(td.getUTCFullYear(), 0, 1);
+      const bm = Math.floor(td.getUTCMonth() / monthCount) * monthCount;
+      return Date.UTC(td.getUTCFullYear(), bm, 1);
     }
-    if (norm === '1M') {
-      const td = new Date(getMobileForexNyTradingDateMs(tsMs));
-      return Date.UTC(td.getUTCFullYear(), td.getUTCMonth(), 1);
+    if (isWeek) {
+      const mon = snapToMondayUtcMs(getMobileForexNyTradingDateMs(tsMs));
+      if (weekCount === 1) return mon;
+      const span = weekCount * 604_800_000;
+      return Math.floor((mon - MONDAY_EPOCH_MS) / span) * span + MONDAY_EPOCH_MS;
     }
-    if (norm === '1W' || norm === '1w') return snapToMondayUtcMs(getMobileForexNyTradingDateMs(tsMs));
-    if (norm === '1D' || norm === '1d') return getMobileForexNyTradingDateMs(tsMs);
-    if (norm === '2h' || norm === '4h' || norm === '6h' || norm === '8h' || norm === '12h') {
+    if (isDay) {
+      const td = getMobileForexNyTradingDateMs(tsMs);
+      if (dayCount === 1) return td;
+      const span = dayCount * 86_400_000;
+      return Math.floor(td / span) * span;
+    }
+    if (isMultiHour) {
       const s = getMobileForexNyDayStartMs(tsMs);
       return s + Math.floor(Math.max(0, tsMs - s) / tfMs) * tfMs;
     }
     return Math.floor(tsMs / tfMs) * tfMs;
   }
 
-  if (norm === '12M') return Date.UTC(new Date(tsMs).getUTCFullYear(), 0, 1);
-  if (norm === '1M') {
+  if (isMonth) {
     const d = new Date(tsMs);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+    const bm = Math.floor(d.getUTCMonth() / monthCount) * monthCount;
+    return Date.UTC(d.getUTCFullYear(), bm, 1);
   }
-  if (norm === '1W' || norm === '1w') {
-    return Math.floor((tsMs - MONDAY_EPOCH_MS) / 604_800_000) * 604_800_000 + MONDAY_EPOCH_MS;
+  if (isWeek) {
+    const span = weekCount * 604_800_000;
+    return Math.floor((tsMs - MONDAY_EPOCH_MS) / span) * span + MONDAY_EPOCH_MS;
   }
   return Math.floor(tsMs / tfMs) * tfMs;
 }
@@ -278,21 +454,28 @@ function getMobileBucketCloseMs(
   kind: 'CRYPTO_UTC' | 'FOREX_NY' | 'NSE_IST',
 ): number {
   const norm = tf.trim();
+  const parsed = parseCloudCustomTf(norm);
   const tfMs = cloudTfToMs(norm);
-  if (norm === '12M') return Date.UTC(new Date(bucketOpenMs).getUTCFullYear() + 1, 0, 1);
-  if (norm === '1M') {
+  const isMonth = parsed?.unit === 'M';
+  const monthCount = isMonth ? parsed.count : 1;
+  const isWeek = parsed?.unit === 'W' || norm === '1w';
+  const weekCount = parsed?.unit === 'W' ? parsed.count : 1;
+  const isDay = parsed?.unit === 'D' || norm === '1d';
+  const dayCount = parsed?.unit === 'D' ? parsed.count : 1;
+  if (isMonth) {
     const d = new Date(bucketOpenMs);
-    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + monthCount, 1);
   }
-  if (norm === '1W' || norm === '1w') return bucketOpenMs + 604_800_000;
-  if (kind === 'FOREX_NY' && (norm === '1D' || norm === '1d')) {
-    return bucketOpenMs + getMobileForexNyRolloverHour(bucketOpenMs + 12 * 3_600_000) * 3_600_000;
+  if (isWeek) return bucketOpenMs + weekCount * 604_800_000;
+  if (kind === 'FOREX_NY' && isDay) {
+    const lastDayMid = bucketOpenMs + (dayCount - 1) * 86_400_000;
+    return lastDayMid + getMobileForexNyRolloverHour(lastDayMid + 12 * 3_600_000) * 3_600_000;
   }
   if (kind === 'NSE_IST') {
-    const ist = new Date((norm === '1D' || norm === '1d' ? bucketOpenMs : bucketOpenMs + IST_OFFSET_MS));
+    const ist = new Date(isDay ? bucketOpenMs + (dayCount - 1) * 86_400_000 : bucketOpenMs + IST_OFFSET_MS);
     const istMid = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate());
     const closeUtc = istMid - IST_OFFSET_MS + (15 * 60 + 30) * 60_000;
-    if (norm === '1D' || norm === '1d' || norm === '8h' || norm === '12h') return closeUtc;
+    if (isDay || (tfMs >= 7 * 3_600_000 && tfMs < 86_400_000)) return closeUtc;
     return Math.min(bucketOpenMs + tfMs, closeUtc > bucketOpenMs ? closeUtc : bucketOpenMs + tfMs);
   }
   return bucketOpenMs + tfMs;
@@ -303,32 +486,58 @@ function aggregateCloudCandlesAligned(
   tf: string,
   kind: 'CRYPTO_UTC' | 'FOREX_NY' | 'NSE_IST',
   nowMs: number,
+  options?: { minConstituentBars?: number; sourceBarMs?: number },
 ): CloudOhlcCandle[] {
-  const sorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
-  const buckets = new Map<number, CloudOhlcCandle>();
+  const rawSorted = [...candles].sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const sourceBarMs = options?.sourceBarMs ?? 0;
+  let sorted = rawSorted;
+  if (sourceBarMs > 0) {
+    const deduped = new Map<number, CloudOhlcCandle>();
+    for (const c of rawSorted) {
+      deduped.set(Math.floor(c.openTimeMs / sourceBarMs) * sourceBarMs, c);
+    }
+    sorted = Array.from(deduped.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  }
+
+  const minBars = options?.minConstituentBars ?? 0;
+  const buckets = new Map<
+    number,
+    { candle: CloudOhlcCandle; count: number; allChildrenComplete: boolean; closeMs: number }
+  >();
   for (const c of sorted) {
     const key = alignMobileBucketMs(c.openTimeMs, tf, kind);
     const closeMs = getMobileBucketCloseMs(key, tf, kind);
     const prev = buckets.get(key);
     if (!prev) {
+      const allComplete = c.isComplete !== false;
       buckets.set(key, {
-        openTimeMs: key,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-        volume: c.volume,
-        isComplete: closeMs <= nowMs,
+        candle: {
+          openTimeMs: key,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume,
+          isComplete: closeMs <= nowMs && allComplete && (minBars <= 1 || 1 >= minBars),
+        },
+        count: 1,
+        allChildrenComplete: allComplete,
+        closeMs,
       });
     } else {
-      prev.high = Math.max(prev.high, c.high);
-      prev.low = Math.min(prev.low, c.low);
-      prev.close = c.close;
-      prev.volume += c.volume;
-      prev.isComplete = closeMs <= nowMs;
+      prev.count += 1;
+      prev.allChildrenComplete = prev.allChildrenComplete && c.isComplete !== false;
+      prev.candle.high = Math.max(prev.candle.high, c.high);
+      prev.candle.low = Math.min(prev.candle.low, c.low);
+      prev.candle.close = c.close;
+      prev.candle.volume += c.volume;
+      prev.candle.isComplete =
+        prev.closeMs <= nowMs && prev.allChildrenComplete && (minBars <= 1 || prev.count >= minBars);
     }
   }
-  return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+  return Array.from(buckets.values())
+    .map((entry) => entry.candle)
+    .sort((a, b) => a.openTimeMs - b.openTimeMs);
 }
 
 function aggregateYearlyCandles(candles: CloudOhlcCandle[], nowMs: number): CloudOhlcCandle[] {
@@ -626,7 +835,7 @@ async function fetchBybitCandles(
   const endQ = endTimeMs && Number.isFinite(endTimeMs) ? `&end=${Math.floor(endTimeMs)}` : '';
   const reqLimit = tf === '8h' ? Math.min(1_000, limit * 2) : Math.min(1_000, limit);
   const url = `https://api.bybit.com/v5/market/kline?category=${category}&symbol=${encodeURIComponent(cleanSym)}&interval=${iv}&limit=${reqLimit}${endQ}`;
-  const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+  const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`Bybit HTTP ${res.status}`);
   const payload = (await res.json()) as { retCode?: number; result?: { list?: string[][] } };
   const list = payload?.result?.list;
@@ -667,7 +876,7 @@ async function fetchKuCoinCandles(
   const endSec = Math.floor((endTimeMs && Number.isFinite(endTimeMs) ? endTimeMs : Date.now()) / 1000);
   const startSec = Math.max(0, endSec - Math.floor((plan.tfMs * Math.min(1_200, limit)) / 1000));
   const url = `https://api.kucoin.com/api/v1/market/candles?type=${plan.type}&symbol=${encodeURIComponent(pair)}&startAt=${startSec}&endAt=${endSec}`;
-  const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+  const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`KuCoin HTTP ${res.status}`);
   const payload = (await res.json()) as { data?: string[][] };
   if (!Array.isArray(payload?.data)) return [];
@@ -709,7 +918,7 @@ async function fetchCoinDcxCandles(
   const rawLimit = plan.aggregateMs ? Math.min(1_000, limit * 5) : Math.min(1_000, limit);
   const endQ = endTimeMs && Number.isFinite(endTimeMs) ? `&endTime=${Math.floor(endTimeMs)}` : '';
   const url = `https://public.coindcx.com/market_data/candles?pair=${encodeURIComponent(pair)}&interval=${plan.iv}&limit=${rawLimit}${endQ}`;
-  const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+  const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`CoinDCX HTTP ${res.status}`);
   const rows = (await res.json()) as Array<{
     time?: number;
@@ -764,7 +973,7 @@ async function fetchCoinDcxFuturesCandles(
   const fromSec = Math.max(0, Math.floor((endMs - plan.tfMs * Math.max(rawBars, 20)) / 1000));
   const toSec = Math.floor(endMs / 1000);
   const url = `https://public.coindcx.com/market_data/candlesticks?pair=${encodeURIComponent(pair)}&from=${fromSec}&to=${toSec}&resolution=${encodeURIComponent(plan.res)}&pcode=f`;
-  const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+  const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`CoinDCX Futures HTTP ${res.status}`);
   const payload = (await res.json()) as {
     data?: Array<{ time?: number; open?: number | string; high?: number | string; low?: number | string; close?: number | string; volume?: number | string }>;
@@ -810,7 +1019,7 @@ async function fetchOkxCandles(
   const afterQ = hasEnd ? `&after=${Math.floor(endTimeMs!)}` : '';
   const reqLimit = tf === '8h' ? Math.min(300, limit * 2) : Math.min(300, limit);
   const url = `${endpoint}?instId=${encodeURIComponent(instId)}&bar=${encodeURIComponent(bar)}&limit=${reqLimit}${afterQ}`;
-  const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+  const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`OKX HTTP ${res.status}`);
   const payload = (await res.json()) as { data?: string[][] };
   if (!Array.isArray(payload?.data)) return [];
@@ -921,7 +1130,7 @@ export async function fetchYahooChartRaw(
   for (const host of hosts) {
     try {
       const url = `https://${host}/v8/finance/chart/${encodedSym}?${qs.toString()}`;
-      const res = await fetchFn(url, {
+      const res = await fetchWithTimeout(fetchFn, url, {
         headers: {
           Accept: 'application/json',
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
@@ -1032,6 +1241,28 @@ export async function fetchCloudCandles(
     return aggregateYearlyCandles(monthly, Date.now()).slice(-limit);
   }
 
+  // Custom timeframe synthesis (e.g. 2m, 7m, 10m, 45m, 3h, 5h, 2D, 2W) from coarsest clean base interval
+  const customPlan = resolveCloudBaseTfPlan(tf);
+  if (customPlan.needsResample) {
+    const baseLimit = Math.min(1_000, Math.max(limit, Math.ceil(limit * customPlan.multiplier) + customPlan.multiplier));
+    const baseBars = await fetchCloudCandles(
+      { ...params, timeframe: customPlan.baseTf, limit: baseLimit },
+      fetchFn,
+      env,
+    );
+    const kind: 'CRYPTO_UTC' | 'FOREX_NY' | 'NSE_IST' = isNseLike
+      ? 'NSE_IST'
+      : provider === 'EXNESS_API' || provider === 'FOREX'
+        ? FOREX_CATALOG_BY_SYMBOL.get(symbol)?.binanceSpotSymbol
+          ? 'CRYPTO_UTC'
+          : 'FOREX_NY'
+        : 'CRYPTO_UTC';
+    const aggregated = aggregateCloudCandlesAligned(baseBars, tf, kind, Date.now(), {
+      sourceBarMs: cloudTfToMs(customPlan.baseTf),
+    });
+    return normalizeCloudCandleContinuity(aggregated, tf, kind).slice(-limit);
+  }
+
   if (isNseLike) {
     // Priority 1: Centralized auto-refreshing FYERS API v3 Hub (real exchange OHLC for NSE Indices, Equities, Futures & Options!)
     if (env) {
@@ -1138,7 +1369,7 @@ export async function fetchCloudCandles(
     )}&start_timestamp=${Math.floor(startMs)}&end_timestamp=${Math.floor(endMs)}&resolution=${encodeURIComponent(
       plan.res,
     )}`;
-    const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+    const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error(`Deribit TV HTTP ${res.status}`);
     const payload = (await res.json()) as {
       result?: {
@@ -1184,7 +1415,7 @@ export async function fetchCloudCandles(
     let lastErr: Error | null = null;
     for (const url of urls) {
       try {
-        const res = await fetchFn(url, {
+        const res = await fetchWithTimeout(fetchFn, url, {
           headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -1414,7 +1645,7 @@ export async function fetchCloudCandles(
         jsonp: 'cb',
       });
       const url = `https://freeserv.dukascopy.com/2.0/index.php?${qs.toString()}`;
-      const res = await fetchFn(url, {
+      const res = await fetchWithTimeout(fetchFn, url, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
           Referer: 'https://freeserv.dukascopy.com/',
@@ -1433,17 +1664,35 @@ export async function fetchCloudCandles(
         .map((r) => {
           const ts = Number(r[0]);
           const openTimeMs = ts < 1e12 ? ts * 1000 : ts;
+          const volRaw = r[5];
+          const volume = volRaw === undefined || volRaw === null ? 0 : Number(volRaw);
           return {
             openTimeMs,
             open: Number(r[1]),
             high: Number(r[2]),
             low: Number(r[3]),
             close: Number(r[4]),
-            volume: Number(r[5] ?? 0),
+            volume,
             isComplete: openTimeMs + tfMs <= now,
           };
         })
-        .filter((c) => Number.isFinite(c.openTimeMs) && Number.isFinite(c.close) && c.close > 0)
+        .filter(
+          (c) =>
+            Number.isFinite(c.openTimeMs) &&
+            c.openTimeMs > 0 &&
+            Number.isFinite(c.open) &&
+            c.open > 0 &&
+            Number.isFinite(c.high) &&
+            c.high > 0 &&
+            Number.isFinite(c.low) &&
+            c.low > 0 &&
+            Number.isFinite(c.close) &&
+            c.close > 0 &&
+            c.high >= Math.max(c.open, c.close, c.low) &&
+            c.low <= Math.min(c.open, c.close, c.high) &&
+            Number.isFinite(c.volume) &&
+            c.volume >= 0,
+        )
         .sort((a, b) => a.openTimeMs - b.openTimeMs);
     };
 
@@ -1459,9 +1708,188 @@ export async function fetchCloudCandles(
         : 1;
     const rawLimit = mult > 1 ? Math.min(1_000, Math.max(400, limit * mult)) : Math.min(800, limit);
 
+    const fetchMinuteOr15mStitchBars = async (
+      stitchStartMs: number,
+      aggTf: string,
+      allow15mFallback: boolean,
+    ): Promise<CloudOhlcCandle[]> => {
+      if (stitchStartMs > nowMs) return [];
+      const stitchLimit = Math.max(10, Math.min(260, Math.ceil((nowMs - stitchStartMs) / 60_000) + 5));
+      let stitchBars: CloudOhlcCandle[] = [];
+      try {
+        const raw1m = await fetchDukascopyRaw('1MIN', 60_000, stitchLimit);
+        stitchBars = sanitizeForexCloudCandles(
+          raw1m.filter((m) => m.openTimeMs >= stitchStartMs && m.openTimeMs <= nowMs),
+          '1m',
+        );
+      } catch {
+        stitchBars = [];
+      }
+      if (stitchBars.length === 0 && allow15mFallback) {
+        try {
+          const limit15m = Math.max(4, Math.min(32, Math.ceil((nowMs - stitchStartMs) / 900_000) + 4));
+          const raw15m = await fetchDukascopyRaw('15MIN', 900_000, limit15m);
+          stitchBars = sanitizeForexCloudCandles(
+            raw15m.filter((m) => m.openTimeMs >= stitchStartMs && m.openTimeMs <= nowMs),
+            '15m',
+          );
+        } catch {
+          stitchBars = [];
+        }
+      }
+      if (stitchBars.length === 0) return [];
+      return aggregateCloudCandlesAligned(stitchBars, aggTf, 'FOREX_NY', nowMs);
+    };
+
+    const stitchActiveDailySeries = async (dailyBars: CloudOhlcCandle[]): Promise<CloudOhlcCandle[]> => {
+      const cleanDaily = aggregateCloudCandlesAligned(
+        sanitizeForexCloudCandles(dailyBars, '1D'),
+        '1D',
+        'FOREX_NY',
+        nowMs,
+      );
+      const currentDayOpenMs = alignMobileBucketMs(nowMs, '1D', 'FOREX_NY');
+      const daySessionStartMs = getMobileForexNyDayStartMs(nowMs);
+      const existingToday = cleanDaily.find((b) => b.openTimeMs === currentDayOpenMs);
+      if (existingToday && existingToday.isComplete) {
+        return cleanDaily;
+      }
+
+      const sessionHrMap = new Map<number, CloudOhlcCandle>();
+      try {
+        const hrBars = await fetchDukascopyRaw('1HOUR', 3_600_000, 30);
+        for (const h of sanitizeForexCloudCandles(hrBars, '1h')) {
+          if (h.openTimeMs >= daySessionStartMs && h.openTimeMs <= nowMs) {
+            sessionHrMap.set(h.openTimeMs, h);
+          }
+        }
+      } catch {
+        // Fall through to 1m/15m tail synthesis if 1HOUR is empty or throttled
+      }
+
+      const currentHourOpenMs = Math.floor(nowMs / 3_600_000) * 3_600_000;
+      let latestHrMs = 0;
+      for (const hOpen of sessionHrMap.keys()) {
+        if (hOpen > latestHrMs) latestHrMs = hOpen;
+      }
+      const stitchStartMs =
+        latestHrMs > 0
+          ? Math.max(
+              daySessionStartMs,
+              latestHrMs < currentHourOpenMs ? latestHrMs + 3_600_000 : currentHourOpenMs,
+              nowMs - 4 * 3_600_000,
+            )
+          : Math.max(daySessionStartMs, nowMs - 4 * 3_600_000);
+
+      const tail1h = await fetchMinuteOr15mStitchBars(stitchStartMs, '1h', true);
+      for (const h of tail1h) {
+        if (h.openTimeMs < daySessionStartMs || h.openTimeMs > nowMs) continue;
+        const prev = sessionHrMap.get(h.openTimeMs);
+        if (!prev) {
+          sessionHrMap.set(h.openTimeMs, h);
+        } else if (h.openTimeMs >= currentHourOpenMs) {
+          sessionHrMap.set(h.openTimeMs, {
+            ...prev,
+            high: Math.max(prev.high, h.high),
+            low: Math.min(prev.low, h.low),
+            close: h.close,
+            volume: Math.max(prev.volume, h.volume),
+          });
+        }
+      }
+
+      const sessionBars = Array.from(sessionHrMap.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+      if (sessionBars.length === 0) {
+        return cleanDaily;
+      }
+
+      let dayHigh = -Infinity;
+      let dayLow = Infinity;
+      let dayVol = 0;
+      for (const b of sessionBars) {
+        if (b.high > dayHigh) dayHigh = b.high;
+        if (b.low < dayLow) dayLow = b.low;
+        dayVol += b.volume;
+      }
+
+      const out = cleanDaily.slice();
+      if (existingToday) {
+        const idx = out.findIndex((b) => b.openTimeMs === currentDayOpenMs);
+        if (idx >= 0) {
+          out[idx] = {
+            ...existingToday,
+            high: Math.max(existingToday.high, dayHigh),
+            low: Math.min(existingToday.low, dayLow),
+            close: sessionBars[sessionBars.length - 1].close,
+            volume: Math.max(existingToday.volume, dayVol),
+            isComplete: false,
+          };
+        }
+      } else {
+        out.push({
+          openTimeMs: currentDayOpenMs,
+          open: sessionBars[0].open,
+          high: dayHigh,
+          low: dayLow,
+          close: sessionBars[sessionBars.length - 1].close,
+          volume: dayVol,
+          isComplete: false,
+        });
+        out.sort((a, b) => a.openTimeMs - b.openTimeMs);
+      }
+      return out;
+    };
+
     const bars = await fetchDukascopyRaw(baseInterval, baseTfMs, rawLimit, endTimeMs);
+    // Dukascopy freeserv omits the currently forming 5MIN/15MIN/30MIN/1HOUR period while 1MIN streams live;
+    // stitch active forming minutes cleanly so USOIL / FX 15m, 1h & 4h never stall on closed hours.
+    const targetTfMs = cloudTfToMs(tf);
+    if (
+      !endTimeMs &&
+      !isForexWeekendClosedUtc(nowMs) &&
+      targetTfMs > 60_000 &&
+      targetTfMs < 86_400_000 &&
+      baseTfMs > 60_000 &&
+      baseTfMs <= 3_600_000 &&
+      bars.length > 0
+    ) {
+      const latestSourceOpenMs = bars[bars.length - 1].openTimeMs;
+      const currentSourceOpenMs = Math.floor(nowMs / baseTfMs) * baseTfMs;
+      const currentBucketOpenMs = alignMobileBucketMs(nowMs, tf, 'FOREX_NY');
+      const gapToCurrentSourceMs = currentSourceOpenMs - latestSourceOpenMs;
+      const maxStitchSpanMs = Math.min(Math.max(targetTfMs * 2, 2 * 3_600_000), 4 * 3_600_000);
+      if (gapToCurrentSourceMs > 0 && gapToCurrentSourceMs <= maxStitchSpanMs) {
+        const stitchStartMs =
+          baseTfMs === 3_600_000
+            ? Math.max(currentBucketOpenMs, latestSourceOpenMs + baseTfMs, nowMs - 4 * 3_600_000)
+            : Math.max(currentBucketOpenMs, currentSourceOpenMs, nowMs - 4 * 3_600_000);
+        if (stitchStartMs <= nowMs) {
+          try {
+            const sourceAgg = await fetchMinuteOr15mStitchBars(
+              stitchStartMs,
+              useHourlyForSubDaily ? '1h' : tf,
+              baseTfMs > 900_000,
+            );
+            for (const b of sourceAgg) {
+              if (b.openTimeMs > latestSourceOpenMs) {
+                bars.push(b);
+              }
+            }
+            bars.sort((a, b) => a.openTimeMs - b.openTimeMs);
+          } catch {
+            // Non-fatal: keep completed Dukascopy source bars cleanly
+          }
+        }
+      }
+    }
     const sanitized = sanitizeForexCloudCandles(bars, useHourlyForSubDaily ? '1h' : tf);
-    const finalBars = aggregateCloudCandlesAligned(sanitized, tf, 'FOREX_NY', nowMs);
+    let finalBars = aggregateCloudCandlesAligned(
+      sanitized,
+      tf,
+      'FOREX_NY',
+      nowMs,
+      useHourlyForSubDaily ? { minConstituentBars: mult, sourceBarMs: 3_600_000 } : undefined,
+    );
 
     // Stitch live forming candle on open sessions so 2h / 4h / 6h / 8h / 12h / 1D / 1W / 1M match TradingView
     // across BOTH Web and Mobile!
@@ -1469,41 +1897,43 @@ export async function fetchCloudCandles(
       const currentBucketOpenMs = alignMobileBucketMs(nowMs, tf, 'FOREX_NY');
       const lastBar = finalBars[finalBars.length - 1];
 
-      if ((tf === '1W' || tf === '1w' || tf === '1M') && lastBar.openTimeMs < currentBucketOpenMs) {
+      if ((tf === '1W' || tf === '1w' || tf === '1M') && (lastBar.openTimeMs < currentBucketOpenMs || !lastBar.isComplete)) {
         try {
           const dailyBars = await fetchDukascopyRaw('1DAY', 86_400_000, tf === '1M' ? 35 : 10);
-          const cleanDaily = aggregateCloudCandlesAligned(sanitizeForexCloudCandles(dailyBars, '1D'), '1D', 'FOREX_NY', nowMs);
-          const periodBars = cleanDaily.filter((b) => alignMobileBucketMs(b.openTimeMs, tf, 'FOREX_NY') === currentBucketOpenMs);
+          const stitchedDaily = await stitchActiveDailySeries(dailyBars);
+          const periodBars = stitchedDaily.filter((b) => alignMobileBucketMs(b.openTimeMs, tf, 'FOREX_NY') === currentBucketOpenMs);
           if (periodBars.length > 0) {
-            finalBars.push({
-              openTimeMs: currentBucketOpenMs,
-              open: periodBars[0].open,
-              high: Math.max(...periodBars.map((b) => b.high)),
-              low: Math.min(...periodBars.map((b) => b.low)),
-              close: periodBars[periodBars.length - 1].close,
-              volume: periodBars.reduce((acc, b) => acc + b.volume, 0),
-              isComplete: false,
-            });
+            const pHigh = Math.max(...periodBars.map((b) => b.high));
+            const pLow = Math.min(...periodBars.map((b) => b.low));
+            const pClose = periodBars[periodBars.length - 1].close;
+            const pVol = periodBars.reduce((acc, b) => acc + b.volume, 0);
+            if (lastBar.openTimeMs === currentBucketOpenMs) {
+              finalBars[finalBars.length - 1] = {
+                ...lastBar,
+                high: Math.max(lastBar.high, pHigh),
+                low: Math.min(lastBar.low, pLow),
+                close: pClose,
+                volume: Math.max(lastBar.volume, pVol),
+                isComplete: false,
+              };
+            } else {
+              finalBars.push({
+                openTimeMs: currentBucketOpenMs,
+                open: periodBars[0].open,
+                high: pHigh,
+                low: pLow,
+                close: pClose,
+                volume: pVol,
+                isComplete: false,
+              });
+            }
           }
         } catch {
           // Non-fatal
         }
-      } else if ((tf === '1D' || tf === '1d') && lastBar.openTimeMs < currentBucketOpenMs) {
+      } else if ((tf === '1D' || tf === '1d') && (lastBar.openTimeMs < currentBucketOpenMs || !lastBar.isComplete)) {
         try {
-          const hrBars = await fetchDukascopyRaw('1HOUR', 3_600_000, 30);
-          const cleanHr = sanitizeForexCloudCandles(hrBars, '1h');
-          const dayHr = cleanHr.filter((b) => alignMobileBucketMs(b.openTimeMs, '1D', 'FOREX_NY') === currentBucketOpenMs);
-          if (dayHr.length > 0) {
-            finalBars.push({
-              openTimeMs: currentBucketOpenMs,
-              open: dayHr[0].open,
-              high: Math.max(...dayHr.map((b) => b.high)),
-              low: Math.min(...dayHr.map((b) => b.low)),
-              close: dayHr[dayHr.length - 1].close,
-              volume: dayHr.reduce((acc, b) => acc + b.volume, 0),
-              isComplete: false,
-            });
-          }
+          finalBars = await stitchActiveDailySeries(finalBars);
         } catch {
           // Non-fatal
         }
@@ -1617,7 +2047,50 @@ export async function fetchCloudQuote(
       return { ...cryptoQ, provider: 'EXNESS_API', symbol };
     }
     if (!def?.swissquotePair && symbol === 'USOIL') {
-      const bars = await fetchCloudCandles({ provider: 'EXNESS_API', symbol: 'USOIL', timeframe: '5m', limit: 15 }, fetchFn);
+      try {
+        const tickQs = new URLSearchParams({
+          path: 'chart/json3',
+          instrument: def?.dukascopySymbol ?? 'LIGHT.CMD/USD',
+          offer_side: 'B',
+          interval: 'TICK',
+          splits: 'true',
+          stocks: 'true',
+          time_direction: 'P',
+          timestamp: String(Date.now()),
+          limit: '1',
+          jsonp: 'cb',
+        });
+        const tickRes = await fetchWithTimeout(fetchFn, `https://freeserv.dukascopy.com/2.0/index.php?${tickQs.toString()}`, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            Referer: 'https://freeserv.dukascopy.com/',
+          },
+        });
+        if (tickRes.ok) {
+          const tickText = (await tickRes.text()).trim().replace(/^[a-zA-Z0-9_]+\(/, '').replace(/\);?$/, '');
+          const tickRows = JSON.parse(tickText) as unknown[][];
+          const top = Array.isArray(tickRows?.[0]) ? tickRows[0] : null;
+          const ts = top ? Number(top[0]) : 0;
+          const bid = top ? Number(top[1]) : 0;
+          const ask = top ? Number(top[2]) : 0;
+          if (Number.isFinite(bid) && bid > 0 && Number.isFinite(ask) && ask >= bid) {
+            const prec = def?.pricePrecision ?? 2;
+            return {
+              ok: true,
+              provider: 'EXNESS_API',
+              symbol,
+              price: Number(((bid + ask) / 2).toFixed(prec)),
+              bid: Number(bid.toFixed(prec)),
+              ask: Number(ask.toFixed(prec)),
+              changePercent: null,
+              updatedAtMs: ts > 0 ? ts : Date.now(),
+            };
+          }
+        }
+      } catch {
+        // Fallback to live 1m close when TICK is throttled
+      }
+      const bars = await fetchCloudCandles({ provider: 'EXNESS_API', symbol: 'USOIL', timeframe: '1m', limit: 3 }, fetchFn);
       const latest = bars[bars.length - 1];
       if (latest && latest.close > 0) {
         return { ok: true, provider: 'EXNESS_API', symbol, price: Number(latest.close.toFixed(2)), bid: null, ask: null, changePercent: null, updatedAtMs: latest.openTimeMs };
@@ -1628,7 +2101,7 @@ export async function fetchCloudQuote(
       def?.swissquotePair ??
       (symbol.length === 6 ? `${symbol.slice(0, 3)}/${symbol.slice(3)}` : symbol);
     const url = `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${sqPair}`;
-    const res = await fetchFn(url, { headers: { Accept: 'application/json' } });
+    const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error(`Swissquote HTTP ${res.status}`);
     const payload = (await res.json()) as Array<{
       ts?: number;
@@ -1657,7 +2130,7 @@ export async function fetchCloudQuote(
         ? `https://fapi.binance.com/fapi/v1/ticker/24hr?symbol=${encodeURIComponent(symbol)}`
         : `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(symbol)}`;
     try {
-      const res = await fetchFn(base, {
+      const res = await fetchWithTimeout(fetchFn, base, {
         headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
       });
       if (!res.ok) throw new Error(`Ticker HTTP ${res.status}`);
@@ -1716,7 +2189,7 @@ export async function fetchCloudQuote(
     const bybitSym = symbol.replace(/[^A-Z0-9]/g, '');
     if (bybitSym.endsWith('USDT')) {
       const bybitUrl = `https://api.bybit.com/v5/market/tickers?category=${bybitCat}&symbol=${encodeURIComponent(bybitSym)}`;
-      const res = await fetchFn(bybitUrl, { headers: { Accept: 'application/json' } });
+      const res = await fetchWithTimeout(fetchFn, bybitUrl, { headers: { Accept: 'application/json' } });
       if (res.ok) {
         const payload = (await res.json()) as {
           retCode?: number;
@@ -1757,7 +2230,7 @@ export async function fetchCloudQuote(
   try {
     const instId = toOkxInstId(symbol, provider === 'BINANCE_FUTURES' || provider === 'COINDCX_FUTURES');
     const okxUrl = `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(instId)}`;
-    const res = await fetchFn(okxUrl, { headers: { Accept: 'application/json' } });
+    const res = await fetchWithTimeout(fetchFn, okxUrl, { headers: { Accept: 'application/json' } });
     if (!res.ok) throw new Error(`OKX Ticker HTTP ${res.status}`);
     const payload = (await res.json()) as {
       data?: Array<{ last?: string; bidPx?: string; askPx?: string; open24h?: string; ts?: string }>;

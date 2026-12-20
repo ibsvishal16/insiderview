@@ -201,7 +201,8 @@ describe('CADJPY Candle Integrity Repair (Defects A & C)', () => {
     } as unknown as HTMLDivElement;
 
     for (const [tf, openMs, nowMs, expectedText] of [
-      ['1D', Date.UTC(2026, 11, 1, 0, 0, 0), Date.UTC(2026, 11, 1, 17, 16, 46), '06:43:14'],
+      // Forex 1D follows DST-aware NY 17:00 rollover (22:00 UTC in Dec EST -> 04:43:14 remaining from 17:16:46 UTC)
+      ['1D', Date.UTC(2026, 11, 1, 0, 0, 0), Date.UTC(2026, 11, 1, 17, 16, 46), '04:43:14'],
       ['1W', Date.UTC(2026, 10, 29, 0, 0, 0), Date.UTC(2026, 11, 1, 17, 17, 1), '4d 06:42:59'],
       ['1M', Date.UTC(2026, 11, 1, 0, 0, 0), Date.UTC(2026, 11, 1, 17, 17, 8), '30d 06:42:52'],
     ] as const) {
@@ -229,7 +230,7 @@ describe('CADJPY Candle Integrity Repair (Defects A & C)', () => {
       expect(badge.textContent).toBe(expectedText);
       expect(badge.style.whiteSpace).toBe('nowrap');
       expect(badge.style.width).toBe('max-content');
-      expect(badge.style.minHeight).toBe('16px');
+      expect(badge.style.minHeight).toBe('19px');
       expect(badge.style.height).toBe('');
       unmount();
       vi.useRealTimers();
