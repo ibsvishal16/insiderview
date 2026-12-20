@@ -37,6 +37,7 @@ import {
 } from './cloudTickArchiveClient';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
+  persistUiSessionSnapshot,
   sanitizeChartTemplates,
   sanitizeDrawingTemplates,
   sanitizeDrawingToolDefaults,
@@ -1169,7 +1170,6 @@ export class BackendCommunicationClient {
     await this.flushPendingLogicalRange();
     const state = useAppStore.getState();
     try {
-      const { persistUiSessionSnapshot } = await import('../store/useAppStore');
       persistUiSessionSnapshot(state);
     } catch {
       // ignore

@@ -64,37 +64,60 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('vite/preload-helper') || id.includes('\0vite/preload-helper')) {
+          const normalized = id.replace(/\\/g, '/');
+          if (normalized.includes('vite/preload-helper') || normalized.includes('\0vite/preload-helper')) {
             return 'vendor-react';
           }
-          if (id.includes('node_modules')) {
-            if (id.includes('lucide-react')) {
+          if (normalized.includes('/node_modules/')) {
+            if (normalized.includes('lucide-react')) {
               return 'vendor-icons';
             }
-            if (id.includes('react') || id.includes('zustand') || id.includes('scheduler')) {
+            if (/\/node_modules\/(react|react-dom|zustand|scheduler)\//.test(normalized)) {
               return 'vendor-react';
             }
             return 'vendor-misc';
           }
-          if (id.includes('/src/tv-engine/') || id.includes('\\src\\tv-engine\\')) {
+          // Strict one-way DAG: tv-engine / trading-core -> chart-engine -> web-sync -> app-core -> UI
+          if (normalized.includes('/src/tv-engine/')) {
             return 'tv-engine';
           }
-          if (id.includes('/src/chart-engine/') || id.includes('\\src\\chart-engine\\')) {
+          if (
+            normalized.includes('/src/services/trading/OptionPricingEngine') ||
+            normalized.includes('/src/services/trading/ExchangeSpecEngine') ||
+            normalized.includes('/src/services/trading/DualPaperAccounts') ||
+            normalized.includes('/src/services/trading/CoinDcxRealMath') ||
+            normalized.includes('/src/utils/marketHours') ||
+            normalized.includes('/src/utils/marketHolidays') ||
+            normalized.includes('/src/utils/timeframe') ||
+            normalized.includes('/src/utils/timezones') ||
+            normalized.includes('/src/utils/candle-merge') ||
+            normalized.includes('/src/utils/live-price')
+          ) {
+            return 'trading-core';
+          }
+          if (normalized.includes('/src/chart-engine/')) {
             return 'chart-engine';
           }
           if (
-            id.includes('cloudSyncClient') ||
-            id.includes('mobileMarketFeed') ||
-            id.includes('webHistoryCache')
+            normalized.includes('/src/services/cloudSyncClient') ||
+            normalized.includes('/src/services/trading/MobilePaperBrokerEngine') ||
+            normalized.includes('/src/mobile/mobileMarketFeed') ||
+            normalized.includes('/src/mobile/webHistoryCache') ||
+            normalized.includes('/src/mobile/mobileTimeframeAlign') ||
+            normalized.includes('/src/mobile/mobileNativeBridge')
           ) {
             return 'web-sync';
           }
           if (
-            id.includes('/src/store/') ||
-            id.includes('\\src\\store\\') ||
-            id.includes('/src/services/') ||
-            id.includes('\\src\\services\\')
+            normalized.includes('/src/mobile/MobileScreens') ||
+            normalized.includes('/src/mobile/MobileSettingsModals') ||
+            normalized.includes('/src/mobile/MobileCoinDcxConnectModal') ||
+            normalized.includes('/src/mobile/MobileCoinDcxLivePanel') ||
+            normalized.includes('/src/mobile/MobileOptionStrikeSheet')
           ) {
+            return 'mobile-screens';
+          }
+          if (normalized.includes('/src/store/') || normalized.includes('/src/services/')) {
             return 'app-core';
           }
         },

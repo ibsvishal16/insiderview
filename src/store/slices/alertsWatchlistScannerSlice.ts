@@ -1,0 +1,1197 @@
+import { backendClient } from '../../services/backend-client';
+import { sharedCloudSyncClient } from '../../services/cloudSyncClient';
+import { getCategoryTabsForExchange } from '../../utils/instrument-discovery';
+import { alertAudioManager } from '../../utils/alert-audio';
+import { resolveExchangeIanaTimezone, toV2TimezoneSelection } from '../../utils/timezones';
+import { isIndianOptionSymbol, isOptionSymbolLike, parseOptionContract } from '../../services/trading/OptionPricingEngine';
+import type { ScannerRuntimeStatus } from '../../types/scanner';
+import type { ChartTabItem, Instrument, PriceAlertItem } from '../../types/market';
+import {
+  checkConditionTriggered,
+  dispatchAlertNotifications,
+  evaluateIndicatorAlertCondition,
+  interpolateTrendlinePriceAtTime,
+} from '../../utils/alertEngine';
+import { multiWindowLinkBus } from '../../utils/multiWindowLinkBus';
+import { sanitizeChartSettings } from '../../chart-engine/chart-settings';
+import { parseTimeframeInput, sortTimeframesAscending } from '../../utils/timeframe';
+import type { AppState, StoreSet, StoreGet } from '../types';
+import {
+  persistChartTabs,
+  capPriceAlerts,
+  REPEAT_PRICE_ALERT_COOLDOWN_MS,
+  alertEvalBaselineMap,
+  doesAlertMatchInstrument,
+  pruneAlertEvalBaselines,
+  persistPriceAlerts,
+  persistFavoriteIndicators,
+  DEFAULT_WATCHLISTS,
+  normalizeStoredOptionProvider,
+  deriveExchangeFromInstrumentId,
+} from '../storageHelpers';
+import {
+  sanitizeScannerPreferences,
+  persistScannerPreferences,
+  VALID_RIGHT_DOCK_TABS,
+  sanitizeWatchlistViewPrefs,
+} from '../sanitizers';
+
+export type AlertsWatchlistScannerSlice = Pick<
+  AppState,
+  | 'setAppTheme'
+  | 'setUiStyle'
+  | 'setRightDockTab'
+  | 'setSelectedExchange'
+  | 'setActiveWatchlistId'
+  | 'updateWatchlistViewPrefs'
+  | 'createUserWatchlist'
+  | 'renameUserWatchlist'
+  | 'deleteUserWatchlist'
+  | 'addSymbolToWatchlist'
+  | 'removeSymbolFromWatchlist'
+  | 'toggleSymbolInWatchlist'
+  | 'reorderSymbolInWatchlist'
+  | 'moveSymbolInWatchlist'
+  | 'toggleFavoriteTimeframe'
+  | 'addCustomTimeframe'
+  | 'removeCustomTimeframe'
+  | 'toggleFavoriteChartType'
+  | 'toggleFavoriteDrawingTool'
+  | 'toggleFavoriteIndicator'
+  | 'toggleShowFavoriteBar'
+  | 'setShowFavoriteBar'
+  | 'setActiveDrawingTool'
+  | 'toggleDrawModeLocked'
+  | 'setDrawModeLocked'
+  | 'setActiveSticker'
+  | 'triggerChartZoom'
+  | 'toggleMagnet'
+  | 'setMagnetMode'
+  | 'toggleDrawingsLocked'
+  | 'toggleDrawingsHidden'
+  | 'addChartTab'
+  | 'openOptionChainTab'
+  | 'closeChartTab'
+  | 'setActiveChartTab'
+  | 'reorderChartTabs'
+  | 'updateActiveTabInfo'
+  | 'openCreateAlertModal'
+  | 'closeCreateAlertModal'
+  | 'addPriceAlert'
+  | 'updatePriceAlert'
+  | 'deletePriceAlert'
+  | 'togglePriceAlertStatus'
+  | 'dismissAlertToast'
+  | 'evaluatePriceAlerts'
+  | 'evaluateIndicatorAlerts'
+  | 'addUnifiedAlert'
+  | 'dismissUnifiedAlert'
+  | 'acknowledgeUnifiedAlert'
+  | 'clearAllUnifiedAlerts'
+  | 'navigateToAlertChart'
+  | 'setActiveWorkspace'
+  | 'updateScannerPreferences'
+  | 'setScanners'
+  | 'setScannerStatus'
+  | 'setAllScannerStatuses'
+  | 'setSelectedScannerId'
+  | 'setScannerConfigModalOpen'
+  | 'setScannerConfigToEdit'
+  | 'setInspectedAlertEvent'
+>;
+
+export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet): AlertsWatchlistScannerSlice => ({
+  setAppTheme: (appTheme) => set({ appTheme }),
+  setUiStyle: (uiStyle) => {
+    try {
+      if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+        window.localStorage.setItem('insiderview_ui_style', uiStyle);
+      }
+    } catch {}
+    set({ uiStyle });
+  },
+  setRightDockTab: (rightDockTab) =>
+    set({
+      rightDockTab: VALID_RIGHT_DOCK_TABS.has(rightDockTab) ? rightDockTab : 'watchlist',
+    }),
+  setSelectedExchange: (selectedExchange) =>
+    set((prev) => {
+      const allowed = getCategoryTabsForExchange(selectedExchange).map((t) => t.id);
+      const categoryFilter = allowed.includes(prev.categoryFilter) ? prev.categoryFilter : 'ALL';
+      return { selectedExchange, categoryFilter };
+    }),
+  setActiveWatchlistId: (activeWatchlistId) => set({ activeWatchlistId }),
+  updateWatchlistViewPrefs: (partial) =>
+    set((prev) => ({
+      watchlistViewPrefs: sanitizeWatchlistViewPrefs(
+        { ...prev.watchlistViewPrefs, ...partial },
+        prev.watchlistViewPrefs,
+      ),
+    })),
+  createUserWatchlist: (name, initialSymbols = []) =>
+    set((prev) => {
+      const clean = name.trim().slice(0, 40);
+      if (!clean) return prev;
+      const id = `wl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      return {
+        watchlists: [...prev.watchlists, { id, name: clean, symbols: [...initialSymbols], updatedAtMs: Date.now() }],
+        activeWatchlistId: id,
+      };
+    }),
+  renameUserWatchlist: (watchlistId, name) =>
+    set((prev) => {
+      const clean = name.trim().slice(0, 40);
+      if (!clean) return prev;
+      return {
+        watchlists: prev.watchlists.map((wl) =>
+          wl.id === watchlistId ? { ...wl, name: clean, updatedAtMs: Date.now() } : wl,
+        ),
+      };
+    }),
+  deleteUserWatchlist: (watchlistId) =>
+    set((prev) => {
+      if (prev.watchlists.length <= 1) return prev;
+      const existed = prev.watchlists.some((wl) => wl.id === watchlistId);
+      const remaining = prev.watchlists.filter((wl) => wl.id !== watchlistId);
+      if (existed && sharedCloudSyncClient.hasActiveSession()) {
+        sharedCloudSyncClient.recordLocalDeletion('watchlist', watchlistId, Date.now());
+      }
+      const nextActive =
+        prev.activeWatchlistId === watchlistId
+          ? remaining[0]?.id ?? DEFAULT_WATCHLISTS[0].id
+          : prev.activeWatchlistId;
+      return {
+        watchlists: remaining,
+        activeWatchlistId: nextActive,
+      };
+    }),
+  addSymbolToWatchlist: (watchlistId, instrumentId) => {
+    set((prev) => ({
+      watchlists: prev.watchlists.map((wl) => {
+        if (wl.id !== watchlistId || wl.symbols.includes(instrumentId)) {
+          return wl;
+        }
+        return {
+          ...wl,
+          symbols: [...wl.symbols, instrumentId],
+          updatedAtMs: Date.now(),
+        };
+      }),
+    }));
+  },
+  removeSymbolFromWatchlist: (watchlistId, instrumentId) =>
+    set((prev) => ({
+      watchlists: prev.watchlists.map((wl) => {
+        if (wl.id !== watchlistId) return wl;
+        return {
+          ...wl,
+          symbols: wl.symbols.filter((s) => s !== instrumentId),
+          updatedAtMs: Date.now(),
+        };
+      }),
+    })),
+  toggleSymbolInWatchlist: (watchlistId, instrumentId) => {
+    set((prev) => ({
+      watchlists: prev.watchlists.map((wl) => {
+        if (wl.id !== watchlistId) return wl;
+        const exists = wl.symbols.includes(instrumentId);
+        return {
+          ...wl,
+          symbols: exists
+            ? wl.symbols.filter((s) => s !== instrumentId)
+            : [...wl.symbols, instrumentId],
+          updatedAtMs: Date.now(),
+        };
+      }),
+    }));
+  },
+  reorderSymbolInWatchlist: (watchlistId, fromIndex, toIndex) =>
+    set((prev) => ({
+      watchlists: prev.watchlists.map((wl) => {
+        if (wl.id !== watchlistId) return wl;
+        if (
+          fromIndex === toIndex ||
+          fromIndex < 0 ||
+          toIndex < 0 ||
+          fromIndex >= wl.symbols.length ||
+          toIndex >= wl.symbols.length
+        ) {
+          return wl;
+        }
+        const next = [...wl.symbols];
+        const [moved] = next.splice(fromIndex, 1);
+        next.splice(toIndex, 0, moved);
+        return { ...wl, symbols: next };
+      }),
+    })),
+  moveSymbolInWatchlist: (watchlistId, instrumentId, direction) =>
+    set((prev) => ({
+      watchlists: prev.watchlists.map((wl) => {
+        if (wl.id !== watchlistId) return wl;
+        const idx = wl.symbols.indexOf(instrumentId);
+        if (idx === -1) return wl;
+        const swapWith = direction === 'up' ? idx - 1 : idx + 1;
+        if (swapWith < 0 || swapWith >= wl.symbols.length) return wl;
+        const next = [...wl.symbols];
+        [next[idx], next[swapWith]] = [next[swapWith], next[idx]];
+        return { ...wl, symbols: next };
+      }),
+    })),
+  toggleFavoriteTimeframe: (tf) =>
+    set((prev) => ({
+      favoriteTimeframes: sortTimeframesAscending(
+        prev.favoriteTimeframes.includes(tf)
+          ? prev.favoriteTimeframes.filter((x) => x !== tf)
+          : [...prev.favoriteTimeframes, tf],
+      ),
+    })),
+  addCustomTimeframe: (tfLabel) =>
+    set((prev) => {
+      const parsed = parseTimeframeInput(tfLabel);
+      const canonical = parsed?.canonical ?? '';
+      if (!canonical || prev.customTimeframes.includes(canonical)) {
+        return prev;
+      }
+      return {
+        customTimeframes: sortTimeframesAscending([...prev.customTimeframes, canonical].slice(0, 12)),
+      };
+    }),
+  removeCustomTimeframe: (tfLabel) =>
+    set((prev) => ({
+      customTimeframes: prev.customTimeframes.filter((t) => t !== tfLabel),
+    })),
+  toggleFavoriteChartType: (chartType) =>
+    set((prev) => ({
+      favoriteChartTypes: prev.favoriteChartTypes.includes(chartType)
+        ? prev.favoriteChartTypes.filter((x) => x !== chartType)
+        : [...prev.favoriteChartTypes, chartType],
+    })),
+  toggleFavoriteDrawingTool: (toolId) =>
+    set((prev) => {
+      const exists = prev.favoriteDrawingTools.includes(toolId);
+      return {
+        favoriteDrawingTools: exists
+          ? prev.favoriteDrawingTools.filter((x) => x !== toolId)
+          : [...prev.favoriteDrawingTools, toolId],
+        ...(exists ? {} : { showFavoriteBar: true }),
+      };
+    }),
+  toggleFavoriteIndicator: (id) =>
+    set((prev) => {
+      const exists = prev.favoriteIndicators.includes(id);
+      const next = exists
+        ? prev.favoriteIndicators.filter((x) => x !== id)
+        : [...prev.favoriteIndicators, id];
+      persistFavoriteIndicators(next);
+      return { favoriteIndicators: next };
+    }),
+  toggleShowFavoriteBar: () => set((prev) => ({ showFavoriteBar: !prev.showFavoriteBar })),
+  setShowFavoriteBar: (showFavoriteBar) => set({ showFavoriteBar }),
+  setActiveDrawingTool: (activeDrawingTool) => set({ activeDrawingTool }),
+  toggleDrawModeLocked: () => set((prev) => ({ drawModeLocked: !prev.drawModeLocked })),
+  setDrawModeLocked: (drawModeLocked) => set({ drawModeLocked }),
+  setActiveSticker: (activeSticker) => set({ activeSticker }),
+  triggerChartZoom: (direction) => set({ chartZoomTrigger: { direction, timestamp: Date.now() } }),
+  toggleMagnet: () =>
+    set((prev) => {
+      const nextEnabled = !prev.magnetEnabled;
+      return {
+        magnetEnabled: nextEnabled,
+        magnetMode: nextEnabled ? (prev.magnetMode === 'strong' ? 'strong' : 'weak') : 'off',
+      };
+    }),
+  setMagnetMode: (mode) =>
+    set({
+      magnetMode: mode,
+      magnetEnabled: mode !== 'off',
+    }),
+  toggleDrawingsLocked: () => set((prev) => ({ drawingsLocked: !prev.drawingsLocked })),
+  toggleDrawingsHidden: () => set((prev) => ({ drawingsHidden: !prev.drawingsHidden })),
+
+  addChartTab: (partialTab) => {
+    set((prev) => {
+      const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
+      const symbol = partialTab?.symbol ?? activeTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT';
+      const instrumentId =
+        partialTab?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `BINANCE:SPOT:${symbol}`;
+      const timeframe = partialTab?.timeframe ?? activeTab?.timeframe ?? prev.activeTimeframe ?? '1h';
+      const chartType = partialTab?.chartType ?? activeTab?.chartType ?? prev.activeChartType ?? 'candlestick';
+
+      const tabExchange = partialTab?.exchange || deriveExchangeFromInstrumentId(instrumentId, symbol);
+      const newId = partialTab?.id || `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newTab: ChartTabItem = {
+        id: newId,
+        title: partialTab?.title ?? `${symbol} · ${timeframe}`,
+        instrumentId,
+        symbol,
+        exchange: tabExchange,
+        timeframe,
+        chartType,
+        tabType: partialTab?.tabType,
+        optionChainUnderlying: partialTab?.optionChainUnderlying,
+        optionChainProvider: partialTab?.optionChainProvider,
+      };
+
+      const updatedTabs = [...prev.chartTabs, newTab];
+      persistChartTabs(updatedTabs, newId);
+
+      // Register option instrument in instruments if not present
+      let updatedInstruments = prev.instruments;
+      const isOption = isOptionSymbolLike(symbol, instrumentId);
+      if (isOption && !prev.instruments.some((i) => i.id === instrumentId || i.symbol === symbol)) {
+        const parsedOpt = parseOptionContract(symbol);
+        const isIndianOpt = isIndianOptionSymbol(symbol, instrumentId);
+        const optInst: Instrument = {
+          id: instrumentId,
+          symbol,
+          displayName: symbol,
+          assetCategory: 'OPTIONS',
+          dataProvider: isIndianOpt ? 'FYERS' : 'COINDCX',
+          productType: 'OPTIONS',
+          baseCurrency: parsedOpt.underlying || 'BTC',
+          quoteCurrency: isIndianOpt ? 'INR' : 'USDT',
+          pipSize: isIndianOpt ? 0.05 : 0.1,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'CONNECTED',
+        };
+        updatedInstruments = [...prev.instruments, optInst];
+      }
+
+      return {
+        instruments: updatedInstruments,
+        chartTabs: updatedTabs,
+        activeTabId: newId,
+        activeWorkspace:
+          partialTab?.tabType === 'option-chain'
+            ? 'options'
+            : partialTab?.tabType === 'scanner'
+              ? 'scanner'
+              : 'chart',
+        selectedInstrumentId: instrumentId,
+        selectedSymbol: symbol,
+        selectedExchange: tabExchange !== 'ALL' ? tabExchange : prev.selectedExchange,
+        activeTimeframe: timeframe,
+        activeChartType: chartType,
+        candleLoadError: null,
+        crosshairData: null,
+        latestLiveCandle: null,
+        chartVisiblePriceRange: null,
+        chartVisibleLogicalRange: null,
+        chartPriceCoordinateSnapshot: null,
+      };
+    });
+  },
+
+  openOptionChainTab: (underlying, provider) => {
+    set((prev) => {
+      const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
+      const rawUnd = underlying || prev.optionChainUnderlying || activeTab?.symbol || 'BTC';
+      const targetUnderlying = rawUnd.replace(/USDT|USD|B-|_/g, '').toUpperCase() || 'BTC';
+      const targetProvider = normalizeStoredOptionProvider(provider || prev.optionChainProvider);
+      const tabTitle = `Option Chain · ${targetUnderlying}`;
+
+      // Check if an option chain tab already exists for this underlying
+      const existingTab = prev.chartTabs.find(
+        (t) =>
+          t.tabType === 'option-chain' &&
+          (t.optionChainUnderlying?.toUpperCase() === targetUnderlying.toUpperCase() ||
+            t.symbol?.toUpperCase() === targetUnderlying.toUpperCase()),
+      );
+
+      if (existingTab) {
+        const updatedExistingTabs = prev.chartTabs.map((t) =>
+          t.id === existingTab.id ? { ...t, optionChainProvider: targetProvider } : t,
+        );
+        persistChartTabs(updatedExistingTabs, existingTab.id);
+        return {
+          chartTabs: updatedExistingTabs,
+          activeTabId: existingTab.id,
+          selectedSymbol: targetUnderlying,
+          isOptionChainOpen: false,
+          optionChainUnderlying: targetUnderlying,
+          optionChainProvider: targetProvider,
+        };
+      }
+
+      const newId = `tab-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const newTab: ChartTabItem = {
+        id: newId,
+        title: tabTitle,
+        instrumentId: `OPTION:${targetUnderlying}`,
+        symbol: targetUnderlying,
+        timeframe: '1m',
+        chartType: 'candlestick',
+        tabType: 'option-chain',
+        optionChainUnderlying: targetUnderlying,
+        optionChainProvider: targetProvider,
+      };
+
+      const updatedTabs = [...prev.chartTabs, newTab];
+      persistChartTabs(updatedTabs, newId);
+
+      return {
+        chartTabs: updatedTabs,
+        activeTabId: newId,
+        selectedSymbol: targetUnderlying,
+        isOptionChainOpen: false,
+        optionChainUnderlying: targetUnderlying,
+        optionChainProvider: targetProvider,
+      };
+    });
+  },
+
+  closeChartTab: (tabId) => {
+    let didRemoveTab = false;
+    set((prev) => {
+      if (prev.chartTabs.length <= 1) {
+        return prev; // keep at least one tab open
+      }
+      const closeIndex = prev.chartTabs.findIndex((t) => t.id === tabId);
+      if (closeIndex === -1) return prev;
+      didRemoveTab = true;
+
+      const updatedTabs = prev.chartTabs.filter((t) => t.id !== tabId);
+      let nextActiveId = prev.activeTabId;
+
+      if (prev.activeTabId === tabId) {
+        // Switch to the previous tab or first tab
+        const nextActiveTab = updatedTabs[Math.max(0, closeIndex - 1)];
+        nextActiveId = nextActiveTab.id;
+        persistChartTabs(updatedTabs, nextActiveId);
+
+        const nextExchange = nextActiveTab.exchange || deriveExchangeFromInstrumentId(nextActiveTab.instrumentId, nextActiveTab.symbol);
+
+        if (nextActiveTab.tabType === 'option-chain') {
+          const und = nextActiveTab.optionChainUnderlying || nextActiveTab.symbol || 'BTC';
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'options',
+            selectedSymbol: und,
+            selectedExchange: nextExchange !== 'ALL' ? nextExchange : prev.selectedExchange,
+            optionChainUnderlying: und,
+            optionChainProvider: normalizeStoredOptionProvider(nextActiveTab.optionChainProvider || prev.optionChainProvider),
+          };
+        }
+
+        if (nextActiveTab.tabType === 'scanner') {
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'scanner',
+          };
+        }
+
+        return {
+          chartTabs: updatedTabs,
+          activeTabId: nextActiveId,
+          activeWorkspace: 'chart',
+          selectedInstrumentId: nextActiveTab.instrumentId,
+          selectedSymbol: nextActiveTab.symbol,
+          selectedExchange: nextExchange !== 'ALL' ? nextExchange : prev.selectedExchange,
+          activeTimeframe: nextActiveTab.timeframe,
+          activeChartType: nextActiveTab.chartType,
+          candleLoadError: null,
+          crosshairData: null,
+          latestLiveCandle: null,
+          chartVisiblePriceRange: null,
+          chartVisibleLogicalRange: null,
+          chartPriceCoordinateSnapshot: null,
+        };
+      }
+
+      persistChartTabs(updatedTabs, nextActiveId);
+      return {
+        chartTabs: updatedTabs,
+      };
+    });
+    if (didRemoveTab && typeof window !== 'undefined' && window.insiderview?.stream?.releaseOwner) {
+      void backendClient.releaseOwnerLeases({ ownerId: `chart-primary:${tabId}` }).catch(() => {});
+      void backendClient.releaseOwnerLeases({ ownerId: `chart-slot:${tabId}` }).catch(() => {});
+    }
+  },
+
+  setActiveChartTab: (tabId) => {
+    set((prev) => {
+      const targetTab = prev.chartTabs.find((t) => t.id === tabId);
+      if (!targetTab) return prev;
+      const targetWorkspace =
+        targetTab.tabType === 'option-chain'
+          ? 'options'
+          : targetTab.tabType === 'scanner'
+            ? 'scanner'
+            : 'chart';
+      if (
+        prev.activeTabId === tabId &&
+        prev.selectedSymbol === targetTab.symbol &&
+        prev.activeWorkspace === targetWorkspace
+      ) {
+        return prev;
+      }
+
+      persistChartTabs(prev.chartTabs, tabId);
+
+      const targetExchange = targetTab.exchange || deriveExchangeFromInstrumentId(targetTab.instrumentId, targetTab.symbol);
+
+      if (targetTab.tabType === 'option-chain') {
+        const und = targetTab.optionChainUnderlying || targetTab.symbol || 'BTC';
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'options',
+          selectedSymbol: und,
+          selectedExchange: targetExchange !== 'ALL' ? targetExchange : prev.selectedExchange,
+          optionChainUnderlying: und,
+          optionChainProvider: normalizeStoredOptionProvider(targetTab.optionChainProvider || prev.optionChainProvider),
+        };
+      }
+
+      if (targetTab.tabType === 'scanner') {
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'scanner',
+        };
+      }
+
+      // Ensure option instrument is in instruments if not present
+      let updatedInstruments = prev.instruments;
+      const isOption = isOptionSymbolLike(targetTab.symbol, targetTab.instrumentId);
+      if (isOption && !prev.instruments.some((i) => i.id === targetTab.instrumentId || i.symbol === targetTab.symbol)) {
+        const parsedOpt = parseOptionContract(targetTab.symbol);
+        const isIndianOpt = isIndianOptionSymbol(targetTab.symbol, targetTab.instrumentId);
+        const optInst: Instrument = {
+          id: targetTab.instrumentId,
+          symbol: targetTab.symbol,
+          displayName: targetTab.symbol,
+          assetCategory: 'OPTIONS',
+          dataProvider: isIndianOpt ? 'FYERS' : 'COINDCX',
+          productType: 'OPTIONS',
+          baseCurrency: parsedOpt.underlying || 'BTC',
+          quoteCurrency: isIndianOpt ? 'INR' : 'USDT',
+          pipSize: isIndianOpt ? 0.05 : 0.1,
+          pricePrecision: 2,
+          isActive: true,
+          feedStatus: 'CONNECTED',
+        };
+        updatedInstruments = [...prev.instruments, optInst];
+      }
+
+      const targetInst =
+        updatedInstruments.find((i) => i.id === targetTab.instrumentId) ??
+        updatedInstruments.find((i) => i.symbol === targetTab.symbol) ??
+        { id: targetTab.instrumentId };
+      const exchangeTzSync =
+        prev.chartSettings.timezone === 'EXCHANGE'
+          ? {
+              v2TimezoneSelection: toV2TimezoneSelection(
+                'EXCHANGE',
+                new Date(),
+                resolveExchangeIanaTimezone(targetInst),
+              ),
+            }
+          : {};
+
+      if (
+        prev.selectedInstrumentId !== targetTab.instrumentId &&
+        prev.windowLinkGroup !== 'NONE'
+      ) {
+        multiWindowLinkBus.publishSymbolChange({
+          linkGroup: prev.windowLinkGroup,
+          instrumentId: targetTab.instrumentId,
+          symbol: targetTab.symbol,
+          timeframe: targetTab.timeframe,
+        });
+      }
+
+      const restoredScaleSettings =
+        targetTab.priceScaleMode || typeof targetTab.autoScale === 'boolean'
+          ? {
+              chartSettings: sanitizeChartSettings(
+                {
+                  ...(targetTab.priceScaleMode ? { priceScaleMode: targetTab.priceScaleMode } : {}),
+                  ...(typeof targetTab.autoScale === 'boolean'
+                    ? { autoScale: targetTab.autoScale }
+                    : {}),
+                },
+                prev.chartSettings,
+              ),
+            }
+          : {};
+
+      return {
+        instruments: updatedInstruments,
+        activeTabId: tabId,
+        activeWorkspace: 'chart',
+        selectedInstrumentId: targetTab.instrumentId,
+        selectedSymbol: targetTab.symbol,
+        selectedExchange: targetExchange !== 'ALL' ? targetExchange : prev.selectedExchange,
+        ...exchangeTzSync,
+        ...restoredScaleSettings,
+        activeTimeframe: targetTab.timeframe,
+        activeChartType: targetTab.chartType,
+        candleLoadError: null,
+        crosshairData: null,
+        latestLiveCandle: null,
+        chartVisiblePriceRange: null,
+        chartVisibleLogicalRange: null,
+        chartPriceCoordinateSnapshot: null,
+      };
+    });
+  },
+
+  reorderChartTabs: (fromIndex, toIndex) => {
+    set((prev) => {
+      if (
+        fromIndex < 0 ||
+        fromIndex >= prev.chartTabs.length ||
+        toIndex < 0 ||
+        toIndex >= prev.chartTabs.length ||
+        fromIndex === toIndex
+      ) {
+        return prev;
+      }
+      const updatedTabs = [...prev.chartTabs];
+      const [movedTab] = updatedTabs.splice(fromIndex, 1);
+      updatedTabs.splice(toIndex, 0, movedTab);
+      persistChartTabs(updatedTabs, prev.activeTabId);
+      return { chartTabs: updatedTabs };
+    });
+  },
+
+  updateActiveTabInfo: (updates) => {
+    set((prev) => {
+      const updatedTabs = prev.chartTabs.map((t) =>
+        t.id === prev.activeTabId
+          ? {
+              ...t,
+              ...updates,
+            }
+          : t,
+      );
+      persistChartTabs(updatedTabs, prev.activeTabId);
+      return { chartTabs: updatedTabs };
+    });
+  },
+
+  openCreateAlertModal: (target) => {
+    set((prev) => {
+      const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
+      const symbol = target?.symbol ?? activeTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT';
+      const instrumentId =
+        target?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `BINANCE:SPOT:${symbol}`;
+      const price =
+        typeof target?.price === 'number' && Number.isFinite(target.price)
+          ? target.price
+          : prev.latestLiveCandle?.close ?? 0;
+
+      return {
+        isCreateAlertModalOpen: true,
+        createAlertTarget: {
+          symbol,
+          instrumentId,
+          price,
+          drawingId: target?.drawingId,
+          sourceKind: target?.sourceKind,
+          trendlineAnchor: target?.trendlineAnchor,
+        },
+      };
+    });
+  },
+
+  closeCreateAlertModal: () => {
+    set({ isCreateAlertModalOpen: false, createAlertTarget: null });
+  },
+
+  addPriceAlert: (alertInput) => {
+    const newAlert: PriceAlertItem = {
+      id: alertInput.id || `alert-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      createdAtMs: Date.now(),
+      ...alertInput,
+      status: alertInput.status || 'ACTIVE',
+      playSound: alertInput.playSound ?? true,
+      showToast: alertInput.showToast ?? true,
+      soundType: alertInput.soundType || 'thin',
+    };
+
+    set((prev) => {
+      const updated = capPriceAlerts([newAlert, ...prev.alerts]);
+      pruneAlertEvalBaselines(updated);
+      persistPriceAlerts(updated);
+      return {
+        alerts: updated,
+        isCreateAlertModalOpen: false,
+        createAlertTarget: null,
+      };
+    });
+
+    return newAlert;
+  },
+
+  updatePriceAlert: (id, updates) => {
+    if (
+      'lastEvaluatedPrice' in updates ||
+      'lastEvaluatedBarMs' in updates ||
+      'lastEvaluatedIndicatorValue' in updates ||
+      'targetPrice' in updates ||
+      'condition' in updates ||
+      updates.status === 'ACTIVE'
+    ) {
+      alertEvalBaselineMap.delete(id);
+    }
+    set((prev) => {
+      const updated = capPriceAlerts(prev.alerts.map((a) => (a.id === id ? { ...a, ...updates } : a)));
+      persistPriceAlerts(updated);
+      return { alerts: updated };
+    });
+  },
+
+  deletePriceAlert: (id) => {
+    // Stop continuous alarm if this alert triggered it
+    alertAudioManager.stopAlarm();
+    alertEvalBaselineMap.delete(id);
+    set((prev) => {
+      const existed = prev.alerts.some((a) => a.id === id);
+      const updated = prev.alerts.filter((a) => a.id !== id);
+      if (existed && sharedCloudSyncClient.hasActiveSession()) {
+        sharedCloudSyncClient.recordLocalDeletion('alert', id, Date.now());
+      }
+      persistPriceAlerts(updated);
+      return {
+        alerts: updated,
+        activeTriggeredAlertToast:
+          prev.activeTriggeredAlertToast?.id === id ? null : prev.activeTriggeredAlertToast,
+      };
+    });
+  },
+
+  togglePriceAlertStatus: (id) => {
+    alertEvalBaselineMap.delete(id);
+    set((prev) => {
+      const updated: PriceAlertItem[] = prev.alerts.map((a) => {
+        if (a.id !== id) return a;
+        const nextStatus: 'ACTIVE' | 'DISABLED' = a.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE';
+        return { ...a, status: nextStatus };
+      });
+      persistPriceAlerts(updated);
+      return { alerts: updated };
+    });
+  },
+
+  dismissAlertToast: () => {
+    alertAudioManager.stopAlarm();
+    set({ activeTriggeredAlertToast: null });
+  },
+
+  evaluatePriceAlerts: (instrumentId, currentPrice, currentTimeSec) => {
+    if (!Number.isFinite(currentPrice) || currentPrice <= 0) return;
+    // Never fire live alerts or Telegram notifications during historical Bar Replay
+    if (get().isReplayActive) return;
+
+    const matchesPriceAlert = (alert: PriceAlertItem) => {
+      if (alert.status !== 'ACTIVE' || alert.sourceKind?.startsWith('indicator_')) {
+        return false;
+      }
+      return doesAlertMatchInstrument(alert, instrumentId);
+    };
+
+    // Fast read-only bailout when zero active price alerts match this instrument
+    const preAlerts = get().alerts;
+    let hasMatchingAlert = false;
+    for (let i = 0; i < preAlerts.length; i += 1) {
+      if (matchesPriceAlert(preAlerts[i])) {
+        hasMatchingAlert = true;
+        break;
+      }
+    }
+    if (!hasMatchingAlert) return;
+
+    const nowMs = Date.now();
+    const evalSec =
+      typeof currentTimeSec === 'number' && Number.isFinite(currentTimeSec)
+        ? currentTimeSec
+        : Math.floor(nowMs / 1000);
+    const triggeredDispatches: Array<{ alert: PriceAlertItem; detail?: string }> = [];
+
+    set((prev) => {
+      if (prev.isReplayActive) return prev;
+      let nextAlerts: PriceAlertItem[] | null = null;
+      let toastToTrigger: PriceAlertItem | null = null;
+
+      for (let i = 0; i < prev.alerts.length; i += 1) {
+        const alert = prev.alerts[i];
+        if (!matchesPriceAlert(alert)) {
+          continue;
+        }
+
+        const baseline = alertEvalBaselineMap.get(alert.id);
+        const prevPrice = baseline?.lastEvaluatedPrice ?? alert.lastEvaluatedPrice ?? currentPrice;
+        const target =
+          alert.sourceKind === 'drawing_trendline' && alert.trendlineAnchor
+            ? interpolateTrendlinePriceAtTime(alert.trendlineAnchor, evalSec) ?? alert.targetPrice
+            : alert.targetPrice;
+
+        const isTriggered = checkConditionTriggered(alert.condition, prevPrice, currentPrice, target);
+        const lastFiredMs = baseline?.lastTriggeredAtMs ?? alert.triggeredAtMs ?? 0;
+        const inRepeatCooldown =
+          alert.triggerMode === 'every_time' &&
+          lastFiredMs > 0 &&
+          nowMs - lastFiredMs < REPEAT_PRICE_ALERT_COOLDOWN_MS;
+
+        if (isTriggered && !inRepeatCooldown) {
+          alertEvalBaselineMap.set(alert.id, {
+            ...baseline,
+            lastEvaluatedPrice: currentPrice,
+            lastTriggeredAtMs: nowMs,
+          });
+          const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
+          const triggeredAlert: PriceAlertItem = {
+            ...alert,
+            targetPrice: target,
+            status: nextStatus,
+            triggeredAtMs: nowMs,
+            updatedAtMs: nowMs,
+            lastEvaluatedPrice: currentPrice,
+          };
+          if (!nextAlerts) {
+            nextAlerts = prev.alerts.slice();
+          }
+          nextAlerts[i] = triggeredAlert;
+          if (!toastToTrigger) {
+            toastToTrigger = triggeredAlert;
+          }
+          triggeredDispatches.push({
+            alert: triggeredAlert,
+            detail:
+              alert.sourceKind === 'drawing_trendline'
+                ? `Trendline @ ${target.toFixed(2)}`
+                : undefined,
+          });
+          if (alert.playSound) {
+            try {
+              alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+            } catch {}
+          }
+        } else {
+          alertEvalBaselineMap.set(alert.id, { ...baseline, lastEvaluatedPrice: currentPrice });
+        }
+      }
+
+      if (!nextAlerts) return prev;
+      const bounded = capPriceAlerts(nextAlerts);
+      persistPriceAlerts(bounded);
+
+      return {
+        alerts: bounded,
+        activeTriggeredAlertToast: toastToTrigger ?? prev.activeTriggeredAlertToast,
+      };
+    });
+
+    if (triggeredDispatches.length > 0) {
+      const tgConfig = get().telegramAlertConfig;
+      for (const item of triggeredDispatches) {
+        void dispatchAlertNotifications(item.alert, currentPrice, tgConfig, item.detail);
+      }
+    }
+  },
+
+  evaluateIndicatorAlerts: (instrumentId, candles) => {
+    if (!Array.isArray(candles) || candles.length < 3) return;
+    // Never fire live indicator alerts during historical Bar Replay
+    if (get().isReplayActive) return;
+
+    const matchesIndicatorAlert = (alert: PriceAlertItem) => {
+      if (alert.status !== 'ACTIVE' || !alert.sourceKind?.startsWith('indicator_')) {
+        return false;
+      }
+      return doesAlertMatchInstrument(alert, instrumentId);
+    };
+
+    const preAlerts = get().alerts;
+    let hasMatchingIndicatorAlert = false;
+    for (let i = 0; i < preAlerts.length; i += 1) {
+      if (matchesIndicatorAlert(preAlerts[i])) {
+        hasMatchingIndicatorAlert = true;
+        break;
+      }
+    }
+    if (!hasMatchingIndicatorAlert) return;
+
+    const nowMs = Date.now();
+    const lastCandle = candles[candles.length - 1];
+    const barMs = lastCandle.openTimeMs;
+    const currentPrice = lastCandle.close;
+    const triggeredDispatches: Array<{ alert: PriceAlertItem; detail?: string }> = [];
+
+    set((prev) => {
+      if (prev.isReplayActive) return prev;
+      let nextAlerts: PriceAlertItem[] | null = null;
+      let toastToTrigger: PriceAlertItem | null = null;
+
+      for (let i = 0; i < prev.alerts.length; i += 1) {
+        const alert = prev.alerts[i];
+        if (!matchesIndicatorAlert(alert)) continue;
+
+        const baseline = alertEvalBaselineMap.get(alert.id);
+        const prevBarMs = baseline?.lastEvaluatedBarMs ?? alert.lastEvaluatedBarMs;
+        // Bar-level dedup prevents intra-bar alert spam on `every_time` mode
+        if (prevBarMs === barMs && alert.triggeredAtMs && alert.triggeredAtMs >= barMs) {
+          continue;
+        }
+
+        const baselineVal = baseline?.lastEvaluatedIndicatorValue ?? alert.lastEvaluatedIndicatorValue;
+        const alertForEval =
+          baselineVal !== alert.lastEvaluatedIndicatorValue
+            ? { ...alert, lastEvaluatedIndicatorValue: baselineVal }
+            : alert;
+        const evaluation = evaluateIndicatorAlertCondition(alertForEval, candles);
+        if (evaluation.currentValue === null) continue;
+
+        alertEvalBaselineMap.set(alert.id, {
+          lastEvaluatedPrice: currentPrice,
+          lastEvaluatedBarMs: barMs,
+          lastEvaluatedIndicatorValue: evaluation.currentValue,
+          lastTriggeredAtMs: evaluation.triggered ? nowMs : baseline?.lastTriggeredAtMs,
+        });
+
+        if (evaluation.triggered) {
+          const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
+          const triggeredAlert: PriceAlertItem = {
+            ...alert,
+            status: nextStatus,
+            triggeredAtMs: nowMs,
+            updatedAtMs: nowMs,
+            lastEvaluatedPrice: currentPrice,
+            lastEvaluatedBarMs: barMs,
+            lastEvaluatedIndicatorValue: evaluation.currentValue,
+            message: alert.message || `${alert.displayName}: ${evaluation.detail}`,
+          };
+          if (!nextAlerts) {
+            nextAlerts = prev.alerts.slice();
+          }
+          nextAlerts[i] = triggeredAlert;
+          if (!toastToTrigger) {
+            toastToTrigger = triggeredAlert;
+          }
+          triggeredDispatches.push({ alert: triggeredAlert, detail: evaluation.detail });
+          if (alert.playSound) {
+            try {
+              alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+            } catch {}
+          }
+        }
+      }
+
+      if (!nextAlerts) return prev;
+      const bounded = capPriceAlerts(nextAlerts);
+      persistPriceAlerts(bounded);
+
+      return {
+        alerts: bounded,
+        activeTriggeredAlertToast: toastToTrigger ?? prev.activeTriggeredAlertToast,
+      };
+    });
+
+    if (triggeredDispatches.length > 0) {
+      const tgConfig = get().telegramAlertConfig;
+      for (const item of triggeredDispatches) {
+        void dispatchAlertNotifications(item.alert, currentPrice, tgConfig, item.detail);
+      }
+    }
+  },
+
+  addUnifiedAlert: (alert) => {
+    set((prev) => {
+      if (prev.unifiedAlerts.some((a) => a.id === alert.id)) {
+        return prev;
+      }
+      const updated = [alert, ...prev.unifiedAlerts].slice(0, 500);
+      return {
+        unifiedAlerts: updated,
+        activeUnifiedAlertToast: alert,
+      };
+    });
+  },
+
+  dismissUnifiedAlert: (alertId) => {
+    set((prev) => ({
+      unifiedAlerts: prev.unifiedAlerts.map((a) =>
+        a.id === alertId ? { ...a, lifecycleState: 'DISMISSED' as const } : a
+      ),
+      activeUnifiedAlertToast:
+        prev.activeUnifiedAlertToast?.id === alertId ? null : prev.activeUnifiedAlertToast,
+    }));
+  },
+
+  acknowledgeUnifiedAlert: (alertId) => {
+    set((prev) => ({
+      unifiedAlerts: prev.unifiedAlerts.map((a) =>
+        a.id === alertId ? { ...a, lifecycleState: 'ACKNOWLEDGED' as const } : a
+      ),
+    }));
+  },
+
+  clearAllUnifiedAlerts: () => {
+    set({ unifiedAlerts: [], activeUnifiedAlertToast: null });
+  },
+
+  navigateToAlertChart: (alert) => {
+    const symbolOrId = alert.instrumentId || alert.symbol;
+    get().setSelectedSymbol(symbolOrId);
+    get().dismissUnifiedAlert(alert.id);
+    set({ inspectedAlertEvent: alert });
+  },
+
+
+  setActiveWorkspace: (activeWorkspace) =>
+    set((prev) => {
+      if (activeWorkspace === 'options') {
+        const activeInst = prev.instruments.find((i) => i.id === prev.selectedInstrumentId);
+        const instProv = (activeInst?.dataProvider || '').toUpperCase();
+        const idAndSym = activeInst ? `${activeInst.id} ${activeInst.symbol} ${activeInst.providerSymbol || ''}`.toUpperCase() : '';
+        const isBse = idAndSym.includes('BSE:') || idAndSym.includes('SENSEX') || idAndSym.includes('BANKEX');
+        const isNse = Boolean(activeInst && (instProv === 'FYERS' || idAndSym.includes('NSE:')) && !isBse);
+
+        const cleanNse = isNse
+          ? (activeInst!.baseCurrency || activeInst!.symbol || 'NIFTY').toUpperCase().replace(/\s+/g, '')
+          : '';
+        const targetUnderlying = isNse
+          ? (cleanNse === 'NIFTY50' ? 'NIFTY' : cleanNse === 'NIFTYBANK' ? 'BANKNIFTY' : cleanNse || 'NIFTY')
+          : (prev.optionChainUnderlying || 'BTC').replace(/USDT|USD|B-|_/g, '').toUpperCase() || 'BTC';
+        const targetProvider = isNse
+          ? 'NSE'
+          : normalizeStoredOptionProvider(prev.optionChainProvider);
+
+        const existingOptTab = prev.chartTabs.find(
+          (t) =>
+            t.tabType === 'option-chain' &&
+            (t.optionChainUnderlying?.toUpperCase() === targetUnderlying ||
+              t.symbol?.toUpperCase() === targetUnderlying) &&
+            (normalizeStoredOptionProvider(t.optionChainProvider) === targetProvider),
+        );
+
+        let nextTabs = prev.chartTabs;
+        let nextActiveTabId = prev.activeTabId;
+        if (existingOptTab) {
+          nextActiveTabId = existingOptTab.id;
+        } else {
+          const newId = `tab-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const newTab: ChartTabItem = {
+            id: newId,
+            title: `Option Chain · ${targetUnderlying}`,
+            instrumentId: `OPTION:${targetUnderlying}`,
+            symbol: targetUnderlying,
+            timeframe: '1m',
+            chartType: 'candlestick',
+            tabType: 'option-chain',
+            optionChainUnderlying: targetUnderlying,
+            optionChainProvider: targetProvider,
+          };
+          nextTabs = [...prev.chartTabs, newTab];
+          nextActiveTabId = newId;
+        }
+        persistChartTabs(nextTabs, nextActiveTabId);
+
+        return {
+          activeWorkspace,
+          chartTabs: nextTabs,
+          activeTabId: nextActiveTabId,
+          optionChainProvider: targetProvider,
+          optionChainUnderlying: targetUnderlying,
+          ...(isNse ? { optionChainExpiry: '' } : {}),
+        };
+      }
+      if (activeWorkspace === 'scanner') {
+        const scannerCount = prev.chartTabs.filter((t) => t.tabType === 'scanner').length + 1;
+        const newId = `tab-scan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newTab: ChartTabItem = {
+          id: newId,
+          title: scannerCount === 1 ? 'Scanner' : `Scanner #${scannerCount}`,
+          instrumentId: 'SCANNER',
+          symbol: 'SCANNER',
+          timeframe: '1m',
+          chartType: 'candlestick',
+          tabType: 'scanner',
+        };
+        const nextTabs = [...prev.chartTabs, newTab];
+        persistChartTabs(nextTabs, newId);
+        return {
+          activeWorkspace,
+          chartTabs: nextTabs,
+          activeTabId: newId,
+        };
+      }
+      return { activeWorkspace };
+    }),
+  updateScannerPreferences: (partial) =>
+    set((prev) => {
+      const next = sanitizeScannerPreferences(
+        {
+          activeTool: partial.activeTool ?? prev.scannerPreferences.activeTool,
+          strikePicker: partial.strikePicker
+            ? { ...prev.scannerPreferences.strikePicker, ...partial.strikePicker }
+            : prev.scannerPreferences.strikePicker,
+          nseMovers: partial.nseMovers
+            ? { ...prev.scannerPreferences.nseMovers, ...partial.nseMovers }
+            : prev.scannerPreferences.nseMovers,
+          optionWalls: partial.optionWalls
+            ? { ...prev.scannerPreferences.optionWalls, ...partial.optionWalls }
+            : prev.scannerPreferences.optionWalls,
+          fiiDii: partial.fiiDii
+            ? { ...prev.scannerPreferences.fiiDii, ...partial.fiiDii }
+            : prev.scannerPreferences.fiiDii,
+          sectorRotation: partial.sectorRotation
+            ? { ...prev.scannerPreferences.sectorRotation, ...partial.sectorRotation }
+            : prev.scannerPreferences.sectorRotation,
+          foBuildup: partial.foBuildup
+            ? { ...prev.scannerPreferences.foBuildup, ...partial.foBuildup }
+            : prev.scannerPreferences.foBuildup,
+          delivery: partial.delivery
+            ? { ...prev.scannerPreferences.delivery, ...partial.delivery }
+            : prev.scannerPreferences.delivery,
+          foBan: partial.foBan
+            ? { ...prev.scannerPreferences.foBan, ...partial.foBan }
+            : prev.scannerPreferences.foBan,
+          eventCalendar: partial.eventCalendar
+            ? { ...prev.scannerPreferences.eventCalendar, ...partial.eventCalendar }
+            : prev.scannerPreferences.eventCalendar,
+          strategyPayoff: partial.strategyPayoff
+            ? { ...prev.scannerPreferences.strategyPayoff, ...partial.strategyPayoff }
+            : prev.scannerPreferences.strategyPayoff,
+          orderflow: partial.orderflow
+            ? { ...prev.scannerPreferences.orderflow, ...partial.orderflow }
+            : prev.scannerPreferences.orderflow,
+        },
+        prev.scannerPreferences,
+      );
+      persistScannerPreferences(next);
+      return { scannerPreferences: next };
+    }),
+
+
+  setScanners: (scanners) => set({ scanners }),
+
+  setScannerStatus: (status) =>
+    set((prev) => ({
+      scannerStatuses: {
+        ...prev.scannerStatuses,
+        [status.scanner_id]: status,
+      },
+    })),
+  setAllScannerStatuses: (statuses) =>
+    set(() => {
+      const map: Record<string, ScannerRuntimeStatus> = {};
+      for (const st of statuses) {
+        map[st.scanner_id] = st;
+      }
+      return { scannerStatuses: map };
+    }),
+
+  setSelectedScannerId: (selectedScannerId) => set({ selectedScannerId }),
+
+  setScannerConfigModalOpen: (isScannerConfigModalOpen) => set({ isScannerConfigModalOpen }),
+
+  setScannerConfigToEdit: (scannerConfigToEdit) => set({ scannerConfigToEdit }),
+
+  setInspectedAlertEvent: (inspectedAlertEvent) => set({ inspectedAlertEvent }),
+
+});

@@ -81,15 +81,57 @@ export default defineConfig(({ command }) => ({
       },
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('lucide-react')) return 'vendor-icons';
-            if (/[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/.test(id)) {
+          const normalized = id.replace(/\\/g, '/');
+          if (normalized.includes('vite/preload-helper') || normalized.includes('\0vite/preload-helper')) {
+            return 'vendor-react';
+          }
+          if (normalized.includes('/node_modules/')) {
+            if (normalized.includes('lucide-react')) return 'vendor-icons';
+            if (/\/node_modules\/(react|react-dom|scheduler)\//.test(normalized)) {
               return 'vendor-react';
             }
             return 'vendor-misc';
           }
-          if (id.includes('/src/chart-engine/') || id.includes('\\src\\chart-engine\\')) {
+          if (normalized.includes('/src/tv-engine/')) {
+            return 'tv-engine';
+          }
+          if (
+            normalized.includes('/src/services/trading/OptionPricingEngine') ||
+            normalized.includes('/src/services/trading/ExchangeSpecEngine') ||
+            normalized.includes('/src/services/trading/DualPaperAccounts') ||
+            normalized.includes('/src/services/trading/CoinDcxRealMath') ||
+            normalized.includes('/src/utils/marketHours') ||
+            normalized.includes('/src/utils/marketHolidays') ||
+            normalized.includes('/src/utils/timeframe') ||
+            normalized.includes('/src/utils/timezones') ||
+            normalized.includes('/src/utils/candle-merge') ||
+            normalized.includes('/src/utils/live-price')
+          ) {
+            return 'trading-core';
+          }
+          if (normalized.includes('/src/chart-engine/')) {
             return 'chart-engine';
+          }
+          if (
+            normalized.includes('/src/services/cloudSyncClient') ||
+            normalized.includes('/src/services/trading/MobilePaperBrokerEngine') ||
+            normalized.includes('/src/mobile/mobileMarketFeed') ||
+            normalized.includes('/src/mobile/webHistoryCache') ||
+            normalized.includes('/src/mobile/mobileTimeframeAlign') ||
+            normalized.includes('/src/mobile/mobileNativeBridge') ||
+            normalized.includes('/src/mobile/mobileTelemetry') ||
+            normalized.includes('/src/services/coindcxLiveClient')
+          ) {
+            return 'web-sync';
+          }
+          if (
+            normalized.includes('/src/mobile/MobileScreens') ||
+            normalized.includes('/src/mobile/MobileSettingsModals') ||
+            normalized.includes('/src/mobile/MobileCoinDcxConnectModal') ||
+            normalized.includes('/src/mobile/MobileCoinDcxLivePanel') ||
+            normalized.includes('/src/mobile/MobileOptionStrikeSheet')
+          ) {
+            return 'mobile-screens';
           }
         },
       },
