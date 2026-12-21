@@ -434,12 +434,60 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
       expect(Number(fpCanvas.dataset.footprintBars)).toBeGreaterThan(0);
       expect(getCanvasRenderedBubbles(bubCanvas).length).toBeGreaterThan(0);
     });
-    for (const b of getCanvasRenderedBubbles(bubCanvas)) {
+    // Regression check: canvases must lock 1:1 to plotAreaBounds (never stretched width:100% over right price scale)
+    const expectedBounds = zoomedInCtrl.getPlotAreaBounds();
+    expect(bubCanvas.dataset.plotAligned).toBe('true');
+    expect(fpCanvas.dataset.plotAligned).toBe('true');
+    expect(bubCanvas.style.left).toBe(`${Math.round(expectedBounds.left)}px`);
+    expect(bubCanvas.style.top).toBe(`${Math.round(expectedBounds.top)}px`);
+    expect(bubCanvas.style.width).toBe(`${Math.round(expectedBounds.width)}px`);
+    expect(bubCanvas.style.height).toBe(`${Math.round(expectedBounds.height)}px`);
+    expect(fpCanvas.style.width).toBe(`${Math.round(expectedBounds.width)}px`);
+    expect(fpCanvas.style.height).toBe(`${Math.round(expectedBounds.height)}px`);
+
+    const renderedBubbles = getCanvasRenderedBubbles(bubCanvas);
+    for (const b of renderedBubbles) {
       expect(Number.isFinite(b.x)).toBe(true);
       expect(Number.isFinite(b.y)).toBe(true);
       expect(Number.isFinite(b.radius)).toBe(true);
+      // Radius >= 9 ensures mobile volume bubbles always display readable labels (never blank circles)
+      expect(b.radius).toBeGreaterThanOrEqual(9);
     }
+    // Whale bubble X must align directly onto its containing candle's timeToCoordinate(openTimeSec)
+    const expectedLastCandleX = zoomedInCtrl.timeToCoordinate(Math.floor(lastCandle.openTimeMs / 1000));
+    const whaleBubble = renderedBubbles.find((b) => Math.abs(b.qty - 18.5) < 0.01);
+    expect(whaleBubble).toBeDefined();
+    expect(expectedLastCandleX).not.toBeNull();
+    expect(Math.abs((whaleBubble?.x ?? 0) - (expectedLastCandleX ?? 0))).toBeLessThanOrEqual(1);
     expect(screen.getByTestId('mobile-orderflow-badge').textContent).toContain('Footprint (EXACT)');
+
+    // Left Price Scale offset check: bounds.left > 0 must shift both overlay canvases cleanly
+    const leftScaleCtrl = {
+      ...zoomedInCtrl,
+      getPlotAreaBounds: () => ({ left: 54, top: 6, width: 310, height: 540 }),
+    } as unknown as CandlestickChartController;
+    rerender(
+      <MobileOrderflowOverlay
+        controller={leftScaleCtrl}
+        candles={candles}
+        instrumentId="BINANCE_SPOT:BTCUSDT"
+        symbol="BTCUSDT"
+        provider="BINANCE_SPOT"
+        timeframe="5m"
+        showVolumeBubbles={true}
+        showFootprint={true}
+        initialCloudWhales={cloudWhales}
+        initialCloudFootprint={[exactFpBar]}
+      />,
+    );
+    await waitFor(() => {
+      expect(bubCanvas.style.left).toBe('54px');
+      expect(bubCanvas.style.top).toBe('6px');
+      expect(bubCanvas.style.width).toBe('310px');
+      expect(bubCanvas.style.height).toBe('540px');
+      expect(fpCanvas.style.left).toBe('54px');
+      expect(fpCanvas.style.width).toBe('310px');
+    });
 
     // Zoomed-out Mobile chart (barSpacing = 12px -> compact POC + Delta micro-bars LOD)
     const zoomedOutCtrl = createMockMobileController(candles, 12);

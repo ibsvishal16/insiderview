@@ -54,6 +54,25 @@ export interface MobileFootprintBarView {
 const MOBILE_FP_MAX_LEVELS = 8;
 const MOBILE_FP_FONT = "'Inter', 'Segoe UI', -apple-system, Roboto, sans-serif";
 
+function syncCanvasPlotRect(
+  canvas: HTMLCanvasElement | null,
+  bounds: { left: number; top: number; width: number; height: number },
+): { cssW: number; cssH: number } {
+  const cssW = Math.max(1, Math.round(bounds.width));
+  const cssH = Math.max(1, Math.round(bounds.height));
+  if (!canvas) return { cssW, cssH };
+  const leftPx = `${Math.round(bounds.left)}px`;
+  const topPx = `${Math.round(bounds.top)}px`;
+  const widthPx = `${cssW}px`;
+  const heightPx = `${cssH}px`;
+  if (canvas.style.left !== leftPx) canvas.style.left = leftPx;
+  if (canvas.style.top !== topPx) canvas.style.top = topPx;
+  if (canvas.style.width !== widthPx) canvas.style.width = widthPx;
+  if (canvas.style.height !== heightPx) canvas.style.height = heightPx;
+  canvas.dataset.plotAligned = 'true';
+  return { cssW, cssH };
+}
+
 /**
  * Pure helper: builds compact quantized Bid×Ask levels for a single candle on Mobile.
  * Uses exact 30-day Cloud Footprint Archive levels when present; otherwise falls back to
@@ -409,6 +428,11 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
       const bounds = ctrl.getPlotAreaBounds();
       if (bounds.width <= 10 || bounds.height <= 10) return;
 
+      // Lock both overlay canvases 1:1 to the chart plot area so CSS pixels === backing bitmap
+      // pixels (never stretched across the right price scale or bottom time axis).
+      const { cssW: plotW, cssH: plotH } = syncCanvasPlotRect(fpCanvas, bounds);
+      syncCanvasPlotRect(bubCanvas, bounds);
+
       // 1. Mobile Footprint Canvas (Auto-LOD: Detailed Bid×Ask Ladder when zoomed in, POC + Delta Micro-Bars when zoomed out)
       if (fpCanvas) {
         if (!fpOn) {
@@ -416,11 +440,9 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           fpCanvas.dataset.footprintLod = 'off';
           clearCanvas(fpCanvas);
         } else {
-          const cssW = Math.max(1, Math.round(fpCanvas.clientWidth || bounds.width));
-          const cssH = Math.max(1, Math.round(fpCanvas.clientHeight || bounds.height));
           const dpr = Math.max(1, Math.min(2, typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1));
-          const devW = Math.round(cssW * dpr);
-          const devH = Math.round(cssH * dpr);
+          const devW = Math.round(plotW * dpr);
+          const devH = Math.round(plotH * dpr);
           if (fpCanvas.width !== devW) fpCanvas.width = devW;
           if (fpCanvas.height !== devH) fpCanvas.height = devH;
           const ctx = fpCanvas.getContext('2d');
@@ -444,7 +466,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
               const bar = barList[i];
               if (!bar) continue;
               const x = ctrl.timeToCoordinate(Math.floor(bar.openTimeMs / 1000));
-              if (x === null || !Number.isFinite(x) || x < -40 || x > bounds.width + 40) continue;
+              if (x === null || !Number.isFinite(x) || x < -40 || x > plotW + 40) continue;
               const fp = buildMobileFootprintBar(bar, fpMap.get(bar.openTimeMs));
               if (!fp) continue;
               visibleBars.push({ bar, x, fp });
@@ -459,7 +481,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
               }
               if (Number.isFinite(minStep)) barSpacing = minStep;
             } else if (visibleBars.length === 1) {
-              barSpacing = Math.max(36, bounds.width / 8);
+              barSpacing = Math.max(36, plotW / 8);
             }
 
             const detailedMode = barSpacing >= 34;
@@ -468,7 +490,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
 
             ctx.save();
             ctx.beginPath();
-            ctx.rect(0, 0, bounds.width, bounds.height);
+            ctx.rect(0, 0, plotW, plotH);
             ctx.clip();
 
             let maxAbsDelta = 1;
@@ -477,7 +499,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
               if (ad > maxAbsDelta) maxAbsDelta = ad;
             }
 
-            const deltaBaselineY = Math.max(24, bounds.height - 14);
+            const deltaBaselineY = Math.max(24, plotH - 14);
             const maxDeltaBarH = 18;
 
             for (let i = 0; i < visibleBars.length; i += 1) {
@@ -536,7 +558,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 ctx.fillStyle = fp.delta >= 0 ? '#4ADE80' : '#F87171';
-                ctx.fillText(`${dSign}${formatCompactBubbleValue(Math.abs(fp.delta))}`, x, bounds.height - 8);
+                ctx.fillText(`${dSign}${formatCompactBubbleValue(Math.abs(fp.delta))}`, x, plotH - 8);
               } else {
                 // Compact LOD: Crisp gold POC marker + bottom Delta micro-histogram
                 const pocY = ctrl.priceToCoordinate(fp.pocPrice);
@@ -562,7 +584,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
         if (!bubblesOn || candidates.length === 0) {
           drawBubblesToCanvas(
             bubCanvas,
-            { width: bounds.width, height: bounds.height },
+            { width: plotW, height: plotH },
             [],
             false,
             { shape: 'circle', whaleHighlight: true },
@@ -572,19 +594,20 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           const positioned = declutterAndPositionBubbles(candidates, {
             candles: barList,
             controller: ctrl,
-            plotBounds: { width: bounds.width, height: bounds.height },
+            plotBounds: { width: plotW, height: plotH },
             minQty: 0,
-            minRadius: 8,
-            maxRadius: 15,
+            minRadius: 9,
+            maxRadius: 16,
             maxVisibleBubbles: 70,
             sizeMode: 'proportional',
             cullOffscreen: true,
             precomputedIntervalMs: intervalMs,
             timeframe: tf,
+            marketContext: { instrumentId, symbol: _symbol, provider },
           });
           drawBubblesToCanvas(
             bubCanvas,
-            { width: bounds.width, height: bounds.height },
+            { width: plotW, height: plotH },
             positioned,
             true,
             {
@@ -638,9 +661,18 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
             scheduleDrawRef.current();
           })
         : () => {};
+      let ro: ResizeObserver | null = null;
+      const parentEl = bubblesCanvasRef.current?.parentElement ?? fpCanvasRef.current?.parentElement;
+      if (parentEl && typeof ResizeObserver !== 'undefined') {
+        ro = new ResizeObserver(() => {
+          scheduleDrawRef.current();
+        });
+        ro.observe(parentEl);
+      }
       return () => {
         unsubPaint();
         unsubRange();
+        ro?.disconnect();
         if (
           rafIdRef.current !== null &&
           typeof window !== 'undefined' &&
@@ -684,30 +716,44 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           .filter(Boolean)
           .join(' + ');
 
+    const initialBounds = controller.getPlotAreaBounds();
+    const initialPlotStyle: React.CSSProperties =
+      initialBounds && initialBounds.width > 10 && initialBounds.height > 10
+        ? {
+            position: 'absolute',
+            left: `${Math.round(initialBounds.left)}px`,
+            top: `${Math.round(initialBounds.top)}px`,
+            width: `${Math.max(1, Math.round(initialBounds.width))}px`,
+            height: `${Math.max(1, Math.round(initialBounds.height))}px`,
+            pointerEvents: 'none',
+          }
+        : {
+            position: 'absolute',
+            left: 0,
+            top: 0,
+            width: '100%',
+            height: '100%',
+            pointerEvents: 'none',
+          };
+
     return (
       <>
         <canvas
           ref={fpCanvasRef}
           data-testid="mobile-footprint-canvas"
+          data-plot-aligned="true"
           style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
+            ...initialPlotStyle,
             zIndex: 8,
-            pointerEvents: 'none',
           }}
         />
         <canvas
           ref={bubblesCanvasRef}
           data-testid="mobile-volume-bubbles-canvas"
+          data-plot-aligned="true"
           style={{
-            position: 'absolute',
-            inset: 0,
-            width: '100%',
-            height: '100%',
+            ...initialPlotStyle,
             zIndex: 9,
-            pointerEvents: 'none',
           }}
         />
         {badgeText && (

@@ -1120,7 +1120,16 @@ export async function captureMobileChartWithLevelsSnapshot(
   ctx.fillText(subLine, 12, 38, Math.max(120, totalW - 165));
   ctx.restore();
 
-  // 3. Composite all visible <canvas> elements from the chart stage (tv-engine + Volume Profile)
+  const bounds = controller?.getPlotAreaBounds();
+  const hasValidPlotBounds = Boolean(bounds && bounds.width > 40 && bounds.height > 40);
+  const boundsLeft = hasValidPlotBounds && bounds ? bounds.left : 0;
+  const boundsTop = hasValidPlotBounds && bounds ? bounds.top : 0;
+  const plotLeft = boundsLeft;
+  const plotRight = hasValidPlotBounds && bounds ? bounds.left + bounds.width : Math.max(120, totalW - 64);
+  const plotTop = HEADER_HEIGHT_PX + boundsTop;
+  const plotBottom = HEADER_HEIGHT_PX + (hasValidPlotBounds && bounds ? bounds.top + bounds.height : chartH - 26);
+
+  // 3. Composite all visible <canvas> elements from the chart stage (tv-engine + Volume Profile + Orderflow)
   const scanRoot = chartMainEl ?? chartHostEl;
   const baseLeft = hostRect?.left ?? mainRect?.left ?? 0;
   const baseTop = hostRect?.top ?? mainRect?.top ?? 0;
@@ -1130,10 +1139,22 @@ export async function captureMobileChartWithLevelsSnapshot(
     for (const srcCanvas of canvases) {
       if (srcCanvas.width === 0 || srcCanvas.height === 0) continue;
       const r = srcCanvas.getBoundingClientRect();
-      const drawX = r.width > 0 ? r.left - baseLeft : 0;
-      const drawY = HEADER_HEIGHT_PX + (r.height > 0 ? r.top - baseTop : 0);
-      const drawW = r.width > 0 ? r.width : chartW;
-      const drawH = r.height > 0 ? r.height : chartH;
+      const isPlotAligned = srcCanvas.dataset?.plotAligned === 'true';
+      let drawX: number;
+      let drawY: number;
+      let drawW: number;
+      let drawH: number;
+      if (isPlotAligned && hasValidPlotBounds && bounds) {
+        drawX = Math.round(boundsLeft);
+        drawY = HEADER_HEIGHT_PX + Math.round(boundsTop);
+        drawW = Math.max(1, Math.round(bounds.width));
+        drawH = Math.max(1, Math.round(bounds.height));
+      } else {
+        drawX = r.width > 0 ? r.left - baseLeft : 0;
+        drawY = HEADER_HEIGHT_PX + (r.height > 0 ? r.top - baseTop : 0);
+        drawW = r.width > 0 ? r.width : chartW;
+        drawH = r.height > 0 ? r.height : chartH;
+      }
       try {
         ctx.drawImage(srcCanvas, drawX, drawY, drawW, drawH);
       } catch {
@@ -1141,14 +1162,6 @@ export async function captureMobileChartWithLevelsSnapshot(
       }
     }
   }
-
-  const bounds = controller?.getPlotAreaBounds();
-  const boundsLeft = bounds && bounds.width > 40 ? bounds.left : 0;
-  const boundsTop = bounds && bounds.height > 40 ? bounds.top : 0;
-  const plotLeft = boundsLeft;
-  const plotRight = bounds && bounds.width > 40 ? bounds.left + bounds.width : Math.max(120, totalW - 64);
-  const plotTop = HEADER_HEIGHT_PX + boundsTop;
-  const plotBottom = HEADER_HEIGHT_PX + (bounds && bounds.height > 40 ? bounds.top + bounds.height : chartH - 26);
 
   const occupiedLeftYs: number[] = [];
   const occupiedRightYs: number[] = [];

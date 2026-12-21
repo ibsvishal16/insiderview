@@ -6,7 +6,10 @@ import {
   buildPeriodicBreaks,
   extractPeriodAnchorOpens,
   formatPriceLevel,
+  getMarketPeriodKeys,
+  getOrBuildPeriodBoundaryIndex,
   getUtcPeriodKeys,
+  resolvePeriodMarketMode,
   sanitizeChartSettings,
 } from '../chart-engine';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
@@ -735,6 +738,322 @@ describe('Period Separators Engine & Settings', () => {
         fireEvent.click(btnMonthBreak);
       });
       expect(useAppStore.getState().chartSettings.showMonthBreak).toBe(true);
+    });
+  });
+
+  describe('Deep Audit Regressions: Rollover Accuracy, Stale Anchors, Forex NY, NSE IST & Caching', () => {
+    const makeCandle = (
+      symbol: string,
+      timeframe: string,
+      openTimeMs: number,
+      open: number,
+    ): CanonicalCandle => ({
+      symbol,
+      timeframe,
+      openTimeMs,
+      open,
+      high: open + 25,
+      low: open - 25,
+      close: open + 5,
+      volume: 100,
+      isComplete: true,
+      source: 'TEST',
+      ingestedAt: new Date(openTimeMs).toISOString(),
+    });
+
+    it('matches native Date UTC day/week/month keys across leap years and year boundaries with zero Date allocations', () => {
+      const sampleTimestamps = [
+        Date.UTC(1970, 0, 1, 0, 0, 0),
+        Date.UTC(2024, 1, 28, 23, 59, 0),
+        Date.UTC(2024, 1, 29, 0, 0, 0), // leap day
+        Date.UTC(2024, 2, 1, 0, 0, 0),
+        Date.UTC(2026, 9, 31, 23, 0, 0),
+        Date.UTC(2026, 10, 1, 0, 0, 0),
+        Date.UTC(2026, 11, 20, 23, 59, 0), // Sunday
+        Date.UTC(2026, 11, 21, 0, 0, 0), // Monday
+        Date.UTC(2026, 11, 31, 23, 59, 0),
+        Date.UTC(2027, 0, 1, 0, 0, 0),
+      ];
+      for (const ts of sampleTimestamps) {
+        const d = new Date(ts);
+        const expectedDay = Math.floor(ts / 86_400_000);
+        const expectedDowMon0 = (d.getUTCDay() + 6) % 7;
+        const expectedWeek = expectedDay - expectedDowMon0;
+        const expectedMonth = d.getUTCFullYear() * 12 + d.getUTCMonth();
+
+        const fast = getUtcPeriodKeys(ts);
+        expect(fast.dayKey).toBe(expectedDay);
+        expect(fast.weekKey).toBe(expectedWeek);
+        expect(fast.monthKey).toBe(expectedMonth);
+      }
+    });
+
+    it('rejects stale 1D anchorOpens (last week/yesterday) on live Monday intraday chart while preserving valid same-month MO', () => {
+      // Stale 1D candles ending Sunday Dec 20, 2026 (week of Mon Dec 14)
+      const dec1Ms = Date.UTC(2026, 11, 1, 0, 0, 0);
+      const staleDaily: CanonicalCandle[] = [];
+      for (let d = 0; d < 20; d++) {
+        staleDaily.push(makeCandle('BTCUSDT', '1D', dec1Ms + d * 86_400_000, 80000 + d * 100));
+      }
+      const staleAnchors = extractPeriodAnchorOpens(staleDaily, {
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE',
+      });
+      // Confirm stale anchors point to Mon Dec 14 (day idx 13 -> 81300) and Sun Dec 20 (day idx 19 -> 81900)
+      expect(staleAnchors.weekOpen).toBe(81300);
+      expect(staleAnchors.dayOpen).toBe(81900);
+      expect(staleAnchors.monthOpen).toBe(80000);
+
+      // Live 4h candles already into Monday Dec 21, 2026 (Dec 19 .. Dec 21 12:00 UTC)
+      const dec19Ms = Date.UTC(2026, 11, 19, 0, 0, 0);
+      const monDec21Ms = Date.UTC(2026, 11, 21, 0, 0, 0);
+      const live4h: CanonicalCandle[] = [];
+      for (let h = 0; h <= 60; h += 4) {
+        const t = dec19Ms + h * 3_600_000;
+        live4h.push(makeCandle('BTCUSDT', '4h', t, t === monDec21Ms ? 88888 : 85000 + h));
+      }
+
+      const res = buildPeriodSeparators({
+        candles: live4h,
+        timeframe: '4h',
+        plotWidth: 1000,
+        plotHeight: 600,
+        pricePrecision: 2,
+        anchorOpens: staleAnchors,
+        marketContext: { symbol: 'BTCUSDT', provider: 'BINANCE' },
+        timeToCoordinate: (tSec) => {
+          const offset = tSec - Math.floor(dec19Ms / 1000);
+          return (offset / (60 * 3600)) * 1000;
+        },
+        priceToCoordinate: () => 250,
+      });
+
+      // Week & Day MUST mark Monday Dec 21 (88888), NOT stale Dec 14 (81300) or Dec 20 (81900)!
+      const weekVert = res.verticalSeparators.find((v) => v.kind === 'week');
+      const dayVert = res.verticalSeparators.find((v) => v.kind === 'day');
+      const monthVert = res.verticalSeparators.find((v) => v.kind === 'month');
+      expect(weekVert?.timeMs).toBe(monDec21Ms);
+      expect(dayVert?.timeMs).toBe(monDec21Ms);
+      expect(monthVert).toBeUndefined(); // Dec 1 is before candles[0]
+
+      const wo = res.openLevels.find((l) => l.kind === 'WO');
+      const doLvl = res.openLevels.find((l) => l.kind === 'DO');
+      const mo = res.openLevels.find((l) => l.kind === 'MO');
+      expect(wo?.price).toBe(88888);
+      expect(doLvl?.price).toBe(88888);
+      // Same-month Dec 1 MO from 1D anchor IS still valid and spans from x=0
+      expect(mo?.price).toBe(80000);
+      expect(mo?.startX).toBe(0);
+    });
+
+    it('marks Forex NY 17:00 rollover accurately for EST (Sun 22:00 UTC) and EDT (Sun 21:00 UTC) across intraday, 1D, and Periodic Breaks', () => {
+      const fxCtx = {
+        instrumentId: 'EXNESS:XAUUSD',
+        symbol: 'XAUUSD',
+        provider: 'EXNESS_API',
+      };
+      expect(resolvePeriodMarketMode(fxCtx)).toBe('FOREX_NY');
+
+      // EST winter: Fri Dec 18 20:00..21:00 UTC -> Weekend -> Sun Dec 20 22:00 UTC (NY Mon open!) -> Mon Dec 21 00:00..04:00 UTC
+      const sunEstOpenMs = Date.UTC(2026, 11, 20, 22, 0, 0);
+      const monUtcMidMs = Date.UTC(2026, 11, 21, 0, 0, 0);
+      const estCandles: CanonicalCandle[] = [
+        makeCandle('XAUUSD', '1h', Date.UTC(2026, 11, 18, 20, 0, 0), 2610),
+        makeCandle('XAUUSD', '1h', Date.UTC(2026, 11, 18, 21, 0, 0), 2612),
+        makeCandle('XAUUSD', '1h', sunEstOpenMs, 2635.5), // True Forex Week Open!
+        makeCandle('XAUUSD', '1h', Date.UTC(2026, 11, 20, 23, 0, 0), 2638),
+        makeCandle('XAUUSD', '1h', monUtcMidMs, 2642),
+        makeCandle('XAUUSD', '1h', Date.UTC(2026, 11, 21, 1, 0, 0), 2644),
+      ];
+
+      const coordBySec = new Map<number, number>(
+        estCandles.map((c, idx) => [Math.floor(c.openTimeMs / 1000), 100 + idx * 80]),
+      );
+
+      const estRes = buildPeriodSeparators({
+        candles: estCandles,
+        timeframe: '1h',
+        plotWidth: 1000,
+        plotHeight: 600,
+        pricePrecision: 2,
+        marketContext: fxCtx,
+        timeToCoordinate: (sec) => coordBySec.get(sec) ?? null,
+        priceToCoordinate: () => 200,
+      });
+
+      const estWeekVert = estRes.verticalSeparators.find((v) => v.kind === 'week');
+      const estWo = estRes.openLevels.find((l) => l.kind === 'WO');
+      expect(estWeekVert?.timeMs).toBe(sunEstOpenMs);
+      expect(estWeekVert?.x).toBe(260.5); // Exact x of Sun 22:00 UTC candle (idx 2)
+      expect(estWo?.price).toBe(2635.5);
+
+      const estBreaks = buildPeriodicBreaks({
+        candles: estCandles,
+        plotWidth: 1000,
+        plotHeight: 600,
+        marketContext: fxCtx,
+        showDayBreak: true,
+        dayBreakColor: '#F23645',
+        dayBreakWidth: 1,
+        dayBreakStyle: 'dashed',
+        showWeekBreak: true,
+        weekBreakColor: '#089981',
+        weekBreakWidth: 1,
+        weekBreakStyle: 'dashed',
+        showMonthBreak: false,
+        monthBreakColor: '#2962FF',
+        monthBreakWidth: 1,
+        monthBreakStyle: 'dashed',
+        timeToCoordinate: (sec) => coordBySec.get(sec) ?? null,
+      });
+      const fxWeekBreaks = estBreaks.filter((b) => b.kind === 'week');
+      const fxDayBreaks = estBreaks.filter((b) => b.kind === 'day');
+      expect(fxWeekBreaks.length).toBe(1);
+      expect(fxWeekBreaks[0].timeMs).toBe(sunEstOpenMs);
+      expect(fxDayBreaks.length).toBe(1); // Mon 00:00 UTC is NOT a new NY day!
+      expect(fxDayBreaks[0].timeMs).toBe(sunEstOpenMs);
+
+      // EDT summer: Sun Jul 5, 2026 21:00 UTC is NY Mon open!
+      const sunEdtOpenMs = Date.UTC(2026, 6, 5, 21, 0, 0);
+      const edtCandles: CanonicalCandle[] = [
+        makeCandle('EURUSD', '1h', Date.UTC(2026, 6, 3, 20, 0, 0), 1.081),
+        makeCandle('EURUSD', '1h', sunEdtOpenMs, 1.0845),
+        makeCandle('EURUSD', '1h', Date.UTC(2026, 6, 6, 0, 0, 0), 1.086),
+      ];
+      const edtRes = buildPeriodSeparators({
+        candles: edtCandles,
+        timeframe: '1h',
+        plotWidth: 1000,
+        plotHeight: 600,
+        pricePrecision: 4,
+        marketContext: 'EXNESS:EURUSD',
+        timeToCoordinate: () => 300,
+        priceToCoordinate: () => 250,
+      });
+      expect(edtRes.verticalSeparators.find((v) => v.kind === 'week')?.timeMs).toBe(sunEdtOpenMs);
+      expect(edtRes.openLevels.find((l) => l.kind === 'WO')?.price).toBe(1.0845);
+
+      // Forex 1D bars stamped at 22:00 UTC (Sun Dec 20 22:00 = Mon bar, Mon Dec 21 22:00 = Tue bar)
+      const fxDaily22Utc: CanonicalCandle[] = [
+        makeCandle('XAUUSD', '1D', Date.UTC(2026, 11, 17, 22, 0, 0), 2600), // Fri Dec 18
+        makeCandle('XAUUSD', '1D', Date.UTC(2026, 11, 20, 22, 0, 0), 2635.5), // Mon Dec 21
+        makeCandle('XAUUSD', '1D', Date.UTC(2026, 11, 21, 22, 0, 0), 2650), // Tue Dec 22
+      ];
+      const fxAnchors = extractPeriodAnchorOpens(fxDaily22Utc, fxCtx);
+      // Week Open MUST be Monday (2635.5), NOT shifted +1 day to Tuesday (2650)!
+      expect(fxAnchors.weekOpen).toBe(2635.5);
+      expect(fxAnchors.weekOpenTimeSec).toBe(Math.floor(Date.UTC(2026, 11, 20, 22, 0, 0) / 1000));
+    });
+
+    it('marks Indian NSE/FYERS IST weeks accurately and locks vertical line X onto plotted 09:15 IST candle instead of 00:00 UTC 1D anchor', () => {
+      const nseCtx = {
+        instrumentId: 'FYERS:NSE:NIFTY50-INDEX',
+        symbol: 'NIFTY50-INDEX',
+        provider: 'FYERS',
+      };
+      expect(resolvePeriodMarketMode(nseCtx)).toBe('INDIA_IST');
+
+      // NSE 1D bars stamped at 00:00 IST (18:30 UTC previous day)
+      const fri1dIstMs = Date.UTC(2026, 11, 17, 18, 30, 0); // Fri Dec 18 00:00 IST
+      const mon1dIstMs = Date.UTC(2026, 11, 20, 18, 30, 0); // Mon Dec 21 00:00 IST
+      const tue1dIstMs = Date.UTC(2026, 11, 21, 18, 30, 0); // Tue Dec 22 00:00 IST
+      const nseDaily: CanonicalCandle[] = [
+        makeCandle('NIFTY50-INDEX', '1D', fri1dIstMs, 24100),
+        makeCandle('NIFTY50-INDEX', '1D', mon1dIstMs, 24320),
+        makeCandle('NIFTY50-INDEX', '1D', tue1dIstMs, 24450),
+      ];
+      const nseAnchors = extractPeriodAnchorOpens(nseDaily, nseCtx);
+      // Mon 00:00 IST (Sun 18:30 UTC) MUST be recognized as Monday Week Open (NOT shifted to Tuesday!)
+      expect(nseAnchors.weekOpen).toBe(24320);
+      expect(nseAnchors.dayOpen).toBe(24450);
+
+      // NSE 15m intraday bars: Fri 15:15 IST (09:45 UTC) -> Mon 09:15 IST (03:45 UTC) -> Tue 09:15 IST
+      const fri1515Ms = Date.UTC(2026, 11, 18, 9, 45, 0);
+      const mon0915Ms = Date.UTC(2026, 11, 21, 3, 45, 0);
+      const tue0915Ms = Date.UTC(2026, 11, 22, 3, 45, 0);
+      const nseIntraday: CanonicalCandle[] = [
+        makeCandle('NIFTY50-INDEX', '15m', fri1515Ms, 24150),
+        makeCandle('NIFTY50-INDEX', '15m', mon0915Ms, 24320),
+        makeCandle('NIFTY50-INDEX', '15m', tue0915Ms, 24450),
+      ];
+
+      // Strictly only returns coordinates for actual plotted intraday timestamps (NOT 1D 18:30 UTC!)
+      const exactPlottedCoords = new Map<number, number>([
+        [Math.floor(fri1515Ms / 1000), 200],
+        [Math.floor(mon0915Ms / 1000), 420],
+        [Math.floor(tue0915Ms / 1000), 680],
+      ]);
+
+      const nseRes = buildPeriodSeparators({
+        candles: nseIntraday,
+        timeframe: '15m',
+        plotWidth: 1000,
+        plotHeight: 600,
+        pricePrecision: 2,
+        anchorOpens: nseAnchors,
+        marketContext: nseCtx,
+        timeToCoordinate: (sec) => exactPlottedCoords.get(sec) ?? null,
+        priceToCoordinate: () => 300,
+      });
+
+      const weekVert = nseRes.verticalSeparators.find((v) => v.kind === 'week');
+      const dayVert = nseRes.verticalSeparators.find((v) => v.kind === 'day');
+      const wo = nseRes.openLevels.find((l) => l.kind === 'WO');
+      const doLvl = nseRes.openLevels.find((l) => l.kind === 'DO');
+
+      expect(weekVert?.timeMs).toBe(mon0915Ms);
+      expect(weekVert?.x).toBe(420.5);
+      expect(wo?.startX).toBe(420);
+      expect(wo?.price).toBe(24320);
+      expect(dayVert?.timeMs).toBe(tue0915Ms);
+      expect(dayVert?.x).toBe(680.5);
+      expect(doLvl?.startX).toBe(680);
+    });
+
+    it('never draws fake Week or Month lines on mid-week candles[0] when no 1D anchor is available', () => {
+      // Intraday 15m chart starting Wednesday Dec 16, 2026 10:00 UTC -> Thu Dec 17 12:00 UTC
+      const wedMs = Date.UTC(2026, 11, 16, 10, 0, 0);
+      const thuMs = Date.UTC(2026, 11, 17, 0, 0, 0);
+      const midWeekCandles: CanonicalCandle[] = [];
+      for (let i = 0; i < 100; i++) {
+        midWeekCandles.push(makeCandle('BTCUSDT', '15m', wedMs + i * 15 * 60_000, 90000 + i));
+      }
+
+      const res = buildPeriodSeparators({
+        candles: midWeekCandles,
+        timeframe: '15m',
+        plotWidth: 1000,
+        plotHeight: 600,
+        pricePrecision: 2,
+        timeToCoordinate: () => 400,
+        priceToCoordinate: () => 250,
+      });
+
+      // Only Day crossed a true boundary (Wed -> Thu 00:00 UTC); Week & Month must NOT draw fake Wed lines!
+      expect(res.verticalSeparators.map((v) => v.kind)).toEqual(['day']);
+      expect(res.verticalSeparators[0].timeMs).toBe(thuMs);
+      expect(res.openLevels.map((l) => l.kind)).toEqual(['DO']);
+    });
+
+    it('caches WeakMap boundary index across pan/zoom calls and invalidates automatically on in-place candle mutation', () => {
+      const baseMs = Date.UTC(2026, 11, 14, 0, 0, 0); // Monday
+      const arr: CanonicalCandle[] = [
+        makeCandle('BTCUSDT', '1D', baseMs, 85000),
+        makeCandle('BTCUSDT', '1D', baseMs + 86_400_000, 86000),
+      ];
+
+      const idx1 = getOrBuildPeriodBoundaryIndex(arr, 'CRYPTO_UTC');
+      const idx2 = getOrBuildPeriodBoundaryIndex(arr, 'CRYPTO_UTC');
+      expect(idx1).not.toBeNull();
+      expect(idx2).toBe(idx1); // Exact same cached object reference (O(1) hit)
+
+      // Mutate in place (push next week's Monday candle)
+      const nextMonMs = baseMs + 7 * 86_400_000;
+      arr.push(makeCandle('BTCUSDT', '1D', nextMonMs, 89000));
+      const idx3 = getOrBuildPeriodBoundaryIndex(arr, 'CRYPTO_UTC');
+      expect(idx3).not.toBe(idx1);
+      expect(idx3?.weekBoundaries.length).toBe(2);
+      expect(idx3?.latestKeys.weekKey).toBe(getMarketPeriodKeys(nextMonMs, 'CRYPTO_UTC').weekKey);
     });
   });
 });

@@ -12,7 +12,11 @@ import {
   buildPeriodSeparators,
   buildPeriodicBreaks,
   extractPeriodAnchorOpens,
+  getMarketPeriodKeys,
+  getOrBuildPeriodBoundaryIndex,
+  resolvePeriodMarketMode,
   type PeriodAnchorOpens,
+  type PeriodMarketContext,
   computeIndicatorSeries,
   getDefaultDrawingStyleForTool,
   isDrawingVisibleOnTimeframe,
@@ -333,7 +337,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     () => useAppStore.getState().chartSettings.autoScale !== false,
   );
   const [footprintVersion, setFootprintVersion] = useState(0);
-  const [periodAnchorOpens, setPeriodAnchorOpens] = useState<PeriodAnchorOpens>({});
+  const [periodAnchorState, setPeriodAnchorState] = useState<{
+    ownerKey: string;
+    opens: PeriodAnchorOpens;
+  }>({ ownerKey: '', opens: {} });
   const intrabar1mAttemptedAtRef = useRef<Map<string, number>>(new Map());
   const periodAnchorAttemptAtRef = useRef<Map<string, number>>(new Map());
   const periodAnchorCacheRef = useRef<Map<string, PeriodAnchorOpens>>(new Map());
@@ -1450,27 +1457,70 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
   }, [isReplayActive]);
 
+  const periodMarketContext = useMemo<PeriodMarketContext>(
+    () => ({
+      symbol: selectedSymbol,
+      instrumentId: effectiveInstrumentId,
+      provider: activeInstrument?.dataProvider ?? selectedExchange,
+      assetCategory: activeInstrument?.assetCategory,
+    }),
+    [
+      selectedSymbol,
+      effectiveInstrumentId,
+      activeInstrument?.dataProvider,
+      activeInstrument?.assetCategory,
+      selectedExchange,
+    ],
+  );
+  const periodMarketMode = useMemo(
+    () => resolvePeriodMarketMode(periodMarketContext),
+    [periodMarketContext],
+  );
+  const periodAnchorOwnerKey = `${(effectiveInstrumentId || selectedSymbol).trim().toUpperCase()}::${periodMarketMode}::v${providerConfigVersion}`;
+  const latestPeriodSignature = useMemo(() => {
+    if (candles.length === 0) return '';
+    const last = candles[candles.length - 1];
+    if (!last || !Number.isFinite(last.openTimeMs)) return '';
+    const keys = getMarketPeriodKeys(last.openTimeMs, periodMarketMode);
+    return `${keys.dayKey}:${keys.weekKey}:${keys.monthKey}`;
+  }, [candles, periodMarketMode]);
+  const activePeriodAnchorOpens =
+    !isReplayActive && periodAnchorState.ownerKey === periodAnchorOwnerKey
+      ? periodAnchorState.opens
+      : undefined;
+
   // 2a. Derive Daily (1D) anchor opens locally when already viewing 1D candles (never triggers REST)
   useEffect(() => {
-    if (!chartSettings.showPeriodSeparators) return;
+    if (!chartSettings.showPeriodSeparators || isReplayActive) return;
     if (activeTimeframe === '1D' && candles.length > 0) {
-      setPeriodAnchorOpens(extractPeriodAnchorOpens(candles));
+      const derived = extractPeriodAnchorOpens(candles, periodMarketMode);
+      const reqKey = `${periodAnchorOwnerKey}::${latestPeriodSignature}`;
+      periodAnchorCacheRef.current.set(reqKey, derived);
+      setPeriodAnchorState({ ownerKey: periodAnchorOwnerKey, opens: derived });
     }
-  }, [chartSettings.showPeriodSeparators, activeTimeframe, candles]);
+  }, [
+    chartSettings.showPeriodSeparators,
+    isReplayActive,
+    activeTimeframe,
+    candles,
+    periodMarketMode,
+    periodAnchorOwnerKey,
+    latestPeriodSignature,
+  ]);
 
-  // 2a-bis. Fetch Daily (1D) anchor opens once per instrument/timeframe/config change (never on live ticks)
+  // 2a-bis. Fetch Daily (1D) anchor opens once per instrument/period-rollover/config change (never on live ticks)
   useEffect(() => {
-    if (!chartSettings.showPeriodSeparators) return;
+    if (!chartSettings.showPeriodSeparators || isReplayActive) return;
     if (activeTimeframe === '1D') return;
     if (!window.insiderview?.candles || connectionState !== 'CONNECTED') return;
 
     let isCancelled = false;
     const targetSymbol = selectedSymbol;
     const targetInstId = effectiveInstrumentId;
-    const anchorReqKey = `${(targetInstId || targetSymbol).trim().toUpperCase()}::v${providerConfigVersion}`;
+    const anchorReqKey = `${periodAnchorOwnerKey}::${latestPeriodSignature}`;
     const cachedAnchors = periodAnchorCacheRef.current.get(anchorReqKey);
     if (cachedAnchors) {
-      setPeriodAnchorOpens(cachedAnchors);
+      setPeriodAnchorState({ ownerKey: periodAnchorOwnerKey, opens: cachedAnchors });
       return;
     }
     const lastAttemptMs = periodAnchorAttemptAtRef.current.get(anchorReqKey);
@@ -1485,13 +1535,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         symbol: targetSymbol,
         timeframe: '1D',
         limit: 60,
-        autoBackfill: false,
+        autoBackfill: true,
       })
       .then((res) => {
         if (!isCancelled && res?.candles && res.candles.length > 0) {
-          const derived = extractPeriodAnchorOpens(res.candles);
+          const derived = extractPeriodAnchorOpens(res.candles, periodMarketMode);
           periodAnchorCacheRef.current.set(anchorReqKey, derived);
-          setPeriodAnchorOpens(derived);
+          setPeriodAnchorState({ ownerKey: periodAnchorOwnerKey, opens: derived });
         }
       })
       .catch(() => {
@@ -1503,11 +1553,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     };
   }, [
     chartSettings.showPeriodSeparators,
+    isReplayActive,
     effectiveInstrumentId,
     selectedSymbol,
     activeTimeframe,
     connectionState,
     providerConfigVersion,
+    periodMarketMode,
+    periodAnchorOwnerKey,
+    latestPeriodSignature,
   ]);
 
 
@@ -3664,18 +3718,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       return [];
     }
     const controller = controllerRef.current;
+    const index = getOrBuildPeriodBoundaryIndex(candles, periodMarketMode);
+    if (!index || index.dayBoundaries.length < 2) {
+      return [];
+    }
+    const maxW = plotBounds.width || 4000;
     const xs: number[] = [];
-    let prevDay = Math.floor(candles[0].openTimeMs / 86_400_000);
-    for (let i = 1; i < candles.length; i++) {
-      const c = candles[i];
-      if (!isValidCanonicalCandle(c)) continue;
-      const day = Math.floor(c.openTimeMs / 86_400_000);
-      if (day !== prevDay) {
-        prevDay = day;
-        const pt = controller.pointToCoordinate(Math.floor(c.openTimeMs / 1000), c.close);
-        if (pt && Number.isFinite(pt.x) && pt.x >= 0 && pt.x <= (plotBounds.width || 4000)) {
-          xs.push(pt.x);
-        }
+    for (let i = 1; i < index.dayBoundaries.length; i++) {
+      const b = index.dayBoundaries[i];
+      const x = controller.timeToCoordinate(b.timeSec);
+      if (x !== null && Number.isFinite(x) && x >= 0 && x <= maxW) {
+        xs.push(Math.round(x) + 0.5);
       }
     }
     return xs;
@@ -3692,7 +3745,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       plotWidth: plotBounds.width || 2000,
       plotHeight: plotBounds.height || 1000,
       pricePrecision: effectivePrecision,
-      anchorOpens: periodAnchorOpens,
+      anchorOpens: activePeriodAnchorOpens,
+      marketContext: periodMarketMode,
       showMonthVertical: chartSettings.showMonthVertical,
       showMonthHorizontal: chartSettings.showMonthHorizontal,
       showWeekVertical: chartSettings.showWeekVertical,
@@ -3720,6 +3774,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       candles,
       plotWidth: plotBounds.width || 2000,
       plotHeight: plotBounds.height || 1000,
+      marketContext: periodMarketMode,
       showDayBreak: chartSettings.showDayBreak,
       dayBreakColor: chartSettings.dayBreakColor,
       dayBreakWidth: chartSettings.dayBreakWidth,
@@ -4202,39 +4257,73 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 data-testid={`periodic-break-${b.kind}`}
               />
             ))}
-            {chartSettings.showPeriodSeparators && (
-              <>
-                {periodSeparatorsData.verticalSeparators.map((sep) => (
-                  <g key={sep.id} data-testid={`period-separator-${sep.kind}`}>
-                    <line
-                      x1={sep.x}
-                      y1={0}
-                      x2={sep.x}
-                      y2={plotBounds.height > 0 ? plotBounds.height : 2000}
-                      stroke={sep.color}
-                      strokeWidth={sep.strokeWidth}
-                      strokeDasharray={sep.dashArray || undefined}
-                      strokeOpacity={0.75}
-                    />
-                    <text
-                      x={sep.x + 4}
-                      y={18}
-                      fill={sep.color}
-                      fontSize={10}
-                      fontWeight={600}
-                      fontFamily="var(--font-ui)"
-                      opacity={0.9}
-                      pointerEvents="none"
-                    >
-                      {sep.kind.toUpperCase()}
-                    </text>
-                  </g>
-                ))}
-                {periodSeparatorsData.openLevels.map((lvl) => {
-                  const badgeWidth = Math.max(76, lvl.label.length * 7 + 14);
-                  // Place label on the right side of the chart, vertically centered on the line
-                  const badgeX = Math.max(8, (plotBounds.width || 800) - badgeWidth - 16);
-                  return (
+            {chartSettings.showPeriodSeparators && (() => {
+              const effPlotW = plotBounds.width > 0 ? plotBounds.width : 800;
+              const effPlotH = plotBounds.height > 0 ? plotBounds.height : 2000;
+
+              // Stagger coincident vertical separator labels (e.g., Monday the 1st of month)
+              const placedVertLabels: Array<{ x: number; y: number }> = [];
+              const vertItems = periodSeparatorsData.verticalSeparators.map((sep) => {
+                const flipLeft = sep.x > effPlotW - 52;
+                let labelY = 16;
+                for (let tries = 0; tries < 4; tries++) {
+                  const collides = placedVertLabels.some(
+                    (p) => Math.abs(p.x - sep.x) < 48 && Math.abs(p.y - labelY) < 12,
+                  );
+                  if (!collides) break;
+                  labelY += 14;
+                }
+                placedVertLabels.push({ x: sep.x, y: labelY });
+                return { sep, labelY, flipLeft };
+              });
+
+              // Keep every horizontal open line at exact lvl.y, while de-overlapping right-side
+              // pill badges when WO === DO (e.g., every Monday) or MO === WO.
+              const placedBadgeYs: number[] = [];
+              const levelItems = periodSeparatorsData.openLevels.map((lvl) => {
+                const badgeWidth = Math.max(76, lvl.label.length * 7 + 14);
+                const badgeX = Math.max(8, effPlotW - badgeWidth - 16);
+                let badgeY = lvl.y;
+                for (let tries = 0; tries < 6; tries++) {
+                  const colliding = placedBadgeYs.find((py) => Math.abs(py - badgeY) < 22);
+                  if (colliding === undefined) break;
+                  const preferDown = colliding + 22 <= effPlotH - 14;
+                  badgeY = preferDown ? colliding + 22 : Math.max(14, colliding - 22);
+                }
+                placedBadgeYs.push(badgeY);
+                return { lvl, badgeWidth, badgeX, badgeY };
+              });
+
+              return (
+                <>
+                  {vertItems.map(({ sep, labelY, flipLeft }) => (
+                    <g key={sep.id} data-testid={`period-separator-${sep.kind}`}>
+                      <line
+                        x1={sep.x}
+                        y1={0}
+                        x2={sep.x}
+                        y2={effPlotH}
+                        stroke={sep.color}
+                        strokeWidth={sep.strokeWidth}
+                        strokeDasharray={sep.dashArray || undefined}
+                        strokeOpacity={0.75}
+                      />
+                      <text
+                        x={flipLeft ? sep.x - 4 : sep.x + 4}
+                        y={labelY}
+                        textAnchor={flipLeft ? 'end' : 'start'}
+                        fill={sep.color}
+                        fontSize={10}
+                        fontWeight={600}
+                        fontFamily="var(--font-ui)"
+                        opacity={0.92}
+                        pointerEvents="none"
+                      >
+                        {sep.kind.toUpperCase()}
+                      </text>
+                    </g>
+                  ))}
+                  {levelItems.map(({ lvl, badgeWidth, badgeX, badgeY }) => (
                     <g key={lvl.id} data-testid={`period-open-level-${lvl.kind}`}>
                       <line
                         x1={lvl.startX}
@@ -4248,7 +4337,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       />
                       <rect
                         x={badgeX}
-                        y={lvl.y - 10}
+                        y={badgeY - 10}
                         width={badgeWidth}
                         height={20}
                         rx={4}
@@ -4260,7 +4349,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       />
                       <text
                         x={badgeX + badgeWidth / 2}
-                        y={lvl.y}
+                        y={badgeY}
                         textAnchor="middle"
                         dominantBaseline="central"
                         fill={lvl.color}
@@ -4272,10 +4361,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                         {lvl.label}
                       </text>
                     </g>
-                  );
-                })}
-              </>
-            )}
+                  ))}
+                </>
+              );
+            })()}
 
             <ChartOptionsLevelsSvgGroup
               chartSettings={chartSettings}

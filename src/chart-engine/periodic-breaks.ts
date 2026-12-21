@@ -1,10 +1,15 @@
 /**
  * Periodic Breaks (Day Break, Week Break, Month Break) Engine.
  * Marks ALL day, week, and month boundaries across historical candles on the chart.
+ * Powered by the WeakMap-cached market-aware boundary index (zero per-frame Date allocations).
  */
 
 import type { CanonicalCandle, ChartLineStyleId } from '../types/market';
-import { getUtcPeriodKeys } from './period-separators';
+import {
+  getOrBuildPeriodBoundaryIndex,
+  type PeriodMarketContext,
+  type PeriodMarketMode,
+} from './period-separators';
 
 export interface PeriodicBreakRenderItem {
   id: string;
@@ -27,6 +32,7 @@ export function buildPeriodicBreaks(params: {
   candles: readonly CanonicalCandle[];
   plotWidth: number;
   plotHeight: number;
+  marketContext?: PeriodMarketContext | PeriodMarketMode;
   showDayBreak: boolean;
   dayBreakColor: string;
   dayBreakWidth: number;
@@ -45,6 +51,7 @@ export function buildPeriodicBreaks(params: {
     candles,
     plotWidth,
     plotHeight,
+    marketContext,
     showDayBreak,
     dayBreakColor,
     dayBreakWidth,
@@ -69,76 +76,79 @@ export function buildPeriodicBreaks(params: {
     return [];
   }
 
+  const index = getOrBuildPeriodBoundaryIndex(candles, marketContext);
+  if (!index) return [];
+
   const items: PeriodicBreakRenderItem[] = [];
   const dayDash = getBreakDashArray(dayBreakStyle);
   const weekDash = getBreakDashArray(weekBreakStyle);
   const monthDash = getBreakDashArray(monthBreakStyle);
 
-  let prevDayKey = -1;
-  let prevWeekKey = -1;
-  let prevMonthKey = -1;
-
-  for (let i = 0; i < candles.length; i++) {
-    const c = candles[i];
-    const tMs = c.openTimeMs;
-    const tSec = Math.floor(tMs / 1000);
-    const { dayKey, weekKey, monthKey } = getUtcPeriodKeys(tMs);
-
-    const isNewDay = i > 0 && dayKey !== prevDayKey;
-    const isNewWeek = i > 0 && weekKey !== prevWeekKey;
-    const isNewMonth = i > 0 && monthKey !== prevMonthKey;
-
-    if (showMonthBreak && isNewMonth) {
-      const x = timeToCoordinate(tSec);
-      if (x !== null && x >= -10 && x <= plotWidth + 10) {
+  // Render Day -> Week -> Month so higher-tier boundaries stack cleanly on top when coincident.
+  if (showDayBreak) {
+    const color = dayBreakColor || '#F23645';
+    const width = dayBreakWidth || 1;
+    const list = index.dayBoundaries;
+    for (let i = 1; i < list.length; i++) {
+      const b = list[i];
+      const x = timeToCoordinate(b.timeSec);
+      if (x !== null && Number.isFinite(x) && x >= -10 && x <= plotWidth + 10) {
         items.push({
-          id: `break-month-${tMs}`,
-          timeSec: tSec,
-          timeMs: tMs,
-          x: Math.round(x) + 0.5,
-          kind: 'month',
-          color: monthBreakColor || '#2962FF',
-          strokeWidth: monthBreakWidth || 1,
-          dashArray: monthDash,
-        });
-      }
-    }
-
-    if (showWeekBreak && isNewWeek) {
-      const x = timeToCoordinate(tSec);
-      if (x !== null && x >= -10 && x <= plotWidth + 10) {
-        items.push({
-          id: `break-week-${tMs}`,
-          timeSec: tSec,
-          timeMs: tMs,
-          x: Math.round(x) + 0.5,
-          kind: 'week',
-          color: weekBreakColor || '#089981',
-          strokeWidth: weekBreakWidth || 1,
-          dashArray: weekDash,
-        });
-      }
-    }
-
-    if (showDayBreak && isNewDay) {
-      const x = timeToCoordinate(tSec);
-      if (x !== null && x >= -10 && x <= plotWidth + 10) {
-        items.push({
-          id: `break-day-${tMs}`,
-          timeSec: tSec,
-          timeMs: tMs,
+          id: `break-day-${b.openTimeMs}`,
+          timeSec: b.timeSec,
+          timeMs: b.openTimeMs,
           x: Math.round(x) + 0.5,
           kind: 'day',
-          color: dayBreakColor || '#F23645',
-          strokeWidth: dayBreakWidth || 1,
+          color,
+          strokeWidth: width,
           dashArray: dayDash,
         });
       }
     }
+  }
 
-    prevDayKey = dayKey;
-    prevWeekKey = weekKey;
-    prevMonthKey = monthKey;
+  if (showWeekBreak) {
+    const color = weekBreakColor || '#089981';
+    const width = weekBreakWidth || 1;
+    const list = index.weekBoundaries;
+    for (let i = 1; i < list.length; i++) {
+      const b = list[i];
+      const x = timeToCoordinate(b.timeSec);
+      if (x !== null && Number.isFinite(x) && x >= -10 && x <= plotWidth + 10) {
+        items.push({
+          id: `break-week-${b.openTimeMs}`,
+          timeSec: b.timeSec,
+          timeMs: b.openTimeMs,
+          x: Math.round(x) + 0.5,
+          kind: 'week',
+          color,
+          strokeWidth: width,
+          dashArray: weekDash,
+        });
+      }
+    }
+  }
+
+  if (showMonthBreak) {
+    const color = monthBreakColor || '#2962FF';
+    const width = monthBreakWidth || 1;
+    const list = index.monthBoundaries;
+    for (let i = 1; i < list.length; i++) {
+      const b = list[i];
+      const x = timeToCoordinate(b.timeSec);
+      if (x !== null && Number.isFinite(x) && x >= -10 && x <= plotWidth + 10) {
+        items.push({
+          id: `break-month-${b.openTimeMs}`,
+          timeSec: b.timeSec,
+          timeMs: b.openTimeMs,
+          x: Math.round(x) + 0.5,
+          kind: 'month',
+          color,
+          strokeWidth: width,
+          dashArray: monthDash,
+        });
+      }
+    }
   }
 
   return items;
