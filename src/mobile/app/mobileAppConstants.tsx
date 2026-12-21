@@ -1,0 +1,697 @@
+import React, {
+  memo,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import { ChevronsRight } from 'lucide-react';
+import { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
+import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../../chart-engine/chart-settings';
+import type { ChartDrawingObject } from '../../chart-engine/drawing-tools';
+import { formatMobileCandleCountdown, loadSavedMobileCustomTimeframes } from '../mobileTimeframeAlign';
+import {
+  AVPToolIcon,
+  AVWAPToolIcon,
+  BrushToolIcon,
+  CrosshairToolIcon,
+  CursorToolIcon,
+  DateRangeToolIcon,
+  FibBarsToolIcon,
+  FRVPToolIcon,
+  HLineToolIcon,
+  HRayToolIcon,
+  LongPositionToolIcon,
+  PathToolIcon,
+  PriceRangeToolIcon,
+  RayToolIcon,
+  RectangleToolIcon,
+  ShortPositionToolIcon,
+  TextToolIcon,
+  TrendLineToolIcon,
+  VLineToolIcon,
+} from '../../components/layout/DrawingToolIcons';
+import type {
+  AlertSourceKind,
+  CanonicalCandle,
+  ChartSettings,
+  ChartType,
+  IndicatorConfig,
+  IndicatorTypeId,
+  PriceAlertItem,
+  Timeframe,
+} from '../../types/market';
+import { MOBILE_DEFAULT_SYMBOLS, type MobileSymbolEntry } from '../mobileMarketFeed';
+import {
+  DEFAULT_GLOBAL_USD_BALANCE,
+  DEFAULT_NSE_INR_BALANCE,
+  createDefaultPaperWallets,
+  getPaperAccountCurrency,
+  normalizePaperAccountId,
+  normalizePaperWalletsRecord,
+  type PaperAccountId,
+  type PaperAccountWallet,
+} from '../../services/trading/DualPaperAccounts';
+import type { MobileDrawingToolId } from '../MobileDrawingOverlay';
+import type { MobilePendingOrder } from '../MobileOrderLinesOverlay';
+import { DEFAULT_MOBILE_VP_CONFIG, type MobileVolumeProfileConfig } from '../mobileVolumeProfileConfig';
+import type { MobileClosedTrade, MobilePaperPosition, MobileThemeMode } from '../MobileScreens';
+import { triggerMobileHaptic } from '../mobileNativeBridge';
+
+export type BottomSheetTab = 'none' | 'draw' | 'indicators' | 'alerts' | 'objects';
+export type RightDockTab = 'watchlist' | 'alerts' | 'objects';
+export type WebTheme = MobileThemeMode;
+
+export type WebPaperPosition = MobilePaperPosition;
+
+export const MOBILE_TIMEFRAMES: readonly Timeframe[] = [
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '8h',
+  '12h',
+  '1D',
+  '1W',
+  '1M',
+  '12M',
+];
+
+export const MOBILE_CATALOG_CACHE_KEY = 'insiderview_mobile_catalog_v5';
+export const MOBILE_CATALOG_CACHE_TTL_MS = 30 * 60_000;
+
+export const ChartTypeGlyph: React.FC<{ type: ChartType; size?: number; color?: string }> = ({
+  type,
+  size = 15,
+  color = 'currentColor',
+}) => {
+  if (type === 'hollow-candles') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <line x1="5.5" y1="2" x2="5.5" y2="5" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+        <rect x="3.5" y="5" width="4" height="7" rx="0.8" stroke={color} strokeWidth="1.5" />
+        <line x1="5.5" y1="12" x2="5.5" y2="16" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+        <line x1="12.5" y1="3" x2="12.5" y2="6.5" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+        <rect x="10.5" y="6.5" width="4" height="6" rx="0.8" stroke={color} strokeWidth="1.5" />
+        <line x1="12.5" y1="12.5" x2="12.5" y2="15.5" stroke={color} strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (type === 'heikin-ashi') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <line x1="4.5" y1="7" x2="4.5" y2="15" stroke={color} strokeWidth="1.4" strokeLinecap="round" />
+        <rect x="3" y="9" width="3" height="4.5" rx="0.7" fill={color} />
+        <line x1="9" y1="4.5" x2="9" y2="12.5" stroke={color} strokeWidth="1.4" strokeLinecap="round" />
+        <rect x="7.5" y="6" width="3" height="5" rx="0.7" fill={color} />
+        <line x1="13.5" y1="2.5" x2="13.5" y2="10" stroke={color} strokeWidth="1.4" strokeLinecap="round" />
+        <rect x="12" y="3.5" width="3" height="5" rx="0.7" fill={color} />
+      </svg>
+    );
+  }
+  if (type === 'renko') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <rect x="2.5" y="11" width="4" height="4" rx="0.6" stroke={color} strokeWidth="1.5" />
+        <rect x="7" y="7" width="4" height="4" rx="0.6" fill={color} />
+        <rect x="11.5" y="3" width="4" height="4" rx="0.6" stroke={color} strokeWidth="1.5" />
+      </svg>
+    );
+  }
+  if (type === 'line') {
+    return (
+      <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+        <path d="M2 13L6.5 8.5L10.5 11L16 4.5" stroke={color} strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  // Default: Candlesticks
+  return (
+    <svg width={size} height={size} viewBox="0 0 18 18" fill="none" aria-hidden="true">
+      <line x1="5.5" y1="2.5" x2="5.5" y2="15.5" stroke="#10B981" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="3.7" y="5.5" width="3.6" height="6.8" rx="0.7" fill="#10B981" />
+      <line x1="12.5" y1="3" x2="12.5" y2="15" stroke="#F43F5E" strokeWidth="1.5" strokeLinecap="round" />
+      <rect x="10.7" y="6.5" width="3.6" height="5.5" rx="0.7" fill="#F43F5E" />
+    </svg>
+  );
+};
+
+export const DEFAULT_MOBILE_FAVORITES: readonly string[] = [
+  'BINANCE_SPOT:BTCUSDT',
+  'BINANCE_SPOT:ETHUSDT',
+  'BINANCE_SPOT:SOLUSDT',
+  'EXNESS:FOREX:XAUUSD',
+  'EXNESS:FOREX:EURUSD',
+];
+
+export const MOBILE_CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string }> = [
+  { id: 'candlestick', label: 'Candles' },
+  { id: 'hollow-candles', label: 'Hollow Candles' },
+  { id: 'heikin-ashi', label: 'Heikin-Ashi' },
+  { id: 'renko', label: 'Renko' },
+  { id: 'line', label: 'Line' },
+];
+
+export const MOBILE_INDICATOR_TEMPLATES: ReadonlyArray<{
+  typeId: IndicatorTypeId;
+  name: string;
+  category: 'Trend' | 'Momentum' | 'Volatility' | 'Volume';
+  defaultParams: Record<string, number>;
+  color: string;
+}> = [
+  // Trend
+  { typeId: 'ema', name: 'EMA (Exponential MA)', category: 'Trend', defaultParams: { period: 20 }, color: '#38BDF8' },
+  { typeId: 'sma', name: 'SMA (Simple MA)', category: 'Trend', defaultParams: { period: 50 }, color: '#F59E0B' },
+  { typeId: 'supertrend', name: 'Supertrend', category: 'Trend', defaultParams: { period: 10, multiplier: 3 }, color: '#10B981' },
+  // Momentum
+  { typeId: 'rsi', name: 'RSI (Relative Strength)', category: 'Momentum', defaultParams: { period: 14 }, color: '#A855F7' },
+  { typeId: 'macd', name: 'MACD (12, 26, 9)', category: 'Momentum', defaultParams: { fastPeriod: 12, slowPeriod: 26, signalPeriod: 9 }, color: '#22C55E' },
+  // Volatility
+  { typeId: 'bb', name: 'Bollinger Bands (20, 2)', category: 'Volatility', defaultParams: { period: 20, stdDev: 2 }, color: '#60A5FA' },
+  { typeId: 'atr', name: 'ATR (Average True Range)', category: 'Volatility', defaultParams: { period: 14 }, color: '#FB923C' },
+  // Volume (100% OHLC-native working indicators — Desktop-only tick-footprint tools excluded)
+  { typeId: 'vwap', name: 'Session VWAP', category: 'Volume', defaultParams: {}, color: '#F472B6' },
+  { typeId: 'volume', name: 'Volume Histogram', category: 'Volume', defaultParams: { maPeriod: 20 }, color: '#38BDF8' },
+];
+
+export const MOBILE_VP_INDICATORS: ReadonlyArray<{
+  id: string;
+  name: string;
+  subtitle: string;
+  color: string;
+  toggleKey?: keyof MobileVolumeProfileConfig;
+  drawingTool?: MobileDrawingToolId;
+}> = [
+  { id: 'vrvp', name: 'Visible Range Volume Profile (VRVP)', subtitle: 'Synced to visible bars · POC + VAH/VAL', color: '#F59E0B', toggleKey: 'vrvp' },
+  { id: 'svp', name: 'Session Volume Profile (SVP)', subtitle: 'Per-day trading session profile · POC + VA', color: '#38BDF8', toggleKey: 'svp' },
+  { id: 'vdp', name: 'Visible Range Delta Profile (VDP)', subtitle: 'Net Buy/Sell Delta histogram · Δ-POC', color: '#10B981', toggleKey: 'vdp' },
+  { id: 'tpo', name: 'Market Profile (TPO Profile)', subtitle: 'Session TPO distribution · POC + 70% VA', color: '#14B8A6', toggleKey: 'tpo' },
+  { id: 'volume_bubbles', name: 'Volume Bubbles (Big Trades)', subtitle: 'Institutional prints · Split Buy/Sell Ring · 30d Archive', color: '#22C55E', toggleKey: 'volumeBubbles' },
+  { id: 'footprint', name: 'Footprint (Bid × Ask Ladder)', subtitle: 'Auto-LOD Bid×Ask cells, POC & Bar Delta · 30d Archive', color: '#F97316', toggleKey: 'footprint' },
+  { id: 'frvp', name: 'Fixed Range Volume Profile (FRVP)', subtitle: 'Tap 2 points on chart to draw range profile', color: '#60A5FA', drawingTool: 'frvp' },
+  { id: 'avp', name: 'Anchored Volume Profile (AVP)', subtitle: 'Tap any bar to anchor profile forward', color: '#34D399', drawingTool: 'avp' },
+];
+
+export const MOBILE_UNSUPPORTED_INDICATOR_IDS = new Set<string>([
+  'bar_statistics',
+  'pace_of_tape',
+  'bar_delta',
+  'cvd',
+  'wma',
+  'hma',
+  'stoch',
+  'adx',
+  'ichimoku',
+  'obv',
+  'pivot',
+]);
+
+export const DRAWING_RAIL_ITEMS: ReadonlyArray<{
+  id: MobileDrawingToolId;
+  label: string;
+  icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
+}> = [
+  { id: 'crosshair', label: 'Crosshair', icon: CrosshairToolIcon },
+  { id: 'cursor', label: 'Pointer / Cursor', icon: CursorToolIcon },
+  { id: 'trendline', label: 'Trend Line', icon: TrendLineToolIcon },
+  { id: 'ray', label: 'Ray', icon: RayToolIcon },
+  { id: 'hray', label: 'Horizontal Ray', icon: HRayToolIcon },
+  { id: 'hline', label: 'Horizontal Line', icon: HLineToolIcon },
+  { id: 'vline', label: 'Vertical Line', icon: VLineToolIcon },
+  { id: 'fibRetracement', label: 'Fib Retracement', icon: FibBarsToolIcon },
+  { id: 'rectangle', label: 'Rectangle / Zone', icon: RectangleToolIcon },
+  { id: 'path', label: 'Multi-Point Path', icon: PathToolIcon },
+  { id: 'longPosition', label: 'Long Position (R:R)', icon: LongPositionToolIcon },
+  { id: 'shortPosition', label: 'Short Position (R:R)', icon: ShortPositionToolIcon },
+  { id: 'measure', label: 'Price Range Ruler', icon: PriceRangeToolIcon },
+  { id: 'dateRange', label: 'Date Range', icon: DateRangeToolIcon },
+  { id: 'brush', label: 'Freehand Brush', icon: BrushToolIcon },
+  { id: 'text', label: 'Text Note', icon: TextToolIcon },
+  { id: 'frvp', label: 'Fixed Range Volume Profile', icon: FRVPToolIcon },
+  { id: 'avp', label: 'Anchored Volume Profile', icon: AVPToolIcon },
+  { id: 'avwap', label: 'Anchored VWAP', icon: AVWAPToolIcon },
+];
+
+export const LOCAL_MOBILE_STATE_KEY = 'insiderview_mobile_workspace_v1';
+export const DESKTOP_BREAKPOINT_PX = 960;
+export const INITIAL_CANDLE_LIMIT = 500;
+export const BACKFILL_CHUNK_LIMIT = 500;
+export const MAX_LOADED_CANDLES = 8_000;
+
+export interface LocalMobileWorkspace {
+  instrumentId: string;
+  timeframe: Timeframe;
+  customTimeframes?: Timeframe[];
+  chartType: ChartType;
+  theme: WebTheme;
+  drawings: ChartDrawingObject[];
+  indicators: IndicatorConfig[];
+  alerts: PriceAlertItem[];
+  paperEquity: number;
+  paperWallets: Record<PaperAccountId, PaperAccountWallet>;
+  activePaperAccountId: PaperAccountId;
+  paperAccountsUpdatedAtMs: number;
+  paperPositions: WebPaperPosition[];
+  pendingOrders?: MobilePendingOrder[];
+  closedTrades: MobileClosedTrade[];
+  customOptionSymbols: MobileSymbolEntry[];
+  favorites: string[];
+  favoritesUpdatedAtMs: number;
+  showMobileVolumeProfile: boolean;
+  vpConfig: MobileVolumeProfileConfig;
+  quickTradeCollapsed?: boolean;
+  hapticsEnabled: boolean;
+  chartSettings: ChartSettings;
+}
+
+export function normalizeAlertSourceKind(rawKind: unknown): AlertSourceKind {
+  switch (rawKind) {
+    case 'rsi':
+    case 'indicator_rsi':
+      return 'indicator_rsi';
+    case 'ema':
+    case 'indicator_ema':
+      return 'indicator_ema';
+    case 'supertrend':
+    case 'indicator_supertrend':
+      return 'indicator_supertrend';
+    case 'indicator_vwap':
+      return 'indicator_vwap';
+    case 'indicator_macd':
+      return 'indicator_macd';
+    case 'drawing_trendline':
+      return 'drawing_trendline';
+    default:
+      return 'price';
+  }
+}
+
+export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
+  const fallback: LocalMobileWorkspace = {
+    instrumentId: MOBILE_DEFAULT_SYMBOLS[0].id,
+    timeframe: '15m',
+    customTimeframes: loadSavedMobileCustomTimeframes(),
+    chartType: 'candlestick',
+    theme: 'dark',
+    drawings: [],
+    indicators: [
+      {
+        id: 'ind_ema_20',
+        typeId: 'ema',
+        name: 'EMA 20',
+        enabled: true,
+        updatedAtMs: 1,
+        params: { period: 20 },
+        color: '#38BDF8',
+      },
+    ],
+    alerts: [],
+    paperEquity: DEFAULT_GLOBAL_USD_BALANCE,
+    paperWallets: createDefaultPaperWallets(DEFAULT_GLOBAL_USD_BALANCE, DEFAULT_NSE_INR_BALANCE, 1),
+    activePaperAccountId: 'exness_usd',
+    paperAccountsUpdatedAtMs: 0,
+    paperPositions: [],
+    pendingOrders: [],
+    closedTrades: [],
+    customOptionSymbols: [],
+    favorites: [...DEFAULT_MOBILE_FAVORITES],
+    favoritesUpdatedAtMs: 0,
+    showMobileVolumeProfile: false,
+    vpConfig: { ...DEFAULT_MOBILE_VP_CONFIG },
+    quickTradeCollapsed: false,
+    hapticsEnabled: true,
+    chartSettings: { ...DEFAULT_CHART_SETTINGS },
+  };
+  try {
+    const raw = localStorage.getItem(LOCAL_MOBILE_STATE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<LocalMobileWorkspace>;
+    const savedVp = parsed.vpConfig;
+    const vpConfig: MobileVolumeProfileConfig = {
+      vrvp: savedVp ? Boolean(savedVp.vrvp) : Boolean(parsed.showMobileVolumeProfile),
+      svp: Boolean(savedVp?.svp),
+      pvp: false,
+      vdp: Boolean(savedVp?.vdp),
+      developingLevels: false,
+      tpo: Boolean(savedVp?.tpo),
+      volumeBubbles: Boolean(savedVp?.volumeBubbles),
+      footprint: Boolean(savedVp?.footprint),
+    };
+    const cleanedIndicators = Array.isArray(parsed.indicators)
+      ? parsed.indicators.filter((i) => !MOBILE_UNSUPPORTED_INDICATOR_IDS.has(String(i.typeId)))
+      : fallback.indicators;
+    const normalizedAlerts = Array.isArray(parsed.alerts)
+      ? parsed.alerts.map((al) => ({
+          ...al,
+          sourceKind: normalizeAlertSourceKind(al.sourceKind),
+        }))
+      : [];
+    const legacyUsdBalance =
+      typeof parsed.paperEquity === 'number' && Number.isFinite(parsed.paperEquity)
+        ? parsed.paperEquity
+        : DEFAULT_GLOBAL_USD_BALANCE;
+    const mergedWallets = normalizePaperWalletsRecord(
+      parsed.paperWallets,
+      legacyUsdBalance,
+      DEFAULT_NSE_INR_BALANCE,
+    );
+    const activePaperAccountId: PaperAccountId = normalizePaperAccountId(parsed.activePaperAccountId);
+    const normalizedPositions: WebPaperPosition[] = Array.isArray(parsed.paperPositions)
+      ? parsed.paperPositions.map((p) => {
+          const accountId = normalizePaperAccountId(p.accountId, {
+            instrumentId: p.instrumentId,
+            symbol: p.symbol,
+            currency: p.currency,
+          });
+          return {
+            ...p,
+            accountId,
+            currency: getPaperAccountCurrency(accountId),
+          };
+        })
+      : [];
+    const normalizedClosedTrades: MobileClosedTrade[] = Array.isArray(parsed.closedTrades)
+      ? parsed.closedTrades.map((t) => {
+          const accountId = normalizePaperAccountId(t.accountId, {
+            instrumentId: t.instrumentId,
+            symbol: t.symbol,
+            currency: t.currency,
+          });
+          return {
+            ...t,
+            accountId,
+            currency: getPaperAccountCurrency(accountId),
+          };
+        })
+      : [];
+    return {
+      instrumentId: parsed.instrumentId || fallback.instrumentId,
+      timeframe: parsed.timeframe || fallback.timeframe,
+      customTimeframes: loadSavedMobileCustomTimeframes(parsed.customTimeframes),
+      chartType: parsed.chartType || fallback.chartType,
+      theme: parsed.theme === 'light' || parsed.theme === 'midnight' ? parsed.theme : 'dark',
+      drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],
+      indicators: cleanedIndicators,
+      alerts: normalizedAlerts,
+      paperEquity: mergedWallets[activePaperAccountId].balance,
+      paperWallets: mergedWallets,
+      activePaperAccountId,
+      paperAccountsUpdatedAtMs:
+        typeof parsed.paperAccountsUpdatedAtMs === 'number' && Number.isFinite(parsed.paperAccountsUpdatedAtMs)
+          ? parsed.paperAccountsUpdatedAtMs
+          : 0,
+      paperPositions: normalizedPositions,
+      pendingOrders: Array.isArray(parsed.pendingOrders)
+        ? parsed.pendingOrders.map((o: MobilePendingOrder) => ({ ...o, isAmo: Boolean(o.isAmo) }))
+        : [],
+      closedTrades: normalizedClosedTrades,
+      customOptionSymbols: Array.isArray(parsed.customOptionSymbols) ? parsed.customOptionSymbols.slice(0, 24) : [],
+      favorites: Array.isArray(parsed.favorites) ? parsed.favorites : fallback.favorites,
+      favoritesUpdatedAtMs:
+        typeof parsed.favoritesUpdatedAtMs === 'number' && Number.isFinite(parsed.favoritesUpdatedAtMs)
+          ? parsed.favoritesUpdatedAtMs
+          : 0,
+      showMobileVolumeProfile: vpConfig.vrvp,
+      vpConfig,
+      quickTradeCollapsed: Boolean(parsed.quickTradeCollapsed),
+      hapticsEnabled: parsed.hapticsEnabled !== false,
+      chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function formatHistoryDate(ms: number): string {
+  try {
+    return new Date(ms).toLocaleDateString('en-US', {
+      day: '2-digit',
+      month: 'short',
+      year: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+export function formatIstClock(now: Date): string {
+  try {
+    return now.toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      hour12: false,
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+  } catch {
+    return now.toTimeString().slice(0, 8);
+  }
+}
+
+export const DesktopIstClock: React.FC<{ color: string }> = memo(({ color }) => {
+  const [istTimeStr, setIstTimeStr] = useState<string>(() => formatIstClock(new Date()));
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!document.hidden) setIstTimeStr(formatIstClock(new Date()));
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span style={{ fontVariantNumeric: 'tabular-nums', color, fontWeight: 600 }}>
+      {istTimeStr} IST (UTC+5:30)
+    </span>
+  );
+});
+
+export const MobileCandleCountdownBadge: React.FC<{
+  controller: CandlestickChartController | null;
+  timeframe: Timeframe;
+  symbol: MobileSymbolEntry;
+  latestBar: CanonicalCandle | null;
+  liveQuotePrice: number | null;
+  chartType: ChartType;
+  isOnline: boolean;
+  chartHostRef: React.RefObject<HTMLDivElement | null>;
+  green: string;
+  red: string;
+}> = memo(({ controller, timeframe, symbol, latestBar, liveQuotePrice, chartType, isOnline, chartHostRef, green, red }) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const badgeRef = useRef<HTMLDivElement | null>(null);
+  const latestCloseRef = useRef<number | null>(liveQuotePrice ?? latestBar?.close ?? null);
+  latestCloseRef.current = liveQuotePrice ?? latestBar?.close ?? null;
+
+  useEffect(() => {
+    if (!isOnline) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [isOnline]);
+
+  // Same-frame DOM position sync so countdown pill stays pixel-locked to the right-axis price pill during zoom/pan
+  useEffect(() => {
+    if (!controller) return;
+    const syncDom = () => {
+      const el = badgeRef.current;
+      const closePx = latestCloseRef.current;
+      if (!el || closePx === null || !Number.isFinite(closePx)) return;
+      const bounds = controller.getPlotAreaBounds();
+      const py = controller.priceToCoordinate(closePx);
+      const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
+      const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
+      const plotH = bounds.height || hostH;
+      if (py === null || !Number.isFinite(py) || py < -4 || py > plotH - 6) {
+        el.style.visibility = 'hidden';
+        return;
+      }
+      const rightAxisX = bounds.left + bounds.width;
+      const rightAxisW = Math.max(42, hostW - rightAxisX);
+      const nextTop = Math.min(
+        Math.max(4, bounds.top + plotH - 18),
+        Math.max(4, Math.round(bounds.top + py + 10)),
+      );
+      el.style.visibility = 'visible';
+      el.style.top = `${nextTop}px`;
+      el.style.left = `${rightAxisX + 1}px`;
+      el.style.width = `${Math.max(40, rightAxisW - 2)}px`;
+    };
+    syncDom();
+    const unsubAfterPaint =
+      typeof controller.subscribeAfterPaint === 'function'
+        ? controller.subscribeAfterPaint(syncDom)
+        : () => {};
+    const unsubRange = controller.subscribeVisibleRangeChange(syncDom);
+    return () => {
+      unsubAfterPaint();
+      unsubRange();
+    };
+  }, [controller, chartHostRef]);
+
+  if (!isOnline || !latestBar || chartType === 'renko') return null;
+  const countdownText = formatMobileCandleCountdown(timeframe, latestBar.openTimeMs, symbol, nowMs, {
+    includeSeconds: false,
+  });
+  if (!countdownText) return null;
+  const bounds = controller?.getPlotAreaBounds() ?? { left: 0, top: 0, width: 300, height: 320 };
+  const liveClosePx = liveQuotePrice ?? latestBar.close;
+  const priceY = controller ? controller.priceToCoordinate(liveClosePx) : null;
+  const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
+  const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
+  const plotH = bounds.height || hostH;
+  if (priceY === null || !Number.isFinite(priceY)) {
+    return null;
+  }
+  const isInitiallyVisible = priceY >= -4 && priceY <= plotH - 6;
+  const rightAxisX = bounds.left + bounds.width;
+  const rightAxisW = Math.max(42, hostW - rightAxisX);
+  const topPx = Math.min(
+    Math.max(4, bounds.top + plotH - 18),
+    Math.max(4, Math.round(bounds.top + priceY + 10)),
+  );
+  const badgeBg = latestBar.close >= latestBar.open ? green : red;
+  return (
+    <div
+      ref={badgeRef}
+      data-testid="mobile-candle-countdown"
+      title={`Candle closes in ${countdownText} (${timeframe})`}
+      style={{
+        position: 'absolute',
+        top: `${topPx}px`,
+        visibility: isInitiallyVisible ? 'visible' : 'hidden',
+        left: `${rightAxisX + 1}px`,
+        width: `${Math.max(40, rightAxisW - 2)}px`,
+        boxSizing: 'border-box',
+        zIndex: 14,
+        pointerEvents: 'none',
+        backgroundColor: badgeBg,
+        color: '#FFFFFF',
+        fontSize: 9.5,
+        fontWeight: 700,
+        lineHeight: '16px',
+        padding: '0 2px',
+        borderRadius: '0 0 4px 4px',
+        borderTop: '1px solid rgba(255,255,255,0.28)',
+        textAlign: 'center',
+        whiteSpace: 'nowrap',
+        overflow: 'hidden',
+        textOverflow: 'clip',
+        fontVariantNumeric: 'tabular-nums',
+        letterSpacing: '0.01em',
+        boxShadow: '0 2px 5px rgba(0,0,0,0.28)',
+      }}
+    >
+      {countdownText}
+    </div>
+  );
+});
+
+export const MobileScrollToLatestButton: React.FC<{
+  controller: CandlestickChartController | null;
+  candlesCount: number;
+  instrumentId: string;
+  timeframe: Timeframe;
+  chartHostRef: React.RefObject<HTMLDivElement | null>;
+  hapticsEnabled: boolean;
+  surface: string;
+  borderStrong: string;
+  textStrong: string;
+}> = memo(
+  ({
+    controller,
+    candlesCount,
+    instrumentId,
+    timeframe,
+    chartHostRef,
+    hapticsEnabled,
+    surface,
+    borderStrong,
+    textStrong,
+  }) => {
+    const [showJump, setShowJump] = useState(false);
+    const candlesCountRef = useRef(candlesCount);
+    candlesCountRef.current = candlesCount;
+
+    useEffect(() => {
+      setShowJump(false);
+    }, [instrumentId, timeframe]);
+
+    useEffect(() => {
+      if (!controller) return;
+      const checkRange = (range?: { from: number; to: number } | null) => {
+        const effectiveRange = range ?? controller.getVisibleLogicalRange();
+        const total = candlesCountRef.current;
+        if (!effectiveRange || total < 16) {
+          setShowJump(false);
+          return;
+        }
+        const lastIdx = total - 1;
+        setShowJump((prev) => {
+          // Show arrow once user has scrolled >12 bars back into history; hide when back within 5 bars of live price
+          if (effectiveRange.to < lastIdx - 12) return true;
+          if (effectiveRange.to >= lastIdx - 5) return false;
+          return prev;
+        });
+      };
+      return controller.subscribeVisibleRangeChange(checkRange);
+    }, [controller]);
+
+    if (!showJump || !controller || candlesCount <= 0) return null;
+
+    const bounds = controller.getPlotAreaBounds();
+    const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
+    const rightAxisW = Math.max(52, hostW - (bounds.left + bounds.width));
+
+    const handleJumpToCurrent = () => {
+      const total = candlesCountRef.current;
+      if (!controller || total <= 0) return;
+      triggerMobileHaptic('light', hapticsEnabled);
+      const diag = controller.getTimeScaleDiagnostics();
+      const visibleSpan =
+        diag && diag.from !== null && diag.to !== null && diag.to > diag.from
+          ? Math.max(20, Math.min(200, diag.to - diag.from))
+          : 60;
+      const rightOffset = Math.max(4, diag?.rightOffset ?? 8);
+      const to = total - 1 + rightOffset;
+      const from = to - visibleSpan;
+      controller.setVisibleLogicalRange({ from, to });
+      controller.resetPriceScale(0);
+      setShowJump(false);
+    };
+
+    return (
+      <button
+        type="button"
+        data-testid="mobile-jump-to-latest-btn"
+        aria-label="Jump to Current Price"
+        title="Jump to Current Price"
+        onPointerDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+        onClick={handleJumpToCurrent}
+        style={{
+          position: 'absolute',
+          bottom: 34,
+          right: rightAxisW + 10,
+          zIndex: 20,
+          width: 36,
+          height: 36,
+          borderRadius: 999,
+          backgroundColor: surface,
+          border: `1px solid ${borderStrong}`,
+          color: textStrong,
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          cursor: 'pointer',
+          boxShadow: '0 6px 18px rgba(0,0,0,0.45)',
+        }}
+      >
+        <ChevronsRight size={17} />
+      </button>
+    );
+  },
+);
+
