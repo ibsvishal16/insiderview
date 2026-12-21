@@ -37,6 +37,13 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     strictPort: true,
+    proxy: {
+      '/__cloud_proxy': {
+        target: 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/__cloud_proxy/, ''),
+      },
+    },
     watch: {
       awaitWriteFinish: {
         stabilityThreshold: 200,

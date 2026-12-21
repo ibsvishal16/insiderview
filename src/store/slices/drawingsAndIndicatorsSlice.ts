@@ -585,6 +585,7 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         chartSettings: {
           ...prev.chartSettings,
           showLargeOrderBubbles: false,
+          largeOrderBubblesHidden: false,
           showOiLevels: false,
           showGexLevels: false,
           showVolume: false,

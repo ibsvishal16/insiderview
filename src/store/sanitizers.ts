@@ -89,6 +89,7 @@ import {
   PAPER_BUYSELL_WIDGET_STORAGE_KEY,
   PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
   TRADING_SHOW_BUYSELL_STORAGE_KEY,
+  LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
   persistUserScopedBoolPref,
   resolveUserScopedBoolFallback,
   DEFAULT_WATCHLISTS,
@@ -1617,12 +1618,18 @@ export function hydrateChartAndLayoutWithBuySellPersistence(
     userId,
     false,
   );
+  const fallbackBubblesHidden = resolveUserScopedBoolFallback(
+    LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
+    userId,
+    Boolean(DEFAULT_CHART_SETTINGS.largeOrderBubblesHidden),
+  );
   const chartSettings: ChartSettings = {
     ...sanitizeChartSettings(
       chartRaw as Partial<Record<keyof ChartSettings, unknown>>,
       {
         ...DEFAULT_CHART_SETTINGS,
         tradingShowBuySellButtons: fallbackShowBuySell,
+        largeOrderBubblesHidden: fallbackBubblesHidden,
       },
     ),
     showVolume: false,
@@ -1656,6 +1663,11 @@ export function hydrateChartAndLayoutWithBuySellPersistence(
   persistUserScopedBoolPref(
     PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
     fallbackHistoricalLevels,
+    userId ?? null,
+  );
+  persistUserScopedBoolPref(
+    LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
+    Boolean(chartSettings.largeOrderBubblesHidden),
     userId ?? null,
   );
   return {

@@ -130,6 +130,8 @@ export interface UiSessionSnapshot {
   adpSettings?: DeltaProfileSettings;
   frdpSettings?: DeltaProfileSettings;
   vdpSettings?: DeltaProfileSettings;
+  showLargeOrderBubbles?: boolean;
+  largeOrderBubblesHidden?: boolean;
   isPaperBottomPanelOpen?: boolean;
   bottomTradingMode?: BottomTradingMode;
   paperBottomPanelHeight?: number;

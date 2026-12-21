@@ -47,6 +47,7 @@ import {
   PAPER_BUYSELL_WIDGET_STORAGE_KEY,
   PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
   TRADING_SHOW_BUYSELL_STORAGE_KEY,
+  LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
   persistUserScopedBoolPref,
   clearUserScopedBoolPref,
   DEFAULT_WATCHLISTS,
@@ -1065,6 +1066,17 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           prev.currentUser?.id ?? null,
         );
       }
+      if (
+        typeof partial?.largeOrderBubblesHidden === 'boolean' ||
+        Boolean(nextSettings.largeOrderBubblesHidden) !==
+          Boolean(prev.chartSettings.largeOrderBubblesHidden)
+      ) {
+        persistUserScopedBoolPref(
+          LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
+          Boolean(nextSettings.largeOrderBubblesHidden),
+          prev.currentUser?.id ?? null,
+        );
+      }
       const scaleTabChanged =
         nextSettings.priceScaleMode !== prev.chartSettings.priceScaleMode ||
         nextSettings.logScale !== prev.chartSettings.logScale ||
@@ -2068,6 +2080,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
     clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
+    clearUserScopedBoolPref(LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY);
     clearUiSessionSnapshot();
     const defaultTab = createDefaultChartTab();
     persistChartTabs([defaultTab], defaultTab.id);

@@ -437,9 +437,9 @@ describe('Phase 4 — Login Screen, Create Account & Per-User Workspace Isolatio
     fireEvent.click(screen.getByTestId('watchlist-add-instrument-btn'));
     expect(await screen.findByTestId('symbol-search-dropdown')).toBeInTheDocument();
 
-    // Filter Binance Spot + search BTCUSDT and open BTCUSDT Spot in chart (Futures excluded)
+    // Filter Binance Spot + search BTCUSDT and open BTCUSDT Spot in chart (All, Spot, Futures tabs present)
     fireEvent.click(screen.getByTestId('exchange-pill-binance'));
-    expect(screen.queryByTestId('category-tab-futures')).toBeNull();
+    expect(screen.getByTestId('category-tab-futures')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('category-tab-spot'));
     fireEvent.change(screen.getByTestId('header-symbol-search-input'), {
       target: { value: 'BTCUSDT' },

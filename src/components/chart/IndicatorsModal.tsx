@@ -479,7 +479,11 @@ export const IndicatorsModal: React.FC = () => {
       return;
     }
     if (item.isAction === 'volume_bubbles') {
-      updateChartSettings({ showLargeOrderBubbles: !chartSettings.showLargeOrderBubbles });
+      const nextShow = !chartSettings.showLargeOrderBubbles;
+      updateChartSettings({
+        showLargeOrderBubbles: nextShow,
+        ...(nextShow ? { largeOrderBubblesHidden: false } : { largeOrderBubblesHidden: false }),
+      });
       return;
     }
     if (item.isAction === 'sweep_divergence_markers') {
@@ -539,7 +543,7 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'volume_bubbles') {
       if (!chartSettings.showLargeOrderBubbles) {
-        updateChartSettings({ showLargeOrderBubbles: true });
+        updateChartSettings({ showLargeOrderBubbles: true, largeOrderBubblesHidden: false });
       }
       setIndicatorsModalOpen(false);
       setSettingsModalOpen(true, 'big-trades');

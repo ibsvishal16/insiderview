@@ -405,6 +405,8 @@ export function persistUiSessionSnapshot(state: AppState): void {
       adpSettings: state.adpSettings,
       frdpSettings: state.frdpSettings,
       vdpSettings: state.vdpSettings,
+      showLargeOrderBubbles: Boolean(state.chartSettings.showLargeOrderBubbles),
+      largeOrderBubblesHidden: Boolean(state.chartSettings.largeOrderBubblesHidden),
       isPaperBottomPanelOpen: state.isPaperBottomPanelOpen,
       bottomTradingMode: state.bottomTradingMode,
       paperBottomPanelHeight: state.paperBottomPanelHeight,
@@ -704,6 +706,7 @@ export function persistPaperTrading(
 export const PAPER_BUYSELL_WIDGET_STORAGE_KEY = 'insiderview_paper_buysell_widget_open';
 export const PAPER_HISTORICAL_LEVELS_STORAGE_KEY = 'insiderview_paper_historical_levels_visible';
 export const TRADING_SHOW_BUYSELL_STORAGE_KEY = 'insiderview_trading_show_buysell';
+export const LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY = 'insiderview_large_order_bubbles_hidden';
 
 
 export function readUserScopedBoolPref(storageKey: string): UserScopedBoolPref | null {

@@ -296,6 +296,22 @@ function normalizeRequestHeadersRecord(headersInit?: HeadersInit): Record<string
   return out;
 }
 
+function resolveDevCloudProxyUrl(input: string): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const metaEnv = (import.meta as unknown as { env?: { DEV?: boolean; MODE?: string } })?.env;
+    if (!metaEnv?.DEV || metaEnv?.MODE === 'test') return null;
+    const origin = window.location?.origin || '';
+    if (!/^http:\/\/(127\.0\.0\.1|localhost):(5173|5174)$/i.test(origin)) return null;
+    const target = new URL(input);
+    const defaultTarget = new URL(DEFAULT_CLOUD_SYNC_URL);
+    if (target.origin !== defaultTarget.origin) return null;
+    return `${origin}/__cloud_proxy${target.pathname}${target.search}`;
+  } catch {
+    return null;
+  }
+}
+
 async function performDefaultCloudFetch(
   input: string,
   init?: RequestInit,
@@ -343,6 +359,14 @@ async function performDefaultCloudFetch(
       statusText: result.statusText,
       headers: result.headers,
     });
+  }
+  const devProxyUrl = resolveDevCloudProxyUrl(input);
+  if (devProxyUrl) {
+    try {
+      return await fetch(devProxyUrl, init);
+    } catch {
+      // Fall through to direct fetch if Vite dev proxy is unavailable
+    }
   }
   return fetch(input, init);
 }

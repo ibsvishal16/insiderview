@@ -24,6 +24,7 @@ export const FYERS_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: str
 export const BINANCE_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [
   { id: 'ALL', label: 'All' },
   { id: 'SPOT', label: 'Spot' },
+  { id: 'FUTURES', label: 'Futures' },
 ];
 
 export const COINDCX_CATEGORY_TABS: ReadonlyArray<{ id: CategoryFilter; label: string }> = [

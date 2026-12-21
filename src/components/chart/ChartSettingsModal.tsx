@@ -215,6 +215,7 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
   ],
   'big-trades': [
     'showLargeOrderBubbles',
+    'largeOrderBubblesHidden',
     'bigTradesSideFilter',
     'bigTradesMinQty',
     'bigTradesMaxQty',
@@ -1537,7 +1538,9 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Show Big Trades on Chart"
                     checked={Boolean(chartSettings.showLargeOrderBubbles)}
-                    onChange={(v) => applyAndPersist({ showLargeOrderBubbles: v })}
+                    onChange={(v) =>
+                      applyAndPersist({ showLargeOrderBubbles: v, largeOrderBubblesHidden: false })
+                    }
                     testId="setting-bigtrades-enabled"
                   />
                   <SettingSelectRow

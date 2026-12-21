@@ -141,6 +141,7 @@ export const VolumeBubblesOverlay = React.memo(
     const displayBubblesRef = useRef<PositionedBubble[]>([]);
 
     const showLargeOrderBubbles = useAppStore((s) => Boolean(s.chartSettings.showLargeOrderBubbles));
+    const largeOrderBubblesHidden = useAppStore((s) => Boolean(s.chartSettings.largeOrderBubblesHidden));
     const bigTradesMinQty = useAppStore((s) => s.chartSettings.bigTradesMinQty ?? 0);
     const bigTradesMaxQty = useAppStore((s) => s.chartSettings.bigTradesMaxQty ?? 0);
     const bigTradesMinNotional = useAppStore((s) => s.chartSettings.bigTradesMinNotional ?? 0);
@@ -874,7 +875,7 @@ export const VolumeBubblesOverlay = React.memo(
       [targetSymbol, instrument?.dataProvider, instrument?.assetCategory, providerFamily, targetInstrumentId],
     );
 
-    const canvasVisible = enabled && !hidden;
+    const canvasVisible = enabled && !hidden && !largeOrderBubblesHidden;
     const layerOpacity =
       typeof bigTradesOpacity === 'number' && Number.isFinite(bigTradesOpacity)
         ? Math.max(0.1, Math.min(1, bigTradesOpacity))

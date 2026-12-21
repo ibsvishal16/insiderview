@@ -146,14 +146,13 @@ describe('Search Category Filter Requirements', () => {
   });
 
   describe('Tab Definitions by Exchange', () => {
-    it('under Binance, provides All and Spot without Futures, Forex, or Crypto boxes (Spot-only scope)', () => {
+    it('under Binance, provides All, Spot, and Futures without Forex or Crypto boxes', () => {
       const tabs = getCategoryTabsForExchange('BINANCE');
       const tabIds = tabs.map((t) => t.id);
-      expect(tabIds).toEqual(['ALL', 'SPOT']);
-      expect(tabs.map((t) => t.label)).toEqual(['All', 'Spot']);
+      expect(tabIds).toEqual(['ALL', 'SPOT', 'FUTURES']);
+      expect(tabs.map((t) => t.label)).toEqual(['All', 'Spot', 'Futures']);
 
-      // Futures, Forex, and Crypto must be absent
-      expect(tabIds).not.toContain('FUTURES');
+      // Forex and Crypto must be absent
       expect(tabIds).not.toContain('FOREX');
       expect(tabIds).not.toContain('CRYPTO');
     });
@@ -259,7 +258,7 @@ describe('Search Category Filter Requirements', () => {
   });
 
   describe('TopToolbar Popover Rendering Integration', () => {
-    it('renders only All and Spot when Binance is selected and hides Futures, Forex, and Crypto', () => {
+    it('renders All, Spot, and Futures when Binance is selected and hides Forex and Crypto', () => {
       render(<TopToolbar />);
 
       // Open symbol search dropdown
@@ -271,11 +270,22 @@ describe('Search Category Filter Requirements', () => {
       // Expected tabs under Binance
       expect(screen.getByTestId('category-tab-all')).toBeInTheDocument();
       expect(screen.getByTestId('category-tab-spot')).toBeInTheDocument();
+      expect(screen.getByTestId('category-tab-futures')).toBeInTheDocument();
 
-      // Futures, Forex and Crypto must NOT exist in the DOM
-      expect(screen.queryByTestId('category-tab-futures')).not.toBeInTheDocument();
+      // Forex and Crypto must NOT exist in the DOM
       expect(screen.queryByTestId('category-tab-forex')).not.toBeInTheDocument();
       expect(screen.queryByTestId('category-tab-crypto')).not.toBeInTheDocument();
+
+      // Clicking Futures filters to Binance Futures instruments
+      fireEvent.click(screen.getByTestId('category-tab-futures'));
+      expect(useAppStore.getState().categoryFilter).toBe('FUTURES');
+      const futRes = filterDiscoveryInstruments(TEST_INSTRUMENTS, {
+        query: '',
+        exchange: 'BINANCE',
+        category: 'FUTURES',
+      });
+      expect(futRes.items.length).toBeGreaterThan(0);
+      expect(futRes.items.every((i) => i.productType === 'FUTURES' && i.dataProvider.startsWith('BINANCE'))).toBe(true);
     });
 
     it('renders All and Forex when Exness is selected and hides Stock and Index', () => {

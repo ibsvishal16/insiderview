@@ -48,7 +48,6 @@ export interface ChartLeftIndicatorStackProps {
   removeDrawing: AppState['removeDrawing'];
   setSelectedDrawingId: AppState['setSelectedDrawingId'];
   volumeBubblesHidden: boolean;
-  setVolumeBubblesHidden: React.Dispatch<React.SetStateAction<boolean>>;
   updateChartSettings: AppState['updateChartSettings'];
   setLeftIndicatorStackEl: React.Dispatch<React.SetStateAction<HTMLDivElement | null>>;
 }
@@ -83,7 +82,6 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   removeDrawing,
   setSelectedDrawingId,
   volumeBubblesHidden,
-  setVolumeBubblesHidden,
   updateChartSettings,
   setLeftIndicatorStackEl,
 }) => (
@@ -495,7 +493,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   aria-label={volumeBubblesHidden ? 'Show Volume Bubbles' : 'Hide Volume Bubbles'}
                   onClick={(e) => {
                     e.stopPropagation();
-                    setVolumeBubblesHidden((prev) => !prev);
+                    updateChartSettings({ largeOrderBubblesHidden: !volumeBubblesHidden });
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
@@ -523,8 +521,10 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   aria-label="Remove Volume Bubbles"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setVolumeBubblesHidden(false);
-                    updateChartSettings({ showLargeOrderBubbles: false });
+                    updateChartSettings({
+                      showLargeOrderBubbles: false,
+                      largeOrderBubblesHidden: false,
+                    });
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >

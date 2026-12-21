@@ -1107,6 +1107,7 @@ export interface ChartSettings {
   showOiLevels?: boolean;
   showGexLevels?: boolean;
   showLargeOrderBubbles?: boolean;
+  largeOrderBubblesHidden?: boolean;
   bigTradesMinQty?: number;
   bigTradesMaxQty?: number;
   bigTradesMinNotional?: number;

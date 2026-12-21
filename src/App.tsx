@@ -1044,6 +1044,9 @@ const AppContent: React.FC = () => {
         state.avpSettings !== prev.avpSettings ||
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
+        state.vdpSettings !== prev.vdpSettings ||
+        state.chartSettings.showLargeOrderBubbles !== prev.chartSettings.showLargeOrderBubbles ||
+        state.chartSettings.largeOrderBubblesHidden !== prev.chartSettings.largeOrderBubblesHidden ||
         state.chartTabs !== prev.chartTabs ||
         state.activeTabId !== prev.activeTabId ||
         state.multiChartLayout !== prev.multiChartLayout ||
@@ -1116,6 +1119,9 @@ const AppContent: React.FC = () => {
         state.avpSettings !== prev.avpSettings ||
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
+        state.vdpSettings !== prev.vdpSettings ||
+        state.chartSettings.showLargeOrderBubbles !== prev.chartSettings.showLargeOrderBubbles ||
+        state.chartSettings.largeOrderBubblesHidden !== prev.chartSettings.largeOrderBubblesHidden ||
         state.isPaperBottomPanelOpen !== prev.isPaperBottomPanelOpen ||
         state.bottomTradingMode !== prev.bottomTradingMode ||
         state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||

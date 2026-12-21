@@ -2722,6 +2722,7 @@ export const RightMarketDock: React.FC = () => {
                                   e.stopPropagation();
                                   updateChartSettings({
                                     showLargeOrderBubbles: !chartSettings.showLargeOrderBubbles,
+                                    largeOrderBubblesHidden: false,
                                   });
                                   void backendClient.saveChartSettings();
                                 }}

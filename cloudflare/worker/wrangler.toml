@@ -8,9 +8,9 @@ enabled = true
 [observability.traces]
 enabled = true
 
-# Production CORS allowlist (for local Vite dev on :5173/:5174, override ALLOWED_ORIGINS in local .dev.vars)
+# Production + local Vite dev explicit non-wildcard CORS allowlist
 [vars]
-ALLOWED_ORIGINS = "https://localhost,http://localhost,capacitor://localhost,https://insiderview-web.pages.dev,https://*.insiderview-web.pages.dev,https://insiderview.pages.dev,https://*.insiderview.pages.dev,https://insiderview.in,https://app.insiderview.in"
+ALLOWED_ORIGINS = "https://localhost,http://localhost,capacitor://localhost,https://insiderview-web.pages.dev,https://*.insiderview-web.pages.dev,https://insiderview.pages.dev,https://*.insiderview.pages.dev,https://insiderview.in,https://app.insiderview.in,http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174"
 JWT_ISSUER = "insiderview-cloud"
 
 # Automatic Cloudflare Cron Triggers:

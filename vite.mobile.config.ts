@@ -68,6 +68,13 @@ export default defineConfig(({ command }) => ({
     port: 5174,
     strictPort: true,
     open: '/mobile.html',
+    proxy: {
+      '/__cloud_proxy': {
+        target: 'https://insiderview-cloud-sync.insiderview-app.workers.dev',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/__cloud_proxy/, ''),
+      },
+    },
   },
   build: {
     outDir: 'dist-mobile',

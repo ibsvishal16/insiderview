@@ -54,6 +54,7 @@ import {
   PAPER_BUYSELL_WIDGET_STORAGE_KEY,
   PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
   TRADING_SHOW_BUYSELL_STORAGE_KEY,
+  LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
   readUserScopedBoolPref,
   DEFAULT_WATCHLISTS,
   DEFAULT_WATCHLIST_VIEW_PREFS,
@@ -133,6 +134,10 @@ export const useAppStore = create<AppState>((set, get) => {
   const initialTradingShowBuySellButtons =
     readUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY)?.value ??
     DEFAULT_CHART_SETTINGS.tradingShowBuySellButtons;
+  const initialLargeOrderBubblesHidden =
+    readUserScopedBoolPref(LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY)?.value ??
+    initialUiSnapshot?.largeOrderBubblesHidden ??
+    Boolean(DEFAULT_CHART_SETTINGS.largeOrderBubblesHidden);
   const initialWorkspaceLayout = sanitizeWorkspaceLayout(
     initialUiSnapshot?.workspaceLayout ?? null,
     DEFAULT_WORKSPACE_LAYOUT,
@@ -233,6 +238,9 @@ export const useAppStore = create<AppState>((set, get) => {
         : toChartTimezoneId(initialUiSnapshot?.v2TimezoneSelection)) ??
       DEFAULT_CHART_SETTINGS.timezone,
     tradingShowBuySellButtons: initialTradingShowBuySellButtons,
+    showLargeOrderBubbles:
+      initialUiSnapshot?.showLargeOrderBubbles ?? DEFAULT_CHART_SETTINGS.showLargeOrderBubbles,
+    largeOrderBubblesHidden: initialLargeOrderBubblesHidden,
   },
   isMarketProfileActive: initialUiSnapshot?.isMarketProfileActive ?? false,
   marketProfileSettings: {

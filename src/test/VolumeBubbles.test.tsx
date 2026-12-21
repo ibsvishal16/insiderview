@@ -954,4 +954,143 @@ describe('Volume Bubbles (Trade & Delta Circles) Overlay', () => {
     });
     expect(useAppStore.getState().chartSettings.bigTradesOpacity).toBe(0.1);
   });
+
+  it('persists Volume Bubbles hidden state across reload and server hydration', async () => {
+    const memStore = new Map<string, string>();
+    const prevLocalStorage = Object.getOwnPropertyDescriptor(window, 'localStorage');
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: {
+        get length() {
+          return memStore.size;
+        },
+        clear: () => memStore.clear(),
+        getItem: (k: string) => (memStore.has(k) ? memStore.get(k)! : null),
+        key: (idx: number) => Array.from(memStore.keys())[idx] ?? null,
+        removeItem: (k: string) => {
+          memStore.delete(k);
+        },
+        setItem: (k: string, v: string) => {
+          memStore.set(k, String(v));
+        },
+      } as Storage,
+    });
+    try {
+    const candles: CanonicalCandle[] = [
+      {
+        instrumentId: 'BINANCE:SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        timeframe: '1m',
+        openTimeMs: 1795000000000,
+        open: 25600,
+        high: 25650,
+        low: 25590,
+        close: 25640,
+        volume: 120,
+        isComplete: true,
+        source: 'LIVE',
+        ingestedAt: '2026-11-26T00:00:00.000Z',
+      },
+    ];
+    const fpMap = new Map<number, FootprintCandle>();
+    fpMap.set(1795000000000, {
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      provider: 'BINANCE',
+      productType: 'SPOT',
+      timeframe: '1m',
+      candleOpenMs: 1795000000000,
+      tickSize: 1,
+      captureStartMs: 1795000000000,
+      lastTradeMs: 1795050000000,
+      totalBidVolume: 10,
+      totalAskVolume: 83,
+      totalUnclassifiedVolume: 0,
+      candleDelta: 73,
+      totalVolume: 93,
+      tradeCount: 15,
+      unclassifiedTradeCount: 0,
+      provenance: 'LIVE',
+      aggressorClassification: 'EXACT_TRADE_SIDE',
+      completenessStatus: 'COMPLETE',
+      isComplete: true,
+      hasMissingData: false,
+      updatedAtMs: 1795050000000,
+      levels: [
+        {
+          priceLevel: 25635,
+          bidVolume: 10,
+          askVolume: 83,
+          unclassifiedVolume: 0,
+          delta: 73,
+          totalVolume: 93,
+          tradeCount: 15,
+          unclassifiedTradeCount: 0,
+        },
+      ],
+    });
+    const controllerRef = {
+      current: {
+        timeToCoordinate: () => 220,
+        priceToCoordinate: () => 250,
+      } as any,
+    };
+
+    useAppStore.setState({
+      currentUser: { id: 'user-vb-persist', email: 'vb@insiderview.in', displayName: 'VB', role: 'user' } as any,
+      chartSettings: {
+        ...useAppStore.getState().chartSettings,
+        showLargeOrderBubbles: true,
+        largeOrderBubblesHidden: false,
+        bigTradesMinQty: 50,
+      },
+    });
+
+    const { unmount } = render(
+      <VolumeBubblesOverlay
+        controllerRef={controllerRef}
+        plotBounds={{ left: 0, top: 0, width: 900, height: 500 }}
+        candles={candles}
+        footprintCandlesMapRef={{ current: fpMap }}
+        instrument={null}
+        selectedSymbol="BTCUSDT"
+        svgTick={1}
+      />,
+    );
+
+    const overlayEl = await screen.findByTestId('volume-bubbles-overlay');
+    expect(Number(overlayEl.getAttribute('data-bubble-count'))).toBeGreaterThan(0);
+
+    // Hide Volume Bubbles (same action wired to volume-bubbles-hide-btn)
+    act(() => {
+      useAppStore.getState().updateChartSettings({ largeOrderBubblesHidden: true });
+    });
+    const { persistUiSessionSnapshot } = await import('../store/useAppStore');
+    persistUiSessionSnapshot(useAppStore.getState());
+
+    expect(screen.getByTestId('volume-bubbles-overlay').getAttribute('data-bubble-count')).toBe('0');
+    unmount();
+
+    // Simulate full page refresh / reload with fresh store module
+    vi.resetModules();
+    const freshStoreMod = await import('../store/useAppStore');
+    const freshState = freshStoreMod.useAppStore.getState();
+    expect(freshState.chartSettings.showLargeOrderBubbles).toBe(true);
+    expect(freshState.chartSettings.largeOrderBubblesHidden).toBe(true);
+
+    // Even if server workspace payload omits largeOrderBubblesHidden, user-scoped fallback preserves hidden=true
+    freshStoreMod.useAppStore.setState({
+      currentUser: { id: 'user-vb-persist', email: 'vb@insiderview.in', displayName: 'VB', role: 'user' } as any,
+    });
+    freshStoreMod.useAppStore.getState().applyWorkspaceFromServer({
+      chart_settings: { value: { showLargeOrderBubbles: true } },
+    } as any);
+    expect(freshStoreMod.useAppStore.getState().chartSettings.showLargeOrderBubbles).toBe(true);
+    expect(freshStoreMod.useAppStore.getState().chartSettings.largeOrderBubblesHidden).toBe(true);
+    } finally {
+      if (prevLocalStorage) {
+        Object.defineProperty(window, 'localStorage', prevLocalStorage);
+      }
+    }
+  });
 });

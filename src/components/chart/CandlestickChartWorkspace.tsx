@@ -389,7 +389,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const updateVDPSettings = useAppStore((s) => s.updateVDPSettings);
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const [leftIndicatorStackEl, setLeftIndicatorStackEl] = useState<HTMLDivElement | null>(null);
-  const [volumeBubblesHidden, setVolumeBubblesHidden] = useState(false);
+  const volumeBubblesHidden = Boolean(chartSettings.largeOrderBubblesHidden);
   const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const marketProfileSettings = useAppStore((s) => s.marketProfileSettings);
@@ -3986,7 +3986,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           removeDrawing={removeDrawing}
           setSelectedDrawingId={setSelectedDrawingId}
           volumeBubblesHidden={volumeBubblesHidden}
-          setVolumeBubblesHidden={setVolumeBubblesHidden}
           updateChartSettings={updateChartSettings}
           setLeftIndicatorStackEl={setLeftIndicatorStackEl}
         />
