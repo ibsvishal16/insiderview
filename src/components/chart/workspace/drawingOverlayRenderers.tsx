@@ -1,0 +1,578 @@
+import React from 'react';
+import type { ChartDrawingObject } from '../../../chart-engine';
+import { resolveExchangeIanaTimezone } from '../../../utils/timezones';
+import { formatVerticalLineBadgeText, getContrastTextColor } from './chartWorkspaceHelpers';
+import type { DrawingOverlayContext } from './drawingRenderTypes';
+
+export function renderDrawingScaleBadges(ctx: DrawingOverlayContext): React.ReactNode {
+  const {
+    controllerRef,
+    wrapperRef,
+    plotBounds,
+    svgTick,
+    chartSettings,
+    activeDrawingTool,
+    visibleDrawings,
+    draftPoints,
+    hoverPoint,
+    selectedDrawingId,
+    hoveredDrawingId,
+    drawingsLocked,
+    effectivePrecision,
+    openChartContextMenu,
+    setSelectedDrawingId,
+    setEditingDrawingId,
+    setHoveredDrawingId,
+  } = ctx;
+    const controller = controllerRef.current;
+    const wrapper = wrapperRef.current;
+    if (!controller || !wrapper) return null;
+    if (chartSettings.priceScalePosition === 'none') return null;
+
+    void svgTick;
+    const width = plotBounds.width > 0 ? plotBounds.width : wrapper.clientWidth || 800;
+    const isLeftOnly = chartSettings.priceScalePosition === 'left';
+    const totalW = wrapper.clientWidth || 0;
+    const rightScaleW =
+      totalW > 0 && plotBounds.width > 0
+        ? Math.max(54, Math.min(96, totalW - (plotBounds.left + plotBounds.width)))
+        : 65;
+    const leftScaleW = plotBounds.left > 0 ? Math.max(54, Math.min(96, plotBounds.left)) : 65;
+
+    const badgeW = isLeftOnly ? Math.max(52, leftScaleW - 8) : Math.max(60, rightScaleW - 8);
+    const badgeH = 20;
+
+    const drawingsWithBadges: Array<
+      Pick<ChartDrawingObject, 'id' | 'tool' | 'points' | 'color'> &
+        Partial<ChartDrawingObject>
+    > = [];
+
+    for (const d of visibleDrawings) {
+      if (d.tool === 'hline' || d.tool === 'hray') {
+        if (d.showPriceLabel !== false && d.points && d.points.length > 0) {
+          drawingsWithBadges.push(d);
+        }
+      }
+    }
+
+    if (
+      (activeDrawingTool === 'hline' || activeDrawingTool === 'hray') &&
+      (hoverPoint || draftPoints[0])
+    ) {
+      const activePt = hoverPoint || draftPoints[0];
+      drawingsWithBadges.push({
+        id: 'draft-scale-badge',
+        tool: activeDrawingTool,
+        points: [activePt],
+        color: '#2962FF',
+        showPriceLabel: true,
+        extendRight: true,
+      });
+    }
+
+    return drawingsWithBadges.map((drawing) => {
+      const price = drawing.points[0]?.price;
+      if (price === undefined || !Number.isFinite(price)) return null;
+
+      const y = controller.priceToCoordinate(price);
+      if (y === null || !Number.isFinite(y)) return null;
+      const boundsH = plotBounds.height > 0 ? plotBounds.height : wrapper.clientHeight || 500;
+      if (y < -10 || y > boundsH + 10) return null;
+
+      const badgeY = Math.round(y - badgeH / 2);
+      const strokeColor = drawing.color || '#2962FF';
+      const textColor = getContrastTextColor(strokeColor);
+      const formattedPrice = price.toLocaleString('en-US', {
+        minimumFractionDigits: effectivePrecision,
+        maximumFractionDigits: effectivePrecision,
+      });
+      const isSelected = selectedDrawingId === drawing.id;
+      const isHovered = hoveredDrawingId === drawing.id;
+
+      return (
+        <g
+          key={`drawing-scale-badge-${drawing.id}`}
+          className="chart-drawing-price-scale-badge"
+          data-testid={`chart-drawing-price-scale-badge-${drawing.id}`}
+          transform={
+            isLeftOnly
+              ? `translate(${-leftScaleW}, ${badgeY})`
+              : `translate(${width - 2}, ${badgeY})`
+          }
+          style={{
+            pointerEvents: drawingsLocked ? 'none' : 'all',
+            cursor: drawing.locked ? 'default' : 'pointer',
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (drawing.id !== 'draft-scale-badge') {
+              setSelectedDrawingId(drawing.id);
+            }
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (drawing.id !== 'draft-scale-badge') {
+              setSelectedDrawingId(drawing.id);
+              setEditingDrawingId(drawing.id);
+            }
+          }}
+          onContextMenu={(e) => {
+            e.stopPropagation();
+            if (drawing.id !== 'draft-scale-badge') {
+              openChartContextMenu(e, drawing.id);
+            }
+          }}
+          onMouseEnter={() => {
+            if (drawing.id !== 'draft-scale-badge') {
+              setHoveredDrawingId(drawing.id);
+            }
+          }}
+          onMouseLeave={() => {
+            if (drawing.id !== 'draft-scale-badge') {
+              setHoveredDrawingId((curr) => (curr === drawing.id ? null : curr));
+            }
+          }}
+        >
+          <title>{`${drawing.tool === 'hray' ? 'Horizontal Ray' : 'Horizontal Line'}: ${formattedPrice}`}</title>
+          {isLeftOnly ? (
+            <>
+              <rect
+                x={0}
+                y={0}
+                width={badgeW}
+                height={badgeH}
+                rx={2}
+                fill={strokeColor}
+                stroke={isSelected ? '#FFFFFF' : isHovered ? 'rgba(255, 255, 255, 0.8)' : 'rgba(255, 255, 255, 0.22)'}
+                strokeWidth={isSelected ? 1.5 : 1}
+              />
+              <polygon
+                points={`${badgeW},4 ${badgeW + 6},10 ${badgeW},16`}
+                fill={strokeColor}
+              />
+              <text
+                x={badgeW / 2}
+                y={14}
+                textAnchor="middle"
+                fill={textColor}
+                fontSize={11}
+                fontWeight={600}
+                fontFamily="var(--font-ui)"
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+                letterSpacing="-0.02em"
+              >
+                {formattedPrice}
+              </text>
+            </>
+          ) : (
+            <>
+              <polygon points="0,10 6,4 6,16" fill={strokeColor} />
+              <rect
+                x={6}
+                y={0}
+                width={badgeW}
+                height={badgeH}
+                rx={2}
+                fill={strokeColor}
+                stroke={isSelected ? '#FFFFFF' : isHovered ? 'rgba(255, 255, 255, 0.8)' : 'rgba(255, 255, 255, 0.22)'}
+                strokeWidth={isSelected ? 1.5 : 1}
+              />
+              <text
+                x={6 + badgeW / 2}
+                y={14}
+                textAnchor="middle"
+                fill={textColor}
+                fontSize={11}
+                fontWeight={600}
+                fontFamily="var(--font-ui)"
+                style={{ fontVariantNumeric: 'tabular-nums' }}
+                letterSpacing="-0.02em"
+              >
+                {formattedPrice}
+              </text>
+            </>
+          )}
+        </g>
+      );
+    });
+}
+
+export function renderDrawingTimeScaleBadges(ctx: DrawingOverlayContext): React.ReactNode {
+  const {
+    controllerRef,
+    wrapperRef,
+    plotBounds,
+    svgTick,
+    chartSettings,
+    activeInstrument,
+    activeTimeframe,
+    activeDrawingTool,
+    visibleDrawings,
+    draftPoints,
+    hoverPoint,
+    selectedDrawingId,
+    hoveredDrawingId,
+    drawingsLocked,
+    openChartContextMenu,
+    setSelectedDrawingId,
+    setEditingDrawingId,
+    setHoveredDrawingId,
+  } = ctx;
+    const controller = controllerRef.current;
+    const wrapper = wrapperRef.current;
+    if (!controller || !wrapper) return null;
+
+    void svgTick;
+    const width = plotBounds.width > 0 ? plotBounds.width : wrapper.clientWidth || 800;
+    const height = plotBounds.height > 0 ? plotBounds.height : wrapper.clientHeight || 500;
+
+    const drawingsWithTimeBadges: Array<
+      Pick<ChartDrawingObject, 'id' | 'tool' | 'points' | 'color' | 'locked' | 'showPriceLabel'> &
+        Partial<ChartDrawingObject>
+    > = [];
+
+    for (const d of visibleDrawings) {
+      if (d.tool === 'vline' && d.points && d.points.length > 0) {
+        if (d.showPriceLabel !== false) {
+          drawingsWithTimeBadges.push(d);
+        }
+      }
+    }
+
+    if (activeDrawingTool === 'vline' && (hoverPoint || draftPoints[0])) {
+      const activePt = hoverPoint || draftPoints[0];
+      drawingsWithTimeBadges.push({
+        id: 'draft-time-badge',
+        tool: 'vline',
+        points: [activePt],
+        color: '#2962FF',
+        showPriceLabel: true,
+      });
+    }
+
+    return drawingsWithTimeBadges.map((drawing) => {
+      const timeSec = drawing.points[0]?.timeSec;
+      if (timeSec === undefined || !Number.isFinite(timeSec)) return null;
+
+      const x = controller.timeToCoordinate(timeSec);
+      if (x === null || !Number.isFinite(x)) return null;
+      if (x < -100 || x > width + 100) return null;
+
+      const { fullText } = formatVerticalLineBadgeText(
+        timeSec,
+        activeTimeframe,
+        chartSettings.timezone,
+        resolveExchangeIanaTimezone(activeInstrument),
+      );
+      if (!fullText) return null;
+
+      const charW = 6.8;
+      const badgeW = Math.max(120, Math.round(fullText.length * charW + 16));
+      const badgeH = 20;
+      const rawX = Math.round(x - badgeW / 2);
+      const badgeX = Math.max(2, Math.min(width - badgeW - 2, rawX));
+      const isTimeScaleVisible = chartSettings.timeScaleVisible !== false;
+      const badgeY = isTimeScaleVisible ? height + 1 : height - badgeH - 3;
+      const arrowX = Math.max(6, Math.min(badgeW - 6, Math.round(x - badgeX)));
+
+      const strokeColor = drawing.color || '#2962FF';
+      const textColor = getContrastTextColor(strokeColor);
+      const isSelected = selectedDrawingId === drawing.id;
+      const isHovered = hoveredDrawingId === drawing.id;
+
+      return (
+        <g
+          key={`drawing-time-scale-badge-${drawing.id}`}
+          className="chart-drawing-time-scale-badge"
+          data-testid={`chart-drawing-time-scale-badge-${drawing.id}`}
+          transform={`translate(${badgeX}, ${badgeY})`}
+          style={{
+            pointerEvents: drawingsLocked ? 'none' : 'all',
+            cursor: drawing.locked ? 'default' : 'pointer',
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (drawing.id !== 'draft-time-badge') {
+              setSelectedDrawingId(drawing.id);
+            }
+          }}
+          onDoubleClick={(e) => {
+            e.stopPropagation();
+            if (drawing.id !== 'draft-time-badge') {
+              setSelectedDrawingId(drawing.id);
+              setEditingDrawingId(drawing.id);
+            }
+          }}
+          onContextMenu={(e) => {
+            e.stopPropagation();
+            if (drawing.id !== 'draft-time-badge') {
+              openChartContextMenu(e, drawing.id);
+            }
+          }}
+          onMouseEnter={() => {
+            if (drawing.id !== 'draft-time-badge') {
+              setHoveredDrawingId(drawing.id);
+            }
+          }}
+          onMouseLeave={() => {
+            if (drawing.id !== 'draft-time-badge') {
+              setHoveredDrawingId((curr) => (curr === drawing.id ? null : curr));
+            }
+          }}
+        >
+          <title>{`Vertical Line: ${fullText}`}</title>
+          {isTimeScaleVisible && (
+            <polygon
+              points={`${arrowX - 4},0 ${arrowX},-4 ${arrowX + 4},0`}
+              fill={strokeColor}
+            />
+          )}
+          <rect
+            x={0}
+            y={0}
+            width={badgeW}
+            height={badgeH}
+            rx={3}
+            fill={strokeColor}
+            stroke={isSelected ? '#FFFFFF' : isHovered ? 'rgba(255, 255, 255, 0.8)' : 'rgba(0, 0, 0, 0.25)'}
+            strokeWidth={isSelected ? 1.5 : 1}
+          />
+          <text
+            x={Math.round(badgeW / 2)}
+            y={Math.round(badgeH / 2) + 1}
+            textAnchor="middle"
+            dominantBaseline="central"
+            fill={textColor}
+            fontSize={10.5}
+            fontWeight={600}
+            fontFamily="var(--font-ui)"
+            style={{ fontVariantNumeric: 'tabular-nums' }}
+          >
+            {fullText}
+          </text>
+        </g>
+      );
+    });
+}
+
+export function renderVolumeProfileCursorGuideline(ctx: DrawingOverlayContext): React.ReactNode {
+  const {
+    controllerRef,
+    plotBounds,
+    appTheme,
+    activeDrawingTool,
+    draftPoints,
+    hoverPoint,
+    effectivePrecision,
+  } = ctx;
+    const isVp = activeDrawingTool === 'frvp' || activeDrawingTool === 'avp';
+    const isDp = activeDrawingTool === 'frdp' || activeDrawingTool === 'adp';
+    const isAvwap = activeDrawingTool === 'avwap';
+    if (!isVp && !isDp && !isAvwap) return null;
+    if ((activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') && draftPoints.length > 0) return null;
+    if (!hoverPoint) return null;
+
+    const controller = controllerRef.current;
+    if (!controller) return null;
+
+    const rawX = controller.timeToCoordinate(hoverPoint.timeSec);
+    const cursorX = rawX !== null && Number.isFinite(rawX) ? rawX : (plotBounds.width > 0 ? plotBounds.width * 0.5 : 100);
+
+    const cursorY = controller.priceToCoordinate(hoverPoint.price);
+    const w = plotBounds.width || 800;
+    const h = plotBounds.height || 600;
+    const isDark = appTheme !== 'light';
+    const safeY = cursorY !== null && Number.isFinite(cursorY) ? cursorY : h / 2;
+
+    const formatAxisDate = (sec: number) => {
+      const d = new Date(sec * 1000);
+      const dayName = d.toLocaleDateString('en-US', { weekday: 'short' });
+      const day = String(d.getUTCDate()).padStart(2, '0');
+      const month = d.toLocaleDateString('en-US', { month: 'short' });
+      const yr = String(d.getUTCFullYear()).slice(-2);
+      return `${dayName} ${day} ${month} '${yr}`;
+    };
+
+    const dateLabel = formatAxisDate(hoverPoint.timeSec);
+    const priceLabel = hoverPoint.price.toFixed(effectivePrecision);
+    const isAnchorTool = activeDrawingTool === 'avp' || activeDrawingTool === 'adp' || activeDrawingTool === 'avwap';
+    const themeColor = isDp ? '#22C55E' : '#2962FF';
+    const toolTitle = activeDrawingTool === 'adp'
+      ? 'Anchored Delta Profile'
+      : activeDrawingTool === 'frdp'
+        ? 'Fixed Range Delta Profile (Start)'
+        : activeDrawingTool === 'avp'
+          ? 'Anchored Volume Profile'
+          : activeDrawingTool === 'avwap'
+            ? 'Anchored VWAP (±σ Bands)'
+            : 'Fixed Range Volume Profile (Start)';
+
+    return (
+      <g
+        data-testid="vp-cursor-guideline-layer"
+        style={{ pointerEvents: 'none', userSelect: 'none' }}
+      >
+        {/* Full-height vertical guideline at mouse cursor bar */}
+        <line
+          data-testid="vp-cursor-guideline"
+          x1={cursorX}
+          y1={0}
+          x2={cursorX}
+          y2={h}
+          stroke={themeColor}
+          strokeWidth={1.5}
+          strokeDasharray="4 4"
+          opacity={0.9}
+        />
+
+        {/* Anchor circle/pin at cursor point */}
+        <circle
+          cx={cursorX}
+          cy={safeY}
+          r={5.5}
+          fill="#FFFFFF"
+          stroke={themeColor}
+          strokeWidth={2}
+        />
+        <circle
+          cx={cursorX}
+          cy={safeY}
+          r={2}
+          fill={themeColor}
+        />
+
+        {/* Floating tooltip tag near cursor */}
+        <g transform={`translate(${Math.min(cursorX + 12, Math.max(10, w - 210))}, ${Math.max(14, Math.min(safeY - 14, h - 30))})`}>
+          <rect
+            x={0}
+            y={0}
+            width={isAnchorTool ? 160 : 204}
+            height={22}
+            rx={4}
+            fill={isDark ? '#1E222D' : '#FFFFFF'}
+            stroke={themeColor}
+            strokeWidth={1}
+            filter="drop-shadow(0 2px 6px rgba(0,0,0,0.35))"
+          />
+          <text
+            x={8}
+            y={15}
+            fill={isDark ? '#E0E3EB' : '#131722'}
+            fontSize={11}
+            fontWeight={600}
+            fontFamily="var(--font-ui)"
+          >
+            {toolTitle}
+          </text>
+        </g>
+
+        {/* Bottom Time Axis badge */}
+        <rect
+          x={cursorX - 44}
+          y={h - 22}
+          width={88}
+          height={20}
+          rx={3}
+          fill={themeColor}
+        />
+        <text
+          x={cursorX}
+          y={h - 11}
+          fill="#FFFFFF"
+          textAnchor="middle"
+          dominantBaseline="central"
+          fontSize={10.5}
+          fontWeight={600}
+          fontFamily="var(--font-ui)"
+        >
+          {dateLabel}
+        </text>
+
+        {/* Right Price Axis badge */}
+        {cursorY !== null && Number.isFinite(cursorY) && (
+          <g>
+            <rect
+              x={w - 74}
+              y={cursorY - 10}
+              width={70}
+              height={20}
+              rx={3}
+              fill={themeColor}
+            />
+            <text
+              x={w - 39}
+              y={cursorY}
+              fill="#FFFFFF"
+              textAnchor="middle"
+              dominantBaseline="central"
+              fontSize={11}
+              fontWeight={600}
+              fontFamily="var(--font-ui)"
+            >
+              {priceLabel}
+            </text>
+          </g>
+        )}
+      </g>
+    );
+}
+
+export function renderReplayCutGuideline(ctx: DrawingOverlayContext): React.ReactNode {
+  const {
+    controllerRef,
+    plotBounds,
+    hoverPoint,
+    isReplaySelecting,
+  } = ctx;
+    if (!isReplaySelecting || !hoverPoint) return null;
+    const controller = controllerRef.current;
+    if (!controller) return null;
+
+    const rawX = controller.timeToCoordinate(hoverPoint.timeSec);
+    const cursorX =
+      rawX !== null && Number.isFinite(rawX) ? rawX : plotBounds.width > 0 ? plotBounds.width * 0.5 : 100;
+    const h = plotBounds.height || 600;
+
+    const d = new Date(hoverPoint.timeSec * 1000);
+    const dateLabel = `${d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} ${d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+    const badgeText = `✂️ Click to replay from: ${dateLabel}`;
+    const badgeW = 230;
+    const badgeH = 26;
+    const badgeX = Math.max(10, Math.min((plotBounds.width || 800) - badgeW - 10, cursorX - badgeW / 2));
+    const badgeY = 16;
+
+    return (
+      <g data-testid="replay-cut-guideline-layer" style={{ pointerEvents: 'none', userSelect: 'none' }}>
+        <line
+          data-testid="replay-cut-guideline"
+          x1={cursorX}
+          y1={0}
+          x2={cursorX}
+          y2={h}
+          stroke="#2962ff"
+          strokeWidth={1.5}
+          strokeDasharray="4 3"
+        />
+        <rect
+          x={badgeX}
+          y={badgeY}
+          width={badgeW}
+          height={badgeH}
+          rx={4}
+          fill="#1e222d"
+          stroke="#2962ff"
+          strokeWidth={1.5}
+        />
+        <text
+          x={badgeX + badgeW / 2}
+          y={badgeY + 17}
+          fill="#ffffff"
+          fontSize={11}
+          fontWeight={600}
+          textAnchor="middle"
+        >
+          {badgeText}
+        </text>
+      </g>
+    );
+}
