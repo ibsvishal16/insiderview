@@ -11,12 +11,13 @@ import { alertAudioManager } from '../../utils/alert-audio';
 export const TriggeredAlertModal: React.FC = () => {
   const activeTriggeredAlertToast = useAppStore((s) => s.activeTriggeredAlertToast);
   const activeUnifiedAlertToast = useAppStore((s) => s.activeUnifiedAlertToast);
+  const alertsNotificationsVisible = useAppStore((s) => s.chartSettings.alertsNotificationsVisible);
   const dismissAlertToast = useAppStore((s) => s.dismissAlertToast);
   const dismissUnifiedAlert = useAppStore((s) => s.dismissUnifiedAlert);
   const navigateToAlertChart = useAppStore((s) => s.navigateToAlertChart);
   const setSelectedSymbol = useAppStore((s) => s.setSelectedSymbol);
 
-  if (!activeTriggeredAlertToast && !activeUnifiedAlertToast) {
+  if (alertsNotificationsVisible === false || (!activeTriggeredAlertToast && !activeUnifiedAlertToast)) {
     return null;
   }
 

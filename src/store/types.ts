@@ -10,7 +10,6 @@ import type { ScannerConfig, ScannerRuntimeStatus, UnifiedAlertEvent } from '../
 import {
   type AppThemeId,
   type AppUpdaterState,
-  type UIStyleId,
   type AuthSessionResponse,
   type BackendConnectionState,
   type BackendStatus,
@@ -20,6 +19,7 @@ import {
   type CategoryFilter,
   type ChartSettings,
   type ChartSettingsTemplate,
+  type IndicatorTemplate,
   type ChartTabItem,
   type ChartType,
   type ChartVisiblePriceRange,
@@ -34,6 +34,7 @@ import {
   type ExchangeFilter,
   type FootprintDisplaySettings,
   type IndicatorConfig,
+  type InstitutionalVolumeBubbleSettings,
   type IndicatorTypeId,
   type Instrument,
   type InstrumentTickerSnapshot,
@@ -126,12 +127,12 @@ export interface UiSessionSnapshot {
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;
+  pvpSettings?: VolumeProfileSettings;
   avpSettings?: VolumeProfileSettings;
+  volumeBubbleSettings?: InstitutionalVolumeBubbleSettings;
   adpSettings?: DeltaProfileSettings;
   frdpSettings?: DeltaProfileSettings;
   vdpSettings?: DeltaProfileSettings;
-  showLargeOrderBubbles?: boolean;
-  largeOrderBubblesHidden?: boolean;
   isPaperBottomPanelOpen?: boolean;
   bottomTradingMode?: BottomTradingMode;
   paperBottomPanelHeight?: number;
@@ -175,7 +176,6 @@ export interface AppState {
 
   // Personal workspace & Watchlist preferences
   appTheme: AppThemeId;
-  uiStyle: UIStyleId;
   watchlists: UserWatchlistCollection[];
   activeWatchlistId: string;
   watchlistViewPrefs: WatchlistViewPrefs;
@@ -205,7 +205,7 @@ export interface AppState {
   editingDrawingId: string | null;
   indicators: IndicatorConfig[];
   selectedIndicatorId: string | null;
-  selectedVolumeProfileId: 'vrvp' | 'svp' | 'avp' | null;
+  selectedVolumeProfileId: 'vrvp' | 'svp' | 'pvp' | 'avp' | null;
   favoriteIndicators: string[];
   isIndicatorSettingsModalOpen: boolean;
   editingIndicatorId: string | null;
@@ -245,7 +245,10 @@ export interface AppState {
   volumeProfileSettings: VolumeProfileSettings;
   frvpSettings: VolumeProfileSettings;
   svpSettings: VolumeProfileSettings;
+  pvpSettings: VolumeProfileSettings;
   avpSettings: VolumeProfileSettings;
+  volumeBubbleSettings: InstitutionalVolumeBubbleSettings;
+  isVolumeBubbleSettingsModalOpen: boolean;
   adpSettings: DeltaProfileSettings;
   frdpSettings: DeltaProfileSettings;
   vdpSettings: DeltaProfileSettings;
@@ -253,8 +256,13 @@ export interface AppState {
   deltaProfileSettingsModalTarget: 'vdp' | 'adp' | 'frdp';
   selectedDeltaProfileDrawingId: string | null;
   isFRVPSettingsModalOpen: boolean;
-  frvpSettingsModalTarget: 'vrvp' | 'frvp' | 'svp' | 'avp';
+  frvpSettingsModalTarget: 'vrvp' | 'frvp' | 'svp' | 'pvp' | 'avp';
   chartTemplates: ChartSettingsTemplate[];
+  indicatorTemplates: IndicatorTemplate[];
+  indicatorTemplatesUpdatedAtMs: number;
+  indicatorTemplateDeletedIds: Record<string, number>;
+  chartOverlaysUpdatedAtMs: number;
+  activeIndicatorTemplateId: string | null;
   isSettingsModalOpen: boolean;
   isZenMode: boolean;
   setZenMode: (open: boolean) => void;
@@ -612,6 +620,12 @@ export interface AppState {
   toggleFRVP: () => void;
   updateSVPSettings: (partial: Partial<VolumeProfileSettings>) => void;
   toggleSVP: () => void;
+  updatePVPSettings: (partial: Partial<VolumeProfileSettings>) => void;
+  togglePVP: () => void;
+  updateVolumeBubbleSettings: (partial: Partial<InstitutionalVolumeBubbleSettings>) => void;
+  toggleVolumeBubbles: () => void;
+  resetVolumeBubbleSettings: () => void;
+  setVolumeBubbleSettingsModalOpen: (open: boolean) => void;
   updateAVPSettings: (partial: Partial<VolumeProfileSettings>) => void;
   toggleAVP: () => void;
   updateADPSettings: (partial: Partial<DeltaProfileSettings>) => void;
@@ -620,12 +634,21 @@ export interface AppState {
   toggleVDP: () => void;
   openDeltaProfileSettingsModal: (target?: 'vdp' | 'adp' | 'frdp', drawingId?: string | null) => void;
   closeDeltaProfileSettingsModal: () => void;
-  openFRVPSettingsModal: (target?: 'vrvp' | 'frvp' | 'svp' | 'avp') => void;
+  openFRVPSettingsModal: (target?: 'vrvp' | 'frvp' | 'svp' | 'pvp' | 'avp') => void;
   closeFRVPSettingsModal: () => void;
   saveChartTemplate: (name: string) => ChartSettingsTemplate | null;
   applyChartTemplate: (templateId: string) => ChartSettings | null;
   renameChartTemplate: (templateId: string, name: string) => void;
   deleteChartTemplate: (templateId: string) => void;
+  saveIndicatorTemplate: (
+    name: string,
+    options?: { rememberTimeframe?: boolean; rememberChartType?: boolean },
+  ) => IndicatorTemplate | null;
+  applyIndicatorTemplate: (templateId: string) => IndicatorTemplate | null;
+  renameIndicatorTemplate: (templateId: string, name: string) => void;
+  toggleFavoriteIndicatorTemplate: (templateId: string) => void;
+  deleteIndicatorTemplate: (templateId: string) => void;
+  clearAllIndicatorsAndOverlays: () => void;
   setSettingsModalOpen: (open: boolean, section?: string | null) => void;
   setExnessSettingsModalOpen: (open: boolean) => void;
   setSymbolSearchModalOpen: (open: boolean) => void;
@@ -657,7 +680,6 @@ export interface AppState {
   setLegacyImportAvailable: (available: boolean) => void;
   clearAuthSessionAndResetWorkspace: () => void;
   setAppTheme: (theme: AppThemeId) => void;
-  setUiStyle: (style: UIStyleId) => void;
   setRightDockTab: (tab: RightDockTab) => void;
   setSelectedExchange: (exchange: ExchangeFilter) => void;
   setActiveWatchlistId: (id: string) => void;
@@ -748,8 +770,6 @@ export interface AppState {
   setAllScannerStatuses: (statuses: ScannerRuntimeStatus[]) => void;
   selectedScannerId: string | null;
   setSelectedScannerId: (id: string | null) => void;
-  isScannerConfigModalOpen: boolean;
-  setScannerConfigModalOpen: (open: boolean) => void;
   scannerConfigToEdit: ScannerConfig | null;
   setScannerConfigToEdit: (config: ScannerConfig | null) => void;
   inspectedAlertEvent: UnifiedAlertEvent | null;
@@ -772,8 +792,8 @@ export interface AppState {
   clearDrawings: (targetIdOrSymbol?: string, secondaryKey?: string) => void;
   toggleIndicator: (indicatorId: string) => void;
   setSelectedIndicatorId: (indicatorId: string | null) => void;
-  setSelectedVolumeProfileId: (id: 'vrvp' | 'svp' | 'avp' | null) => void;
-  removeSelectedVolumeProfile: (id: 'vrvp' | 'svp' | 'avp') => void;
+  setSelectedVolumeProfileId: (id: 'vrvp' | 'svp' | 'pvp' | 'avp' | null) => void;
+  removeSelectedVolumeProfile: (id: 'vrvp' | 'svp' | 'pvp' | 'avp') => void;
   addIndicator: (typeId: IndicatorTypeId) => void;
   removeIndicator: (indicatorId: string) => void;
   clearAllIndicators: () => void;

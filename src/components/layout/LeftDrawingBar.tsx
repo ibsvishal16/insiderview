@@ -34,8 +34,8 @@ import type { DrawingToolId } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
 import { Star } from 'lucide-react';
 
-const ICON_SIZE = 20;
-const STROKE_WIDTH = 1.2;
+const ICON_SIZE = 24;
+const STROKE_WIDTH = 1.25;
 
 const TRADING_STICKERS = [
   { emoji: '🎯', label: 'Target / TP' },
@@ -88,6 +88,8 @@ export const LeftDrawingBar: React.FC = () => {
   const indicators = useAppStore((s) => s.indicators);
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
@@ -95,7 +97,6 @@ export const LeftDrawingBar: React.FC = () => {
   const hasPythonOverlaysOrMarkers = useAppStore(
     (s) => s.activePythonOverlays.length > 0 || s.activePythonMarkers.length > 0,
   );
-  const showLargeOrderBubbles = useAppStore((s) => Boolean(s.chartSettings.showLargeOrderBubbles));
   const showOiLevels = useAppStore((s) => Boolean(s.chartSettings.showOiLevels));
   const showGexLevels = useAppStore((s) => Boolean(s.chartSettings.showGexLevels));
   const showVolume = useAppStore((s) => Boolean(s.chartSettings.showVolume));
@@ -124,9 +125,10 @@ export const LeftDrawingBar: React.FC = () => {
   const hasAnyOrderflowOrProfileIndicator =
     volumeProfileSettings.enabled ||
     svpSettings.enabled ||
+    pvpSettings.enabled ||
+    volumeBubbleSettings.enabled ||
     vdpSettings.enabled ||
     isMarketProfileActive ||
-    showLargeOrderBubbles ||
     showOiLevels ||
     showGexLevels ||
     showVolume ||

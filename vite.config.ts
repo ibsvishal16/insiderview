@@ -43,6 +43,11 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/__cloud_proxy/, ''),
       },
+      '/__economic_news_proxy': {
+        target: 'https://nfs.faireconomy.media',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/__economic_news_proxy/, ''),
+      },
     },
     watch: {
       awaitWriteFinish: {

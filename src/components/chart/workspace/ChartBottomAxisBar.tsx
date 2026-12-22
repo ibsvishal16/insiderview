@@ -42,27 +42,27 @@ export const ChartBottomAxisBar: React.FC<ChartBottomAxisBarProps> = ({
         const isPercent = effectiveScaleMode === 'percentage';
         const isLog = effectiveScaleMode === 'logarithmic';
         const isDarkTheme = appTheme !== 'light';
-        const barBg = isDarkTheme ? '#0D1017' : '#FFFFFF';
-        const barBorder = isDarkTheme ? 'rgba(54, 58, 69, 0.72)' : '#E0E3EB';
-        const inactiveColor = isDarkTheme ? '#9598A1' : '#5D606B';
-        const activeBg = isDarkTheme ? 'rgba(41, 98, 255, 0.22)' : 'rgba(41, 98, 255, 0.14)';
-        const activeColor = '#2962FF';
+        const barBg = isDarkTheme ? 'var(--bg-canvas)' : '#FFFFFF';
+        const barBorder = isDarkTheme ? 'var(--border-subtle)' : '#EBEBEB';
+        const inactiveColor = isDarkTheme ? 'var(--text-primary)' : '#0F0F0F';
+        const activeBg = isDarkTheme ? 'rgba(41, 98, 255, 0.22)' : '#E3EFFD';
+        const activeColor = isDarkTheme ? '#5B9CF6' : '#2962FF';
         const btnStyle = (active: boolean): React.CSSProperties => ({
           background: active ? activeBg : 'transparent',
           color: active ? activeColor : inactiveColor,
           border: 'none',
-          borderRadius: 3,
-          padding: '1px 5px',
-          height: 18,
-          minWidth: 18,
-          fontSize: 10,
-          fontWeight: active ? 700 : 600,
-          lineHeight: '16px',
+          borderRadius: 4,
+          padding: '1px 7px',
+          height: 22,
+          minWidth: 22,
+          fontSize: 13,
+          fontWeight: active ? 700 : 500,
+          lineHeight: '20px',
           cursor: 'pointer',
           display: 'inline-flex',
           alignItems: 'center',
           justifyContent: 'center',
-          letterSpacing: '0.01em',
+          letterSpacing: '0',
           transition: 'background 120ms ease, color 120ms ease',
         });
 
@@ -72,7 +72,7 @@ export const ChartBottomAxisBar: React.FC<ChartBottomAxisBarProps> = ({
             data-testid="chart-bottom-axis-bar"
             style={{
               flexShrink: 0,
-              height: 26,
+              height: 30,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',

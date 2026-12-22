@@ -64,13 +64,15 @@ export function mergeCandlePreservingRange(
   if (!prevIsLive && !incoming.isComplete) {
     const mergedVol =
       incoming.volume && incoming.volume > 0 ? incoming.volume : prev.volume;
+    const mergedOpen = prev.open;
+    const mergedClose = incoming.close;
     return {
       ...prev,
       ...incoming,
-      open: prev.open,
-      high: Math.max(prev.high, incoming.high),
-      low: Math.min(prev.low, incoming.low),
-      close: incoming.close,
+      open: mergedOpen,
+      high: Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
+      low: Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
+      close: mergedClose,
       volume: mergedVol,
       buyVolume:
         typeof incoming.buyVolume === 'number' && incoming.buyVolume > 0
@@ -92,13 +94,15 @@ export function mergeCandlePreservingRange(
   if (prevIsLive && !incIsLive) {
     const mergedVol =
       incoming.volume && incoming.volume > 0 ? incoming.volume : prev.volume;
+    const mergedOpen = incoming.open;
+    const mergedClose = incoming.close;
     return {
       ...prev,
       ...incoming,
-      open: incoming.open,
-      high: Math.max(prev.high, incoming.high),
-      low: Math.min(prev.low, incoming.low),
-      close: incoming.close,
+      open: mergedOpen,
+      high: Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
+      low: Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
+      close: mergedClose,
       volume: mergedVol,
       isComplete: Boolean(prev.isComplete || incoming.isComplete),
       hasIncompleteVolume: incoming.hasIncompleteVolume ?? (incoming.isComplete ? false : prev.hasIncompleteVolume),
@@ -109,13 +113,15 @@ export function mergeCandlePreservingRange(
   // Same-tier update or closing promotion: preserve established historical open when
   // promoted by a live close, and allow authoritative closing bars to update OHLC/finality.
   const keepIncomingOpen = Boolean(incoming.isComplete) && (!incIsLive || prevIsLive);
+  const mergedOpen = keepIncomingOpen ? incoming.open : prev.open;
+  const mergedClose = incoming.close;
   return {
     ...prev,
     ...incoming,
-    open: keepIncomingOpen ? incoming.open : prev.open,
-    high: Math.max(prev.high, incoming.high),
-    low: Math.min(prev.low, incoming.low),
-    close: incoming.close,
+    open: mergedOpen,
+    high: Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
+    low: Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
+    close: mergedClose,
     volume: Math.max(prev.volume || 0, incoming.volume || 0),
     buyVolume: Math.max(prev.buyVolume || 0, incoming.buyVolume || 0) || prev.buyVolume || incoming.buyVolume,
     sellVolume: Math.max(prev.sellVolume || 0, incoming.sellVolume || 0) || prev.sellVolume || incoming.sellVolume,

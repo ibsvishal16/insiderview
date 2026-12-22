@@ -64,24 +64,24 @@ export const ChartDateRangeBar: React.FC<ChartDateRangeBarProps> = React.memo(
       };
     }, [popoverOpen]);
 
-    const baseBorder = isDarkTheme ? 'rgba(54, 58, 69, 0.85)' : 'rgba(224, 227, 235, 0.95)';
-    const inactiveColor = isDarkTheme ? '#9598A1' : '#5D606B';
-    const activeBg = isDarkTheme ? 'rgba(41, 98, 255, 0.22)' : 'rgba(41, 98, 255, 0.14)';
-    const activeColor = '#2962FF';
-    const textPrimary = isDarkTheme ? '#E2E8F0' : '#0F172A';
-    const inputBg = isDarkTheme ? '#0B0E14' : '#F8FAFC';
+    const baseBorder = isDarkTheme ? 'var(--border-subtle)' : '#EBEBEB';
+    const inactiveColor = isDarkTheme ? 'var(--text-primary)' : '#0F0F0F';
+    const activeBg = isDarkTheme ? 'rgba(41, 98, 255, 0.22)' : '#E3EFFD';
+    const activeColor = isDarkTheme ? '#5B9CF6' : '#2962FF';
+    const textPrimary = isDarkTheme ? 'var(--text-bright)' : '#0F0F0F';
+    const inputBg = isDarkTheme ? 'var(--bg-panel-elevated)' : '#F8F9FD';
 
     const btnStyle = (active: boolean): React.CSSProperties => ({
       background: active ? activeBg : 'transparent',
       color: active ? activeColor : inactiveColor,
       border: 'none',
-      borderRadius: 3,
-      padding: '1px 5px',
-      height: 18,
-      minWidth: 22,
-      fontSize: 10,
-      fontWeight: active ? 700 : 600,
-      lineHeight: '16px',
+      borderRadius: 4,
+      padding: '1px 7px',
+      height: 22,
+      minWidth: 26,
+      fontSize: 13,
+      fontWeight: active ? 700 : 500,
+      lineHeight: '20px',
       cursor: 'pointer',
       display: 'inline-flex',
       alignItems: 'center',
@@ -227,7 +227,7 @@ export const ChartDateRangeBar: React.FC<ChartDateRangeBarProps> = React.memo(
                   borderRadius: 5,
                   padding: '4px 6px',
                   fontSize: 11,
-                  fontFamily: 'monospace',
+                  fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                 }}
               />
               <input
@@ -243,7 +243,7 @@ export const ChartDateRangeBar: React.FC<ChartDateRangeBarProps> = React.memo(
                   borderRadius: 5,
                   padding: '4px 6px',
                   fontSize: 11,
-                  fontFamily: 'monospace',
+                  fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                 }}
               />
             </div>

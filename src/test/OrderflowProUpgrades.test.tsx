@@ -13,11 +13,6 @@ import {
   calculatePaceOfTapeSeries,
   computeIndicatorSeries,
 } from '../chart-engine/indicators';
-import {
-  updateIcebergLevelOnTrade,
-  updateIcebergLevelsOnDepth,
-  type IcebergLevelState,
-} from '../utils/orderflowDom';
 import type { CanonicalCandle } from '../types/market';
 
 function makeCandles(count = 20): CanonicalCandle[] {
@@ -47,37 +42,12 @@ function makeCandles(count = 20): CanonicalCandle[] {
   });
 }
 
-describe('Orderflow Pro Upgrades (Iceberg, Range/Vol/Delta Bars, PoT, Screener)', () => {
+describe('Orderflow Pro Upgrades (Range/Vol/Delta Bars, PoT, Screener)', () => {
   beforeEach(() => {
     vi.restoreAllMocks();
     try {
       window.localStorage?.clear?.();
     } catch {}
-  });
-
-  it('detects hidden Iceberg reloads on trade + depth replenishment', () => {
-    const tracker = new Map<number, IcebergLevelState>();
-    const now = Date.now();
-
-    updateIcebergLevelOnTrade(tracker, {
-      price: 25000,
-      tradeQty: 90,
-      visibleQty: 100,
-      aggressorSide: 'BUY',
-      nowMs: now,
-    });
-    updateIcebergLevelsOnDepth(tracker, [{ price: 25000, quantity: 100 }], now + 500);
-    const state = updateIcebergLevelOnTrade(tracker, {
-      price: 25000,
-      tradeQty: 95,
-      visibleQty: 100,
-      aggressorSide: 'BUY',
-      nowMs: now + 1000,
-    });
-
-    expect(state.isActive).toBe(true);
-    expect(state.executedQty).toBe(185);
-    expect(state.reloadCount).toBeGreaterThanOrEqual(1);
   });
 
   it('builds deterministic Range Bars, Volume Bars, and Delta Bars via chart-type-switcher', () => {

@@ -645,7 +645,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
                 <span style={{ color: colors.textMuted }}>Live LTP</span>
-                <strong style={{ fontFamily: 'monospace', color: '#38BDF8' }}>
+                <strong style={{ fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: '#38BDF8' }}>
                   {currentPrice > 0 ? currentPrice.toFixed(2) : '--'}
                 </strong>
               </div>
@@ -864,7 +864,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 <div>No active live broker positions recorded in this session.</div>
               </div>
             ) : (
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'monospace' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
                 <thead>
                   <tr style={{ borderBottom: `1px solid ${colors.border}`, color: colors.textMuted, textAlign: 'left' }}>
                     <th style={{ padding: '6px 8px' }}>Broker</th>
@@ -969,7 +969,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 No pending live limit/stop orders.
               </div>
             ) : (
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'monospace' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
                 <thead>
                   <tr style={{ borderBottom: `1px solid ${colors.border}`, color: colors.textMuted, textAlign: 'left' }}>
                     <th style={{ padding: '6px 8px' }}>Broker</th>
@@ -1032,7 +1032,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 No closed or cancelled orders yet.
               </div>
             ) : (
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'monospace' }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
                 <thead>
                   <tr style={{ borderBottom: `1px solid ${colors.border}`, color: colors.textMuted, textAlign: 'left' }}>
                     <th style={{ padding: '6px 8px' }}>Broker</th>

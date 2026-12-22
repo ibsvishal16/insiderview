@@ -307,11 +307,11 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
           width: 'max-content',
           whiteSpace: 'nowrap',
           padding: '0 5px',
-          borderRadius: '0 0 3px 3px',
-          borderTop: '1px solid rgba(255, 255, 255, 0.24)',
+          borderRadius: '0 0 2px 2px',
+          borderTop: 'none',
           textAlign: 'center',
           letterSpacing: '0.02em',
-          boxShadow: '0 2px 6px rgba(0, 0, 0, 0.28)',
+          boxShadow: 'none',
         }}
       >
         {candleCountdownText}

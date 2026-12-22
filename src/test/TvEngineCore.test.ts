@@ -118,10 +118,10 @@ describe('Insiderview Native TV-Style Chart Engine (src/tv-engine)', () => {
       expect(afterSpy).toHaveBeenCalledTimes(1);
       expect(topSpy).toHaveBeenCalledTimes(1);
 
-      // 2x supersampling backing canvas check (even on 1x jsdom display)
+      // Native 1:1 physical DPR backing canvas check (matches TradingView pixel-exact rendering)
       const mainCanvas = container.querySelector('canvas');
-      expect(mainCanvas?.width).toBe(1000 * 2);
-      expect(mainCanvas?.height).toBe(600 * 2);
+      expect(mainCanvas?.width).toBe(1000);
+      expect(mainCanvas?.height).toBe(600);
 
       // O(log N) timeToCoordinateExtrapolated: exact bar, intra-bar midpoint, left & right extrapolation
       const ts = chart.timeScale();

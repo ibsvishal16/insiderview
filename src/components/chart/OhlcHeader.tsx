@@ -105,6 +105,11 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const storeSettings = useAppStore((s) => s.chartSettings);
   const storeSelectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const storeInstruments = useAppStore((s) => s.instruments);
+  const activeTickerSnapshot = useAppStore((s) =>
+    (storeSelectedInstrumentId ? s.tickerSnapshots[storeSelectedInstrumentId] : undefined) ??
+    s.tickerSnapshots[symbol] ??
+    null,
+  );
   const currentInstrument = useMemo(
     () => storeInstruments.find((i) => i.id === storeSelectedInstrumentId) ?? null,
     [storeInstruments, storeSelectedInstrumentId],
@@ -308,6 +313,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const showCurrentPrice = settings?.statusShowCurrentPrice ?? true;
   const showPriceChange = settings?.statusShowPriceChange ?? true;
   const showPercentChange = settings?.statusShowPercentChange ?? true;
+  const showBidAsk = settings?.statusShowBidAsk ?? false;
 
   const unitSuffix = showVolumeUnit && compactUnit ? ` ${compactUnit}` : '';
 
@@ -359,10 +365,29 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     candleSource: activeSourceCandle?.source,
   });
 
+  const marketTypeLabel = useMemo(() => {
+    const prod = String(currentInstrument?.productType || '').trim().toUpperCase();
+    const cat = String(currentInstrument?.assetCategory || '').trim().toUpperCase();
+    if (prod === 'PERP' || prod === 'PERPETUAL') return 'PERP';
+    if (prod === 'FUT' || prod === 'FUTURES') return 'FUT';
+    if (prod === 'OPT' || prod === 'OPTIONS') return 'OPT';
+    if (cat === 'FOREX' || cat === 'METALS' || cat === 'CRYPTO' || cat === 'INDEX' || cat === 'EQUITY') {
+      return cat;
+    }
+    if (prod) return prod;
+    return '';
+  }, [currentInstrument?.productType, currentInstrument?.assetCategory]);
+
   const subtitleParts = [
     showDescription ? displayName : '',
     showTimeframe ? timeframe : '',
-    showExchange || showMarketType ? brokerName : '',
+    showMarketType &&
+    marketTypeLabel &&
+    !displayName.toUpperCase().includes(marketTypeLabel) &&
+    !brokerName.toUpperCase().includes(marketTypeLabel)
+      ? marketTypeLabel
+      : '',
+    showExchange ? brokerName : '',
   ].filter(Boolean);
 
   const isForexOtcUnavailable = Boolean(
@@ -448,17 +473,28 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     symbol,
   ]);
 
-  const avatarGlyph = useMemo(() => {
-    const base = symbol.slice(0, 3).toUpperCase();
-    if (base === 'EUR') return '€';
-    if (base === 'GBP') return '£';
-    if (base === 'USD') return '$';
-    if (base === 'JPY') return '¥';
-    if (base === 'BTC') return '₿';
-    if (base === 'ETH') return 'Ξ';
-    if (base === 'XAU') return 'Au';
-    if (base === 'XAG') return 'Ag';
-    return symbol.slice(0, 2).toUpperCase();
+  const avatarSpec = useMemo<{ glyph: string; bg: string; color: string }>(() => {
+    const upper = symbol.toUpperCase();
+    const base = upper.slice(0, 3);
+    if (base === 'XAU') return { glyph: 'Au', bg: '#D99A00', color: '#FFFFFF' };
+    if (base === 'XAG') return { glyph: 'Ag', bg: '#64748B', color: '#FFFFFF' };
+    if (base === 'BTC') return { glyph: '₿', bg: '#F7931A', color: '#FFFFFF' };
+    if (base === 'ETH') return { glyph: 'Ξ', bg: '#627EEA', color: '#FFFFFF' };
+    if (base === 'SOL') return { glyph: 'S', bg: '#7C3AED', color: '#FFFFFF' };
+    if (upper.includes('OIL') || upper.includes('WTI') || upper.includes('BRENT')) {
+      return { glyph: 'OIL', bg: '#334155', color: '#FBBF24' };
+    }
+    if (base === 'EUR') return { glyph: '€', bg: '#2563EB', color: '#FFFFFF' };
+    if (base === 'GBP') return { glyph: '£', bg: '#4F46E5', color: '#FFFFFF' };
+    if (base === 'USD') return { glyph: '$', bg: '#089981', color: '#FFFFFF' };
+    if (base === 'JPY') return { glyph: '¥', bg: '#DC2626', color: '#FFFFFF' };
+    if (base === 'AUD' || base === 'CAD' || base === 'NZD' || base === 'CHF') {
+      return { glyph: base.slice(0, 2), bg: '#0284C7', color: '#FFFFFF' };
+    }
+    if (upper.includes('NIFTY') || upper.includes('SENSEX') || upper.includes('BANK')) {
+      return { glyph: upper.slice(0, 2), bg: '#089981', color: '#FFFFFF' };
+    }
+    return { glyph: upper.slice(0, 2), bg: '#2962FF', color: '#FFFFFF' };
   }, [symbol]);
 
   const overlayBoundsStyle = useMemo<React.CSSProperties | undefined>(() => {
@@ -482,8 +518,16 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     >
       <div className="chart-header-left">
         <div className="chart-symbol-meta">
-          <span className="ohlc-avatar-chip" aria-hidden="true">
-            {avatarGlyph}
+          <span
+            className="ohlc-avatar-chip"
+            aria-hidden="true"
+            style={{
+              backgroundColor: avatarSpec.bg,
+              color: avatarSpec.color,
+              fontSize: avatarSpec.glyph.length > 2 ? '8px' : undefined,
+            }}
+          >
+            {avatarSpec.glyph}
           </span>
           {showSymbol && (
             <span className="chart-symbol-title" data-testid="chart-header-symbol">
@@ -564,19 +608,19 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               {showOhlc && (
                 <>
                   <span className="ohlc-metric-chip">
-                    <span style={{ color: 'var(--text-muted)' }}>O</span>
+                    <span style={{ color: 'var(--text-primary)' }}>O</span>
                     <span style={{ color: valueColor }} data-testid="ohlc-open">
                       {fmt(activeReadout.open)}
                     </span>
                   </span>
                   <span className="ohlc-metric-chip">
-                    <span style={{ color: 'var(--text-muted)' }}>H</span>
+                    <span style={{ color: 'var(--text-primary)' }}>H</span>
                     <span style={{ color: valueColor }} data-testid="ohlc-high">
                       {fmt(activeReadout.high)}
                     </span>
                   </span>
                   <span className="ohlc-metric-chip">
-                    <span style={{ color: 'var(--text-muted)' }}>L</span>
+                    <span style={{ color: 'var(--text-primary)' }}>L</span>
                     <span style={{ color: valueColor }} data-testid="ohlc-low">
                       {fmt(activeReadout.low)}
                     </span>
@@ -585,7 +629,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
               )}
               {showCurrentPrice && (
                 <span className="ohlc-metric-chip">
-                  <span style={{ color: 'var(--text-muted)' }}>C</span>
+                  <span style={{ color: 'var(--text-primary)' }}>C</span>
                   <span style={{ color: valueColor, fontWeight: 600 }} data-testid="ohlc-close">
                     {fmt(activeReadout.close)}
                   </span>
@@ -599,6 +643,26 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
                     `(${pctPrefix}${typeof activeReadout.changePercent === 'number' && Number.isFinite(activeReadout.changePercent) ? activeReadout.changePercent.toFixed(2) : '0.00'}%)`}
                 </span>
               )}
+              {showBidAsk &&
+                activeTickerSnapshot &&
+                typeof activeTickerSnapshot.bidPrice === 'number' &&
+                Number.isFinite(activeTickerSnapshot.bidPrice) &&
+                typeof activeTickerSnapshot.askPrice === 'number' &&
+                Number.isFinite(activeTickerSnapshot.askPrice) && (
+                  <span
+                    className="ohlc-metric-chip"
+                    data-testid="ohlc-bid-ask"
+                    style={{ marginLeft: 4, gap: 4 }}
+                  >
+                    <span style={{ color: 'var(--color-bearish)' }}>
+                      B {fmt(activeTickerSnapshot.bidPrice)}
+                    </span>
+                    <span style={{ color: 'var(--text-muted)' }}>/</span>
+                    <span style={{ color: 'var(--color-bullish)' }}>
+                      A {fmt(activeTickerSnapshot.askPrice)}
+                    </span>
+                  </span>
+                )}
             </div>
           ) : null
         ) : (

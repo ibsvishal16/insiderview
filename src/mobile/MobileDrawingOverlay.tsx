@@ -1424,7 +1424,28 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
       const reward = Math.abs(target.price - entry.price);
       const risk = Math.max(1e-9, Math.abs(entry.price - stop.price));
       const rr = (reward / risk).toFixed(2);
-      const fillOp = d.showFill === false ? 0 : d.fillOpacity ?? 0.22;
+      const fillOp = d.showFill === false ? 0 : d.targetFillOpacity ?? d.fillOpacity ?? 0.2;
+      const stopFillOp = d.showFill === false ? 0 : d.stopFillOpacity ?? d.fillOpacity ?? 0.2;
+      const targetColor = d.targetFillColor || '#089981';
+      const stopColor = d.stopFillColor || '#F23645';
+      const entryColor = d.color || '#787B86';
+      const showStats = d.showStats !== false && (Boolean(d.alwaysShowStats) || isSelected);
+      const midX = rx + rw / 2;
+      const targetPct = entry.price !== 0 ? (reward / entry.price) * 100 : 0;
+      const stopPct = entry.price !== 0 ? (risk / entry.price) * 100 : 0;
+      const targetTxt = `Target: ${reward.toFixed(pricePrecision)} (${targetPct.toFixed(2)}%)`;
+      const stopTxt = `Stop: ${risk.toFixed(pricePrecision)} (${stopPct.toFixed(2)}%)`;
+      const entryTxt = `${isLong ? 'Long' : 'Short'} · R/R: ${rr}`;
+      const tPillW = Math.max(106, Math.round(targetTxt.length * 6.2 + 14));
+      const sPillW = Math.max(100, Math.round(stopTxt.length * 6.2 + 14));
+      const ePillW = Math.max(96, Math.round(entryTxt.length * 6.2 + 14));
+      const tTop = Math.min(yEntry, yTarget);
+      const tH = Math.max(2, Math.abs(yTarget - yEntry));
+      const sTop = Math.min(yEntry, yStop);
+      const sH = Math.max(2, Math.abs(yStop - yEntry));
+      const targetPillY = yTarget <= yEntry ? tTop - 22 : tTop + tH + 4;
+      const stopPillY = yStop >= yEntry ? sTop + sH + 4 : sTop - 22;
+      const entryPillY = yTarget <= yEntry ? yEntry - 22 : yEntry + 4;
       return {
         geom: (
           <g key={d.id} opacity={opacity}>
@@ -1434,37 +1455,45 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
             >
               <rect
                 x={rx}
-                y={Math.min(yEntry, yTarget)}
+                y={tTop}
                 width={rw}
-                height={Math.max(2, Math.abs(yTarget - yEntry))}
-                fill="#10B981"
+                height={tH}
+                fill={targetColor}
                 fillOpacity={fillOp}
-                stroke="#10B981"
-                strokeWidth={isSelected ? Math.max(1.5, strokeWidth) : Math.min(2, strokeWidth)}
-                strokeDasharray={dashArray}
+                stroke="none"
               />
               <rect
                 x={rx}
-                y={Math.min(yEntry, yStop)}
+                y={sTop}
                 width={rw}
-                height={Math.max(2, Math.abs(yStop - yEntry))}
-                fill="#F43F5E"
-                fillOpacity={fillOp}
-                stroke="#F43F5E"
-                strokeWidth={isSelected ? Math.max(1.5, strokeWidth) : Math.min(2, strokeWidth)}
-                strokeDasharray={dashArray}
+                height={sH}
+                fill={stopColor}
+                fillOpacity={stopFillOp}
+                stroke="none"
               />
-              <line x1={rx} y1={yEntry} x2={rx + rw} y2={yEntry} stroke={d.color || '#E5E7EB'} strokeWidth={strokeWidth} />
-              <rect x={rx + 4} y={yEntry - 10} width={92} height={18} rx={4} fill="rgba(15,23,42,0.9)" />
-              <text x={rx + 9} y={yEntry + 3} fill="#F8FAFC" fontSize={10} fontWeight={700}>
-                {isLong ? 'LONG' : 'SHORT'} {rr}R
-              </text>
+              <line x1={rx} y1={yEntry} x2={rx + rw} y2={yEntry} stroke={entryColor} strokeWidth={Math.max(1, strokeWidth)} />
             </g>
+            {showStats && (
+              <g style={{ pointerEvents: 'none' }}>
+                <rect x={midX - tPillW / 2} y={targetPillY} width={tPillW} height={19} rx={4} fill={targetColor} />
+                <text x={midX} y={targetPillY + 13} textAnchor="middle" fill="#FFFFFF" fontSize={10} fontWeight={600}>
+                  {targetTxt}
+                </text>
+                <rect x={midX - sPillW / 2} y={stopPillY} width={sPillW} height={19} rx={4} fill={stopColor} />
+                <text x={midX} y={stopPillY + 13} textAnchor="middle" fill="#FFFFFF" fontSize={10} fontWeight={600}>
+                  {stopTxt}
+                </text>
+                <rect x={midX - ePillW / 2} y={entryPillY} width={ePillW} height={19} rx={4} fill={entryColor} />
+                <text x={midX} y={entryPillY + 13} textAnchor="middle" fill="#FFFFFF" fontSize={10} fontWeight={600}>
+                  {entryTxt}
+                </text>
+              </g>
+            )}
             {isSelected && (
               <>
-                {renderHandle(d, 0, p1.x, yEntry, '#E5E7EB')}
-                {renderHandle(d, 1, p2.x, yTarget, '#10B981')}
-                {d.points.length >= 3 && renderHandle(d, 2, p2.x, yStop, '#F43F5E')}
+                {renderHandle(d, 0, p1.x, yEntry, '#2962FF')}
+                {renderHandle(d, 1, p2.x, yTarget, '#2962FF')}
+                {d.points.length >= 3 && renderHandle(d, 2, p2.x, yStop, '#2962FF')}
               </>
             )}
           </g>

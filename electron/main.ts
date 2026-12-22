@@ -195,7 +195,7 @@ if (!gotTheLock) {
       minWidth: 1024,
       minHeight: 680,
       frame: false,
-      backgroundColor: '#131722',
+      backgroundColor: '#040508',
       title: 'Insiderview Desktop',
       ...(appIconPath ? { icon: appIconPath } : {}),
       show: !isSmokeTestMode || Boolean(screenshotOutputPath) || isLayoutAuditMode || isAuthAuditMode || isRedesignAuditMode || isPerfAuditMode || isPeriodSeparatorsAudit,

@@ -2,7 +2,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { ScannerWorkspace } from '../components/scanner/ScannerWorkspace';
 import { FoBanMwplPanel } from '../components/scanner/FoBanMwplPanel';
-import { ScannerLiveEventFeed } from '../components/scanner/ScannerLiveEventFeed';
 import { openNseSpotChart } from '../components/scanner/nse-chart-helper';
 import { backendClient } from '../services/backend-client';
 import { useAppStore, DEFAULT_SCANNER_PREFERENCES, cloneScannerPreferences } from '../store/useAppStore';
@@ -226,7 +225,7 @@ describe('Scanner Page Audit & Real-Time Banner Regression Suite', () => {
     expect(useAppStore.getState().selectedInstrumentId).toBe('FYERS:INDEX:NIFTY50');
   });
 
-  it('FoBanMwplPanel and ScannerLiveEventFeed survive undefined/NaN fields without crashing', async () => {
+  it('FoBanMwplPanel survives undefined/NaN fields without crashing', async () => {
     vi.spyOn(backendClient, 'fetchFoBanMwpl').mockResolvedValue({
       viewFilter: 'ALL_WATCHLIST',
       sortBy: 'MWPL_PCT',
@@ -263,55 +262,11 @@ describe('Scanner Page Audit & Real-Time Banner Regression Suite', () => {
       updatedAtMs: Date.now(),
     });
 
-    render(
-      <>
-        <FoBanMwplPanel />
-        <ScannerLiveEventFeed
-          alerts={[
-            {
-              id: 'a-bad-ts',
-              sourceEventId: 's1',
-              sourceType: 'BIG_TRADE',
-              scannerId: 'sc1',
-              instrumentId: 'BINANCE_SPOT:BTCUSDT',
-              provider: 'BINANCE',
-              productType: 'SPOT',
-              symbol: 'BTCUSDT',
-              timestampMs: Number.NaN,
-              ingestedAtMs: Date.now(),
-              category: 'VOLUME',
-              severity: 'INFO',
-              title: 'Malformed Alert',
-              message: 'Test guard',
-              triggerPrice: Number.NaN,
-              quoteNotional: Number.NaN,
-              provenance: 'TEST',
-              lifecycleState: 'DELIVERED',
-              dataQualityState: 'HEALTHY',
-              fingerprint: 'fp1',
-              suppressionCount: 0,
-              chartContext: {
-                symbol: 'BTCUSDT',
-                instrument_id: 'BINANCE_SPOT:BTCUSDT',
-                timestamp_ms: Date.now(),
-              },
-            },
-          ]}
-          scanners={[]}
-          onOpenChart={vi.fn()}
-          onInspectEvent={vi.fn()}
-          onInspectScanner={vi.fn()}
-          onAcknowledgeAlert={vi.fn()}
-          onDismissAlert={vi.fn()}
-          onClearAll={vi.fn()}
-        />
-      </>,
-    );
+    render(<FoBanMwplPanel />);
 
     await waitFor(() => {
       expect(screen.getByTestId('fban-row-INFY')).toBeInTheDocument();
       expect(screen.getByText('INFY (-4.2%)')).toBeInTheDocument();
-      expect(screen.getByText('Malformed Alert')).toBeInTheDocument();
     });
   });
 });

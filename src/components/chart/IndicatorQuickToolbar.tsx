@@ -71,8 +71,12 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
     };
   }, [isDragging]);
 
+  const chartSettings = useAppStore((s) => s.chartSettings);
+  const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const isVolumeIndicator = indicator.typeId === 'volume';
   const effectiveWidth = indicator.lineWidth ?? 2;
   const isHidden = indicator.enabled === false;
+  const VOLUME_OPACITIES = [0.25, 0.35, 0.5, 0.65, 0.8] as const;
 
   const startDrag = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -127,75 +131,145 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
 
       <div className="dqt-divider" />
 
-      {/* Primary indicator color */}
-      <TradingViewColorPicker
-        color={indicator.color || '#2962FF'}
-        testId="indicator-quick-color"
-        ariaLabel="Indicator color"
-        onApply={(color) => onUpdate({ color })}
-      />
-
-      {/* Line width dropdown */}
-      <div ref={widthWrapRef} style={{ position: 'relative' }}>
-        <button
-          type="button"
-          className="dqt-btn"
-          data-testid="indicator-quick-width-btn"
-          title={`Line width: ${effectiveWidth}px`}
-          aria-label="Line width"
-          onClick={() => setWidthMenuOpen((v) => !v)}
-          style={{ width: 38, padding: '0 6px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
-        >
-          <span style={{ fontSize: 11, fontWeight: 600 }}>{effectiveWidth}px</span>
-        </button>
-
-        {widthMenuOpen && (
-          <div
-            className="dqt-flyout"
-            data-testid="indicator-quick-width-menu"
-            style={{
-              position: 'absolute',
-              bottom: 'calc(100% + 6px)',
-              left: 0,
-              minWidth: 70,
-              background: '#1E222D',
-              border: '1px solid #2A2E39',
-              borderRadius: 4,
-              padding: 4,
-              boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
-              zIndex: 30,
-            }}
+      {isVolumeIndicator ? (
+        <div ref={widthWrapRef} style={{ position: 'relative' }}>
+          <button
+            type="button"
+            className="dqt-btn"
+            data-testid="indicator-quick-volume-opacity-btn"
+            title={`Volume opacity: ${Math.round((chartSettings.volumeOpacity ?? 0.5) * 100)}%`}
+            aria-label="Volume opacity"
+            onClick={() => setWidthMenuOpen((v) => !v)}
+            style={{ width: 44, padding: '0 6px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
           >
-            {LINE_WIDTHS.map((w) => (
-              <button
-                key={w}
-                type="button"
-                data-testid={`indicator-width-opt-${w}`}
+            <span style={{ fontSize: 11, fontWeight: 600 }}>
+              {Math.round((chartSettings.volumeOpacity ?? 0.5) * 100)}%
+            </span>
+          </button>
+
+          {widthMenuOpen && (
+            <div
+              className="dqt-flyout"
+              data-testid="indicator-quick-volume-opacity-menu"
+              style={{
+                position: 'absolute',
+                bottom: 'calc(100% + 6px)',
+                left: 0,
+                minWidth: 74,
+                background: '#1E222D',
+                border: '1px solid #2A2E39',
+                borderRadius: 4,
+                padding: 4,
+                boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+                zIndex: 30,
+              }}
+            >
+              {VOLUME_OPACITIES.map((op) => {
+                const isSelected = Math.abs((chartSettings.volumeOpacity ?? 0.5) - op) < 0.04;
+                return (
+                  <button
+                    key={op}
+                    type="button"
+                    data-testid={`indicator-volume-opacity-${Math.round(op * 100)}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: '100%',
+                      padding: '4px 8px',
+                      background: isSelected ? 'rgba(41, 98, 255, 0.15)' : 'none',
+                      border: 'none',
+                      color: isSelected ? '#2962FF' : '#D1D4DC',
+                      fontSize: 12,
+                      fontWeight: isSelected ? 700 : 500,
+                      cursor: 'pointer',
+                      borderRadius: 3,
+                    }}
+                    onClick={() => {
+                      updateChartSettings({ volumeOpacity: op });
+                      setWidthMenuOpen(false);
+                    }}
+                  >
+                    {Math.round(op * 100)}%
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          {/* Primary indicator color */}
+          <TradingViewColorPicker
+            color={indicator.color || '#2962FF'}
+            testId="indicator-quick-color"
+            ariaLabel="Indicator color"
+            onApply={(color) => onUpdate({ color })}
+          />
+
+          {/* Line width dropdown */}
+          <div ref={widthWrapRef} style={{ position: 'relative' }}>
+            <button
+              type="button"
+              className="dqt-btn"
+              data-testid="indicator-quick-width-btn"
+              title={`Line width: ${effectiveWidth}px`}
+              aria-label="Line width"
+              onClick={() => setWidthMenuOpen((v) => !v)}
+              style={{ width: 38, padding: '0 6px', display: 'flex', alignItems: 'center', justifyContent: 'center' }}
+            >
+              <span style={{ fontSize: 11, fontWeight: 600 }}>{effectiveWidth}px</span>
+            </button>
+
+            {widthMenuOpen && (
+              <div
+                className="dqt-flyout"
+                data-testid="indicator-quick-width-menu"
                 style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  width: '100%',
-                  padding: '4px 8px',
-                  background: effectiveWidth === w ? 'rgba(41, 98, 255, 0.15)' : 'none',
-                  border: 'none',
-                  color: effectiveWidth === w ? '#2962FF' : '#D1D4DC',
-                  fontSize: 12,
-                  cursor: 'pointer',
-                  borderRadius: 3,
-                }}
-                onClick={() => {
-                  onUpdate({ lineWidth: w });
-                  setWidthMenuOpen(false);
+                  position: 'absolute',
+                  bottom: 'calc(100% + 6px)',
+                  left: 0,
+                  minWidth: 70,
+                  background: '#1E222D',
+                  border: '1px solid #2A2E39',
+                  borderRadius: 4,
+                  padding: 4,
+                  boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
+                  zIndex: 30,
                 }}
               >
-                <div style={{ height: w, width: 24, background: 'currentColor', borderRadius: 1 }} />
-                <span>{w}px</span>
-              </button>
-            ))}
+                {LINE_WIDTHS.map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    data-testid={`indicator-width-opt-${w}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      width: '100%',
+                      padding: '4px 8px',
+                      background: effectiveWidth === w ? 'rgba(41, 98, 255, 0.15)' : 'none',
+                      border: 'none',
+                      color: effectiveWidth === w ? '#2962FF' : '#D1D4DC',
+                      fontSize: 12,
+                      cursor: 'pointer',
+                      borderRadius: 3,
+                    }}
+                    onClick={() => {
+                      onUpdate({ lineWidth: w });
+                      setWidthMenuOpen(false);
+                    }}
+                  >
+                    <div style={{ height: w, width: 24, background: 'currentColor', borderRadius: 1 }} />
+                    <span>{w}px</span>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        </>
+      )}
 
       <div className="dqt-divider" />
 

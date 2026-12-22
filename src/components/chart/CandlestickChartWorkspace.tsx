@@ -11,10 +11,12 @@ import {
   CandlestickChartController,
   buildPeriodSeparators,
   buildPeriodicBreaks,
+  dedupePeriodicBreaksForRender,
   extractPeriodAnchorOpens,
+  getBreakDashArray,
   getMarketPeriodKeys,
   getOrBuildPeriodBoundaryIndex,
-  resolvePeriodMarketMode,
+  resolveEffectivePeriodMarketMode,
   type PeriodAnchorOpens,
   type PeriodMarketContext,
   computeIndicatorSeries,
@@ -74,6 +76,7 @@ import { multiChartSyncBus } from '../../utils/multiChartSyncBus';
 import type { DeltaProfileCanvasHandle } from './DeltaProfileCanvasOverlay';
 import { ChartTradingOverlay } from './ChartTradingOverlay';
 import type { MultiSessionVolumeProfileHandle } from './MultiSessionVolumeProfileOverlay';
+import type { InstitutionalVolumeBubbleHandle } from './InstitutionalVolumeBubbleOverlay';
 import type { VolumeProfileResult } from '../../chart-engine/volume-profile';
 import type { DeltaProfileResult } from '../../chart-engine/delta-profile';
 import { IndicatorQuickToolbar } from './IndicatorQuickToolbar';
@@ -83,7 +86,6 @@ import { OhlcHeader } from './OhlcHeader';
 import { ChartBuySellWidget } from './ChartBuySellWidget';
 import { ChartVisualOrderOverlay } from './ChartVisualOrderOverlay';
 import { TradingSessionsOverlay, type TradingSessionsOverlayHandle } from './TradingSessionsOverlay';
-import type { VolumeBubblesOverlayHandle } from './VolumeBubblesOverlay';
 import { ChartViewportSvgHost, type ChartViewportSvgHostHandle } from './ChartViewportSvgHost';
 import {
   resolveChartCandlePrecision,
@@ -107,6 +109,9 @@ import { ChartOptionsLevelsSvgGroup } from './workspace/ChartOptionsLevelsSvgGro
 import { useRealtimeChartStream } from './workspace/useRealtimeChartStream';
 import { useFootprintDataLoader } from './workspace/useFootprintDataLoader';
 import { ChartLeftIndicatorStack } from './workspace/ChartLeftIndicatorStack';
+import { HtfCandlesOverlay } from './HtfCandlesOverlay';
+import { EconomicNewsOverlay } from './EconomicNewsOverlay';
+import { ChartAlertsOverlay } from './ChartAlertsOverlay';
 import { ChartEmptyStateAndNav } from './workspace/ChartEmptyStateAndNav';
 import { ChartBottomAxisBar } from './workspace/ChartBottomAxisBar';
 import { ChartContextMenuAndModals } from './workspace/ChartContextMenu';
@@ -140,6 +145,14 @@ const IndicatorsModal = React.lazy(() =>
 const OrderflowMarkersSettingsModal = React.lazy(() =>
   import('./OrderflowMarkersSettingsModal').then((m) => ({ default: m.OrderflowMarkersSettingsModal })),
 );
+const VolumeBubbleSettingsModal = React.lazy(() =>
+  import('./VolumeBubbleSettingsModal').then((m) => ({ default: m.VolumeBubbleSettingsModal })),
+);
+const InstitutionalVolumeBubbleOverlay = React.lazy(() =>
+  import('./InstitutionalVolumeBubbleOverlay').then((m) => ({
+    default: m.InstitutionalVolumeBubbleOverlay,
+  })),
+);
 const CompareSymbolModal = React.lazy(() =>
   import('./CompareSymbolModal').then((m) => ({ default: m.CompareSymbolModal })),
 );
@@ -167,9 +180,6 @@ const MultiSessionVolumeProfileOverlay = React.lazy(() =>
 const ReplayControlBar = React.lazy(() =>
   import('./ReplayControlBar').then((m) => ({ default: m.ReplayControlBar })),
 );
-const VolumeBubblesOverlay = React.lazy(() =>
-  import('./VolumeBubblesOverlay').then((m) => ({ default: m.VolumeBubblesOverlay })),
-);
 
 const CandlestickChartWorkspaceComponent: React.FC = () => {
   if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
@@ -192,6 +202,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const svpBoundsRef = useRef<Array<{ startX: number; endX: number; top: number; bottom: number }>>([]);
   const handleSvpBoundsCalculated = useCallback((bounds: Array<{ startX: number; endX: number; top: number; bottom: number }>) => {
     svpBoundsRef.current = bounds;
+  }, []);
+  const pvpBoundsRef = useRef<Array<{ startX: number; endX: number; top: number; bottom: number }>>([]);
+  const handlePvpBoundsCalculated = useCallback((bounds: Array<{ startX: number; endX: number; top: number; bottom: number }>) => {
+    pvpBoundsRef.current = bounds;
   }, []);
 
   const connectionState = useAppStore((s) => s.connectionState);
@@ -307,6 +321,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const footprintOverlayRef = useRef<FootprintCanvasHandle | null>(null);
   const volumeProfileOverlayRef = useRef<VolumeProfileCanvasHandle | null>(null);
   const multiSessionProfileOverlayRef = useRef<MultiSessionVolumeProfileHandle | null>(null);
+  const periodicProfileOverlayRef = useRef<MultiSessionVolumeProfileHandle | null>(null);
+  const volumeBubbleOverlayRef = useRef<InstitutionalVolumeBubbleHandle | null>(null);
   const marketProfileOverlayRef = useRef<MarketProfileCanvasHandle | null>(null);
   const avpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const frvpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
@@ -336,7 +352,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const [isAutoScaleActive, setIsAutoScaleActive] = useState<boolean>(
     () => useAppStore.getState().chartSettings.autoScale !== false,
   );
-  const [footprintVersion, setFootprintVersion] = useState(0);
+  const [, setFootprintVersion] = useState(0);
   const [periodAnchorState, setPeriodAnchorState] = useState<{
     ownerKey: string;
     opens: PeriodAnchorOpens;
@@ -346,7 +362,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const periodAnchorCacheRef = useRef<Map<string, PeriodAnchorOpens>>(new Map());
   const lastCoordSigRef = useRef<string>('');
   const svgViewportHostRef = useRef<ChartViewportSvgHostHandle | null>(null);
-  const volumeBubblesOverlayRef = useRef<VolumeBubblesOverlayHandle | null>(null);
   const tradingSessionsOverlayRef = useRef<TradingSessionsOverlayHandle | null>(null);
   const deltaProfileOverlayRef = useRef<DeltaProfileCanvasHandle | null>(null);
   const orderflowMarkersOverlayRef = useRef<OrderflowMarkersCanvasHandle | null>(null);
@@ -386,6 +401,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const svpSettings = useAppStore((s) => s.svpSettings);
   const updateSVPSettings = useAppStore((s) => s.updateSVPSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const updatePVPSettings = useAppStore((s) => s.updatePVPSettings);
+  const togglePVP = useAppStore((s) => s.togglePVP);
+  const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
+  const updateVolumeBubbleSettings = useAppStore((s) => s.updateVolumeBubbleSettings);
+  const toggleVolumeBubbles = useAppStore((s) => s.toggleVolumeBubbles);
+  const setVolumeBubbleSettingsModalOpen = useAppStore((s) => s.setVolumeBubbleSettingsModalOpen);
   const avpSettings = useAppStore((s) => s.avpSettings);
   const updateAVPSettings = useAppStore((s) => s.updateAVPSettings);
   const adpSettings = useAppStore((s) => s.adpSettings);
@@ -396,7 +418,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const updateVDPSettings = useAppStore((s) => s.updateVDPSettings);
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const [leftIndicatorStackEl, setLeftIndicatorStackEl] = useState<HTMLDivElement | null>(null);
-  const volumeBubblesHidden = Boolean(chartSettings.largeOrderBubblesHidden);
   const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const marketProfileSettings = useAppStore((s) => s.marketProfileSettings);
@@ -766,9 +787,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       orderflowMarkersOverlayRef.current?.requestDraw();
       deltaProfileOverlayRef.current?.requestDraw();
       multiSessionProfileOverlayRef.current?.requestDraw();
+      periodicProfileOverlayRef.current?.requestDraw();
+      volumeBubbleOverlayRef.current?.requestDraw();
       marketProfileOverlayRef.current?.requestDraw();
       svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
-      volumeBubblesOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
     };
 
@@ -786,9 +808,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         orderflowMarkersOverlayRef.current?.requestDraw();
         deltaProfileOverlayRef.current?.requestDraw();
         multiSessionProfileOverlayRef.current?.requestDraw();
+      periodicProfileOverlayRef.current?.requestDraw();
+      volumeBubbleOverlayRef.current?.requestDraw();
         marketProfileOverlayRef.current?.requestDraw();
         svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
-        volumeBubblesOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
         tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       }
     };
@@ -924,6 +947,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         e.defaultPrevented ||
         state.isSettingsModalOpen ||
         state.isFRVPSettingsModalOpen ||
+        state.isVolumeBubbleSettingsModalOpen ||
         Boolean(state.editingDrawingId)
       ) {
         return;
@@ -975,7 +999,25 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const plotY = bounds && bounds.height > 0 ? relY - bounds.top : relY;
       const latestCandles = state.candles.length > 0 ? state.candles : controller.getValidCandles();
 
+      // Check Institutional Volume Bubble double-click hit test
+      if (
+        state.volumeBubbleSettings?.enabled &&
+        !state.volumeBubbleSettings.hidden &&
+        volumeBubbleOverlayRef.current?.hitTestBubble(plotX, plotY)
+      ) {
+        state.setVolumeBubbleSettingsModalOpen(true);
+        return;
+      }
+
       // Check Volume Profile & Delta Profile hit tests on double-click
+      if (
+        state.pvpSettings?.enabled &&
+        !state.pvpSettings.hidden &&
+        pvpBoundsRef.current.some((b) => plotX >= b.startX && plotX <= b.endX && plotY >= b.top && plotY <= b.bottom)
+      ) {
+        state.openFRVPSettingsModal('pvp');
+        return;
+      }
       if (
         state.svpSettings?.enabled &&
         !state.svpSettings.hidden &&
@@ -1473,16 +1515,25 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     ],
   );
   const periodMarketMode = useMemo(
-    () => resolvePeriodMarketMode(periodMarketContext),
-    [periodMarketContext],
+    () =>
+      resolveEffectivePeriodMarketMode(
+        chartSettings.periodSeparatorAlignment,
+        periodMarketContext,
+      ),
+    [chartSettings.periodSeparatorAlignment, periodMarketContext],
   );
-  const periodAnchorOwnerKey = `${(effectiveInstrumentId || selectedSymbol).trim().toUpperCase()}::${periodMarketMode}::v${providerConfigVersion}`;
+  const needsYearPeriodAnchors = Boolean(
+    chartSettings.showYearVertical ||
+      chartSettings.showYearHorizontal ||
+      chartSettings.showPrevYearHighLow,
+  );
+  const periodAnchorOwnerKey = `${(effectiveInstrumentId || selectedSymbol).trim().toUpperCase()}::${periodMarketMode}::${needsYearPeriodAnchors ? 'y' : 'm'}::v${providerConfigVersion}`;
   const latestPeriodSignature = useMemo(() => {
     if (candles.length === 0) return '';
     const last = candles[candles.length - 1];
     if (!last || !Number.isFinite(last.openTimeMs)) return '';
     const keys = getMarketPeriodKeys(last.openTimeMs, periodMarketMode);
-    return `${keys.dayKey}:${keys.weekKey}:${keys.monthKey}`;
+    return `${keys.dayKey}:${keys.weekKey}:${keys.monthKey}:${keys.year}`;
   }, [candles, periodMarketMode]);
   const activePeriodAnchorOpens =
     !isReplayActive && periodAnchorState.ownerKey === periodAnchorOwnerKey
@@ -1506,6 +1557,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     periodMarketMode,
     periodAnchorOwnerKey,
     latestPeriodSignature,
+    needsYearPeriodAnchors,
   ]);
 
   // 2a-bis. Fetch Daily (1D) anchor opens once per instrument/period-rollover/config change (never on live ticks)
@@ -1534,7 +1586,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         instrumentId: targetInstId,
         symbol: targetSymbol,
         timeframe: '1D',
-        limit: 60,
+        limit: needsYearPeriodAnchors ? 420 : 65,
         autoBackfill: true,
       })
       .then((res) => {
@@ -1562,6 +1614,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     periodMarketMode,
     periodAnchorOwnerKey,
     latestPeriodSignature,
+    needsYearPeriodAnchors,
   ]);
 
 
@@ -1588,7 +1641,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     footprintSummaryTimerRef,
     lastLiveFootprintSyncMsRef,
     orderflowMarkersOverlayRef,
-    volumeBubblesOverlayRef,
     svgViewportHostRef,
     activeSeriesKeyRef,
     drawingsRef,
@@ -1681,7 +1733,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     activeTimeframe,
     activeInstrument,
     connectionState,
-    chartSettings,
     orderflowMarkersSettings,
     isOrderflowBarFootprintActiveRef,
     footprintCandlesMapRef,
@@ -1911,7 +1962,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     derivedAutoChainCountRef.current = 0;
     controller.setChartType(activeChartType);
     chartPricePublisherRef.current();
-    volumeBubblesOverlayRef.current?.syncNow(false);
     if (isOrderflowBarFootprintActiveRef.current) {
       syncDerivedBarFootprintsRef.current();
     }
@@ -2002,7 +2052,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     setIsAutoScaleActive(controller.isAutoScale());
     chartPricePublisherRef.current();
     svgViewportHostRef.current?.syncNow(false);
-    volumeBubblesOverlayRef.current?.syncNow(false);
     tradingSessionsOverlayRef.current?.syncNow(false);
   }, [chartSettings]);
 
@@ -2346,6 +2395,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         const plotX = bounds && bounds.width > 0 ? relX - bounds.left : relX;
         const plotY = bounds && bounds.height > 0 ? relY - bounds.top : relY;
 
+        // Check PVP hit test
+        if (
+          pvpSettings?.enabled &&
+          !pvpSettings.hidden &&
+          pvpBoundsRef.current.some((b) => plotX >= b.startX && plotX <= b.endX && plotY >= b.top && plotY <= b.bottom)
+        ) {
+          setSelectedVolumeProfileId('pvp');
+          setSelectedIndicatorId(null);
+          setSelectedDrawingId(null);
+          return;
+        }
+
         // Check SVP hit test
         if (
           svpSettings?.enabled &&
@@ -2640,6 +2701,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         st.isSymbolSearchModalOpen ||
         st.isDeltaProfileSettingsModalOpen ||
         st.isFRVPSettingsModalOpen ||
+        st.isVolumeBubbleSettingsModalOpen ||
         st.isExnessSettingsModalOpen ||
         st.isFyersSettingsModalOpen ||
         st.isUpdateModalOpen ||
@@ -2744,6 +2806,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         }
         if (selectedDrawingId) {
           setSelectedDrawingId(null);
+          setHoveredDrawingId(null);
           return;
         }
         if (selectedIndicatorId) {
@@ -3753,9 +3816,26 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       showWeekHorizontal: chartSettings.showWeekHorizontal,
       showDayVertical: chartSettings.showDayVertical,
       showDayHorizontal: chartSettings.showDayHorizontal,
+      showYearVertical: chartSettings.showYearVertical,
+      showYearHorizontal: chartSettings.showYearHorizontal,
       showDayOpen: chartSettings.showDayOpen,
       showWeekOpen: chartSettings.showWeekOpen,
       showMonthOpen: chartSettings.showMonthOpen,
+      showPrevDayHighLow: chartSettings.showPrevDayHighLow,
+      showPrevWeekHighLow: chartSettings.showPrevWeekHighLow,
+      showPrevMonthHighLow: chartSettings.showPrevMonthHighLow,
+      showPrevYearHighLow: chartSettings.showPrevYearHighLow,
+      dayColor: chartSettings.daySeparatorColor,
+      weekColor: chartSettings.weekSeparatorColor,
+      monthColor: chartSettings.monthSeparatorColor,
+      yearColor: chartSettings.yearSeparatorColor,
+      dayWidth: chartSettings.daySeparatorWidth,
+      weekWidth: chartSettings.weekSeparatorWidth,
+      monthWidth: chartSettings.monthSeparatorWidth,
+      dayDashArray: getBreakDashArray(chartSettings.daySeparatorStyle),
+      weekDashArray: getBreakDashArray(chartSettings.weekSeparatorStyle),
+      monthDashArray: getBreakDashArray(chartSettings.monthSeparatorStyle),
+      lineDashArray: getBreakDashArray(chartSettings.daySeparatorStyle),
       timeToCoordinate: (timeSec) => ctrl.timeToCoordinate(timeSec),
       priceToCoordinate: (price) => ctrl.priceToCoordinate(price),
     });
@@ -3763,7 +3843,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   const computePeriodicBreaks = () => {
     if (
-      (!chartSettings.showDayBreak && !chartSettings.showWeekBreak && !chartSettings.showMonthBreak) ||
+      (!chartSettings.periodSeparatorAutoMode &&
+        !chartSettings.showDayBreak &&
+        !chartSettings.showWeekBreak &&
+        !chartSettings.showMonthBreak &&
+        !chartSettings.showYearBreak) ||
       !controllerRef.current ||
       candles.length < 2
     ) {
@@ -3775,6 +3859,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       plotWidth: plotBounds.width || 2000,
       plotHeight: plotBounds.height || 1000,
       marketContext: periodMarketMode,
+      timeframe: activeTimeframe,
+      autoMode: chartSettings.periodSeparatorAutoMode,
       showDayBreak: chartSettings.showDayBreak,
       dayBreakColor: chartSettings.dayBreakColor,
       dayBreakWidth: chartSettings.dayBreakWidth,
@@ -3787,6 +3873,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       monthBreakColor: chartSettings.monthBreakColor,
       monthBreakWidth: chartSettings.monthBreakWidth,
       monthBreakStyle: chartSettings.monthBreakStyle,
+      showYearBreak: chartSettings.showYearBreak,
+      yearBreakColor: chartSettings.yearSeparatorColor,
+      yearBreakWidth: chartSettings.monthBreakWidth,
+      yearBreakStyle: chartSettings.dayBreakStyle,
       timeToCoordinate: (timeSec) => ctrl.timeToCoordinate(timeSec),
     });
   };
@@ -3933,6 +4023,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           onMouseDown={(ev) => {
             if (ev.button === 0 && !isDrawingInteractive) {
               if (selectedDrawingId) setSelectedDrawingId(null);
+              if (hoveredDrawingId) setHoveredDrawingId(null);
             }
           }}
           onContextMenu={(ev) => openChartContextMenu(ev, null)}
@@ -4013,6 +4104,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
         <ChartLeftIndicatorStack
           chartSettings={chartSettings}
+          updateChartSettings={updateChartSettings}
           isPaperBuySellWidgetOpen={isPaperBuySellWidgetOpen}
           isFootprintActive={isFootprintActive}
           isCandleVisible={isCandleVisible}
@@ -4020,6 +4112,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           indicators={indicators}
           precomputedIndicatorMap={precomputedIndicatorMap}
           candles={candles}
+          activeTimeframe={activeTimeframe}
           effectivePrecision={effectivePrecision}
           toggleIndicator={toggleIndicator}
           openIndicatorSettingsModal={openIndicatorSettingsModal}
@@ -4028,6 +4121,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           openFRVPSettingsModal={openFRVPSettingsModal}
           updateSVPSettings={updateSVPSettings}
           toggleSVP={toggleSVP}
+          pvpSettings={pvpSettings}
+          updatePVPSettings={updatePVPSettings}
+          togglePVP={togglePVP}
+          volumeBubbleSettings={volumeBubbleSettings}
+          updateVolumeBubbleSettings={updateVolumeBubbleSettings}
+          toggleVolumeBubbles={toggleVolumeBubbles}
+          setVolumeBubbleSettingsModalOpen={setVolumeBubbleSettingsModalOpen}
           visibleDrawings={visibleDrawings}
           selectedDrawing={selectedDrawing}
           frdpSettings={frdpSettings}
@@ -4040,8 +4140,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           drawings={drawings}
           removeDrawing={removeDrawing}
           setSelectedDrawingId={setSelectedDrawingId}
-          volumeBubblesHidden={volumeBubblesHidden}
-          updateChartSettings={updateChartSettings}
           setLeftIndicatorStackEl={setLeftIndicatorStackEl}
         />
 
@@ -4184,6 +4282,90 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               onBoundsCalculated={handleSvpBoundsCalculated}
             />
           )}
+
+          {pvpSettings.enabled && (
+            <MultiSessionVolumeProfileOverlay
+              ref={periodicProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              instrument={activeInstrument ?? null}
+              mode="periodic"
+              settings={pvpSettings}
+              appTheme={appTheme}
+              timeframe={activeTimeframe}
+              svgTick={svgTick}
+              onBoundsCalculated={handlePvpBoundsCalculated}
+            />
+          )}
+
+          {chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden && (
+            <HtfCandlesOverlay
+              candles={candles}
+              activeTimeframe={activeTimeframe}
+              chartSettings={chartSettings}
+              effectiveInstrumentId={effectiveInstrumentId}
+              selectedSymbol={selectedSymbol}
+              marketContext={periodMarketContext}
+              connectionState={connectionState}
+              providerConfigVersion={providerConfigVersion}
+              isReplayActive={isReplayActive}
+              effectivePrecision={effectivePrecision}
+              appTheme={appTheme}
+              plotBounds={plotBounds}
+              controllerRef={controllerRef}
+              svgTick={svgTick}
+              onOpenSettings={() => {
+                window.dispatchEvent(new CustomEvent('insiderview:open-htf-settings'));
+              }}
+            />
+          )}
+
+          {chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden && (
+            <EconomicNewsOverlay
+              candles={candles}
+              chartSettings={chartSettings}
+              effectiveInstrumentId={effectiveInstrumentId}
+              selectedSymbol={selectedSymbol}
+              provider={activeInstrument?.dataProvider}
+              isReplayActive={isReplayActive}
+              appTheme={appTheme}
+              plotBounds={plotBounds}
+              controllerRef={controllerRef}
+              svgTick={svgTick}
+              onOpenSettings={() => {
+                window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
+              }}
+            />
+          )}
+
+          <ChartAlertsOverlay
+            chartSettings={chartSettings}
+            effectiveInstrumentId={effectiveInstrumentId}
+            selectedSymbol={selectedSymbol}
+            effectivePrecision={effectivePrecision}
+            appTheme={appTheme}
+            plotBounds={plotBounds}
+            controllerRef={controllerRef}
+            svgTick={svgTick}
+          />
+
+          {volumeBubbleSettings.enabled && (
+            <InstitutionalVolumeBubbleOverlay
+              ref={volumeBubbleOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              footprintVersion={footprintMeta.candleCount}
+              instrument={activeInstrument ?? null}
+              settings={volumeBubbleSettings}
+              appTheme={appTheme}
+              timeframe={activeTimeframe}
+              svgTick={svgTick}
+            />
+          )}
         </React.Suspense>
 
         <ChartViewportSvgHost
@@ -4243,7 +4425,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 data-testid="session-break-line"
               />
             ))}
-            {periodicBreaks.map((b) => (
+            {dedupePeriodicBreaksForRender(
+              periodicBreaks,
+              chartSettings.showPeriodSeparators
+                ? periodSeparatorsData.verticalSeparators.map((sep) => sep.x)
+                : undefined,
+            ).map((b) => (
               <line
                 key={b.id}
                 x1={b.x}
@@ -4253,13 +4440,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 stroke={b.color}
                 strokeWidth={b.strokeWidth}
                 strokeDasharray={b.dashArray || undefined}
-                strokeOpacity={0.8}
+                strokeOpacity={chartSettings.periodSeparatorOpacity ?? 0.85}
                 data-testid={`periodic-break-${b.kind}`}
               />
             ))}
             {chartSettings.showPeriodSeparators && (() => {
               const effPlotW = plotBounds.width > 0 ? plotBounds.width : 800;
               const effPlotH = plotBounds.height > 0 ? plotBounds.height : 2000;
+              const periodOpacity = chartSettings.periodSeparatorOpacity ?? 0.85;
+              const badgeBg = appTheme === 'light' ? '#F1F5F9' : '#131722';
 
               // Stagger coincident vertical separator labels (e.g., Monday the 1st of month)
               const placedVertLabels: Array<{ x: number; y: number }> = [];
@@ -4284,7 +4473,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 const badgeWidth = Math.max(76, lvl.label.length * 7 + 14);
                 const badgeX = Math.max(8, effPlotW - badgeWidth - 16);
                 let badgeY = lvl.y;
-                for (let tries = 0; tries < 6; tries++) {
+                for (let tries = 0; tries < 8; tries++) {
                   const colliding = placedBadgeYs.find((py) => Math.abs(py - badgeY) < 22);
                   if (colliding === undefined) break;
                   const preferDown = colliding + 22 <= effPlotH - 14;
@@ -4306,7 +4495,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                         stroke={sep.color}
                         strokeWidth={sep.strokeWidth}
                         strokeDasharray={sep.dashArray || undefined}
-                        strokeOpacity={0.75}
+                        strokeOpacity={Math.max(0.15, periodOpacity * 0.88)}
                       />
                       <text
                         x={flipLeft ? sep.x - 4 : sep.x + 4}
@@ -4316,7 +4505,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                         fontSize={10}
                         fontWeight={600}
                         fontFamily="var(--font-ui)"
-                        opacity={0.92}
+                        opacity={Math.min(1, periodOpacity + 0.1)}
                         pointerEvents="none"
                       >
                         {sep.kind.toUpperCase()}
@@ -4333,7 +4522,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                         stroke={lvl.color}
                         strokeWidth={lvl.strokeWidth}
                         strokeDasharray={lvl.dashArray || undefined}
-                        strokeOpacity={1.0}
+                        strokeOpacity={lvl.isCurrent ? periodOpacity : Math.max(0.15, periodOpacity * 0.82)}
                       />
                       <rect
                         x={badgeX}
@@ -4341,8 +4530,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                         width={badgeWidth}
                         height={20}
                         rx={4}
-                        fill="#131722"
-                        fillOpacity={0.92}
+                        fill={badgeBg}
+                        fillOpacity={appTheme === 'light' ? 0.96 : 0.92}
                         stroke={lvl.color}
                         strokeWidth={1.2}
                         strokeOpacity={0.9}
@@ -4424,7 +4613,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 </g>
               );
             })}
-            {selectedVolumeProfileId === 'svp' && svpBoundsRef.current.map((box, idx) => (
+            {selectedVolumeProfileId === 'svp' && svpSettings.enabled && !svpSettings.hidden && svpBoundsRef.current.map((box, idx) => (
               <rect
                 key={`svp-sel-${idx}`}
                 x={box.startX - 2}
@@ -4433,6 +4622,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 height={Math.max(10, box.bottom - box.top + 4)}
                 fill="none"
                 stroke="#2962FF"
+                strokeWidth={1.5}
+                strokeDasharray="4 3"
+                rx={4}
+                style={{ pointerEvents: 'none' }}
+              />
+            ))}
+            {selectedVolumeProfileId === 'pvp' && pvpSettings.enabled && !pvpSettings.hidden && pvpBoundsRef.current.map((box, idx) => (
+              <rect
+                key={`pvp-sel-${idx}`}
+                x={box.startX - 2}
+                y={box.top - 2}
+                width={Math.max(10, box.endX - box.startX + 4)}
+                height={Math.max(10, box.bottom - box.top + 4)}
+                fill="none"
+                stroke="#A855F7"
                 strokeWidth={1.5}
                 strokeDasharray="4 3"
                 rx={4}
@@ -4496,22 +4700,6 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           candles={candles}
           svgTick={svgTick}
         />
-        <React.Suspense fallback={null}>
-          <VolumeBubblesOverlay
-            ref={volumeBubblesOverlayRef}
-            controllerRef={controllerRef}
-            plotBounds={plotBounds}
-            candles={candles}
-            footprintCandlesMapRef={footprintCandlesMapRef}
-            instrument={activeInstrument ?? null}
-            selectedSymbol={selectedSymbol}
-            timeframe={activeTimeframe}
-            activeChartType={activeChartType}
-            footprintVersion={footprintVersion}
-            hidden={volumeBubblesHidden}
-            svgTick={svgTick}
-          />
-        </React.Suspense>
 
         {textDraftPoint && (
           <div
@@ -4622,7 +4810,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             onClose={() => setSelectedIndicatorId(null)}
           />
         )}
-        {selectedVolumeProfileId && !selectedDrawing && !selectedIndicator && (
+        {selectedVolumeProfileId &&
+          !selectedDrawing &&
+          !selectedIndicator &&
+          ((selectedVolumeProfileId === 'vrvp' && volumeProfileSettings.enabled && !volumeProfileSettings.hidden) ||
+            (selectedVolumeProfileId === 'svp' && svpSettings.enabled && !svpSettings.hidden) ||
+            (selectedVolumeProfileId === 'pvp' && pvpSettings.enabled && !pvpSettings.hidden) ||
+            selectedVolumeProfileId === 'avp') && (
           <VolumeProfileQuickToolbar
             target={selectedVolumeProfileId}
             onOpenSettings={() => {
@@ -4721,20 +4915,40 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           <ReplayControlBar />
         </React.Suspense>
 
-        {/* Insiderview Brand Mark / Watermark Logo on Chart */}
-        <div
-          className="chart-insiderview-logo"
-          data-testid="chart-insiderview-logo"
-          style={{
-            left: `${Math.max(12, (plotBounds.left || 0) + 12)}px`,
-            bottom: '34px',
-          }}
-        >
-          <div className="chart-insiderview-logo-icon">
-            <Activity size={12} strokeWidth={2.5} />
-          </div>
-          <span className="chart-insiderview-logo-text">Insiderview</span>
-        </div>
+        {/* Insiderview Brand Mark / Watermark Logo on Chart (lifted cleanly above Footprint bottom summary table) */}
+        {(() => {
+          let fpTableRows = 0;
+          if (isFootprintActive && footprintSettings.barStatsPlacement !== 'candle') {
+            if (footprintSettings.showBarTotalVolume !== false) fpTableRows += 1;
+            if (footprintSettings.showDelta && footprintSettings.showBarDelta !== false) fpTableRows += 1;
+            if (footprintSettings.showBarCvd !== false) fpTableRows += 1;
+            if (footprintSettings.showBarDeltaFinish === true) fpTableRows += 1;
+            if (footprintSettings.showBarMaxMinDelta === true) fpTableRows += 1;
+            if (footprintSettings.showBarHeaderStats !== false && footprintSettings.showBarTradeCount === true) {
+              fpTableRows += 1;
+              if (footprintSettings.showBarDeltaChange === true) fpTableRows += 1;
+              if (footprintSettings.showBarBuySellPct === true) fpTableRows += 1;
+              if (footprintSettings.showBarDeltaPct === true) fpTableRows += 1;
+            }
+          }
+          const fpRowH = Math.max(16, Math.max(8, Math.min(16, footprintSettings.barStatsFontSize ?? 10)) + 6);
+          const logoBottomPx = 34 + (fpTableRows > 0 ? fpTableRows * fpRowH + 6 : 0);
+          return (
+            <div
+              className="chart-insiderview-logo"
+              data-testid="chart-insiderview-logo"
+              style={{
+                left: `${Math.max(12, (plotBounds.left || 0) + 12)}px`,
+                bottom: `${logoBottomPx}px`,
+              }}
+            >
+              <div className="chart-insiderview-logo-icon">
+                <Activity size={12} strokeWidth={2.5} />
+              </div>
+              <span className="chart-insiderview-logo-text">Insiderview</span>
+            </div>
+          );
+        })()}
       </div>
 
       {/* Dedicated Chart Bottom Footer Strip BELOW the Time Axis (Zero Date Overlap):
@@ -4763,6 +4977,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         <DeltaProfileSettingsModal />
         <IndicatorsModal />
         <OrderflowMarkersSettingsModal />
+        <VolumeBubbleSettingsModal />
         <CompareSymbolModal />
         <IndicatorSettingsModal />
         {isMarketProfileSettingsOpen && <MarketProfileSettingsModal />}
@@ -4804,6 +5019,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         activePythonMarkers={activePythonMarkers}
         volumeProfileSettings={volumeProfileSettings}
         svpSettings={svpSettings}
+        pvpSettings={pvpSettings}
+        volumeBubbleSettings={volumeBubbleSettings}
         vdpSettings={vdpSettings}
         isMarketProfileActive={isMarketProfileActive}
         indicators={indicators}

@@ -3,6 +3,7 @@ import type { ChartDrawingObject, ChartPoint, DrawingToolId } from '../../../cha
 import type {
   ChartSettings,
   DeltaProfileSettings,
+  InstitutionalVolumeBubbleSettings,
   VolumeProfileSettings,
   OrderflowMarkersSettings,
   CompareOverlayConfig,
@@ -47,6 +48,8 @@ export interface ChartContextMenuAndModalsProps {
   activePythonMarkers: AppState['activePythonMarkers'];
   volumeProfileSettings: VolumeProfileSettings;
   svpSettings: VolumeProfileSettings;
+  pvpSettings: VolumeProfileSettings;
+  volumeBubbleSettings: InstitutionalVolumeBubbleSettings;
   vdpSettings: DeltaProfileSettings;
   isMarketProfileActive: boolean;
   indicators: IndicatorConfig[];
@@ -93,6 +96,8 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
   activePythonMarkers,
   volumeProfileSettings,
   svpSettings,
+  pvpSettings,
+  volumeBubbleSettings,
   vdpSettings,
   isMarketProfileActive,
   indicators,
@@ -311,9 +316,10 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
               activePythonMarkers.length > 0 ||
               volumeProfileSettings.enabled ||
               svpSettings.enabled ||
+              pvpSettings.enabled ||
+              volumeBubbleSettings.enabled ||
               vdpSettings.enabled ||
               isMarketProfileActive ||
-              Boolean(chartSettings.showLargeOrderBubbles) ||
               Boolean(chartSettings.showOiLevels) ||
               Boolean(chartSettings.showGexLevels) ||
               Boolean(chartSettings.showVolume) ||

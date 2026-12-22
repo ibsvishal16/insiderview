@@ -347,7 +347,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       <div className="splash-stage">
         <div className="splash-brand-container">
           <div className="splash-logo-mark" data-testid="splash-logo-mark">
-            <Activity size={36} color="#FFFFFF" strokeWidth={2.5} />
+            <Activity size={34} color="#5B9CF6" strokeWidth={2.2} />
           </div>
           <div>
             <h1 className="splash-title" data-testid="splash-title">

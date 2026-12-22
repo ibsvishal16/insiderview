@@ -355,6 +355,9 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
   >();
   private readonly swissquoteInFlight = new Map<string, Promise<StoredCandle[] | null>>();
   private readonly swissquoteBboInFlight = new Map<string, Promise<{ bid: number; ask: number } | null>>();
+  private readonly dukascopyTickInFlight = new Map<string, Promise<StoredCandle[] | null>>();
+  private readonly dukascopyTickBboInFlight = new Map<string, Promise<{ bid: number; ask: number; tsMs: number } | null>>();
+  private readonly dukascopyTickBboCache = new Map<string, { bid: number; ask: number; tsMs: number; fetchedAtMs: number }>();
   private dukascopyActiveRequests = 0;
   private readonly dukascopyHighQueue: Array<{ resolve: () => void; reject: (err: unknown) => void; signal?: AbortSignal; cleanup?: () => void }> = [];
   private readonly dukascopyLowQueue: Array<{ resolve: () => void; reject: (err: unknown) => void; signal?: AbortSignal; cleanup?: () => void }> = [];
@@ -380,6 +383,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     this.recent1mTailCache.clear();
     this.closedSourceCache.clear();
     this.formingPeriodCache.clear();
+    this.dukascopyTickBboCache.clear();
   }
 
   public getDukascopyRateLimitRemainingMs(nowMs = Date.now()): number {
@@ -911,12 +915,16 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const cacheKey = `${target.instrumentId}::${req.timeframe}::${isLivePoll ? 'poll' : `${limit}:${req.startTimeMs ?? 0}:${req.endTimeMs ?? 0}`}`;
 
     // Serve hot micro-cache on live polls to prevent redundant upstream calls during 1s sweeps.
-    // For the 26 Spot FX pairs, Swissquote live BBO ticks the forming candle with 0s latency,
-    // so we only reconcile Dukascopy OHLC gently every 3 min (5 min during post-429 recovery) — prevents HTTP 429!
+    // - Spot FX & Metals (Swissquote BBO): zero-delay live BBO ticks every second, so Dukascopy OHLC reconciles every 3-5 min.
+    // - Non-Swissquote Dukascopy commodities (USOIL): lightweight 1-row `interval=TICK` BBO (~4s micro-cache) ticks the
+    //   forming candle smoothly while full OHLC reconciles gently every 45-90s — eliminates 4s hammering & HTTP 429 freezes!
+    const isDukascopyTickOnlyScript = !def.swissquotePair && !def.binanceSpotSymbol;
     const baseLiveTtlMs =
       def.swissquotePair && !this.hasCustomFetchFn
         ? Math.max(this.minPollIntervalMs, this.dukascopy429Streak > 0 ? 300_000 : 180_000)
-        : this.minPollIntervalMs;
+        : isDukascopyTickOnlyScript && !this.hasCustomFetchFn
+          ? Math.max(this.minPollIntervalMs, this.dukascopy429Streak > 0 ? 90_000 : 45_000)
+          : this.minPollIntervalMs;
     const effectivePollTtlMs =
       req.timeframe === '1M' || req.timeframe === '1W' || req.timeframe === '1w'
         ? Math.max(baseLiveTtlMs, 60_000)
@@ -946,6 +954,11 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       if (cacheFresh && cached) {
         if (def.swissquotePair && cached.candles.length > 0) {
           const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, cached.candles);
+          if (ticked) {
+            cached.candles = ticked;
+          }
+        } else if (isDukascopyTickOnlyScript && !isDukaRateLimited && cached.candles.length > 0) {
+          const ticked = await this.tryTickWithDukascopyTick(target, def, plan, req.timeframe, cached.candles);
           if (ticked) {
             cached.candles = ticked;
           }
@@ -985,10 +998,12 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     if (seedCandles.length === 0) return null;
     const target = resolveExnessTarget(instrumentIdOrSymbol);
     const def = target.definition;
-    if (!def?.swissquotePair) return null;
+    if (!def || def.binanceSpotSymbol) return null;
     const plan = resolveExnessPlan(timeframe);
     if (!plan) return null;
-    const ticked = await this.tryTickWithSwissquote(target, def, plan, timeframe, seedCandles);
+    const ticked = def.swissquotePair
+      ? await this.tryTickWithSwissquote(target, def, plan, timeframe, seedCandles)
+      : await this.tryTickWithDukascopyTick(target, def, plan, timeframe, seedCandles);
     if (ticked && ticked.length > 0) {
       const pollKey = `${target.instrumentId}::${timeframe}::poll`;
       this.pollCache.set(pollKey, { candles: ticked, fetchedAtMs: Date.now() });
@@ -998,6 +1013,187 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       return ticked;
     }
     return null;
+  }
+
+  /**
+   * Lightweight 1-row `interval=TICK` live BBO overlay for non-Swissquote Dukascopy commodities
+   * (e.g. `USOIL` -> `LIGHT.CMD/USD`), deduplicated across timeframes with a 4s micro-cache so
+   * USOIL ticks smoothly with real Bid/Ask spread without triggering HTTP 429 OHLC storms.
+   */
+  private async tryTickWithDukascopyTick(
+    target: ExnessTarget,
+    def: ExnessScriptDefinition,
+    plan: TimeframeFetchPlan,
+    timeframe: string,
+    existingCandles: StoredCandle[],
+  ): Promise<StoredCandle[] | null> {
+    if (def.swissquotePair || def.binanceSpotSymbol || existingCandles.length === 0) return null;
+    if (isForexMarketClosedAtMs(Date.now(), target.symbol)) {
+      return null;
+    }
+    if (this.getDukascopyRateLimitRemainingMs() > 0) {
+      return null;
+    }
+    const tickKey = `${target.instrumentId}::${timeframe}`;
+    const existingFlight = this.dukascopyTickInFlight.get(tickKey);
+    if (existingFlight) return existingFlight;
+
+    const tickPromise = (async (): Promise<StoredCandle[] | null> => {
+      try {
+        const dukaSym = def.dukascopySymbol;
+        const nowReqMs = Date.now();
+        const cachedBbo = this.dukascopyTickBboCache.get(dukaSym);
+        let bbo: { bid: number; ask: number; tsMs: number } | null = null;
+        if (cachedBbo && !this.hasCustomFetchFn && nowReqMs - cachedBbo.fetchedAtMs < 4_000) {
+          bbo = { bid: cachedBbo.bid, ask: cachedBbo.ask, tsMs: cachedBbo.tsMs };
+        } else {
+          let inflight = this.dukascopyTickBboInFlight.get(dukaSym);
+          if (!inflight) {
+            inflight = (async () => {
+              const rows = await this.fetchDukascopyChunk({
+                dukascopySymbol: dukaSym,
+                dukascopyInterval: 'TICK',
+                endMs: Date.now(),
+                chunkLimit: 1,
+                priority: 'low',
+                offerSide: 'B',
+              });
+              const top = Array.isArray(rows?.[0]) ? rows[0] : null;
+              if (!top || top.length < 3) return null;
+              const ts = Number(top[0]);
+              const bid = Number(top[1]);
+              const ask = Number(top[2]);
+              // Strictly require real positive non-inverted L1 spread (ask > bid) so we never fabricate 0-spread BBO
+              if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= bid) {
+                return null;
+              }
+              const parsed = { bid, ask, tsMs: Number.isFinite(ts) && ts > 0 ? ts : Date.now() };
+              this.dukascopyTickBboCache.set(dukaSym, { ...parsed, fetchedAtMs: Date.now() });
+              return parsed;
+            })()
+              .catch(() => null)
+              .finally(() => {
+                this.dukascopyTickBboInFlight.delete(dukaSym);
+              });
+            this.dukascopyTickBboInFlight.set(dukaSym, inflight);
+          }
+          bbo = await inflight;
+        }
+        if (!bbo) return null;
+
+        const nowMs = Date.now();
+        if (isForexMarketClosedAtMs(nowMs, target.symbol)) {
+          return null;
+        }
+        const roundFactor = 10 ** def.pricePrecision;
+        const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+        const snappedBid = snap(bbo.bid);
+        const snappedAsk = snap(bbo.ask);
+        const barPrice = snap((bbo.bid + bbo.ask) / 2);
+
+        const prevQuote = this.lastQuotes.get(target.instrumentId);
+        this.lastQuotes.set(target.instrumentId, {
+          price: barPrice,
+          bid: snappedBid,
+          ask: snappedAsk,
+          updatedAtMs: nowMs,
+        });
+
+        if (
+          this.onLiveSwissTick &&
+          (!prevQuote || prevQuote.bid !== snappedBid || prevQuote.ask !== snappedAsk || prevQuote.price !== barPrice)
+        ) {
+          const prevMid = prevQuote?.price ?? barPrice;
+          const side: 'BUY' | 'SELL' =
+            barPrice > prevMid
+              ? 'BUY'
+              : barPrice < prevMid
+                ? 'SELL'
+                : prevQuote?.ask !== null && prevQuote?.ask !== undefined && snappedAsk > prevQuote.ask
+                  ? 'BUY'
+                  : 'SELL';
+          this.swissTickSeq += 1;
+          this.onLiveSwissTick({
+            tradeId: `duka_bbo:${nowMs}:${this.swissTickSeq}`,
+            instrumentId: target.instrumentId,
+            symbol: target.symbol,
+            provider: target.provider,
+            timestampMs: nowMs,
+            price: barPrice,
+            qty: 1,
+            quoteValue: barPrice,
+            side,
+          });
+        }
+
+        const next = existingCandles.map((c) => ({ ...c }));
+        const last = next[next.length - 1];
+        // Guard against outlier jumps (>5% for crude oil commodities)
+        if (last.close > 0 && Math.abs(barPrice - last.close) / last.close > 0.05) {
+          return null;
+        }
+
+        const isForexNy = !isForexCrypto247Symbol(target.symbol);
+        if (
+          isForexNy &&
+          isForexMultiHourIntervalMs(plan.targetBucketMs) &&
+          !isAlignedForexMultiHourOpenMs(last.openTimeMs, plan.targetBucketMs)
+        ) {
+          return null;
+        }
+
+        let currentBucketOpen =
+          plan.targetBucketMs <= 86_400_000
+            ? isForexNy && (plan.targetBucketMs === 86_400_000 || isForexMultiHourIntervalMs(plan.targetBucketMs))
+              ? alignTimeframeBucketOpenMs(nowMs, timeframe, plan.targetBucketMs, 0, 'FOREX_NY')
+              : alignTimeframeBucketOpenMs(nowMs, timeframe, plan.targetBucketMs, 0, 'UTC')
+            : last.openTimeMs;
+
+        if (isForexNy && plan.targetBucketMs === 86_400_000 && new Date(currentBucketOpen).getUTCDay() === 0) {
+          currentBucketOpen += 86_400_000;
+        }
+
+        if (currentBucketOpen > last.openTimeMs && plan.targetBucketMs <= 86_400_000) {
+          const gapMs = currentBucketOpen - last.openTimeMs;
+          const isContiguous = gapMs <= plan.targetBucketMs * 2;
+          const isNormalWeekend = isGapPurelyForexWeekend(last.openTimeMs, currentBucketOpen, plan.targetBucketMs, target.symbol);
+          if (!isContiguous && !isNormalWeekend && gapMs > Math.max(plan.targetBucketMs * 3, 95 * 60_000)) {
+            return null;
+          }
+          last.isComplete = true;
+          const liveOpen = isContiguous ? last.close : barPrice;
+          next.push({
+            instrumentId: target.instrumentId,
+            symbol: target.symbol,
+            provider: target.provider,
+            productType: target.productType,
+            timeframe,
+            openTimeMs: currentBucketOpen,
+            open: liveOpen,
+            high: Math.max(liveOpen, barPrice),
+            low: Math.min(liveOpen, barPrice),
+            close: barPrice,
+            volume: 0,
+            tradeCount: 0,
+            isComplete: false,
+            source: 'dukascopy_ecn',
+            updatedAtMs: nowMs,
+          });
+        } else if (!last.isComplete || plan.targetBucketMs <= 86_400_000) {
+          last.close = barPrice;
+          last.high = Math.max(last.high, barPrice);
+          last.low = Math.min(last.low, barPrice);
+          last.updatedAtMs = nowMs;
+        }
+        return next;
+      } catch {
+        return null;
+      }
+    })().finally(() => {
+      this.dukascopyTickInFlight.delete(tickKey);
+    });
+    this.dukascopyTickInFlight.set(tickKey, tickPromise);
+    return tickPromise;
   }
 
   /**
@@ -2347,16 +2543,22 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       finalCandles = finalCandles.slice(finalCandles.length - limit);
     }
 
-    // Overlay real-time Swissquote BBO onto the live forming candle so live price has 0-second latency
-    // on both live polls AND initial unbounded chart loads (keeps 1h / 4h / 23h / 1D closes in exact sync).
+    // Overlay real-time Swissquote (FX/Metals) or Dukascopy TICK (USOIL) BBO onto the live forming candle
+    // so live price has 0-second latency on both live polls AND initial unbounded chart loads.
     if (
       (isLivePoll || (!this.hasCustomFetchFn && isUnboundedRange)) &&
-      def.swissquotePair &&
       finalCandles.length > 0
     ) {
-      const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, finalCandles);
-      if (ticked && ticked.length > 0) {
-        finalCandles = ticked.slice(-limit);
+      if (def.swissquotePair) {
+        const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, finalCandles);
+        if (ticked && ticked.length > 0) {
+          finalCandles = ticked.slice(-limit);
+        }
+      } else if (!def.binanceSpotSymbol && !this.hasCustomFetchFn) {
+        const ticked = await this.tryTickWithDukascopyTick(target, def, plan, req.timeframe, finalCandles);
+        if (ticked && ticked.length > 0) {
+          finalCandles = ticked.slice(-limit);
+        }
       }
     }
 

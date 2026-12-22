@@ -110,7 +110,6 @@ describe('Full Software Persistence (Window Bounds, Workspace Profile, Panels, O
 
     useAppStore.setState({
       appTheme: 'midnight',
-      uiStyle: 'bento',
       activeWorkspace: 'options',
       chartTabs: customTabs,
       activeTabId: 'tab-eth',
@@ -198,7 +197,6 @@ describe('Full Software Persistence (Window Bounds, Workspace Profile, Panels, O
     const restored = useAppStore.getState();
 
     expect(restored.appTheme).toBe('midnight');
-    expect(restored.uiStyle).toBe('bento');
     expect(restored.activeWorkspace).toBe('options');
     expect(restored.multiChartLayout).toBe('4x');
     expect(restored.chartTabs).toHaveLength(2);

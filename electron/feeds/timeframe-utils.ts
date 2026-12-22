@@ -58,18 +58,35 @@ export function parseCanonicalTimeframe(raw: unknown): ParsedCanonicalTimeframe 
   };
 }
 
-export function getTimeframeDurationMs(timeframe: string): number {
-  const trimmed = String(timeframe || '').trim();
-  // Case-insensitive compatibility for '1d', '1w', '3d' aliases
-  const lowerMatch = /^([1-9][0-9]{0,5})([dw])$/.exec(trimmed);
-  if (lowerMatch) {
-    const count = Number(lowerMatch[1]);
-    const unit = lowerMatch[2].toUpperCase() as 'D' | 'W';
-    if (Number.isInteger(count) && count >= 1 && count <= TIMEFRAME_MAX_COUNT[unit]) {
-      return count * TIMEFRAME_UNIT_MS[unit];
-    }
+const DUKASCOPY_OR_ALIAS_TF_MAP: Readonly<Record<string, string>> = {
+  '1MIN': '1m',
+  '5MIN': '5m',
+  '15MIN': '15m',
+  '30MIN': '30m',
+  '1HOUR': '1h',
+  '4HOUR': '4h',
+  '1DAY': '1D',
+  '1WEEK': '1W',
+  '1MONTH': '1M',
+};
+
+export function normalizeTimeframeAlias(timeframe: string): string {
+  const tf = String(timeframe || '').trim();
+  if (!tf) return tf;
+  const mapped = DUKASCOPY_OR_ALIAS_TF_MAP[tf.toUpperCase()];
+  if (mapped && (tf.length > 2 || tf === tf.toUpperCase())) {
+    return mapped;
   }
-  const parsed = parseCanonicalTimeframe(trimmed);
+  const lowerDayWeek = /^([1-9][0-9]{0,5})([dw])$/.exec(tf);
+  if (lowerDayWeek) {
+    return `${lowerDayWeek[1]}${lowerDayWeek[2].toUpperCase()}`;
+  }
+  return tf;
+}
+
+export function getTimeframeDurationMs(timeframe: string): number {
+  const norm = normalizeTimeframeAlias(timeframe);
+  const parsed = parseCanonicalTimeframe(norm);
   return parsed ? parsed.durationMs : 60_000;
 }
 
@@ -86,8 +103,7 @@ export function alignTimeframeBucketOpenMs(
   tzOffsetMs = 0,
   scheduleMode?: BucketScheduleMode,
 ): number {
-  const tf = String(timeframe || '').trim();
-  const normTf = tf === '1w' ? '1W' : tf === '1d' ? '1D' : tf === '3d' ? '3D' : tf;
+  const normTf = normalizeTimeframeAlias(timeframe);
   const parsed = parseCanonicalTimeframe(normTf);
   const effectiveMode: BucketScheduleMode =
     scheduleMode ?? (tzOffsetMs === 19_800_000 ? 'NSE_IST' : 'UTC');
@@ -178,8 +194,8 @@ export function computeTimeframeBucketCloseMs(
   bucketMs: number,
   scheduleMode?: BucketScheduleMode,
 ): number {
-  const tf = String(timeframe || '').trim();
-  const parsed = parseCanonicalTimeframe(tf);
+  const normTf = normalizeTimeframeAlias(timeframe);
+  const parsed = parseCanonicalTimeframe(normTf);
   if (parsed?.unit === 'M') {
     const dt = new Date(bucketOpenMs);
     return Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth() + parsed.count, 1) - 1;

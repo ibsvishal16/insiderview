@@ -391,7 +391,7 @@ export const MobileAuthGate: React.FC<MobileAuthGateProps> = ({ onAuthenticated 
         padding:
           'calc(22px + env(safe-area-inset-top, 0px)) 16px calc(22px + env(safe-area-inset-bottom, 0px))',
         boxSizing: 'border-box',
-        fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
         overflowX: 'hidden',
         overflowY: 'auto',
       }}

@@ -1,21 +1,8 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import type { CanonicalCandle, FootprintCandle, Timeframe } from '../types/market';
-import {
-  VOLUME_BUBBLES_MIN_LOOKBACK_DAYS,
-  computeVolumeBubbles,
-  declutterAndPositionBubbles,
-  formatCompactBubbleValue,
-  isForexInstrument,
-  type PersistedLargeOrderBubble,
-} from '../chart-engine/volume-bubbles';
-import { drawBubblesToCanvas } from '../components/chart/bubble-layout';
-import {
-  fetchCloudFootprintArchive,
-  fetchCloudWhaleArchive,
-  type CloudWhaleArchiveEvent,
-} from '../services/cloudTickArchiveClient';
-import { getNominalTimeframeDurationSec } from '../utils/timeframe';
+import { isForexInstrument } from '../utils/orderflowTarget';
+import { fetchCloudFootprintArchive } from '../services/cloudTickArchiveClient';
 
 export interface MobileOrderflowOverlayProps {
   controller: CandlestickChartController | null;
@@ -24,11 +11,8 @@ export interface MobileOrderflowOverlayProps {
   symbol: string;
   provider: string;
   timeframe: Timeframe;
-  showVolumeBubbles: boolean;
   showFootprint: boolean;
   pricePrecision?: number;
-  /** Optional preloaded cloud whale prints (used by tests or parent cache) */
-  initialCloudWhales?: readonly CloudWhaleArchiveEvent[];
   /** Optional preloaded cloud footprint bars (used by tests or parent cache) */
   initialCloudFootprint?: readonly FootprintCandle[];
 }
@@ -53,6 +37,15 @@ export interface MobileFootprintBarView {
 
 const MOBILE_FP_MAX_LEVELS = 8;
 const MOBILE_FP_FONT = "'Inter', 'Segoe UI', -apple-system, Roboto, sans-serif";
+
+function formatCompactFpValue(qty: number): string {
+  if (!Number.isFinite(qty) || qty <= 0) return '0';
+  if (qty >= 1_000_000) return `${(qty / 1_000_000).toFixed(1)}M`;
+  if (qty >= 1_000) return `${(qty / 1_000).toFixed(1)}K`;
+  if (qty >= 100) return `${Math.round(qty)}`;
+  if (qty >= 10) return qty.toFixed(1);
+  return qty.toFixed(2);
+}
 
 function syncCanvasPlotRect(
   canvas: HTMLCanvasElement | null,
@@ -173,7 +166,6 @@ export function buildMobileFootprintBar(
   for (let i = 0; i < rows; i += 1) {
     const price = candle.low + (i + 0.5) * step;
     const levelVol = (totalVol * weights[i]) / Math.max(1e-9, weightSum);
-    // Slightly skew ask share upward near highs and bid share near lows
     const frac = rows > 1 ? i / (rows - 1) : 0.5;
     const localAskShare = Math.max(0.08, Math.min(0.92, baseAskShare + (frac - 0.5) * 0.14));
     const ask = levelVol * localAskShare;
@@ -207,17 +199,13 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
     symbol: _symbol,
     provider,
     timeframe,
-    showVolumeBubbles,
     showFootprint,
-    pricePrecision = 2,
-    initialCloudWhales,
+    pricePrecision: _pricePrecision = 2,
     initialCloudFootprint,
   }) {
     const fpCanvasRef = useRef<HTMLCanvasElement | null>(null);
-    const bubblesCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const rafIdRef = useRef<number | null>(null);
 
-    const anyEnabled = showVolumeBubbles || showFootprint;
     const isForex = useMemo(() => {
       if (isForexInstrument(null, instrumentId)) return true;
       const upProv = String(provider || '').trim().toUpperCase();
@@ -227,71 +215,21 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
       }
       return upId.startsWith('EXNESS:') || upId.startsWith('SWISSQUOTE:') || upId.startsWith('DUKASCOPY:');
     }, [instrumentId, provider]);
-    const isInrMarket = useMemo(() => {
-      const upProv = String(provider || '').toUpperCase();
-      const upId = String(instrumentId || '').toUpperCase();
-      return (
-        upProv === 'FYERS' ||
-        upProv === 'NSE' ||
-        upProv === 'MCX' ||
-        upId.startsWith('NSE:') ||
-        upId.startsWith('MCX:') ||
-        upId.startsWith('FYERS:')
-      );
-    }, [provider, instrumentId]);
-    const currencySymbol = isInrMarket ? '₹' : '$';
 
-    const ownerKey = `${instrumentId}::${timeframe}`;
-    const [cloudWhalesState, setCloudWhalesState] = useState<{
-      owner: string;
-      events: CloudWhaleArchiveEvent[];
-    }>(() => ({
-      owner: ownerKey,
-      events: initialCloudWhales ? [...initialCloudWhales] : [],
-    }));
+    const fpOwnerKey = `${instrumentId}::${timeframe}`;
     const [cloudFpState, setCloudFpState] = useState<{
       owner: string;
       candles: FootprintCandle[];
     }>(() => ({
-      owner: ownerKey,
+      owner: fpOwnerKey,
       candles: initialCloudFootprint ? [...initialCloudFootprint] : [],
     }));
 
-    // Keep state immediately aligned with optional preloaded props (used in tests)
-    useEffect(() => {
-      if (initialCloudWhales) {
-        setCloudWhalesState({ owner: ownerKey, events: [...initialCloudWhales] });
-      }
-    }, [initialCloudWhales, ownerKey]);
-
     useEffect(() => {
       if (initialCloudFootprint) {
-        setCloudFpState({ owner: ownerKey, candles: [...initialCloudFootprint] });
+        setCloudFpState({ owner: fpOwnerKey, candles: [...initialCloudFootprint] });
       }
-    }, [initialCloudFootprint, ownerKey]);
-
-    // Fetch 30-day Cloud Whale Archive for Mobile Volume Bubbles
-    useEffect(() => {
-      if (!showVolumeBubbles || isForex || !instrumentId || initialCloudWhales) return;
-      const ac = new AbortController();
-      const latestMs = candles.length > 0 ? candles[candles.length - 1].openTimeMs : Date.now();
-      const earliestMs = Math.max(
-        latestMs - VOLUME_BUBBLES_MIN_LOOKBACK_DAYS * 86_400_000,
-        candles.length > 0 ? candles[0].openTimeMs : latestMs - 7 * 86_400_000,
-      );
-      void fetchCloudWhaleArchive({
-        instrumentId,
-        startTimeMs: earliestMs,
-        endTimeMs: latestMs + 60_000,
-        limit: 200,
-        signal: ac.signal,
-      }).then((events) => {
-        if (!ac.signal.aborted) {
-          setCloudWhalesState({ owner: ownerKey, events });
-        }
-      });
-      return () => ac.abort();
-    }, [showVolumeBubbles, isForex, instrumentId, ownerKey, candles.length, initialCloudWhales]);
+    }, [initialCloudFootprint, fpOwnerKey]);
 
     // Fetch 30-day Cloud Footprint Archive for Mobile Footprint
     useEffect(() => {
@@ -308,102 +246,47 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
         signal: ac.signal,
       }).then((res) => {
         if (!ac.signal.aborted) {
-          setCloudFpState({ owner: ownerKey, candles: res.candles });
+          setCloudFpState({ owner: fpOwnerKey, candles: res.candles });
         }
       });
       return () => ac.abort();
-    }, [showFootprint, isForex, instrumentId, timeframe, ownerKey, candles.length, initialCloudFootprint]);
-
-    const activeCloudWhales = useMemo<PersistedLargeOrderBubble[]>(() => {
-      if (cloudWhalesState.owner !== ownerKey) return [];
-      return cloudWhalesState.events.map((ev) => ({
-        key: ev.eventId,
-        side: ev.side,
-        qty: ev.qty,
-        price: ev.price,
-        notionalValue: ev.notionalValue,
-        timestampMs: ev.timestampMs,
-      }));
-    }, [cloudWhalesState, ownerKey]);
+    }, [showFootprint, isForex, instrumentId, timeframe, fpOwnerKey, candles.length, initialCloudFootprint]);
 
     const activeCloudFpMap = useMemo(() => {
       const m = new Map<number, FootprintCandle>();
-      if (cloudFpState.owner !== ownerKey) return m;
+      if (cloudFpState.owner !== fpOwnerKey) return m;
       for (let i = 0; i < cloudFpState.candles.length; i += 1) {
         const c = cloudFpState.candles[i];
         m.set(c.candleOpenMs, c);
       }
       return m;
-    }, [cloudFpState, ownerKey]);
-
-    const bubbleCandidates = useMemo(() => {
-      if (!showVolumeBubbles || isForex || candles.length < 2) return [];
-      const result = computeVolumeBubbles({
-        candles,
-        timeframe,
-        liveTrades: [],
-        persistedLargeOrders: activeCloudWhales,
-        chartFpMap: activeCloudFpMap.size > 0 ? activeCloudFpMap : undefined,
-        minQty: 0,
-        minNotional: 0,
-        sideFilter: 'ALL',
-        labelMode: 'qty',
-        whaleHighlight: true,
-        lookbackDays: VOLUME_BUBBLES_MIN_LOOKBACK_DAYS,
-        aggregationMs: 300,
-        replayCutoffMs: null,
-        isInrMarket,
-        currencySymbol,
-      });
-      return result.candidates;
-    }, [
-      showVolumeBubbles,
-      isForex,
-      candles,
-      timeframe,
-      activeCloudWhales,
-      activeCloudFpMap,
-      isInrMarket,
-      currencySymbol,
-    ]);
+    }, [cloudFpState, fpOwnerKey]);
 
     const latestRef = useRef({
       controller,
       candles,
-      timeframe,
-      showVolumeBubbles,
       showFootprint,
       isForex,
-      bubbleCandidates,
       activeCloudFpMap,
-      pricePrecision,
     });
     latestRef.current = {
       controller,
       candles,
-      timeframe,
-      showVolumeBubbles,
       showFootprint,
       isForex,
-      bubbleCandidates,
       activeCloudFpMap,
-      pricePrecision,
     };
 
     const drawAll = () => {
       const {
         controller: ctrl,
         candles: barList,
-        timeframe: tf,
-        showVolumeBubbles: bubblesOn,
         showFootprint: fpOn,
         isForex: forexDisabled,
-        bubbleCandidates: candidates,
         activeCloudFpMap: fpMap,
       } = latestRef.current;
 
       const fpCanvas = fpCanvasRef.current;
-      const bubCanvas = bubblesCanvasRef.current;
 
       const clearCanvas = (c: HTMLCanvasElement | null) => {
         if (!c) return;
@@ -414,28 +297,18 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
         }
       };
 
-      if (!ctrl || forexDisabled || barList.length < 2) {
+      if (!ctrl || barList.length < 2) {
         clearCanvas(fpCanvas);
-        if (bubCanvas) {
-          drawBubblesToCanvas(bubCanvas, { width: 1, height: 1 }, [], false, {
-            shape: 'circle',
-            whaleHighlight: true,
-          });
-        }
         return;
       }
 
       const bounds = ctrl.getPlotAreaBounds();
       if (bounds.width <= 10 || bounds.height <= 10) return;
 
-      // Lock both overlay canvases 1:1 to the chart plot area so CSS pixels === backing bitmap
-      // pixels (never stretched across the right price scale or bottom time axis).
       const { cssW: plotW, cssH: plotH } = syncCanvasPlotRect(fpCanvas, bounds);
-      syncCanvasPlotRect(bubCanvas, bounds);
 
-      // 1. Mobile Footprint Canvas (Auto-LOD: Detailed Bid×Ask Ladder when zoomed in, POC + Delta Micro-Bars when zoomed out)
       if (fpCanvas) {
-        if (!fpOn) {
+        if (!fpOn || forexDisabled) {
           fpCanvas.dataset.footprintBars = '0';
           fpCanvas.dataset.footprintLod = 'off';
           clearCanvas(fpCanvas);
@@ -524,14 +397,12 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
                   const rowH = Math.max(3, yBot - yTop);
                   const intensity = Math.max(0.16, Math.min(0.68, lv.total / maxLevelVol));
 
-                  // Left half = Bid (red heat), Right half = Ask (green heat)
                   ctx.fillStyle = `rgba(239, 68, 68, ${(intensity * (lv.bid / Math.max(1e-9, lv.total))).toFixed(3)})`;
                   ctx.fillRect(x - halfW, yTop + 0.5, halfW - 0.5, Math.max(1.5, rowH - 1));
 
                   ctx.fillStyle = `rgba(34, 197, 94, ${(intensity * (lv.ask / Math.max(1e-9, lv.total))).toFixed(3)})`;
                   ctx.fillRect(x + 0.5, yTop + 0.5, halfW - 0.5, Math.max(1.5, rowH - 1));
 
-                  // Highlight POC level with gold frame
                   if (Math.abs(lv.price - fp.pocPrice) <= fp.step * 0.25) {
                     ctx.strokeStyle = '#F59E0B';
                     ctx.lineWidth = 1.25;
@@ -545,22 +416,20 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
                     const midY = yTop + rowH * 0.5;
                     ctx.fillStyle = 'rgba(254, 202, 202, 0.95)';
                     ctx.textAlign = 'right';
-                    ctx.fillText(formatCompactBubbleValue(lv.bid), x - 2, midY);
+                    ctx.fillText(formatCompactFpValue(lv.bid), x - 2, midY);
                     ctx.fillStyle = 'rgba(187, 247, 208, 0.95)';
                     ctx.textAlign = 'left';
-                    ctx.fillText(formatCompactBubbleValue(lv.ask), x + 2, midY);
+                    ctx.fillText(formatCompactFpValue(lv.ask), x + 2, midY);
                   }
                 }
 
-                // Per-bar Delta footer pill
                 const dSign = fp.delta >= 0 ? '+' : '-';
                 ctx.font = `700 8.5px ${MOBILE_FP_FONT}`;
                 ctx.textAlign = 'center';
                 ctx.textBaseline = 'middle';
                 ctx.fillStyle = fp.delta >= 0 ? '#4ADE80' : '#F87171';
-                ctx.fillText(`${dSign}${formatCompactBubbleValue(Math.abs(fp.delta))}`, x, plotH - 8);
+                ctx.fillText(`${dSign}${formatCompactFpValue(Math.abs(fp.delta))}`, x, plotH - 8);
               } else {
-                // Compact LOD: Crisp gold POC marker + bottom Delta micro-histogram
                 const pocY = ctrl.priceToCoordinate(fp.pocPrice);
                 if (pocY !== null && Number.isFinite(pocY)) {
                   const markerHalf = Math.max(2.5, Math.min(7, barSpacing * 0.36));
@@ -576,48 +445,6 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
             }
             ctx.restore();
           }
-        }
-      }
-
-      // 2. Mobile Volume Bubbles Canvas (HiDPI Split Buy/Sell Delta Ring + Golden Whale Halos)
-      if (bubCanvas) {
-        if (!bubblesOn || candidates.length === 0) {
-          drawBubblesToCanvas(
-            bubCanvas,
-            { width: plotW, height: plotH },
-            [],
-            false,
-            { shape: 'circle', whaleHighlight: true },
-          );
-        } else {
-          const intervalMs = Math.max(60_000, (getNominalTimeframeDurationSec(tf) ?? 60) * 1000);
-          const positioned = declutterAndPositionBubbles(candidates, {
-            candles: barList,
-            controller: ctrl,
-            plotBounds: { width: plotW, height: plotH },
-            minQty: 0,
-            minRadius: 9,
-            maxRadius: 16,
-            maxVisibleBubbles: 70,
-            sizeMode: 'proportional',
-            cullOffscreen: true,
-            precomputedIntervalMs: intervalMs,
-            timeframe: tf,
-            marketContext: { instrumentId, symbol: _symbol, provider },
-          });
-          drawBubblesToCanvas(
-            bubCanvas,
-            { width: plotW, height: plotH },
-            positioned,
-            true,
-            {
-              shape: 'circle',
-              whaleHighlight: true,
-              buyColor: '#22C55E',
-              sellColor: '#EF4444',
-              opacity: 0.92,
-            },
-          );
         }
       }
     };
@@ -637,19 +464,10 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
 
     useEffect(() => {
       scheduleDrawRef.current();
-    }, [
-      controller,
-      candles,
-      timeframe,
-      showVolumeBubbles,
-      showFootprint,
-      isForex,
-      bubbleCandidates,
-      activeCloudFpMap,
-    ]);
+    }, [controller, candles, timeframe, showFootprint, isForex, activeCloudFpMap]);
 
     useEffect(() => {
-      if (!controller || !anyEnabled) {
+      if (!controller || !showFootprint) {
         scheduleDrawRef.current();
         return;
       }
@@ -662,7 +480,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           })
         : () => {};
       let ro: ResizeObserver | null = null;
-      const parentEl = bubblesCanvasRef.current?.parentElement ?? fpCanvasRef.current?.parentElement;
+      const parentEl = fpCanvasRef.current?.parentElement;
       if (parentEl && typeof ResizeObserver !== 'undefined') {
         ro = new ResizeObserver(() => {
           scheduleDrawRef.current();
@@ -682,7 +500,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           rafIdRef.current = null;
         }
       };
-    }, [controller, anyEnabled]);
+    }, [controller, showFootprint]);
 
     useEffect(() => {
       return () => {
@@ -690,31 +508,16 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           fpCanvasRef.current.width = 0;
           fpCanvasRef.current.height = 0;
         }
-        if (bubblesCanvasRef.current) {
-          bubblesCanvasRef.current.width = 0;
-          bubblesCanvasRef.current.height = 0;
-        }
       };
     }, []);
 
-    if (!controller || !anyEnabled || candles.length < 2) return null;
+    if (!controller || !showFootprint || candles.length < 2) return null;
 
     const badgeText = isForex
-      ? 'Orderflow N/A (Forex OTC)'
-      : [
-          showVolumeBubbles
-            ? activeCloudWhales.length > 0
-              ? `Bubbles · ${activeCloudWhales.length} Archive`
-              : 'Bubbles'
-            : '',
-          showFootprint
-            ? activeCloudFpMap.size > 0
-              ? 'Footprint (EXACT)'
-              : 'Footprint (EST)'
-            : '',
-        ]
-          .filter(Boolean)
-          .join(' + ');
+      ? 'Footprint N/A (Forex OTC)'
+      : activeCloudFpMap.size > 0
+        ? 'Footprint (EXACT)'
+        : 'Footprint (EST)';
 
     const initialBounds = controller.getPlotAreaBounds();
     const initialPlotStyle: React.CSSProperties =
@@ -745,15 +548,6 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
           style={{
             ...initialPlotStyle,
             zIndex: 8,
-          }}
-        />
-        <canvas
-          ref={bubblesCanvasRef}
-          data-testid="mobile-volume-bubbles-canvas"
-          data-plot-aligned="true"
-          style={{
-            ...initialPlotStyle,
-            zIndex: 9,
           }}
         />
         {badgeText && (

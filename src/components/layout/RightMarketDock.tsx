@@ -24,6 +24,13 @@ import {
 import { AlertsPanel } from './AlertsPanel';
 import { ObjectTreePanel } from './ObjectTreePanel';
 import { TradingSessionsSettingsModal } from '../settings/TradingSessionsSettingsModal';
+import { HtfCandlesSettingsModal } from '../settings/HtfCandlesSettingsModal';
+import { EconomicNewsSettingsModal } from '../settings/EconomicNewsSettingsModal';
+import {
+  formatHtfTimeframeLabel,
+  resolveAutoBreakTier,
+  resolveEffectiveHtfTimeframes,
+} from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
 import {
   WATCHLIST_COLLAPSED_WIDTH,
@@ -268,7 +275,7 @@ const WatchlistRowItem: React.FC<WatchlistRowItemProps> = React.memo(
   },
 );
 
-type LayerSectionId = 'volumeProfile' | 'options' | 'periods' | 'orderflow' | 'sessions';
+type LayerSectionId = 'volumeProfile' | 'options' | 'periods' | 'sessions';
 type LayerFlyoutId = LayerSectionId;
 
 const LAYERS_TOP_SAFE_MARGIN = 76; // Below TitleBar (32px) + TopToolbar (38px) + gap
@@ -363,7 +370,6 @@ export const RightMarketDock: React.FC = () => {
   const activeWatchlistId = useAppStore((s) => s.activeWatchlistId);
   const rightDockTab = useAppStore((s) => s.rightDockTab);
   const workspaceLayout = useAppStore((s) => s.workspaceLayout);
-  const uiStyle = useAppStore((s) => s.uiStyle);
   const currentUser = useAppStore((s) => s.currentUser);
   const appTheme = useAppStore((s) => s.appTheme);
   const authSessionExpiresAt = useAppStore((s) => s.authSessionExpiresAt);
@@ -396,16 +402,23 @@ export const RightMarketDock: React.FC = () => {
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const svpSettings = useAppStore((s) => s.svpSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const togglePVP = useAppStore((s) => s.togglePVP);
+  const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
+  const toggleVolumeBubbles = useAppStore((s) => s.toggleVolumeBubbles);
+  const setVolumeBubbleSettingsModalOpen = useAppStore((s) => s.setVolumeBubbleSettingsModalOpen);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const activeTimeframe = useAppStore((s) => s.activeTimeframe);
 
   const [layersOpen, setLayersOpen] = useState(false);
   const [sessionSettingsOpen, setSessionSettingsOpen] = useState(false);
-  const [bubbleSettingsOpen, setBubbleSettingsOpen] = useState(false);
+  const [htfSettingsOpen, setHtfSettingsOpen] = useState(false);
+  const [economicNewsSettingsOpen, setEconomicNewsSettingsOpen] = useState(false);
   const [activeLayerFlyout, setActiveLayerFlyout] = useState<LayerFlyoutId | null>(null);
   const flyoutCloseTimerRef = useRef<number | null>(null);
   const layerTriggerRefs = useRef<Partial<Record<LayerFlyoutId, HTMLElement | null>>>({});
@@ -492,43 +505,15 @@ export const RightMarketDock: React.FC = () => {
       const isDockOnLeft = Boolean(
         dockRect && dockRect.width > 0 && dockRect.left + dockRect.width / 2 < viewportW / 2,
       );
-      const isHorizontalTopRail = uiStyle === 'bento' && !isDockCollapsed;
-
-      let top: number;
-      if (isHorizontalTopRail) {
-        const rawBelow =
-          btnRect && (btnRect.height > 0 || btnRect.bottom > 0)
-            ? Math.round(btnRect.bottom + 6)
-            : LAYERS_TOP_SAFE_MARGIN + 34;
-        const maxTop = Math.max(
-          LAYERS_TOP_SAFE_MARGIN,
-          viewportH - Math.max(popoverHeight, 120) - LAYERS_BOTTOM_SAFE_MARGIN,
-        );
-        top = Math.max(LAYERS_TOP_SAFE_MARGIN, Math.min(maxTop, rawBelow));
-      } else {
-        const anchorCenterY =
-          btnRect && (btnRect.height > 0 || btnRect.top > 0)
-            ? btnRect.top + btnRect.height / 2
-            : viewportH / 2;
-        top = computeLayersPopoverTop({
-          anchorCenterY,
-          popoverHeight,
-          viewportHeight: viewportH,
-        });
-      }
-
-      if (isHorizontalTopRail) {
-        if (isDockOnLeft) {
-          const rawLeft =
-            btnRect && btnRect.width > 0
-              ? Math.round(btnRect.left)
-              : dockRect && dockRect.width > 0
-                ? Math.round(dockRect.left + 8)
-                : 8;
-          return { top, left: Math.max(8, Math.min(maxHorizontalOffset, rawLeft)) };
-        }
-        return { top, right: 10 };
-      }
+      const anchorCenterY =
+        btnRect && (btnRect.height > 0 || btnRect.top > 0)
+          ? btnRect.top + btnRect.height / 2
+          : viewportH / 2;
+      const top = computeLayersPopoverTop({
+        anchorCenterY,
+        popoverHeight,
+        viewportHeight: viewportH,
+      });
 
       if (isDockOnLeft) {
         const rawLeft =
@@ -544,7 +529,7 @@ export const RightMarketDock: React.FC = () => {
           : effectiveDockWidth + 6;
       return { top, right: Math.max(8, Math.min(maxHorizontalOffset, rawRight)) };
     },
-    [uiStyle, workspaceLayout.watchlistCollapsed, workspaceLayout.watchlistWidth],
+    [workspaceLayout.watchlistCollapsed, workspaceLayout.watchlistWidth],
   );
 
   const updateLayersPosition = useCallback(() => {
@@ -610,10 +595,8 @@ export const RightMarketDock: React.FC = () => {
   }, [
     layersOpen,
     activeLayerFlyout,
-    bubbleSettingsOpen,
     sessionSettingsOpen,
     rightDockTab,
-    uiStyle,
     workspaceLayout.watchlistCollapsed,
     workspaceLayout.watchlistWidth,
     updateLayersPosition,
@@ -626,10 +609,36 @@ export const RightMarketDock: React.FC = () => {
   }, [
     layersOpen,
     activeLayerFlyout,
-    bubbleSettingsOpen,
     chartSettings.showTradingSessions,
     updateFlyoutPosition,
   ]);
+
+  useEffect(() => {
+    const handleOpenPeriodsFlyout = () => {
+      clearFlyoutCloseTimer();
+      setLayersPos(computeLayersPlacement(240, layersBtnRef.current));
+      setLayersOpen(true);
+      setActiveLayerFlyout('periods');
+    };
+    const handleOpenHtfSettings = () => {
+      setLayersOpen(false);
+      setActiveLayerFlyout(null);
+      setHtfSettingsOpen(true);
+    };
+    const handleOpenEconomicNewsSettings = () => {
+      setLayersOpen(false);
+      setActiveLayerFlyout(null);
+      setEconomicNewsSettingsOpen(true);
+    };
+    window.addEventListener('insiderview:open-periods-flyout', handleOpenPeriodsFlyout);
+    window.addEventListener('insiderview:open-htf-settings', handleOpenHtfSettings);
+    window.addEventListener('insiderview:open-economic-news-settings', handleOpenEconomicNewsSettings);
+    return () => {
+      window.removeEventListener('insiderview:open-periods-flyout', handleOpenPeriodsFlyout);
+      window.removeEventListener('insiderview:open-htf-settings', handleOpenHtfSettings);
+      window.removeEventListener('insiderview:open-economic-news-settings', handleOpenEconomicNewsSettings);
+    };
+  }, [clearFlyoutCloseTimer, computeLayersPlacement]);
 
   useEffect(() => {
     if (!layersOpen) return;
@@ -1572,7 +1581,7 @@ export const RightMarketDock: React.FC = () => {
         </div>
 
         {showCreateWatchlist && (
-          <div style={{ padding: '6px 8px', background: '#1e222d', borderBottom: '1px solid #2a2e39' }}>
+          <div style={{ padding: '6px 8px', background: 'var(--bg-panel-elevated)', borderBottom: '1px solid var(--border-subtle)' }}>
             <form className="new-watchlist-form" onSubmit={handleCreateWatchlist} style={{ marginBottom: '6px' }}>
               <input
                 type="text"
@@ -2003,7 +2012,7 @@ export const RightMarketDock: React.FC = () => {
                     handleVerticalTabClick(id);
                   }}
                 >
-                  <Icon size={20} strokeWidth={1.85} />
+                  <Icon size={22} strokeWidth={1.35} />
                   <span className="right-rail-label">{label}</span>
                 </button>
 
@@ -2027,7 +2036,7 @@ export const RightMarketDock: React.FC = () => {
                           setLayersOpen((prev) => !prev);
                         }}
                       >
-                        <Layers size={20} strokeWidth={1.85} />
+                        <Layers size={22} strokeWidth={1.35} />
                         <span className="right-rail-label">Layers</span>
                       </button>
 
@@ -2060,6 +2069,7 @@ export const RightMarketDock: React.FC = () => {
                               volumeProfileSettings.enabled,
                               frvpSettings.enabled || activeDrawingTool === 'frvp',
                               svpSettings.enabled,
+                              pvpSettings.enabled,
                               isMarketProfileActive,
                             ].filter(Boolean).length}
                             onHoverEnter={handleFlyoutHoverEnter}
@@ -2092,23 +2102,12 @@ export const RightMarketDock: React.FC = () => {
                             isOpen={activeLayerFlyout === 'periods'}
                             activeCount={[
                               chartSettings.showPeriodSeparators,
+                              chartSettings.periodSeparatorAutoMode,
                               chartSettings.showDayBreak,
                               chartSettings.showWeekBreak,
                               chartSettings.showMonthBreak,
+                              chartSettings.showYearBreak,
                             ].filter(Boolean).length}
-                            onHoverEnter={handleFlyoutHoverEnter}
-                            onHoverLeave={scheduleFlyoutClose}
-                            onClickToggle={handleFlyoutClickToggle}
-                            setTriggerRef={setLayerTriggerRef}
-                          />
-
-                          <div className="layers-popover-divider" />
-
-                          <LayersFlyoutTrigger
-                            id="orderflow"
-                            title="Orderflow Bubbles"
-                            isOpen={activeLayerFlyout === 'orderflow'}
-                            activeCount={chartSettings.showLargeOrderBubbles ? 1 : 0}
                             onHoverEnter={handleFlyoutHoverEnter}
                             onHoverLeave={scheduleFlyoutClose}
                             onClickToggle={handleFlyoutClickToggle}
@@ -2130,7 +2129,175 @@ export const RightMarketDock: React.FC = () => {
 
                           <div className="layers-popover-divider" />
 
-                          {/* Institutional Liquidity & Absorption Pro Row */}
+                          {/* Chart Overlays Section — Direct 1-Click Toggles */}
+                          <div className="popover-section-title" style={{ marginTop: 2 }}>
+                            Chart Overlays
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${volumeBubbleSettings.enabled ? 'active' : ''}`}
+                              data-testid="layer-toggle-volume-bubbles"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                toggleVolumeBubbles();
+                                void backendClient.saveChartSettings();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: volumeBubbleSettings.enabled ? '#089981' : '#505664',
+                                    boxShadow: volumeBubbleSettings.enabled ? '0 0 6px rgba(8, 153, 129, 0.7)' : 'none',
+                                  }}
+                                />
+                                <span>Big Trade Bubbles</span>
+                              </div>
+                              <span className={`layer-status-badge ${volumeBubbleSettings.enabled ? 'on' : 'off'}`}>
+                                {volumeBubbleSettings.enabled ? 'ON' : 'OFF'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-volume-bubbles-settings-btn"
+                              title="Big Trade Bubbles Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setVolumeBubbleSettingsModalOpen(true);
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${chartSettings.showHtfCandles ? 'active' : ''}`}
+                              data-testid="layer-toggle-htf-candles"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                updateChartSettings({
+                                  showHtfCandles: !chartSettings.showHtfCandles,
+                                  htfCandlesHidden: false,
+                                });
+                                void backendClient.saveChartSettings();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: chartSettings.showHtfCandles ? '#2962FF' : '#505664',
+                                    boxShadow: chartSettings.showHtfCandles ? '0 0 6px rgba(41, 98, 255, 0.7)' : 'none',
+                                  }}
+                                />
+                                <span>
+                                  HTF Candles
+                                  {(() => {
+                                    const activeHtfTfs = resolveEffectiveHtfTimeframes(
+                                      activeTimeframe,
+                                      chartSettings.htfCandlesMode || 'single',
+                                      chartSettings.htfCandlesCustomTimeframes || '4h',
+                                    );
+                                    return activeHtfTfs.length > 0
+                                      ? ` (${activeHtfTfs.map(formatHtfTimeframeLabel).join('·')})`
+                                      : '';
+                                  })()}
+                                </span>
+                              </div>
+                              <span className={`layer-status-badge ${chartSettings.showHtfCandles ? 'on' : 'off'}`}>
+                                {chartSettings.showHtfCandles ? 'ON' : 'OFF'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-htf-candles-settings-btn"
+                              title="HTF Candles Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setLayersOpen(false);
+                                setActiveLayerFlyout(null);
+                                setHtfSettingsOpen(true);
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${chartSettings.eventsShowEconomic ? 'active' : ''}`}
+                              data-testid="layer-toggle-economic-news"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                updateChartSettings({
+                                  eventsShowEconomic: !chartSettings.eventsShowEconomic,
+                                  economicNewsHidden: false,
+                                });
+                                void backendClient.saveChartSettings();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: chartSettings.eventsShowEconomic ? '#F23645' : '#505664',
+                                    boxShadow: chartSettings.eventsShowEconomic ? '0 0 6px rgba(242, 54, 69, 0.7)' : 'none',
+                                  }}
+                                />
+                                <span>Economic News</span>
+                              </div>
+                              <span className={`layer-status-badge ${chartSettings.eventsShowEconomic ? 'on' : 'off'}`}>
+                                {chartSettings.eventsShowEconomic ? 'ON' : 'OFF'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-economic-news-settings-btn"
+                              title="Economic News & Events Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setLayersOpen(false);
+                                setActiveLayerFlyout(null);
+                                setEconomicNewsSettingsOpen(true);
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
                         </div>
                         );
 
@@ -2138,7 +2305,6 @@ export const RightMarketDock: React.FC = () => {
                           volumeProfile: 'Volume Profile',
                           options: 'OI & Gamma Levels',
                           periods: 'Period Separators',
-                          orderflow: 'Orderflow Bubbles',
                           sessions: 'Trading Sessions (UTC)',
                         };
 
@@ -2314,6 +2480,52 @@ export const RightMarketDock: React.FC = () => {
                             </button>
                           </div>
 
+                          {/* Periodic Volume Profile Toggle */}
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${pvpSettings.enabled ? 'active' : ''}`}
+                              data-testid="layer-toggle-pvp"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                togglePVP();
+                                void backendClient.saveChartSettings();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: pvpSettings.enabled ? '#A855F7' : '#505664',
+                                    boxShadow: pvpSettings.enabled ? '0 0 6px rgba(168, 85, 247, 0.7)' : 'none',
+                                  }}
+                                />
+                                <span>Periodic Volume Profile</span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-pvp-settings-btn"
+                              title="Periodic Volume Profile Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openFRVPSettingsModal('pvp');
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
+
                           {/* Market Profile (TPO Profile) Toggle */}
                           <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
                             <button
@@ -2424,16 +2636,49 @@ export const RightMarketDock: React.FC = () => {
                                 </div>
                               )}
 
-                              {activeLayerFlyout === 'periods' && (
-                                <div className="layers-accordion-content">
+                              {activeLayerFlyout === 'periods' && (() => {
+                                const autoTier = resolveAutoBreakTier(activeTimeframe);
+                                const isIntradayPresetActive =
+                                  chartSettings.showPeriodSeparators &&
+                                  chartSettings.showDayBreak &&
+                                  !chartSettings.showWeekBreak &&
+                                  !chartSettings.showMonthBreak &&
+                                  !chartSettings.periodSeparatorAutoMode &&
+                                  chartSettings.showDayHorizontal &&
+                                  chartSettings.showPrevDayHighLow &&
+                                  chartSettings.showWeekHorizontal &&
+                                  !chartSettings.showMonthHorizontal;
+                                const isSwingPresetActive =
+                                  chartSettings.showPeriodSeparators &&
+                                  !chartSettings.showDayBreak &&
+                                  chartSettings.showWeekBreak &&
+                                  chartSettings.showMonthBreak &&
+                                  !chartSettings.periodSeparatorAutoMode &&
+                                  chartSettings.showWeekHorizontal &&
+                                  chartSettings.showPrevWeekHighLow &&
+                                  chartSettings.showMonthHorizontal &&
+                                  chartSettings.showYearHorizontal;
+                                const periodStyleNow = chartSettings.daySeparatorStyle || 'solid';
+                                const periodOpacityPct = Math.round(
+                                  (chartSettings.periodSeparatorOpacity ?? 0.85) * 100,
+                                );
+                                const periodAlignNow = chartSettings.periodSeparatorAlignment || 'auto';
+
+                                const applyPeriodSettings = (patch: Partial<typeof chartSettings>) => {
+                                  updateChartSettings(patch);
+                                  void backendClient.saveChartSettings();
+                                };
+
+                                return (
+                                <div className="layers-accordion-content layer-period-matrix">
                           <button
                             type="button"
                             className={`menu-option-row layer-master-toggle ${chartSettings.showPeriodSeparators ? 'active' : ''}`}
                             data-testid="layer-toggle-period-separators"
                             onClick={() => {
-                              const nextVal = !chartSettings.showPeriodSeparators;
-                              updateChartSettings({ showPeriodSeparators: nextVal });
-                              void backendClient.saveChartSettings();
+                              applyPeriodSettings({
+                                showPeriodSeparators: !chartSettings.showPeriodSeparators,
+                              });
                             }}
                           >
                             <div className="layer-row-label">
@@ -2444,13 +2689,160 @@ export const RightMarketDock: React.FC = () => {
                             </span>
                           </button>
 
-                          {/* Individual Setting: Month (MO) */}
+                          {/* 1-Click Presets */}
+                          <div className="layer-period-presets" data-testid="layer-period-presets">
+                            <button
+                              type="button"
+                              data-testid="layer-period-preset-auto"
+                              className={`layer-period-preset-btn ${chartSettings.periodSeparatorAutoMode ? 'active' : ''}`}
+                              title={`TradingView Auto Breaks (${activeTimeframe} → ${autoTier.toUpperCase()})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const nextAuto = !chartSettings.periodSeparatorAutoMode;
+                                applyPeriodSettings({
+                                  periodSeparatorAutoMode: nextAuto,
+                                  ...(nextAuto
+                                    ? {
+                                        showDayBreak: false,
+                                        showWeekBreak: false,
+                                        showMonthBreak: false,
+                                        showYearBreak: false,
+                                      }
+                                    : {}),
+                                });
+                              }}
+                            >
+                              Auto (TV)
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="layer-period-preset-intraday"
+                              className={`layer-period-preset-btn ${isIntradayPresetActive ? 'active' : ''}`}
+                              title="Day Breaks + Day Open (DO) + Prev Day H/L (PDH/PDL) + Week Open (WO)"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyPeriodSettings({
+                                  showPeriodSeparators: true,
+                                  periodSeparatorAutoMode: false,
+                                  showDayBreak: true,
+                                  showWeekBreak: false,
+                                  showMonthBreak: false,
+                                  showYearBreak: false,
+                                  showDayVertical: false,
+                                  showDayHorizontal: true,
+                                  showDayOpen: true,
+                                  showPrevDayHighLow: true,
+                                  showWeekVertical: false,
+                                  showWeekHorizontal: true,
+                                  showWeekOpen: true,
+                                  showPrevWeekHighLow: false,
+                                  showMonthVertical: false,
+                                  showMonthHorizontal: false,
+                                  showMonthOpen: false,
+                                  showPrevMonthHighLow: false,
+                                  showYearVertical: false,
+                                  showYearHorizontal: false,
+                                  showPrevYearHighLow: false,
+                                });
+                              }}
+                            >
+                              Intraday
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="layer-period-preset-swing"
+                              className={`layer-period-preset-btn ${isSwingPresetActive ? 'active' : ''}`}
+                              title="Week & Month Breaks + WO + PWH/PWL + MO + Year Open (YO)"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyPeriodSettings({
+                                  showPeriodSeparators: true,
+                                  periodSeparatorAutoMode: false,
+                                  showDayBreak: false,
+                                  showWeekBreak: true,
+                                  showMonthBreak: true,
+                                  showYearBreak: false,
+                                  showDayVertical: false,
+                                  showDayHorizontal: false,
+                                  showDayOpen: false,
+                                  showPrevDayHighLow: false,
+                                  showWeekVertical: false,
+                                  showWeekHorizontal: true,
+                                  showWeekOpen: true,
+                                  showPrevWeekHighLow: true,
+                                  showMonthVertical: false,
+                                  showMonthHorizontal: true,
+                                  showMonthOpen: true,
+                                  showPrevMonthHighLow: false,
+                                  showYearVertical: false,
+                                  showYearHorizontal: true,
+                                  showPrevYearHighLow: false,
+                                });
+                              }}
+                            >
+                              Swing
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="layer-period-preset-off"
+                              className="layer-period-preset-btn danger"
+                              title="Turn off all Period Separators, Key Levels & History Breaks"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyPeriodSettings({
+                                  showPeriodSeparators: false,
+                                  periodSeparatorAutoMode: false,
+                                  showDayBreak: false,
+                                  showWeekBreak: false,
+                                  showMonthBreak: false,
+                                  showYearBreak: false,
+                                  showPrevDayHighLow: false,
+                                  showPrevWeekHighLow: false,
+                                  showPrevMonthHighLow: false,
+                                  showPrevYearHighLow: false,
+                                  showYearVertical: false,
+                                  showYearHorizontal: false,
+                                });
+                              }}
+                            >
+                              All Off
+                            </button>
+                          </div>
+
+                          {/* Matrix Column Header */}
+                          <div className="layer-period-matrix-header">
+                            <span>Key Level</span>
+                            <div className="layer-period-matrix-cols">
+                              <span title="Current Period Vertical Line">V</span>
+                              <span title="Current Period Open Level">H</span>
+                              <span title="Previous Period High & Low">H/L</span>
+                            </div>
+                          </div>
+
+                          {/* Row 1: Month (MO) */}
                           <div
-                            className="menu-option-row layer-sub-row"
+                            className="menu-option-row layer-sub-row layer-period-row"
                             data-testid="layer-row-month"
                           >
                             <div className="layer-row-label">
-                              <span className="layer-color-dot" style={{ background: '#2962FF' }} />
+                              <label
+                                className="layer-period-color-swatch"
+                                title="Change Month color"
+                                style={{ background: chartSettings.monthSeparatorColor || '#2962FF' }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="color"
+                                  aria-label="Month separator color"
+                                  value={chartSettings.monthSeparatorColor || '#2962FF'}
+                                  onChange={(e) => {
+                                    applyPeriodSettings({
+                                      monthSeparatorColor: e.target.value,
+                                      monthBreakColor: e.target.value,
+                                    });
+                                  }}
+                                />
+                              </label>
                               <span>Month (MO)</span>
                             </div>
                             <div className="layer-vh-group">
@@ -2462,11 +2854,10 @@ export const RightMarketDock: React.FC = () => {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showMonthVertical);
-                                  updateChartSettings({
+                                  applyPeriodSettings({
                                     showMonthVertical: nextVal,
                                     showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
                                   });
-                                  void backendClient.saveChartSettings();
                                 }}
                               >
                                 V
@@ -2475,30 +2866,62 @@ export const RightMarketDock: React.FC = () => {
                                 type="button"
                                 data-testid="layer-btn-h-month"
                                 className={`layer-vh-btn ${chartSettings.showPeriodSeparators && chartSettings.showMonthHorizontal ? 'active month' : ''}`}
-                                title="Toggle Month Open Horizontal Level"
+                                title="Toggle Month Open Horizontal Level (MO)"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showMonthHorizontal);
-                                  updateChartSettings({
+                                  applyPeriodSettings({
                                     showMonthHorizontal: nextVal,
                                     showMonthOpen: nextVal,
                                     showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
                                   });
-                                  void backendClient.saveChartSettings();
                                 }}
                               >
                                 H
                               </button>
+                              <button
+                                type="button"
+                                data-testid="layer-btn-hl-month"
+                                className={`layer-vh-btn hl ${chartSettings.showPeriodSeparators && chartSettings.showPrevMonthHighLow ? 'active month' : ''}`}
+                                title="Toggle Previous Month High / Low (PMH / PML)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showPrevMonthHighLow);
+                                  applyPeriodSettings({
+                                    showPrevMonthHighLow: nextVal,
+                                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                                  });
+                                }}
+                              >
+                                H/L
+                              </button>
                             </div>
                           </div>
 
-                          {/* Individual Setting: Week (WO) */}
+                          {/* Row 2: Week (WO) */}
                           <div
-                            className="menu-option-row layer-sub-row"
+                            className="menu-option-row layer-sub-row layer-period-row"
                             data-testid="layer-row-week"
                           >
                             <div className="layer-row-label">
-                              <span className="layer-color-dot" style={{ background: '#089981' }} />
+                              <label
+                                className="layer-period-color-swatch"
+                                title="Change Week color"
+                                style={{ background: chartSettings.weekSeparatorColor || '#089981' }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="color"
+                                  aria-label="Week separator color"
+                                  value={chartSettings.weekSeparatorColor || '#089981'}
+                                  onChange={(e) => {
+                                    applyPeriodSettings({
+                                      weekSeparatorColor: e.target.value,
+                                      weekBreakColor: e.target.value,
+                                    });
+                                  }}
+                                />
+                              </label>
                               <span>Week (WO)</span>
                             </div>
                             <div className="layer-vh-group">
@@ -2510,11 +2933,10 @@ export const RightMarketDock: React.FC = () => {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showWeekVertical);
-                                  updateChartSettings({
+                                  applyPeriodSettings({
                                     showWeekVertical: nextVal,
                                     showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
                                   });
-                                  void backendClient.saveChartSettings();
                                 }}
                               >
                                 V
@@ -2523,30 +2945,62 @@ export const RightMarketDock: React.FC = () => {
                                 type="button"
                                 data-testid="layer-btn-h-week"
                                 className={`layer-vh-btn ${chartSettings.showPeriodSeparators && chartSettings.showWeekHorizontal ? 'active week' : ''}`}
-                                title="Toggle Week Open Horizontal Level"
+                                title="Toggle Week Open Horizontal Level (WO)"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showWeekHorizontal);
-                                  updateChartSettings({
+                                  applyPeriodSettings({
                                     showWeekHorizontal: nextVal,
                                     showWeekOpen: nextVal,
                                     showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
                                   });
-                                  void backendClient.saveChartSettings();
                                 }}
                               >
                                 H
                               </button>
+                              <button
+                                type="button"
+                                data-testid="layer-btn-hl-week"
+                                className={`layer-vh-btn hl ${chartSettings.showPeriodSeparators && chartSettings.showPrevWeekHighLow ? 'active week' : ''}`}
+                                title="Toggle Previous Week High / Low (PWH / PWL)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showPrevWeekHighLow);
+                                  applyPeriodSettings({
+                                    showPrevWeekHighLow: nextVal,
+                                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                                  });
+                                }}
+                              >
+                                H/L
+                              </button>
                             </div>
                           </div>
 
-                          {/* Individual Setting: Day (DO) */}
+                          {/* Row 3: Day (DO) */}
                           <div
-                            className="menu-option-row layer-sub-row"
+                            className="menu-option-row layer-sub-row layer-period-row"
                             data-testid="layer-row-day"
                           >
                             <div className="layer-row-label">
-                              <span className="layer-color-dot" style={{ background: '#F23645' }} />
+                              <label
+                                className="layer-period-color-swatch"
+                                title="Change Day color"
+                                style={{ background: chartSettings.daySeparatorColor || '#F23645' }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="color"
+                                  aria-label="Day separator color"
+                                  value={chartSettings.daySeparatorColor || '#F23645'}
+                                  onChange={(e) => {
+                                    applyPeriodSettings({
+                                      daySeparatorColor: e.target.value,
+                                      dayBreakColor: e.target.value,
+                                    });
+                                  }}
+                                />
+                              </label>
                               <span>Day (DO)</span>
                             </div>
                             <div className="layer-vh-group">
@@ -2558,11 +3012,10 @@ export const RightMarketDock: React.FC = () => {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showDayVertical);
-                                  updateChartSettings({
+                                  applyPeriodSettings({
                                     showDayVertical: nextVal,
                                     showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
                                   });
-                                  void backendClient.saveChartSettings();
                                 }}
                               >
                                 V
@@ -2571,28 +3024,126 @@ export const RightMarketDock: React.FC = () => {
                                 type="button"
                                 data-testid="layer-btn-h-day"
                                 className={`layer-vh-btn ${chartSettings.showPeriodSeparators && chartSettings.showDayHorizontal ? 'active day' : ''}`}
-                                title="Toggle Day Open Horizontal Level"
+                                title="Toggle Day Open Horizontal Level (DO)"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showDayHorizontal);
-                                  updateChartSettings({
+                                  applyPeriodSettings({
                                     showDayHorizontal: nextVal,
                                     showDayOpen: nextVal,
                                     showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
                                   });
-                                  void backendClient.saveChartSettings();
                                 }}
                               >
                                 H
                               </button>
+                              <button
+                                type="button"
+                                data-testid="layer-btn-hl-day"
+                                className={`layer-vh-btn hl ${chartSettings.showPeriodSeparators && chartSettings.showPrevDayHighLow ? 'active day' : ''}`}
+                                title="Toggle Previous Day High / Low (PDH / PDL)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showPrevDayHighLow);
+                                  applyPeriodSettings({
+                                    showPrevDayHighLow: nextVal,
+                                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                                  });
+                                }}
+                              >
+                                H/L
+                              </button>
                             </div>
                           </div>
 
-                          {/* Period Breaks (All History) */}
+                          {/* Row 4: Year (YO) */}
+                          <div
+                            className="menu-option-row layer-sub-row layer-period-row"
+                            data-testid="layer-row-year"
+                          >
+                            <div className="layer-row-label">
+                              <label
+                                className="layer-period-color-swatch"
+                                title="Change Year color"
+                                style={{ background: chartSettings.yearSeparatorColor || '#F59E0B' }}
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <input
+                                  type="color"
+                                  aria-label="Year separator color"
+                                  value={chartSettings.yearSeparatorColor || '#F59E0B'}
+                                  onChange={(e) => {
+                                    applyPeriodSettings({ yearSeparatorColor: e.target.value });
+                                  }}
+                                />
+                              </label>
+                              <span>Year (YO)</span>
+                            </div>
+                            <div className="layer-vh-group">
+                              <button
+                                type="button"
+                                data-testid="layer-btn-v-year"
+                                className={`layer-vh-btn ${chartSettings.showPeriodSeparators && chartSettings.showYearVertical ? 'active year' : ''}`}
+                                title="Toggle Year Vertical Separator"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showYearVertical);
+                                  applyPeriodSettings({
+                                    showYearVertical: nextVal,
+                                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                                  });
+                                }}
+                              >
+                                V
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="layer-btn-h-year"
+                                className={`layer-vh-btn ${chartSettings.showPeriodSeparators && chartSettings.showYearHorizontal ? 'active year' : ''}`}
+                                title="Toggle Year Open Horizontal Level (YO)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showYearHorizontal);
+                                  applyPeriodSettings({
+                                    showYearHorizontal: nextVal,
+                                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                                  });
+                                }}
+                              >
+                                H
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="layer-btn-hl-year"
+                                className={`layer-vh-btn hl ${chartSettings.showPeriodSeparators && chartSettings.showPrevYearHighLow ? 'active year' : ''}`}
+                                title="Toggle Previous Year High / Low (PYH / PYL)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings.showPrevYearHighLow);
+                                  applyPeriodSettings({
+                                    showPrevYearHighLow: nextVal,
+                                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                                  });
+                                }}
+                              >
+                                H/L
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* All History Breaks */}
+                          <div className="layer-period-section-label">
+                            <span>All History Breaks</span>
+                            {chartSettings.periodSeparatorAutoMode && (
+                              <span className="layer-period-auto-tag">
+                                Auto: {autoTier.toUpperCase()}
+                              </span>
+                            )}
+                          </div>
+
                           <div
                             className="menu-option-row layer-sub-row"
                             data-testid="layer-row-day-break"
-                            style={{ borderTop: '1px solid var(--color-border, #2a2e39)', marginTop: 4, paddingTop: 6 }}
                           >
                             <div className="layer-row-label">
                               <span
@@ -2609,9 +3160,7 @@ export const RightMarketDock: React.FC = () => {
                               aria-label="Toggle Day Break"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                const nextVal = !chartSettings.showDayBreak;
-                                updateChartSettings({ showDayBreak: nextVal });
-                                void backendClient.saveChartSettings();
+                                applyPeriodSettings({ showDayBreak: !chartSettings.showDayBreak });
                               }}
                             >
                               {chartSettings.showDayBreak ? 'ON' : 'OFF'}
@@ -2637,9 +3186,7 @@ export const RightMarketDock: React.FC = () => {
                               aria-label="Toggle Week Break"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                const nextVal = !chartSettings.showWeekBreak;
-                                updateChartSettings({ showWeekBreak: nextVal });
-                                void backendClient.saveChartSettings();
+                                applyPeriodSettings({ showWeekBreak: !chartSettings.showWeekBreak });
                               }}
                             >
                               {chartSettings.showWeekBreak ? 'ON' : 'OFF'}
@@ -2665,250 +3212,124 @@ export const RightMarketDock: React.FC = () => {
                               aria-label="Toggle Month Break"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                const nextVal = !chartSettings.showMonthBreak;
-                                updateChartSettings({ showMonthBreak: nextVal });
-                                void backendClient.saveChartSettings();
+                                applyPeriodSettings({ showMonthBreak: !chartSettings.showMonthBreak });
                               }}
                             >
                               {chartSettings.showMonthBreak ? 'ON' : 'OFF'}
                             </button>
                           </div>
-                                </div>
-                              )}
-
-                              {activeLayerFlyout === 'orderflow' && (
-                                <div className="layers-accordion-content">
 
                           <div
                             className="menu-option-row layer-sub-row"
-                            data-testid="layer-row-volume-bubbles"
+                            data-testid="layer-row-year-break"
                           >
                             <div className="layer-row-label">
                               <span
                                 className="layer-color-dot"
-                                style={{ background: 'linear-gradient(135deg, #16A34A 50%, #DC2626 50%)' }}
+                                style={{ background: chartSettings.yearSeparatorColor || '#F59E0B' }}
                               />
-                              <span>Volume Bubbles</span>
+                              <span>Year Break</span>
                             </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                              <button
-                                type="button"
-                                data-testid="layer-btn-bubble-settings"
-                                title="Volume Bubbles Threshold & Aggregation"
-                                aria-label="Volume Bubbles Settings"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setBubbleSettingsOpen((v) => !v);
-                                }}
-                                style={{
-                                  background: 'transparent',
-                                  border: 'none',
-                                  color: bubbleSettingsOpen ? 'var(--accent-primary)' : 'var(--text-muted)',
-                                  cursor: 'pointer',
-                                  padding: '2px',
-                                  display: 'flex',
-                                  alignItems: 'center',
-                                }}
-                              >
-                                <Settings size={13} />
-                              </button>
-                              <button
-                                type="button"
-                                data-testid="layer-btn-volume-bubbles"
-                                className={`layer-status-badge ${chartSettings.showLargeOrderBubbles ? 'on' : 'off'}`}
-                                title="Toggle Volume & Big Trade Bubbles"
-                                aria-label="Toggle Volume Bubbles"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  updateChartSettings({
-                                    showLargeOrderBubbles: !chartSettings.showLargeOrderBubbles,
-                                    largeOrderBubblesHidden: false,
-                                  });
-                                  void backendClient.saveChartSettings();
-                                }}
-                              >
-                                {chartSettings.showLargeOrderBubbles ? 'ON' : 'OFF'}
-                              </button>
-                            </div>
-                          </div>
-
-                          {bubbleSettingsOpen && (
-                            <div
-                              data-testid="volume-bubbles-settings-box"
-                              onClick={(e) => e.stopPropagation()}
-                              style={{
-                                margin: '4px 6px 6px',
-                                padding: '8px',
-                                borderRadius: '6px',
-                                background: 'var(--bg-canvas)',
-                                border: '1px solid var(--border-subtle)',
-                                display: 'flex',
-                                flexDirection: 'column',
-                                gap: '6px',
-                                fontSize: '10.5px',
+                            <button
+                              type="button"
+                              data-testid="layer-btn-year-break"
+                              className={`layer-status-badge ${chartSettings.showYearBreak ? 'on' : 'off'}`}
+                              title="Toggle Year Break (Marks all years)"
+                              aria-label="Toggle Year Break"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                applyPeriodSettings({ showYearBreak: !chartSettings.showYearBreak });
                               }}
                             >
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>History Lookback</span>
-                                <select
-                                  data-testid="layer-bubbles-select-lookback"
-                                  value={chartSettings.bigTradesLookbackDays ?? 30}
-                                  onChange={(e) => {
-                                    updateChartSettings({
-                                      bigTradesLookbackDays: Math.max(30, Number(e.target.value) || 30),
-                                    });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    padding: '2px 4px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                >
-                                  <option value={30}>Last 30 Days (Default)</option>
-                                  <option value={60}>Last 60 Days</option>
-                                  <option value={90}>Last 90 Days</option>
-                                </select>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Min Large Trade ($)</span>
-                                <select
-                                  data-testid="layer-bubbles-select-min-notional"
-                                  value={chartSettings.bigTradesMinNotional ?? 0}
-                                  onChange={(e) => {
-                                    updateChartSettings({
-                                      bigTradesMinNotional: Math.max(0, Number(e.target.value) || 0),
-                                    });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    padding: '2px 4px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                >
-                                  <option value={0}>Auto (Large Only)</option>
-                                  <option value={25000}>$25K+ Whale</option>
-                                  <option value={50000}>$50K+ Whale</option>
-                                  <option value={100000}>$100K+ Block</option>
-                                  <option value={250000}>$250K+ Mega</option>
-                                  <option value={1000000}>$1M+ Institutional</option>
-                                </select>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Min Qty (0 = Auto)</span>
-                                <input
-                                  type="number"
-                                  min={0}
-                                  step={1}
-                                  value={chartSettings.bigTradesMinQty ?? 0}
-                                  onChange={(e) => {
-                                    const val = Math.max(0, Number(e.target.value) || 0);
-                                    updateChartSettings({ bigTradesMinQty: val });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    width: '64px',
-                                    padding: '2px 5px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10.5px',
-                                  }}
-                                />
-                              </div>
-                              <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
-                                {[0, 10, 50, 100].map((preset) => (
+                              {chartSettings.showYearBreak ? 'ON' : 'OFF'}
+                            </button>
+                          </div>
+
+                          {/* Inline Style, Opacity & Rollover Alignment Footer */}
+                          <div className="layer-period-footer">
+                            <div className="layer-period-control-row">
+                              <span className="layer-period-control-label">Style</span>
+                              <div className="layer-period-seg-group">
+                                {(['solid', 'dashed', 'dotted'] as const).map((st) => (
                                   <button
-                                    key={preset}
+                                    key={st}
                                     type="button"
-                                    onClick={() => {
-                                      updateChartSettings({ bigTradesMinQty: preset });
-                                      void backendClient.saveChartSettings();
-                                    }}
-                                    style={{
-                                      padding: '2px 6px',
-                                      borderRadius: '3px',
-                                      border: '1px solid var(--border-subtle)',
-                                      background:
-                                        (chartSettings.bigTradesMinQty ?? 0) === preset
-                                          ? 'var(--accent-primary)'
-                                          : 'transparent',
-                                      color:
-                                        (chartSettings.bigTradesMinQty ?? 0) === preset
-                                          ? '#fff'
-                                          : 'var(--text-secondary)',
-                                      fontSize: '9.5px',
-                                      cursor: 'pointer',
+                                    data-testid={`layer-period-style-${st}`}
+                                    className={`layer-period-seg-btn ${periodStyleNow === st ? 'active' : ''}`}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      applyPeriodSettings({
+                                        daySeparatorStyle: st,
+                                        weekSeparatorStyle: st,
+                                        monthSeparatorStyle: st,
+                                        dayBreakStyle: st,
+                                        weekBreakStyle: st,
+                                        monthBreakStyle: st,
+                                      });
                                     }}
                                   >
-                                    {preset === 0 ? 'Auto' : `>=${preset}`}
+                                    {st === 'solid' ? 'Solid' : st === 'dashed' ? 'Dash' : 'Dot'}
                                   </button>
                                 ))}
                               </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Aggregate Window</span>
-                                <select
-                                  value={chartSettings.bigTradesAggregationMs ?? 0}
-                                  onChange={(e) => {
-                                    updateChartSettings({ bigTradesAggregationMs: Number(e.target.value) || 0 });
-                                    void backendClient.saveChartSettings();
-                                  }}
-                                  style={{
-                                    padding: '2px 4px',
-                                    borderRadius: '4px',
-                                    border: '1px solid var(--border-subtle)',
-                                    background: 'var(--bg-canvas)',
-                                    color: 'var(--text-bright)',
-                                    fontSize: '10px',
-                                  }}
-                                >
-                                  <option value={0}>Tick (Off)</option>
-                                  <option value={500}>500 ms</option>
-                                  <option value={1000}>1 sec</option>
-                                  <option value={5000}>5 sec</option>
-                                </select>
-                              </div>
-                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
-                                <span style={{ color: 'var(--text-secondary)' }}>Opacity</span>
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                  <input
-                                    type="range"
-                                    data-testid="layer-bubbles-slider-opacity"
-                                    min={0.1}
-                                    max={1.0}
-                                    step={0.05}
-                                    value={chartSettings.bigTradesOpacity ?? 1}
-                                    onChange={(e) => {
-                                      updateChartSettings({ bigTradesOpacity: Number(e.target.value) });
-                                      void backendClient.saveChartSettings();
-                                    }}
-                                    style={{ width: '88px', accentColor: 'var(--accent-primary)' }}
-                                  />
-                                  <span
-                                    data-testid="layer-bubbles-opacity-value"
-                                    style={{
-                                      color: 'var(--text-bright)',
-                                      minWidth: '30px',
-                                      textAlign: 'right',
-                                      fontVariantNumeric: 'tabular-nums',
+                            </div>
+
+                            <div className="layer-period-control-row">
+                              <span className="layer-period-control-label">
+                                Opacity ({periodOpacityPct}%)
+                              </span>
+                              <input
+                                type="range"
+                                min={15}
+                                max={100}
+                                step={5}
+                                data-testid="layer-period-opacity-slider"
+                                className="layer-period-opacity-slider"
+                                value={periodOpacityPct}
+                                onChange={(e) => {
+                                  const nextOp = Number(e.target.value) / 100;
+                                  applyPeriodSettings({ periodSeparatorOpacity: nextOp });
+                                }}
+                              />
+                            </div>
+
+                            <div className="layer-period-control-row">
+                              <span className="layer-period-control-label">Rollover</span>
+                              <div className="layer-period-seg-group">
+                                {([
+                                  { id: 'auto', label: 'Auto' },
+                                  { id: 'utc', label: 'UTC' },
+                                  { id: 'ny', label: 'NY' },
+                                  { id: 'ist', label: 'IST' },
+                                ] as const).map((opt) => (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    data-testid={`layer-period-align-${opt.id}`}
+                                    className={`layer-period-seg-btn ${periodAlignNow === opt.id ? 'active' : ''}`}
+                                    title={
+                                      opt.id === 'auto'
+                                        ? 'Auto-detect market rollover (Crypto UTC / Forex NY 17:00 / NSE IST)'
+                                        : opt.id === 'utc'
+                                          ? 'Force 00:00 UTC calendar rollover'
+                                          : opt.id === 'ny'
+                                            ? 'Force Forex NY 17:00 rollover (EST/EDT)'
+                                            : 'Force Indian IST (UTC+5:30) rollover'
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      applyPeriodSettings({ periodSeparatorAlignment: opt.id });
                                     }}
                                   >
-                                    {Math.round((chartSettings.bigTradesOpacity ?? 1) * 100)}%
-                                  </span>
-                                </div>
+                                    {opt.label}
+                                  </button>
+                                ))}
                               </div>
                             </div>
-                          )}
+                          </div>
                                 </div>
-                              )}
+                                );
+                              })()}
 
                               {activeLayerFlyout === 'sessions' && (
                                 <div className="layers-accordion-content">
@@ -3060,7 +3481,7 @@ export const RightMarketDock: React.FC = () => {
               st.setPythonStudioOpen(nextOpen);
             }}
           >
-            <Code2 size={20} strokeWidth={1.85} />
+            <Code2 size={22} strokeWidth={1.35} />
             <span className="right-rail-label">Script</span>
           </button>
           <button
@@ -3080,7 +3501,7 @@ export const RightMarketDock: React.FC = () => {
               st.setAiAssistantOpen(nextOpen);
             }}
           >
-            <Sparkles size={20} strokeWidth={1.85} />
+            <Sparkles size={22} strokeWidth={1.35} />
             <span className="right-rail-label">AI</span>
           </button>
         </nav>
@@ -3088,6 +3509,14 @@ export const RightMarketDock: React.FC = () => {
       <TradingSessionsSettingsModal
         isOpen={sessionSettingsOpen}
         onClose={() => setSessionSettingsOpen(false)}
+      />
+      <HtfCandlesSettingsModal
+        isOpen={htfSettingsOpen}
+        onClose={() => setHtfSettingsOpen(false)}
+      />
+      <EconomicNewsSettingsModal
+        isOpen={economicNewsSettingsOpen}
+        onClose={() => setEconomicNewsSettingsOpen(false)}
       />
     </div>
   );

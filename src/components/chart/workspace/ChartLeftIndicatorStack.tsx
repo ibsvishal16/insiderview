@@ -1,25 +1,38 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Eye,
   EyeOff,
   Settings,
   X,
 } from 'lucide-react';
-import type { ChartDrawingObject } from '../../../chart-engine';
-import { useAppStore } from '../../../store/useAppStore';
+import {
+  formatHtfTimeframeLabel,
+  resolveAutoBreakTier,
+  resolveEffectiveHtfTimeframes,
+  type ChartDrawingObject,
+} from '../../../chart-engine';
+import { backendClient } from '../../../services/backend-client';
 import type {
   CanonicalCandle,
   ChartSettings,
   DeltaProfileSettings,
+  InstitutionalVolumeBubbleSettings,
   VolumeProfileSettings,
   IndicatorConfig,
 } from '../../../types/market';
+import { resolveEffectiveBubbleMode } from '../../../chart-engine/institutional-volume-bubbles';
 import { ChartIndicatorStatusList, type ComputedIndicatorOutput } from '../ChartLiveOverlays';
+import {
+  formatPeriodicPeriodLabel,
+  getPeriodDurationMinutes,
+  getTimeframeDurationMinutes,
+} from '../../../utils/periodicVolumeProfile';
 import type { AppState } from '../../../store/types';
 import type { PlotBounds } from './drawingRenderTypes';
 
 export interface ChartLeftIndicatorStackProps {
   chartSettings: ChartSettings;
+  updateChartSettings?: AppState['updateChartSettings'];
   isPaperBuySellWidgetOpen: boolean;
   isFootprintActive: boolean;
   isCandleVisible: boolean;
@@ -27,6 +40,7 @@ export interface ChartLeftIndicatorStackProps {
   indicators: IndicatorConfig[];
   precomputedIndicatorMap: Map<string, ComputedIndicatorOutput>;
   candles: CanonicalCandle[];
+  activeTimeframe?: string;
   effectivePrecision: number;
   toggleIndicator: AppState['toggleIndicator'];
   openIndicatorSettingsModal: AppState['openIndicatorSettingsModal'];
@@ -35,6 +49,13 @@ export interface ChartLeftIndicatorStackProps {
   openFRVPSettingsModal: AppState['openFRVPSettingsModal'];
   updateSVPSettings: AppState['updateSVPSettings'];
   toggleSVP: AppState['toggleSVP'];
+  pvpSettings: VolumeProfileSettings;
+  updatePVPSettings: AppState['updatePVPSettings'];
+  togglePVP: AppState['togglePVP'];
+  volumeBubbleSettings: InstitutionalVolumeBubbleSettings;
+  updateVolumeBubbleSettings: AppState['updateVolumeBubbleSettings'];
+  toggleVolumeBubbles: AppState['toggleVolumeBubbles'];
+  setVolumeBubbleSettingsModalOpen: AppState['setVolumeBubbleSettingsModalOpen'];
   visibleDrawings: ChartDrawingObject[];
   selectedDrawing: ChartDrawingObject | null;
   frdpSettings: DeltaProfileSettings;
@@ -47,13 +68,12 @@ export interface ChartLeftIndicatorStackProps {
   drawings: ChartDrawingObject[];
   removeDrawing: AppState['removeDrawing'];
   setSelectedDrawingId: AppState['setSelectedDrawingId'];
-  volumeBubblesHidden: boolean;
-  updateChartSettings: AppState['updateChartSettings'];
   setLeftIndicatorStackEl: React.Dispatch<React.SetStateAction<HTMLDivElement | null>>;
 }
 
 export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = ({
   chartSettings,
+  updateChartSettings,
   isPaperBuySellWidgetOpen,
   isFootprintActive,
   isCandleVisible,
@@ -61,6 +81,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   indicators,
   precomputedIndicatorMap,
   candles,
+  activeTimeframe = '1D',
   effectivePrecision,
   toggleIndicator,
   openIndicatorSettingsModal,
@@ -69,6 +90,13 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   openFRVPSettingsModal,
   updateSVPSettings,
   toggleSVP,
+  pvpSettings,
+  updatePVPSettings,
+  togglePVP,
+  volumeBubbleSettings,
+  updateVolumeBubbleSettings,
+  toggleVolumeBubbles,
+  setVolumeBubbleSettingsModalOpen,
   visibleDrawings,
   selectedDrawing,
   frdpSettings,
@@ -81,10 +109,56 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   drawings,
   removeDrawing,
   setSelectedDrawingId,
-  volumeBubblesHidden,
-  updateChartSettings,
   setLeftIndicatorStackEl,
-}) => (
+}) => {
+  const [hiddenPeriodSnapshot, setHiddenPeriodSnapshot] = useState<{
+    showPeriodSeparators: boolean;
+    periodSeparatorAutoMode: boolean;
+    showDayBreak: boolean;
+    showWeekBreak: boolean;
+    showMonthBreak: boolean;
+    showYearBreak: boolean;
+  } | null>(null);
+
+  const hasLivePeriods = Boolean(
+    chartSettings.showPeriodSeparators ||
+      chartSettings.periodSeparatorAutoMode ||
+      chartSettings.showDayBreak ||
+      chartSettings.showWeekBreak ||
+      chartSettings.showMonthBreak ||
+      chartSettings.showYearBreak,
+  );
+  const showPeriodsChip = hasLivePeriods || hiddenPeriodSnapshot !== null;
+  const isPeriodsHidden = !hasLivePeriods && hiddenPeriodSnapshot !== null;
+
+  const periodTokens: string[] = [];
+  if (chartSettings.periodSeparatorAutoMode || hiddenPeriodSnapshot?.periodSeparatorAutoMode) {
+    periodTokens.push(`AUTO:${resolveAutoBreakTier(activeTimeframe).slice(0, 1).toUpperCase()}`);
+  }
+  const sepSource = hasLivePeriods
+    ? chartSettings.showPeriodSeparators
+    : Boolean(hiddenPeriodSnapshot?.showPeriodSeparators);
+  if (sepSource) {
+    if (chartSettings.showDayVertical || chartSettings.showDayHorizontal) periodTokens.push('DO');
+    if (chartSettings.showPrevDayHighLow) periodTokens.push('PDH/L');
+    if (chartSettings.showWeekVertical || chartSettings.showWeekHorizontal) periodTokens.push('WO');
+    if (chartSettings.showPrevWeekHighLow) periodTokens.push('PWH/L');
+    if (chartSettings.showMonthVertical || chartSettings.showMonthHorizontal) periodTokens.push('MO');
+    if (chartSettings.showPrevMonthHighLow) periodTokens.push('PMH/L');
+    if (chartSettings.showYearVertical || chartSettings.showYearHorizontal) periodTokens.push('YO');
+    if (chartSettings.showPrevYearHighLow) periodTokens.push('PYH/L');
+  }
+  if (chartSettings.showDayBreak || hiddenPeriodSnapshot?.showDayBreak) periodTokens.push('DB');
+  if (chartSettings.showWeekBreak || hiddenPeriodSnapshot?.showWeekBreak) periodTokens.push('WB');
+  if (chartSettings.showMonthBreak || hiddenPeriodSnapshot?.showMonthBreak) periodTokens.push('MB');
+  if (chartSettings.showYearBreak || hiddenPeriodSnapshot?.showYearBreak) periodTokens.push('YB');
+
+  const periodChipSummary =
+    periodTokens.length > 0
+      ? periodTokens.slice(0, 4).join(' · ') + (periodTokens.length > 4 ? ` +${periodTokens.length - 4}` : '')
+      : 'Active';
+
+  return (
         <div
           className="chart-left-indicator-stack"
           data-testid="chart-left-indicator-stack"
@@ -151,6 +225,11 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 }}
               >
                 Session Volume Profile
+                {!svpSettings.hidden && getTimeframeDurationMinutes(activeTimeframe) >= 1440 && (
+                  <span style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 500, color: '#F59E0B' }}>
+                    (TF &lt; 1D)
+                  </span>
+                )}
               </span>
               <div className="indicator-status-actions">
                 <button
@@ -190,6 +269,169 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   onClick={(e) => {
                     e.stopPropagation();
                     toggleSVP();
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pvpSettings.enabled && (
+            <div
+              className={`chart-indicator-status-row${pvpSettings.hidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-pvp"
+              style={{ pointerEvents: 'auto' }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                openFRVPSettingsModal('pvp');
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: '#A855F7',
+                  flexShrink: 0,
+                  opacity: pvpSettings.hidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: pvpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                  textDecoration: pvpSettings.hidden ? 'line-through' : 'none',
+                }}
+              >
+                Periodic Volume Profile ({formatPeriodicPeriodLabel(pvpSettings)})
+                {!pvpSettings.hidden &&
+                  getTimeframeDurationMinutes(activeTimeframe) >=
+                    getPeriodDurationMinutes(pvpSettings.period ?? '1W', pvpSettings.periodMultiplier ?? 1) && (
+                    <span
+                      data-testid="pvp-status-tf-hint"
+                      style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 500, color: '#F59E0B' }}
+                    >
+                      (TF &lt; {formatPeriodicPeriodLabel(pvpSettings)})
+                    </span>
+                  )}
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="pvp-hide-btn"
+                  title={pvpSettings.hidden ? 'Show Periodic Volume Profile' : 'Hide Periodic Volume Profile'}
+                  aria-label={pvpSettings.hidden ? 'Show Periodic Volume Profile' : 'Hide Periodic Volume Profile'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updatePVPSettings({ hidden: !pvpSettings.hidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {pvpSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="pvp-settings-btn"
+                  title="Periodic Volume Profile Settings"
+                  aria-label="Periodic Volume Profile Settings"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openFRVPSettingsModal('pvp');
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Settings size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="pvp-remove-btn"
+                  title="Remove Periodic Volume Profile"
+                  aria-label="Remove Periodic Volume Profile"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    togglePVP();
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {volumeBubbleSettings.enabled && (
+            <div
+              className={`chart-indicator-status-row${volumeBubbleSettings.hidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-volume-bubbles"
+              style={{ pointerEvents: 'auto' }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setVolumeBubbleSettingsModalOpen(true);
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: '#089981',
+                  flexShrink: 0,
+                  opacity: volumeBubbleSettings.hidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: volumeBubbleSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                  textDecoration: volumeBubbleSettings.hidden ? 'line-through' : 'none',
+                }}
+              >
+                Big Trade Bubbles (
+                {resolveEffectiveBubbleMode(volumeBubbleSettings.mode, activeTimeframe).toUpperCase()})
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="vb-hide-btn"
+                  title={volumeBubbleSettings.hidden ? 'Show Big Trade Bubbles' : 'Hide Big Trade Bubbles'}
+                  aria-label={volumeBubbleSettings.hidden ? 'Show Big Trade Bubbles' : 'Hide Big Trade Bubbles'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    updateVolumeBubbleSettings({ hidden: !volumeBubbleSettings.hidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {volumeBubbleSettings.hidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="vb-settings-btn"
+                  title="Big Trade Bubbles Settings"
+                  aria-label="Big Trade Bubbles Settings"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setVolumeBubbleSettingsModalOpen(true);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Settings size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="vb-remove-btn"
+                  title="Remove Big Trade Bubbles"
+                  aria-label="Remove Big Trade Bubbles"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleVolumeBubbles();
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
@@ -455,14 +697,194 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
             );
           })()}
 
-          {chartSettings.showLargeOrderBubbles && (
+          {chartSettings.showHtfCandles && (() => {
+            const htfTfs = resolveEffectiveHtfTimeframes(
+              activeTimeframe,
+              chartSettings.htfCandlesMode || 'single',
+              chartSettings.htfCandlesCustomTimeframes || '4h',
+            );
+            const htfHidden = Boolean(chartSettings.htfCandlesHidden);
+            return (
+              <div
+                className={`chart-indicator-status-row${htfHidden ? ' hidden' : ''}`}
+                data-testid="indicator-status-htf-candles"
+                style={{ pointerEvents: 'auto' }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  window.dispatchEvent(new CustomEvent('insiderview:open-htf-settings'));
+                }}
+              >
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    backgroundColor: '#2962FF',
+                    flexShrink: 0,
+                    opacity: htfHidden ? 0.4 : 1,
+                  }}
+                />
+                <span
+                  style={{
+                    color: htfHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                    fontWeight: 600,
+                    textDecoration: htfHidden ? 'line-through' : 'none',
+                  }}
+                >
+                  HTF Candles
+                  {htfTfs.length > 0 ? (
+                    <span> ({htfTfs.map(formatHtfTimeframeLabel).join(' · ')})</span>
+                  ) : (
+                    <span style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 500, color: '#F59E0B' }}>
+                      (TF &lt; HTF)
+                    </span>
+                  )}
+                </span>
+                <div className="indicator-status-actions">
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="htf-hide-btn"
+                    title={htfHidden ? 'Show HTF Candles' : 'Hide HTF Candles'}
+                    aria-label={htfHidden ? 'Show HTF Candles' : 'Hide HTF Candles'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!updateChartSettings) return;
+                      updateChartSettings({ htfCandlesHidden: !htfHidden });
+                      void backendClient.saveChartSettings();
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    {htfHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="htf-settings-btn"
+                    title="HTF Candles Settings"
+                    aria-label="HTF Candles Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      window.dispatchEvent(new CustomEvent('insiderview:open-htf-settings'));
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Settings size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn danger"
+                    data-testid="htf-remove-btn"
+                    title="Remove HTF Candles"
+                    aria-label="Remove HTF Candles"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!updateChartSettings) return;
+                      updateChartSettings({ showHtfCandles: false, htfCandlesHidden: false });
+                      void backendClient.saveChartSettings();
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {chartSettings.eventsShowEconomic && (() => {
+            const econHidden = Boolean(chartSettings.economicNewsHidden);
+            const tierLabel =
+              chartSettings.economicNewsImpactFilter === 'high_medium' ? 'High+Med' : 'High';
+            return (
+              <div
+                className={`chart-indicator-status-row${econHidden ? ' hidden' : ''}`}
+                data-testid="indicator-status-economic-news"
+                style={{ pointerEvents: 'auto' }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
+                }}
+              >
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    backgroundColor: '#F23645',
+                    flexShrink: 0,
+                    opacity: econHidden ? 0.4 : 1,
+                  }}
+                />
+                <span
+                  style={{
+                    color: econHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                    fontWeight: 600,
+                    textDecoration: econHidden ? 'line-through' : 'none',
+                  }}
+                >
+                  Economic News ({tierLabel})
+                </span>
+                <div className="indicator-status-actions">
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="econ-hide-btn"
+                    title={econHidden ? 'Show Economic News' : 'Hide Economic News'}
+                    aria-label={econHidden ? 'Show Economic News' : 'Hide Economic News'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!updateChartSettings) return;
+                      updateChartSettings({ economicNewsHidden: !econHidden });
+                      void backendClient.saveChartSettings();
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    {econHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="econ-settings-btn"
+                    title="Economic News Settings & Calendar"
+                    aria-label="Economic News Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Settings size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn danger"
+                    data-testid="econ-remove-btn"
+                    title="Remove Economic News"
+                    aria-label="Remove Economic News"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!updateChartSettings) return;
+                      updateChartSettings({ eventsShowEconomic: false, economicNewsHidden: false });
+                      void backendClient.saveChartSettings();
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {showPeriodsChip && (
             <div
-              className={`chart-indicator-status-row${volumeBubblesHidden ? ' hidden' : ''}`}
-              data-testid="indicator-status-volume-bubbles"
+              className={`chart-indicator-status-row${isPeriodsHidden ? ' hidden' : ''}`}
+              data-testid="indicator-status-periods"
               style={{ pointerEvents: 'auto' }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
-                useAppStore.getState().setSettingsModalOpen(true, 'big-trades');
+                window.dispatchEvent(new CustomEvent('insiderview:open-periods-flyout'));
               }}
             >
               <span
@@ -470,44 +892,66 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   width: 7,
                   height: 7,
                   borderRadius: '50%',
-                  backgroundColor: chartSettings.bigTradesBuyColor || '#22C55E',
+                  backgroundColor: chartSettings.daySeparatorColor || '#F23645',
                   flexShrink: 0,
-                  opacity: volumeBubblesHidden ? 0.4 : 1,
+                  opacity: isPeriodsHidden ? 0.4 : 1,
                 }}
               />
               <span
                 style={{
-                  color: volumeBubblesHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  color: isPeriodsHidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: volumeBubblesHidden ? 'line-through' : 'none',
+                  textDecoration: isPeriodsHidden ? 'line-through' : 'none',
                 }}
               >
-                Volume Bubbles
+                Periods ({periodChipSummary})
               </span>
               <div className="indicator-status-actions">
                 <button
                   type="button"
                   className="ind-action-btn"
-                  data-testid="volume-bubbles-hide-btn"
-                  title={volumeBubblesHidden ? 'Show Volume Bubbles' : 'Hide Volume Bubbles'}
-                  aria-label={volumeBubblesHidden ? 'Show Volume Bubbles' : 'Hide Volume Bubbles'}
+                  data-testid="periods-hide-btn"
+                  title={isPeriodsHidden ? 'Show Period Separators' : 'Hide Period Separators'}
+                  aria-label={isPeriodsHidden ? 'Show Period Separators' : 'Hide Period Separators'}
                   onClick={(e) => {
                     e.stopPropagation();
-                    updateChartSettings({ largeOrderBubblesHidden: !volumeBubblesHidden });
+                    if (!updateChartSettings) return;
+                    if (isPeriodsHidden && hiddenPeriodSnapshot) {
+                      updateChartSettings(hiddenPeriodSnapshot);
+                      setHiddenPeriodSnapshot(null);
+                    } else {
+                      setHiddenPeriodSnapshot({
+                        showPeriodSeparators: chartSettings.showPeriodSeparators,
+                        periodSeparatorAutoMode: chartSettings.periodSeparatorAutoMode,
+                        showDayBreak: chartSettings.showDayBreak,
+                        showWeekBreak: chartSettings.showWeekBreak,
+                        showMonthBreak: chartSettings.showMonthBreak,
+                        showYearBreak: chartSettings.showYearBreak,
+                      });
+                      updateChartSettings({
+                        showPeriodSeparators: false,
+                        periodSeparatorAutoMode: false,
+                        showDayBreak: false,
+                        showWeekBreak: false,
+                        showMonthBreak: false,
+                        showYearBreak: false,
+                      });
+                    }
+                    void backendClient.saveChartSettings();
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
-                  {volumeBubblesHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                  {isPeriodsHidden ? <EyeOff size={12} /> : <Eye size={12} />}
                 </button>
                 <button
                   type="button"
                   className="ind-action-btn"
-                  data-testid="volume-bubbles-settings-btn"
-                  title="Volume Bubbles Settings"
-                  aria-label="Volume Bubbles Settings"
+                  data-testid="periods-settings-btn"
+                  title="Period Separators & Key Levels Matrix"
+                  aria-label="Period Separators Settings"
                   onClick={(e) => {
                     e.stopPropagation();
-                    useAppStore.getState().setSettingsModalOpen(true, 'big-trades');
+                    window.dispatchEvent(new CustomEvent('insiderview:open-periods-flyout'));
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
@@ -516,15 +960,28 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 <button
                   type="button"
                   className="ind-action-btn danger"
-                  data-testid="volume-bubbles-remove-btn"
-                  title="Remove Volume Bubbles"
-                  aria-label="Remove Volume Bubbles"
+                  data-testid="periods-remove-btn"
+                  title="Turn Off All Period Separators"
+                  aria-label="Remove Period Separators"
                   onClick={(e) => {
                     e.stopPropagation();
+                    setHiddenPeriodSnapshot(null);
+                    if (!updateChartSettings) return;
                     updateChartSettings({
-                      showLargeOrderBubbles: false,
-                      largeOrderBubblesHidden: false,
+                      showPeriodSeparators: false,
+                      periodSeparatorAutoMode: false,
+                      showDayBreak: false,
+                      showWeekBreak: false,
+                      showMonthBreak: false,
+                      showYearBreak: false,
+                      showPrevDayHighLow: false,
+                      showPrevWeekHighLow: false,
+                      showPrevMonthHighLow: false,
+                      showPrevYearHighLow: false,
+                      showYearVertical: false,
+                      showYearHorizontal: false,
                     });
+                    void backendClient.saveChartSettings();
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
@@ -546,5 +1003,5 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
             }}
           />
         </div>
-
-);
+  );
+};

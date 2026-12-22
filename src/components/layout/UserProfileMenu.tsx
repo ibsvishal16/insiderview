@@ -12,7 +12,6 @@ import {
   LogOut,
   Maximize2,
   Moon,
-  Palette,
   Search,
   Settings,
   Shield,
@@ -22,31 +21,11 @@ import {
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
-import type { AppThemeId, UIStyleId } from '../../types/market';
+import type { AppThemeId } from '../../types/market';
 import { triggerChartScreenshotAction } from '../../utils/chart-screenshot';
 import { formatInstrumentFeedMeta } from '../../utils/instrument-discovery';
 
-type ProfileSubmenu = null | 'snapshot' | 'brokers' | 'uiStyle' | 'theme';
-
-export const UI_STYLE_PRESETS: ReadonlyArray<{
-  id: UIStyleId;
-  name: string;
-  tagline: string;
-  swatches: [string, string, string];
-}> = [
-  {
-    id: 'aura',
-    name: '1. Aura Bento',
-    tagline: 'Balanced Bento Cards · Left Tools · Right Watchlist',
-    swatches: ['#04060b', '#6366f1', '#22d3ee'],
-  },
-  {
-    id: 'bento',
-    name: '2. Bento Matrix OS',
-    tagline: 'Hero Chart · Right Bento Hub · Bottom Glass Dock',
-    swatches: ['#090c14', '#2962ff', '#06b6d4'],
-  },
-];
+type ProfileSubmenu = null | 'snapshot' | 'brokers' | 'theme';
 
 export const UserProfileMenu: React.FC = () => {
   const wrapRef = useRef<HTMLDivElement | null>(null);
@@ -56,7 +35,6 @@ export const UserProfileMenu: React.FC = () => {
 
   const currentUser = useAppStore((s) => s.currentUser);
   const appTheme = useAppStore((s) => s.appTheme);
-  const uiStyle = useAppStore((s) => s.uiStyle);
   const instruments = useAppStore((s) => s.instruments);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
@@ -68,7 +46,6 @@ export const UserProfileMenu: React.FC = () => {
       : null;
 
   const setAppTheme = useAppStore((s) => s.setAppTheme);
-  const setUiStyle = useAppStore((s) => s.setUiStyle);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setRightDockTab = useAppStore((s) => s.setRightDockTab);
   const setWorkspaceLayout = useAppStore((s) => s.setWorkspaceLayout);
@@ -453,59 +430,6 @@ export const UserProfileMenu: React.FC = () => {
                   <span>Midnight Theme</span>
                   {appTheme === 'midnight' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
                 </button>
-              </div>
-            )}
-          </div>
-
-          <div
-            className="profile-submenu-wrap"
-            onMouseEnter={() => setActiveSub('uiStyle')}
-          >
-            <button
-              type="button"
-              className={`profile-menu-item profile-submenu-trigger ${activeSub === 'uiStyle' ? 'active' : ''}`}
-              data-testid="profile-sub-uistyle"
-              aria-expanded={activeSub === 'uiStyle'}
-              onClick={() => setActiveSub('uiStyle')}
-            >
-              <span className="profile-sub-left">
-                <Palette size={15} color="var(--accent-primary)" />
-                <span>UI Design Style</span>
-              </span>
-              <ChevronRight size={13} className="profile-sub-arrow" />
-            </button>
-
-            {activeSub === 'uiStyle' && (
-              <div className="profile-subflyout wide" data-testid="ui-style-menu">
-                <div className="popover-section-title" style={{ padding: '2px 4px 4px' }}>
-                  Select Live UI Style
-                </div>
-                {UI_STYLE_PRESETS.map((preset) => {
-                  const selected = uiStyle === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`ui-style-card-btn ${selected ? 'active' : ''}`}
-                      data-testid={`ui-style-option-${preset.id}`}
-                      onClick={() => {
-                        setUiStyle(preset.id);
-                        setIsOpen(false);
-                      }}
-                    >
-                      <div className="ui-style-swatches" aria-hidden="true">
-                        {preset.swatches.map((hex, i) => (
-                          <span key={i} className="ui-style-dot" style={{ backgroundColor: hex }} />
-                        ))}
-                      </div>
-                      <div className="ui-style-meta">
-                        <div className="ui-style-name">{preset.name}</div>
-                        <div className="ui-style-tagline">{preset.tagline}</div>
-                      </div>
-                      {selected && <Check size={13} color="var(--accent-primary)" />}
-                    </button>
-                  );
-                })}
               </div>
             )}
           </div>

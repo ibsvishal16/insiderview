@@ -23,6 +23,10 @@ const DEFAULT_UPSTREAM_429_COOLDOWN_MS = 15_000;
 
 const upstreamCooldownUntilMs = new Map<string, number>();
 
+export function resetCloudUpstreamCooldowns(): void {
+  upstreamCooldownUntilMs.clear();
+}
+
 function resolveUpstreamKey(url: string, explicitKey?: string): string {
   if (explicitKey) return explicitKey;
   try {
@@ -519,7 +523,7 @@ function aggregateCloudCandlesAligned(
   const minBars = options?.minConstituentBars ?? 0;
   const buckets = new Map<
     number,
-    { candle: CloudOhlcCandle; count: number; allChildrenComplete: boolean; closeMs: number }
+    { candle: CloudOhlcCandle; count: number; allChildrenComplete: boolean; closeMs: number; bucketMinBars: number }
   >();
   for (const c of sorted) {
     const key = alignMobileBucketMs(c.openTimeMs, tf, kind);
@@ -544,6 +548,7 @@ function aggregateCloudCandlesAligned(
         count: 1,
         allChildrenComplete: allComplete,
         closeMs,
+        bucketMinBars,
       });
     } else {
       prev.count += 1;
@@ -556,9 +561,21 @@ function aggregateCloudCandlesAligned(
         prev.closeMs <= nowMs && prev.allChildrenComplete && (bucketMinBars <= 1 || prev.count >= bucketMinBars);
     }
   }
-  return Array.from(buckets.values())
-    .map((entry) => entry.candle)
-    .sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const orderedEntries = Array.from(buckets.values()).sort((a, b) => a.candle.openTimeMs - b.candle.openTimeMs);
+  for (let i = 0; i < orderedEntries.length; i += 1) {
+    const entry = orderedEntries[i];
+    if (!entry.candle.isComplete && entry.closeMs <= nowMs && entry.allChildrenComplete) {
+      // Metals & Energy (USOIL / XAUUSD) observe a 1-hour daily CME maintenance break, so the first
+      // multi-hour bar of each trading day naturally contains (mult - 1) hourly bars. Once a newer
+      // bucket has opened or the bucket closed >1h ago, mark that historical bar complete.
+      const hasSubsequentBucket = i < orderedEntries.length - 1;
+      const closedLongAgo = entry.closeMs <= nowMs - 3_600_000;
+      if (hasSubsequentBucket || closedLongAgo) {
+        entry.candle.isComplete = true;
+      }
+    }
+  }
+  return orderedEntries.map((entry) => entry.candle);
 }
 
 function aggregateYearlyCandles(candles: CloudOhlcCandle[], nowMs: number): CloudOhlcCandle[] {
@@ -1234,6 +1251,7 @@ export async function fetchCloudCandles(
     endTimeMs?: number;
     pair?: string;
     alignMode?: 'default' | 'mobile';
+    skipQuoteOverlay?: boolean;
   },
   fetchFn: FetchLike = (input, init) => fetch(input, init),
   env?: WorkerEnv,
@@ -1963,45 +1981,47 @@ export async function fetchCloudCandles(
         }
       }
 
-      // Overlay live Swissquote BBO tick onto the current forming bar (creating it ONLY when contiguous!)
-      try {
-        const sq = await fetchCloudQuote({ provider: 'EXNESS_API', symbol }, fetchFn);
-        if (sq.ok && Number.isFinite(sq.price) && sq.price > 0) {
-          const tail = finalBars[finalBars.length - 1];
-          const ratioDiff = tail && tail.close > 0 ? Math.abs(sq.price - tail.close) / tail.close : 0;
-          if (ratioDiff <= 0.15) {
-            if (tail && tail.openTimeMs === currentBucketOpenMs) {
-              finalBars[finalBars.length - 1] = {
-                ...tail,
-                high: Math.max(tail.high, sq.price),
-                low: Math.min(tail.low, sq.price),
-                close: sq.price,
-                isComplete: false,
-              };
-            } else if (tail && tail.openTimeMs < currentBucketOpenMs) {
-              const stepMs = cloudTfToMs(tf);
-              const gapMs = currentBucketOpenMs - tail.openTimeMs;
-              const isContiguousOrWeekendReopen =
-                gapMs <= Math.max(stepMs * 2, 4 * 3_600_000) ||
-                (new Date(tail.openTimeMs).getUTCDay() === 5 && gapMs <= 76 * 3_600_000);
-              if (isContiguousOrWeekendReopen) {
-                const isWeekendReopen = gapMs >= 30 * 3_600_000;
-                const openPx = isWeekendReopen ? sq.price : tail.close;
-                finalBars.push({
-                  openTimeMs: currentBucketOpenMs,
-                  open: openPx,
-                  high: Math.max(openPx, sq.price),
-                  low: Math.min(openPx, sq.price),
+      // Overlay live Swissquote / Dukascopy BBO tick onto the current forming bar (creating it ONLY when contiguous!)
+      if (!params.skipQuoteOverlay) {
+        try {
+          const sq = await fetchCloudQuote({ provider: 'EXNESS_API', symbol }, fetchFn);
+          if (sq.ok && Number.isFinite(sq.price) && sq.price > 0) {
+            const tail = finalBars[finalBars.length - 1];
+            const ratioDiff = tail && tail.close > 0 ? Math.abs(sq.price - tail.close) / tail.close : 0;
+            if (ratioDiff <= 0.15) {
+              if (tail && tail.openTimeMs === currentBucketOpenMs) {
+                finalBars[finalBars.length - 1] = {
+                  ...tail,
+                  high: Math.max(tail.high, sq.price),
+                  low: Math.min(tail.low, sq.price),
                   close: sq.price,
-                  volume: 0,
                   isComplete: false,
-                });
+                };
+              } else if (tail && tail.openTimeMs < currentBucketOpenMs) {
+                const stepMs = cloudTfToMs(tf);
+                const gapMs = currentBucketOpenMs - tail.openTimeMs;
+                const isContiguousOrWeekendReopen =
+                  gapMs <= Math.max(stepMs * 2, 4 * 3_600_000) ||
+                  (new Date(tail.openTimeMs).getUTCDay() === 5 && gapMs <= 76 * 3_600_000);
+                if (isContiguousOrWeekendReopen) {
+                  const isWeekendReopen = gapMs >= 30 * 3_600_000;
+                  const openPx = isWeekendReopen ? sq.price : tail.close;
+                  finalBars.push({
+                    openTimeMs: currentBucketOpenMs,
+                    open: openPx,
+                    high: Math.max(openPx, sq.price),
+                    low: Math.min(openPx, sq.price),
+                    close: sq.price,
+                    volume: 0,
+                    isComplete: false,
+                  });
+                }
               }
             }
           }
+        } catch {
+          // Non-fatal quote overlay miss
         }
-      } catch {
-        // Non-fatal Swissquote overlay miss
       }
     }
 
@@ -2114,10 +2134,42 @@ export async function fetchCloudQuote(
       } catch {
         // Fallback to live 1m close when TICK is throttled
       }
-      const bars = await fetchCloudCandles({ provider: 'EXNESS_API', symbol: 'USOIL', timeframe: '1m', limit: 3 }, fetchFn);
-      const latest = bars[bars.length - 1];
-      if (latest && latest.close > 0) {
-        return { ok: true, provider: 'EXNESS_API', symbol, price: Number(latest.close.toFixed(2)), bid: null, ask: null, changePercent: null, updatedAtMs: latest.openTimeMs };
+      // Guard against infinite recursion: skipQuoteOverlay prevents fetchCloudCandles -> fetchCloudQuote loop!
+      try {
+        const bars = await fetchCloudCandles(
+          { provider: 'EXNESS_API', symbol: 'USOIL', timeframe: '1m', limit: 3, skipQuoteOverlay: true },
+          fetchFn,
+        );
+        const latest = bars[bars.length - 1];
+        if (latest && latest.close > 0) {
+          return { ok: true, provider: 'EXNESS_API', symbol, price: Number(latest.close.toFixed(2)), bid: null, ask: null, changePercent: null, updatedAtMs: latest.openTimeMs };
+        }
+      } catch {
+        // Fall through to Yahoo WTI Futures (CL=F) when Dukascopy is throttled
+      }
+      try {
+        const rawCl = await fetchYahooChartRaw('CL=F', '1m', '1d', fetchFn);
+        if (rawCl) {
+          const validCloses = rawCl.close.filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0);
+          const price =
+            typeof rawCl.meta.regularMarketPrice === 'number' && rawCl.meta.regularMarketPrice > 0
+              ? rawCl.meta.regularMarketPrice
+              : validCloses[validCloses.length - 1] ?? 0;
+          if (Number.isFinite(price) && price > 0) {
+            return {
+              ok: true,
+              provider: 'EXNESS_API',
+              symbol,
+              price: Number(price.toFixed(2)),
+              bid: null,
+              ask: null,
+              changePercent: null,
+              updatedAtMs: rawCl.meta.regularMarketTime ? rawCl.meta.regularMarketTime * 1000 : Date.now(),
+            };
+          }
+        }
+      } catch {
+        // Ignore Yahoo fallback miss
       }
       throw new Error('USOIL quote unavailable');
     }

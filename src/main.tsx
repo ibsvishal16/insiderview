@@ -83,11 +83,11 @@ const shellFallback = (
       display: 'flex',
       alignItems: 'center',
       justifyContent: 'center',
-      backgroundColor: '#0B0F19',
-      color: '#93C5FD',
-      fontFamily: 'Inter, system-ui, sans-serif',
+      backgroundColor: '#040508',
+      color: '#94A3B8',
+      fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
       fontSize: 13,
-      fontWeight: 600,
+      fontWeight: 500,
     }}
   >
     {usePhoneShell ? 'Loading Insiderview Mobile...' : 'Loading Insiderview...'}

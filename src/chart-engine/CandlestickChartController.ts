@@ -121,15 +121,16 @@ import {
 } from './volume-series';
 
 export const TRADINGVIEW_DARK_THEME = Object.freeze({
-  backgroundColor: '#0c0e14',
-  panelColor: '#121622',
-  gridBaseHex: '#1a202c',
-  gridColor: 'rgba(26, 32, 44, 0.45)',
-  borderColor: '#1c2230',
-  textColor: '#868993',
+  backgroundColor: '#0F131C',
+  panelColor: '#11151F',
+  gridBaseHex: '#1D2230',
+  gridColor: 'rgba(29, 34, 48, 0.50)',
+  borderColor: '#202534',
+  textColor: '#9598A1',
   accentBlue: '#2962FF',
-  crosshairColor: '#2962FF',
-  crosshairLabelBg: '#2962FF',
+  crosshairColor: '#677082',
+  crosshairLabelBg: '#2A2F3D',
+  separatorColor: '#202534',
   bullishColor: '#089981',
   bearishColor: '#F23645',
   volumeBullishColor: 'rgba(8, 153, 129, 0.38)',
@@ -138,22 +139,26 @@ export const TRADINGVIEW_DARK_THEME = Object.freeze({
 
 export const TRADINGVIEW_LIGHT_THEME = Object.freeze({
   backgroundColor: '#FFFFFF',
-  panelColor: '#F6F8FB',
-  gridBaseHex: '#DDE4EE',
-  gridColor: 'rgba(203, 213, 225, 0.55)',
-  borderColor: '#CBD5E1',
-  textColor: '#1E293B',
-  accentBlue: '#2563EB',
-  crosshairColor: '#2563EB',
-  crosshairLabelBg: '#2563EB',
+  panelColor: '#FFFFFF',
+  gridBaseHex: '#EBEBEB',
+  gridColor: 'rgba(235, 235, 235, 0.65)',
+  borderColor: '#EBEBEB',
+  textColor: '#0F0F0F',
+  accentBlue: '#2962FF',
+  crosshairColor: '#787B86',
+  crosshairLabelBg: '#131722',
+  separatorColor: '#EBEBEB',
 });
 
 export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
-  backgroundColor: '#0B0E14',
-  panelColor: '#11151E',
-  gridBaseHex: '#1F2633',
-  borderColor: '#1F2633',
-  textColor: '#8B95A7',
+  backgroundColor: '#05070C',
+  panelColor: '#080B11',
+  gridBaseHex: '#141A26',
+  borderColor: '#171D2B',
+  textColor: '#94A3B8',
+  crosshairColor: '#5B677C',
+  crosshairLabelBg: '#1A2233',
+  separatorColor: '#171D2B',
 });
 
 export const DEFAULT_VISIBLE_BARS = 210;
@@ -654,13 +659,35 @@ export class CandlestickChartController {
     const height = Math.max(options.container.clientHeight || 500, 150);
 
     const palette = this.resolveThemePalette();
-    const gridColor = hexToRgba(palette.gridBaseHex, this.currentSettings.gridOpacity);
-    const effectiveScaleTextColor =
-      this.appTheme === 'dark' ? this.currentSettings.scaleTextColor : palette.textColor;
-    const effectiveScaleLineColor =
-      this.appTheme === 'dark' ? this.currentSettings.scaleLineColor : palette.borderColor;
+    const effectiveGridOpacity =
+      this.appTheme === 'light'
+        ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
+        : this.currentSettings.gridOpacity;
+    const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
+    const effectiveScaleTextColor = palette.textColor;
+    const effectiveScaleLineColor = palette.borderColor;
+    const effectiveCrosshairColor =
+      this.appTheme === 'light' &&
+      this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+        ? TRADINGVIEW_LIGHT_THEME.crosshairColor
+        : this.appTheme === 'midnight' &&
+            this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+          ? TRADINGVIEW_MIDNIGHT_THEME.crosshairColor
+          : this.currentSettings.crosshairColor;
+    const effectiveCrosshairLabelBg =
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME.crosshairLabelBg
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME.crosshairLabelBg
+          : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
+    const effectivePaneSeparator =
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME.separatorColor
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME.separatorColor
+          : TRADINGVIEW_DARK_THEME.separatorColor;
     const lwcBackground =
-      this.appTheme === 'dark' && this.currentSettings.backgroundType === 'gradient'
+      this.currentSettings.backgroundType === 'gradient'
         ? {
             type: ColorType.VerticalGradient as const,
             topColor: this.currentSettings.backgroundGradientTopColor,
@@ -685,11 +712,11 @@ export class CandlestickChartController {
         attributionLogo: false,
         background: lwcBackground,
         textColor: effectiveScaleTextColor,
-        fontFamily: "'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif",
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
         fontSize: this.currentSettings.scaleTextSize,
         panes: {
           enableResize: true,
-          separatorColor: '#2B2B43',
+          separatorColor: effectivePaneSeparator,
           separatorHoverColor: 'rgba(178, 181, 189, 0.4)',
         },
       },
@@ -723,19 +750,19 @@ export class CandlestickChartController {
           visible: this.currentSettings.showCrosshair,
           labelVisible:
             this.currentSettings.showCrosshair && this.currentSettings.crosshairLabelsVisible,
-          color: this.currentSettings.crosshairColor,
+          color: effectiveCrosshairColor,
           width: 1,
           style: crosshairStyle,
-          labelBackgroundColor: TRADINGVIEW_DARK_THEME.crosshairLabelBg,
+          labelBackgroundColor: effectiveCrosshairLabelBg,
         },
         horzLine: {
           visible: this.currentSettings.showCrosshair,
           labelVisible:
             this.currentSettings.showCrosshair && this.currentSettings.crosshairLabelsVisible,
-          color: this.currentSettings.crosshairColor,
+          color: effectiveCrosshairColor,
           width: 1,
           style: crosshairStyle,
-          labelBackgroundColor: TRADINGVIEW_DARK_THEME.crosshairLabelBg,
+          labelBackgroundColor: effectiveCrosshairLabelBg,
         },
       },
       leftPriceScale: {
@@ -754,7 +781,7 @@ export class CandlestickChartController {
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },
@@ -774,7 +801,7 @@ export class CandlestickChartController {
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },
@@ -821,22 +848,33 @@ export class CandlestickChartController {
       },
     });
 
+    const bullHex = this.currentSettings.bullishColor;
+    const bearHex = this.currentSettings.bearishColor;
+    const bullBorderHex = this.currentSettings.bullishBorderColor;
+    const bearBorderHex = this.currentSettings.bearishBorderColor;
+    const bullWickHex = this.currentSettings.bullishWickColor;
+    const bearWickHex = this.currentSettings.bearishWickColor;
+
     const bullBody = this.currentSettings.candleBodyVisible
-      ? hexToRgba(this.currentSettings.bullishColor, this.currentSettings.bullishColorOpacity)
+      ? this.currentSettings.bullishColorOpacity >= 0.999
+        ? bullHex
+        : hexToRgba(bullHex, this.currentSettings.bullishColorOpacity)
       : 'rgba(0, 0, 0, 0)';
     const bearBody = this.currentSettings.candleBodyVisible
-      ? hexToRgba(this.currentSettings.bearishColor, this.currentSettings.bearishColorOpacity)
+      ? this.currentSettings.bearishColorOpacity >= 0.999
+        ? bearHex
+        : hexToRgba(bearHex, this.currentSettings.bearishColorOpacity)
       : 'rgba(0, 0, 0, 0)';
 
     this.candleSeries = this.chart.addSeries(CandlestickSeries, {
       upColor: bullBody,
       downColor: bearBody,
       borderVisible: this.currentSettings.candleBorderVisible,
-      borderUpColor: this.currentSettings.bullishBorderColor,
-      borderDownColor: this.currentSettings.bearishBorderColor,
+      borderUpColor: bullBorderHex,
+      borderDownColor: bearBorderHex,
       wickVisible: this.currentSettings.candleWickVisible,
-      wickUpColor: this.currentSettings.bullishWickColor,
-      wickDownColor: this.currentSettings.bearishWickColor,
+      wickUpColor: bullWickHex,
+      wickDownColor: bearWickHex,
       priceLineVisible: false,
       priceLineSource: PriceLineSource.LastBar,
       priceLineWidth: 1,
@@ -1161,7 +1199,8 @@ export class CandlestickChartController {
           a.high !== b.high ||
           a.low !== b.low ||
           a.close !== b.close ||
-          a.volume !== b.volume
+          a.volume !== b.volume ||
+          a.isComplete !== b.isComplete
         ) {
           diffCount += 1;
           diffIndex = i;
@@ -1338,32 +1377,46 @@ export class CandlestickChartController {
     const lastCandle = hasCandleData
       ? pipeline.candleData[pipeline.candleData.length - 1]
       : null;
+    const prevLastCandle =
+      hasCandleData && pipeline.candleData.length >= 2
+        ? pipeline.candleData[pipeline.candleData.length - 2]
+        : null;
     const isRenkoMode = this.activeChartType === 'renko';
-    const candlePriceLineColor =
-      lastCandle && lastCandle.close >= lastCandle.open
-        ? isRenkoMode
-          ? this.currentSettings.renkoBullishColor || this.currentSettings.bullishColor
-          : this.currentSettings.bullishColor
-        : isRenkoMode
-          ? this.currentSettings.renkoBearishColor || this.currentSettings.bearishColor
-          : this.currentSettings.bearishColor;
+    const bullHex = this.currentSettings.bullishColor;
+    const bearHex = this.currentSettings.bearishColor;
+    const bullBorderHex = this.currentSettings.bullishBorderColor;
+    const bearBorderHex = this.currentSettings.bearishBorderColor;
+    const bullWickHex = this.currentSettings.bullishWickColor;
+    const bearWickHex = this.currentSettings.bearishWickColor;
+    const isLastCandleBullish =
+      lastCandle !== null
+        ? this.currentSettings.colorBarsBasedOnPreviousClose && prevLastCandle && !isRenkoMode
+          ? lastCandle.close >= prevLastCandle.close
+          : lastCandle.close >= lastCandle.open
+        : false;
+    const candlePriceLineColor = isLastCandleBullish
+      ? isRenkoMode
+        ? this.currentSettings.renkoBullishColor || bullHex
+        : bullHex
+      : isRenkoMode
+        ? this.currentSettings.renkoBearishColor || bearHex
+        : bearHex;
+    (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = candlePriceLineColor;
 
     const isFootprintMode = this.activeChartType === 'footprint';
     const bullBody = isFootprintMode
       ? 'rgba(0, 0, 0, 0)'
       : this.currentSettings.candleBodyVisible
-        ? hexToRgba(
-            this.currentSettings.bullishColor,
-            this.currentSettings.bullishColorOpacity,
-          )
+        ? this.currentSettings.bullishColorOpacity >= 0.999
+          ? bullHex
+          : hexToRgba(bullHex, this.currentSettings.bullishColorOpacity)
         : 'rgba(0, 0, 0, 0)';
     const bearBody = isFootprintMode
       ? 'rgba(0, 0, 0, 0)'
       : this.currentSettings.candleBodyVisible
-        ? hexToRgba(
-            this.currentSettings.bearishColor,
-            this.currentSettings.bearishColorOpacity,
-          )
+        ? this.currentSettings.bearishColorOpacity >= 0.999
+          ? bearHex
+          : hexToRgba(bearHex, this.currentSettings.bearishColorOpacity)
         : 'rgba(0, 0, 0, 0)';
 
     this.candleSeries.applyOptions({
@@ -1371,19 +1424,11 @@ export class CandlestickChartController {
       upColor: bullBody,
       downColor: bearBody,
       borderVisible: !isFootprintMode && this.currentSettings.candleBorderVisible,
-      borderUpColor: isFootprintMode
-        ? 'rgba(0, 0, 0, 0)'
-        : this.currentSettings.bullishBorderColor,
-      borderDownColor: isFootprintMode
-        ? 'rgba(0, 0, 0, 0)'
-        : this.currentSettings.bearishBorderColor,
+      borderUpColor: isFootprintMode ? 'rgba(0, 0, 0, 0)' : bullBorderHex,
+      borderDownColor: isFootprintMode ? 'rgba(0, 0, 0, 0)' : bearBorderHex,
       wickVisible: !isFootprintMode && this.currentSettings.candleWickVisible,
-      wickUpColor: isFootprintMode
-        ? 'rgba(0, 0, 0, 0)'
-        : this.currentSettings.bullishWickColor,
-      wickDownColor: isFootprintMode
-        ? 'rgba(0, 0, 0, 0)'
-        : this.currentSettings.bearishWickColor,
+      wickUpColor: isFootprintMode ? 'rgba(0, 0, 0, 0)' : bullWickHex,
+      wickDownColor: isFootprintMode ? 'rgba(0, 0, 0, 0)' : bearWickHex,
       priceLineVisible: hasCandleData && this.currentSettings.showCurrentPriceLine,
       lastValueVisible: hasCandleData && this.currentSettings.showCurrentPriceLine,
       priceLineColor: candlePriceLineColor,
@@ -1608,11 +1653,19 @@ export class CandlestickChartController {
         }
       }
       const delta = nextAnchorIdx - prevAnchorIdx;
+      const tailDelta = renderedCount - prevRenderedCount - delta;
       if (delta !== 0 || renderedCount !== prevRenderedCount) {
         let nextFrom = prevRange.from + delta;
         let nextTo = prevRange.to + delta;
         const prevSpan = Math.max(5, prevRange.to - prevRange.from);
         const wasNearLiveTail = prevRange.to >= Math.max(0, prevRenderedCount - 5);
+        // When user is viewing the live right edge and new bars arrive at the right tail
+        // (e.g. SWR/IndexedDB catch-up, reconnect gap-heal, or rollover), advance the viewport
+        // by tailDelta so the active live candle stays cleanly in view instead of clipping under the price axis!
+        if (wasNearLiveTail && tailDelta > 0) {
+          nextFrom += tailDelta;
+          nextTo += tailDelta;
+        }
         const maxPreserveRightEdge =
           renderedCount - 1 + Math.max(DEFAULT_RIGHT_OFFSET_BARS + 12, Math.min(72, prevSpan * 0.32));
         if (wasNearLiveTail && nextTo > maxPreserveRightEdge) {
@@ -1642,32 +1695,44 @@ export class CandlestickChartController {
     borderColor: string;
     textColor: string;
   } {
-    if (this.appTheme === 'light') {
-      return {
-        backgroundColor: TRADINGVIEW_LIGHT_THEME.backgroundColor,
-        gridBaseHex: TRADINGVIEW_LIGHT_THEME.gridBaseHex,
-        borderColor: TRADINGVIEW_LIGHT_THEME.borderColor,
-        textColor: TRADINGVIEW_LIGHT_THEME.textColor,
-      };
-    }
-    if (this.appTheme === 'midnight') {
-      return {
-        backgroundColor: TRADINGVIEW_MIDNIGHT_THEME.backgroundColor,
-        gridBaseHex: TRADINGVIEW_MIDNIGHT_THEME.gridBaseHex,
-        borderColor: TRADINGVIEW_MIDNIGHT_THEME.borderColor,
-        textColor: TRADINGVIEW_MIDNIGHT_THEME.textColor,
-      };
-    }
+    const themeDefaults =
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME
+          : TRADINGVIEW_DARK_THEME;
+
     const rawBg = this.currentSettings.backgroundColor;
-    const cleanBg =
-      !rawBg || rawBg.toLowerCase() === '#ffffff'
-        ? TRADINGVIEW_DARK_THEME.backgroundColor
-        : rawBg;
+    const rawBgLower = rawBg ? rawBg.trim().toLowerCase() : '';
+    const isDefaultBg =
+      !rawBgLower ||
+      rawBgLower === DEFAULT_CHART_SETTINGS.backgroundColor.toLowerCase() ||
+      (this.appTheme !== 'light' && rawBgLower === '#ffffff');
+    const cleanBg = isDefaultBg ? themeDefaults.backgroundColor : rawBg;
+
+    const rawGrid = this.currentSettings.gridColor;
+    const rawGridLower = rawGrid ? rawGrid.trim().toLowerCase() : '';
+    const isDefaultGrid =
+      !rawGridLower || rawGridLower === DEFAULT_CHART_SETTINGS.gridColor.toLowerCase();
+    const cleanGrid = isDefaultGrid ? themeDefaults.gridBaseHex : rawGrid;
+
+    const rawBorder = this.currentSettings.scaleLineColor;
+    const rawBorderLower = rawBorder ? rawBorder.trim().toLowerCase() : '';
+    const isDefaultBorder =
+      !rawBorderLower || rawBorderLower === DEFAULT_CHART_SETTINGS.scaleLineColor.toLowerCase();
+    const cleanBorder = isDefaultBorder ? themeDefaults.borderColor : rawBorder;
+
+    const rawText = this.currentSettings.scaleTextColor;
+    const rawTextLower = rawText ? rawText.trim().toLowerCase() : '';
+    const isDefaultText =
+      !rawTextLower || rawTextLower === DEFAULT_CHART_SETTINGS.scaleTextColor.toLowerCase();
+    const cleanText = isDefaultText ? themeDefaults.textColor : rawText;
+
     return {
       backgroundColor: cleanBg,
-      gridBaseHex: this.currentSettings.gridColor || TRADINGVIEW_DARK_THEME.gridBaseHex,
-      borderColor: this.currentSettings.scaleLineColor || TRADINGVIEW_DARK_THEME.borderColor,
-      textColor: this.currentSettings.scaleTextColor || TRADINGVIEW_DARK_THEME.textColor,
+      gridBaseHex: cleanGrid,
+      borderColor: cleanBorder,
+      textColor: cleanText,
     };
   }
 
@@ -2004,6 +2069,9 @@ export class CandlestickChartController {
     if (showVol && volumeData && volumeData.length > 0) {
       const volSeries = this.ensureVolumeSeries();
       volSeries?.applyOptions({ visible: true });
+      this.chart.priceScale('volume').applyOptions({
+        scaleMargins: VOLUME_PRICE_SCALE_MARGINS,
+      });
       volSeries?.setData(volumeData);
     } else if (this.volumeSeries) {
       try {
@@ -2017,7 +2085,7 @@ export class CandlestickChartController {
     const rawBottom = this.currentSettings.scaleMarginBottom ?? 0.08;
     const topMargin = Math.max(0.04, Math.min(0.45, rawTop > 1 ? rawTop / 100 : rawTop));
     const baseBottom = Math.max(0.04, Math.min(0.45, rawBottom > 1 ? rawBottom / 100 : rawBottom));
-    const bottomMargin = showVol ? Math.max(baseBottom, 0.18) : baseBottom;
+    const bottomMargin = showVol ? Math.max(baseBottom, 0.22) : baseBottom;
     const margins = { top: topMargin, bottom: bottomMargin };
     this.chart.priceScale('right').applyOptions({ scaleMargins: margins });
     if (
@@ -2059,7 +2127,22 @@ export class CandlestickChartController {
       return;
     }
     const palette = this.resolveThemePalette();
-    const gridColor = hexToRgba(palette.gridBaseHex, this.currentSettings.gridOpacity);
+    const effectiveGridOpacity =
+      this.appTheme === 'light'
+        ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
+        : this.currentSettings.gridOpacity;
+    const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
+    const effectiveCrosshairColor =
+      this.appTheme === 'light' &&
+      this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+        ? TRADINGVIEW_LIGHT_THEME.crosshairColor
+        : this.currentSettings.crosshairColor;
+    const effectiveCrosshairLabelBg =
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME.crosshairLabelBg
+        : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
+    const effectivePaneSeparator =
+      this.appTheme === 'light' ? TRADINGVIEW_LIGHT_THEME.separatorColor : '#2B2B43';
     this.chart.applyOptions({
       layout: {
         attributionLogo: false,
@@ -2068,6 +2151,11 @@ export class CandlestickChartController {
           color: palette.backgroundColor,
         },
         textColor: palette.textColor,
+        panes: {
+          enableResize: true,
+          separatorColor: effectivePaneSeparator,
+          separatorHoverColor: 'rgba(178, 181, 189, 0.4)',
+        },
       },
       grid: {
         vertLines: {
@@ -2078,6 +2166,19 @@ export class CandlestickChartController {
           color: gridColor,
           visible: this.currentSettings.showGrid && this.currentSettings.showHorizontalGrid,
         },
+      },
+      crosshair: {
+        vertLine: {
+          color: effectiveCrosshairColor,
+          labelBackgroundColor: effectiveCrosshairLabelBg,
+        },
+        horzLine: {
+          color: effectiveCrosshairColor,
+          labelBackgroundColor: effectiveCrosshairLabelBg,
+        },
+      },
+      leftPriceScale: {
+        borderColor: palette.borderColor,
       },
       rightPriceScale: {
         borderColor: palette.borderColor,
@@ -6006,11 +6107,17 @@ export class CandlestickChartController {
           ? effectiveCandle.close >= prevCandleForColor.close
           : effectiveCandle.close >= effectiveCandle.open;
       this.legendMapBySec.set(timeSec, computeOhlcLegendFromCandle(effectiveCandle));
+      const liveBullHex = this.currentSettings.bullishColor;
+      const liveBearHex = this.currentSettings.bearishColor;
       const bullBodyColor = this.currentSettings.candleBodyVisible
-        ? hexToRgba(this.currentSettings.bullishColor, this.currentSettings.bullishColorOpacity)
+        ? this.currentSettings.bullishColorOpacity >= 0.999
+          ? liveBullHex
+          : hexToRgba(liveBullHex, this.currentSettings.bullishColorOpacity)
         : 'rgba(0, 0, 0, 0)';
       const bearBodyColor = this.currentSettings.candleBodyVisible
-        ? hexToRgba(this.currentSettings.bearishColor, this.currentSettings.bearishColorOpacity)
+        ? this.currentSettings.bearishColorOpacity >= 0.999
+          ? liveBearHex
+          : hexToRgba(liveBearHex, this.currentSettings.bearishColorOpacity)
         : 'rgba(0, 0, 0, 0)';
       let liveVolColor: string | undefined;
       let liveWidthScale: number | undefined;
@@ -6038,9 +6145,7 @@ export class CandlestickChartController {
               ? 1.0
               : 0.5;
         const alpha = meanVol <= 0 ? 1.0 : Math.max(0.16, Math.min(1, 0.2 + ratio * 0.45));
-        const baseHex = isBullish
-          ? this.currentSettings.bullishColor
-          : this.currentSettings.bearishColor;
+        const baseHex = isBullish ? liveBullHex : liveBearHex;
         const baseOpacity = isBullish
           ? this.currentSettings.bullishColorOpacity
           : this.currentSettings.bearishColorOpacity;
@@ -6056,9 +6161,7 @@ export class CandlestickChartController {
       this.runTrackedRangeMutation(
         existingIdx >= 0 ? 'controller.updateCandle.existing' : 'controller.updateCandle.newBar',
         () => {
-          const nextPriceLineColor = isBullish
-            ? this.currentSettings.bullishColor
-            : this.currentSettings.bearishColor;
+          const nextPriceLineColor = isBullish ? liveBullHex : liveBearHex;
           if ((this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor !== nextPriceLineColor) {
             (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = nextPriceLineColor;
             this.candleSeries!.applyOptions({
@@ -6520,13 +6623,35 @@ export class CandlestickChartController {
     this.currentSettings = sanitizeChartSettings(settings, this.currentSettings);
 
     const palette = this.resolveThemePalette();
-    const gridColor = hexToRgba(palette.gridBaseHex, this.currentSettings.gridOpacity);
-    const effectiveScaleTextColor =
-      this.appTheme === 'dark' ? this.currentSettings.scaleTextColor : palette.textColor;
-    const effectiveScaleLineColor =
-      this.appTheme === 'dark' ? this.currentSettings.scaleLineColor : palette.borderColor;
+    const effectiveGridOpacity =
+      this.appTheme === 'light'
+        ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
+        : this.currentSettings.gridOpacity;
+    const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
+    const effectiveScaleTextColor = palette.textColor;
+    const effectiveScaleLineColor = palette.borderColor;
+    const effectiveCrosshairColor =
+      this.appTheme === 'light' &&
+      this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+        ? TRADINGVIEW_LIGHT_THEME.crosshairColor
+        : this.appTheme === 'midnight' &&
+            this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+          ? TRADINGVIEW_MIDNIGHT_THEME.crosshairColor
+          : this.currentSettings.crosshairColor;
+    const effectiveCrosshairLabelBg =
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME.crosshairLabelBg
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME.crosshairLabelBg
+          : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
+    const effectivePaneSeparator =
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME.separatorColor
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME.separatorColor
+          : TRADINGVIEW_DARK_THEME.separatorColor;
     const lwcBackground =
-      this.appTheme === 'dark' && this.currentSettings.backgroundType === 'gradient'
+      this.currentSettings.backgroundType === 'gradient'
         ? {
             type: ColorType.VerticalGradient as const,
             topColor: this.currentSettings.backgroundGradientTopColor,
@@ -6560,11 +6685,11 @@ export class CandlestickChartController {
         attributionLogo: false,
         background: lwcBackground,
         textColor: effectiveScaleTextColor,
-        fontFamily: "'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif",
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
         fontSize: this.currentSettings.scaleTextSize,
         panes: {
           enableResize: true,
-          separatorColor: '#2B2B43',
+          separatorColor: effectivePaneSeparator,
           separatorHoverColor: 'rgba(178, 181, 189, 0.4)',
         },
       },
@@ -6588,15 +6713,17 @@ export class CandlestickChartController {
           visible: this.currentSettings.showCrosshair,
           labelVisible:
             this.currentSettings.showCrosshair && this.currentSettings.crosshairLabelsVisible,
-          color: this.currentSettings.crosshairColor,
+          color: effectiveCrosshairColor,
           style: crosshairStyle,
+          labelBackgroundColor: effectiveCrosshairLabelBg,
         },
         horzLine: {
           visible: this.currentSettings.showCrosshair,
           labelVisible:
             this.currentSettings.showCrosshair && this.currentSettings.crosshairLabelsVisible,
-          color: this.currentSettings.crosshairColor,
+          color: effectiveCrosshairColor,
           style: crosshairStyle,
+          labelBackgroundColor: effectiveCrosshairLabelBg,
         },
       },
       leftPriceScale: {
@@ -6615,7 +6742,7 @@ export class CandlestickChartController {
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },
@@ -6635,7 +6762,7 @@ export class CandlestickChartController {
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
-            ? Math.max(0.18, this.currentSettings.scaleMarginBottom)
+            ? Math.max(0.22, this.currentSettings.scaleMarginBottom)
             : this.currentSettings.scaleMarginBottom,
         },
       },

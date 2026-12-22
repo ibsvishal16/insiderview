@@ -164,13 +164,13 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   },
   {
     id: 'footprint_orderflow',
-    title: 'Footprint Clusters, Imbalance & Volume Bubbles',
-    phrases: ['footprint chart', 'volume bubbles', 'delta divergence'],
-    keywords: ['footprint', 'imbalance', 'cluster', 'bubbles', 'bid', 'ask', 'auction', 'orderflow'],
+    title: 'Footprint Clusters, Imbalance & Delta Divergence',
+    phrases: ['footprint chart', 'delta divergence', 'stacked imbalance'],
+    keywords: ['footprint', 'imbalance', 'cluster', 'bid', 'ask', 'auction', 'orderflow'],
     answer:
       '**Footprint & Orderflow Suite Guide:**\n' +
       '• Top toolbar → Chart Type **`Footprint`** select karein aur zoom in karein taaki har price level par **Bid × Ask** volume, **POC**, aur **Stacked Imbalances (300%+)** clearly dikhein.\n' +
-      '• **Indicators** mein orderflow overlays bhi available hain: **Volume Bubbles** aur **Delta Divergence (`DIV ↑/↓`)**.',
+      '• **Indicators** mein orderflow overlay **Delta Divergence (`DIV ↑/↓`)** aur **CVD** bhi available hain.',
     followUps: ['Volume Profile, Delta Profile & VWAP kya hai?', 'Chart & Bar Types (Renko/UniRenko) guide'],
   },
   {
@@ -427,7 +427,7 @@ export function answerOfflineInsiderviewQuestion(
       reply:
         `**Live Chart Structure Analysis (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})**\n` +
         `${chartCtx.liveSnapshotText}${posLine}\n\n` +
-        '• **Actionable Note:** Swing High/Low ke paas Volume Bubbles split ring aur Footprint stacked imbalance confirm karke entry lein. Deeper visual candle-pattern review ke liye **Gemini API** mode me **"Analyze Chart"** click karein.',
+        '• **Actionable Note:** Swing High/Low ke paas Footprint stacked imbalance aur Delta Divergence confirm karke entry lein. Deeper visual candle-pattern review ke liye **Gemini API** mode me **"Analyze Chart"** click karein.',
       followUps: ['Plan entry and exit', 'Rate my current setup', 'Review my Trading Journal performance'],
     };
   }

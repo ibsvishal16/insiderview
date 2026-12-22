@@ -1,7 +1,8 @@
 import React, { memo, useEffect, useRef } from 'react';
 import type { CandlestickChartController } from '../chart-engine/CandlestickChartController';
+import { getMarketPeriodKeys, type PeriodMarketMode } from '../chart-engine/period-separators';
 import type { CanonicalCandle } from '../types/market';
-import { getForexNyTradingDayStartMs, isForexNyInstrument } from '../utils/timeframe';
+import { getNominalTimeframeDurationSec, isForexNyInstrument } from '../utils/timeframe';
 import {
   DEFAULT_MOBILE_VP_CONFIG,
   type MobileVolumeProfileConfig,
@@ -118,17 +119,10 @@ export function getMobileVpSessionBucketKey(
   period: 'day' | 'week',
   sessionMode: 'ist' | 'forex_ny' | 'utc',
 ): number {
-  if (period === 'day' && sessionMode === 'forex_ny') {
-    return getForexNyTradingDayStartMs(openTimeMs);
-  }
-  const offsetMs = sessionMode === 'ist' ? 5.5 * 3_600_000 : 0;
-  const shifted = openTimeMs + offsetMs;
-  if (period === 'week') {
-    const WEEK_MS = 604_800_000;
-    const MON_OFFSET_MS = 4 * 86_400_000;
-    return Math.floor((shifted - MON_OFFSET_MS) / WEEK_MS);
-  }
-  return Math.floor(shifted / 86_400_000);
+  const mode: PeriodMarketMode =
+    sessionMode === 'forex_ny' ? 'FOREX_NY' : sessionMode === 'ist' ? 'INDIA_IST' : 'CRYPTO_UTC';
+  const keys = getMarketPeriodKeys(openTimeMs, mode);
+  return period === 'week' ? keys.weekKey : keys.dayKey;
 }
 
 interface SessionGroupComputed {
@@ -147,6 +141,29 @@ interface CachedViewportCompute {
   visibleStats: ProfileBinStats | null;
   dayGroups: SessionGroupComputed[];
   weekGroups: SessionGroupComputed[];
+}
+
+function expandSliceToPeriodBounds(
+  barList: readonly CanonicalCandle[],
+  fromIdx: number,
+  toIdx: number,
+  period: 'day' | 'week',
+  sessionMode: 'ist' | 'forex_ny' | 'utc',
+): readonly CanonicalCandle[] {
+  let start = fromIdx;
+  let end = toIdx;
+  const firstKey = getMobileVpSessionBucketKey(barList[start].openTimeMs, period, sessionMode);
+  const lastKey = getMobileVpSessionBucketKey(barList[end].openTimeMs, period, sessionMode);
+  while (start > 0 && getMobileVpSessionBucketKey(barList[start - 1].openTimeMs, period, sessionMode) === firstKey) {
+    start -= 1;
+  }
+  while (
+    end < barList.length - 1 &&
+    getMobileVpSessionBucketKey(barList[end + 1].openTimeMs, period, sessionMode) === lastKey
+  ) {
+    end += 1;
+  }
+  return barList.slice(start, end + 1);
 }
 
 function buildSessionGroups(
@@ -198,7 +215,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
     const rafIdRef = useRef<number | null>(null);
 
     const anyEnabled =
-      config.vrvp || config.svp || config.vdp || config.tpo;
+      config.vrvp || config.svp || config.pvp || config.vdp || config.tpo;
 
     const latestPropsRef = useRef({
       controller,
@@ -290,7 +307,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
           : 'utc';
       const firstVisible = barList[fromIdx];
       const lastVisible = barList[toIdx];
-      const activeKey = `${cfg.vrvp ? 1 : 0}${cfg.svp ? 1 : 0}${cfg.vdp ? 1 : 0}${cfg.tpo ? 1 : 0}`;
+      const activeKey = `${cfg.vrvp ? 1 : 0}${cfg.svp ? 1 : 0}${cfg.pvp ? 1 : 0}${cfg.vdp ? 1 : 0}${cfg.tpo ? 1 : 0}`;
       const seriesKey = `${barList[0]?.instrumentId ?? ''}:${barList[0]?.timeframe ?? ''}`;
       const structuralSig = `${seriesKey}:${fromIdx}:${toIdx}:${barList.length}:${sessionMode}:${activeKey}:${firstVisible?.openTimeMs ?? 0}:${lastVisible.openTimeMs}`;
       const safeLastClose = Number.isFinite(lastVisible.close) ? lastVisible.close.toFixed(4) : '0';
@@ -307,11 +324,29 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       ) {
         const visibleSlice = barList.slice(fromIdx, toIdx + 1);
         const visibleStats = cfg.vrvp || cfg.vdp ? computeProfileBins(visibleSlice, 34, 'volume') : null;
+        const barTfSec = getNominalTimeframeDurationSec(barList[0]?.timeframe ?? '15m') ?? 900;
+        const allowDayProfiles = barTfSec < 86_400;
+        const allowWeekProfiles = barTfSec < 604_800;
         const dayGroups =
-          cfg.svp || cfg.tpo
-            ? buildSessionGroups(visibleSlice, 'day', sessionMode, cfg.svp, cfg.tpo)
+          (cfg.svp || cfg.tpo) && allowDayProfiles
+            ? buildSessionGroups(
+                expandSliceToPeriodBounds(barList, fromIdx, toIdx, 'day', sessionMode),
+                'day',
+                sessionMode,
+                cfg.svp,
+                cfg.tpo,
+              )
             : [];
-        const weekGroups: SessionGroupComputed[] = [];
+        const weekGroups: SessionGroupComputed[] =
+          cfg.pvp && allowWeekProfiles
+            ? buildSessionGroups(
+                expandSliceToPeriodBounds(barList, fromIdx, toIdx, 'week', sessionMode),
+                'week',
+                sessionMode,
+                true,
+                false,
+              )
+            : [];
         computed = {
           sig,
           structuralSig,
@@ -364,7 +399,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
         maxWidthPx: number,
         spanStartX: number,
         spanEndX: number,
-        styleMode: 'volume' | 'delta' | 'tpo',
+        styleMode: 'volume' | 'periodic' | 'delta' | 'tpo',
         showLabels: boolean,
       ) => {
         const pocPrice = stats.minPrice + (stats.pocIdx + 0.5) * stats.step;
@@ -381,9 +416,11 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
           ctx.fillStyle =
             styleMode === 'delta'
               ? 'rgba(168, 85, 247, 0.045)'
-              : styleMode === 'tpo'
-                ? 'rgba(20, 184, 166, 0.055)'
-                : 'rgba(59, 130, 246, 0.055)';
+              : styleMode === 'periodic'
+                ? 'rgba(168, 85, 247, 0.06)'
+                : styleMode === 'tpo'
+                  ? 'rgba(20, 184, 166, 0.055)'
+                  : 'rgba(59, 130, 246, 0.055)';
           ctx.fillRect(
             clampedSpanStart,
             Math.min(vahY, valY),
@@ -455,7 +492,12 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
 
         // VAH & VAL lines
         ctx.save();
-        ctx.strokeStyle = styleMode === 'tpo' ? 'rgba(45,212,191,0.65)' : 'rgba(96,165,250,0.65)';
+        ctx.strokeStyle =
+          styleMode === 'tpo'
+            ? 'rgba(45,212,191,0.65)'
+            : styleMode === 'periodic'
+              ? 'rgba(168,85,247,0.72)'
+              : 'rgba(96,165,250,0.65)';
         ctx.lineWidth = 1;
         ctx.setLineDash([3, 3]);
         if (vahY !== null && vahY >= plotTop && vahY <= plotBottom) {
@@ -524,7 +566,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
 
       const drawSessionList = (
         groups: readonly SessionGroupComputed[],
-        styleMode: 'volume' | 'tpo',
+        styleMode: 'volume' | 'periodic' | 'tpo',
       ) => {
         for (let idx = 0; idx < groups.length; idx += 1) {
           const grp = groups[idx];
@@ -560,6 +602,7 @@ export const MobileVolumeProfileOverlay: React.FC<MobileVolumeProfileOverlayProp
       };
 
       if (cfg.svp) drawSessionList(computed.dayGroups, 'volume');
+      if (cfg.pvp) drawSessionList(computed.weekGroups, 'periodic');
       if (cfg.tpo) drawSessionList(computed.dayGroups, 'tpo');
 
       ctx.restore();

@@ -1346,10 +1346,20 @@ export async function handleWorkerRequest(
     const symbol = (url.searchParams.get('symbol') || 'XAUUSD').trim().toUpperCase();
     const pair = url.searchParams.get('pair') || undefined;
     const isNse = provider === 'FYERS' || provider === 'NSE';
-    const requestedInterval = Number(url.searchParams.get('intervalMs') || (isNse ? '1500' : '400'));
-    const baseIntervalMs = Math.max(isNse ? 1_200 : 350, Math.min(3_000, Number.isFinite(requestedInterval) ? requestedInterval : 400));
+    // Non-Swissquote Dukascopy commodities (USOIL / UKOIL) hit freeserv.dukascopy.com interval=TICK;
+    // throttle SSE interval >= 2.5s so live viewing never trips Dukascopy HTTP 429 rate-limits.
+    const isDukascopyTickCommodity =
+      (provider === 'EXNESS_API' || provider === 'FOREX') && (symbol === 'USOIL' || symbol === 'UKOIL');
+    const minStreamIntervalMs = isDukascopyTickCommodity ? 2_500 : isNse ? 1_200 : 350;
+    const requestedInterval = Number(
+      url.searchParams.get('intervalMs') || (isDukascopyTickCommodity ? '2500' : isNse ? '1500' : '400'),
+    );
+    const baseIntervalMs = Math.max(
+      minStreamIntervalMs,
+      Math.min(5_000, Number.isFinite(requestedInterval) ? requestedInterval : minStreamIntervalMs),
+    );
     // Stay safely inside Cloudflare Free Tier 50-subrequest limit per invocation (each quote = 1 subrequest for Swissquote/Yahoo)
-    const maxTicks = isNse ? 18 : 36;
+    const maxTicks = isDukascopyTickCommodity ? 12 : isNse ? 18 : 36;
     const encoder = new TextEncoder();
 
     const stream = new ReadableStream<Uint8Array>({

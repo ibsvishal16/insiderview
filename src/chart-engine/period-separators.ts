@@ -6,21 +6,46 @@ import {
 
 export type PeriodMarketMode = 'CRYPTO_UTC' | 'FOREX_NY' | 'INDIA_IST';
 export type PeriodMarketContext = CandleCountdownMarketContext | string | null | undefined;
+export type PeriodAlignmentOverride = 'auto' | 'utc' | 'ny' | 'ist';
+
+export function resolveEffectivePeriodMarketMode(
+  alignment: PeriodAlignmentOverride | undefined,
+  marketContext?: PeriodMarketContext | PeriodMarketMode,
+): PeriodMarketMode {
+  if (alignment === 'utc') return 'CRYPTO_UTC';
+  if (alignment === 'ny') return 'FOREX_NY';
+  if (alignment === 'ist') return 'INDIA_IST';
+  return resolvePeriodMarketMode(marketContext);
+}
 
 export interface VerticalSeparatorRenderItem {
   id: string;
   timeMs: number;
   x: number;
-  kind: 'day' | 'week' | 'month';
+  kind: 'day' | 'week' | 'month' | 'year';
   label: string;
   color: string;
   dashArray: string;
   strokeWidth: number;
 }
 
+export type PeriodLevelKind =
+  | 'DO'
+  | 'WO'
+  | 'MO'
+  | 'YO'
+  | 'PDH'
+  | 'PDL'
+  | 'PWH'
+  | 'PWL'
+  | 'PMH'
+  | 'PML'
+  | 'PYH'
+  | 'PYL';
+
 export interface PeriodOpenLevelRenderItem {
   id: string;
-  kind: 'DO' | 'WO' | 'MO';
+  kind: PeriodLevelKind;
   label: string;
   price: number;
   priceText: string;
@@ -48,6 +73,21 @@ export interface PeriodAnchorOpens {
   monthOpen?: number;
   monthOpenTimeSec?: number;
   monthKey?: number;
+  yearOpen?: number;
+  yearOpenTimeSec?: number;
+  yearKey?: number;
+  prevDayHigh?: number;
+  prevDayLow?: number;
+  prevDayTimeSec?: number;
+  prevWeekHigh?: number;
+  prevWeekLow?: number;
+  prevWeekTimeSec?: number;
+  prevMonthHigh?: number;
+  prevMonthLow?: number;
+  prevMonthTimeSec?: number;
+  prevYearHigh?: number;
+  prevYearLow?: number;
+  prevYearTimeSec?: number;
   marketMode?: PeriodMarketMode;
 }
 
@@ -66,6 +106,8 @@ export interface PeriodBoundaryEntry {
   openTimeMs: number;
   timeSec: number;
   openPrice: number;
+  highPrice: number;
+  lowPrice: number;
   dayKey: number;
   weekKey: number;
   monthKey: number;
@@ -76,6 +118,7 @@ export interface PeriodBoundaryEntry {
   dayLabel: string;
   weekLabel: string;
   monthLabel: string;
+  yearLabel: string;
 }
 
 export interface PeriodBoundaryIndex {
@@ -83,11 +126,14 @@ export interface PeriodBoundaryIndex {
   firstMs: number;
   lastMs: number;
   lastOpen: number;
+  lastHigh: number;
+  lastLow: number;
   mode: PeriodMarketMode;
   latestKeys: PeriodKeys;
   dayBoundaries: PeriodBoundaryEntry[];
   weekBoundaries: PeriodBoundaryEntry[];
   monthBoundaries: PeriodBoundaryEntry[];
+  yearBoundaries: PeriodBoundaryEntry[];
 }
 
 const DAY_MS = 86_400_000;
@@ -253,11 +299,13 @@ function formatBoundaryLabels(keys: PeriodKeys): {
   dayLabel: string;
   weekLabel: string;
   monthLabel: string;
+  yearLabel: string;
 } {
   return {
     dayLabel: `${DAY_NAMES_MON0[keys.dowMon0]} ${keys.day}`,
     weekLabel: `Week ${keys.day} ${MONTH_NAMES[keys.month]}`,
     monthLabel: `${MONTH_NAMES[keys.month]} ${keys.year}`,
+    yearLabel: `${keys.year}`,
   };
 }
 
@@ -288,17 +336,19 @@ function isNaturalPeriodStart(
   timeMs: number,
   keys: PeriodKeys,
   mode: PeriodMarketMode,
-  kind: 'day' | 'week' | 'month',
+  kind: 'day' | 'week' | 'month' | 'year',
   timeframe: string,
 ): boolean {
   if (isDailyOrHigherTimeframe(timeframe)) {
     if (kind === 'day') return true;
     if (kind === 'week') return keys.dowMon0 === 0;
+    if (kind === 'year') return keys.month === 0 && keys.day <= 3;
     return keys.day === 1;
   }
   const dayStart = isNaturalDayStart(timeMs, mode);
   if (kind === 'day') return dayStart;
   if (kind === 'week') return keys.dowMon0 === 0 && dayStart;
+  if (kind === 'year') return keys.month === 0 && keys.day <= 3 && dayStart;
   return keys.day === 1 && dayStart;
 }
 
@@ -321,6 +371,8 @@ export function getOrBuildPeriodBoundaryIndex(
   const firstMs = first?.openTimeMs ?? NaN;
   const lastMs = last?.openTimeMs ?? NaN;
   const lastOpen = last?.open ?? NaN;
+  const lastHigh = last?.high ?? NaN;
+  const lastLow = last?.low ?? NaN;
 
   let perModeMap = PERIOD_BOUNDARY_CACHE.get(candles);
   const cached = perModeMap?.get(mode);
@@ -329,7 +381,9 @@ export function getOrBuildPeriodBoundaryIndex(
     cached.length === candles.length &&
     cached.firstMs === firstMs &&
     cached.lastMs === lastMs &&
-    cached.lastOpen === lastOpen
+    cached.lastOpen === lastOpen &&
+    cached.lastHigh === lastHigh &&
+    cached.lastLow === lastLow
   ) {
     return cached;
   }
@@ -337,11 +391,43 @@ export function getOrBuildPeriodBoundaryIndex(
   const dayBoundaries: PeriodBoundaryEntry[] = [];
   const weekBoundaries: PeriodBoundaryEntry[] = [];
   const monthBoundaries: PeriodBoundaryEntry[] = [];
+  const yearBoundaries: PeriodBoundaryEntry[] = [];
 
   let prevDayKey = Number.NaN;
   let prevWeekKey = Number.NaN;
   let prevMonthKey = Number.NaN;
+  let prevYear = Number.NaN;
+  let curDayEntry: PeriodBoundaryEntry | null = null;
+  let curWeekEntry: PeriodBoundaryEntry | null = null;
+  let curMonthEntry: PeriodBoundaryEntry | null = null;
+  let curYearEntry: PeriodBoundaryEntry | null = null;
   let latestKeys: PeriodKeys | null = null;
+
+  const makeEntry = (
+    idx: number,
+    tMs: number,
+    c: CanonicalCandle,
+    keys: PeriodKeys,
+    labels: ReturnType<typeof formatBoundaryLabels>,
+  ): PeriodBoundaryEntry => ({
+    index: idx,
+    openTimeMs: tMs,
+    timeSec: Math.floor(tMs / 1000),
+    openPrice: c.open,
+    highPrice: Number.isFinite(c.high) ? c.high : c.open,
+    lowPrice: Number.isFinite(c.low) ? c.low : c.open,
+    dayKey: keys.dayKey,
+    weekKey: keys.weekKey,
+    monthKey: keys.monthKey,
+    year: keys.year,
+    month: keys.month,
+    day: keys.day,
+    dowMon0: keys.dowMon0,
+    dayLabel: labels.dayLabel,
+    weekLabel: labels.weekLabel,
+    monthLabel: labels.monthLabel,
+    yearLabel: labels.yearLabel,
+  });
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
@@ -354,33 +440,51 @@ export function getOrBuildPeriodBoundaryIndex(
     const isNewDay = isFirst || keys.dayKey !== prevDayKey;
     const isNewWeek = isFirst || keys.weekKey !== prevWeekKey;
     const isNewMonth = isFirst || keys.monthKey !== prevMonthKey;
+    const isNewYear = isFirst || keys.year !== prevYear;
 
-    if (isNewDay || isNewWeek || isNewMonth) {
+    if (isNewDay || isNewWeek || isNewMonth || isNewYear) {
       const labels = formatBoundaryLabels(keys);
-      const entry: PeriodBoundaryEntry = {
-        index: i,
-        openTimeMs: tMs,
-        timeSec: Math.floor(tMs / 1000),
-        openPrice: c.open,
-        dayKey: keys.dayKey,
-        weekKey: keys.weekKey,
-        monthKey: keys.monthKey,
-        year: keys.year,
-        month: keys.month,
-        day: keys.day,
-        dowMon0: keys.dowMon0,
-        dayLabel: labels.dayLabel,
-        weekLabel: labels.weekLabel,
-        monthLabel: labels.monthLabel,
-      };
-      if (isNewDay) dayBoundaries.push(entry);
-      if (isNewWeek) weekBoundaries.push(entry);
-      if (isNewMonth) monthBoundaries.push(entry);
+      if (isNewDay) {
+        curDayEntry = makeEntry(i, tMs, c, keys, labels);
+        dayBoundaries.push(curDayEntry);
+      }
+      if (isNewWeek) {
+        curWeekEntry = makeEntry(i, tMs, c, keys, labels);
+        weekBoundaries.push(curWeekEntry);
+      }
+      if (isNewMonth) {
+        curMonthEntry = makeEntry(i, tMs, c, keys, labels);
+        monthBoundaries.push(curMonthEntry);
+      }
+      if (isNewYear) {
+        curYearEntry = makeEntry(i, tMs, c, keys, labels);
+        yearBoundaries.push(curYearEntry);
+      }
+    }
+
+    const hi = Number.isFinite(c.high) ? c.high : c.open;
+    const lo = Number.isFinite(c.low) ? c.low : c.open;
+    if (curDayEntry) {
+      if (hi > curDayEntry.highPrice) curDayEntry.highPrice = hi;
+      if (lo < curDayEntry.lowPrice) curDayEntry.lowPrice = lo;
+    }
+    if (curWeekEntry) {
+      if (hi > curWeekEntry.highPrice) curWeekEntry.highPrice = hi;
+      if (lo < curWeekEntry.lowPrice) curWeekEntry.lowPrice = lo;
+    }
+    if (curMonthEntry) {
+      if (hi > curMonthEntry.highPrice) curMonthEntry.highPrice = hi;
+      if (lo < curMonthEntry.lowPrice) curMonthEntry.lowPrice = lo;
+    }
+    if (curYearEntry) {
+      if (hi > curYearEntry.highPrice) curYearEntry.highPrice = hi;
+      if (lo < curYearEntry.lowPrice) curYearEntry.lowPrice = lo;
     }
 
     prevDayKey = keys.dayKey;
     prevWeekKey = keys.weekKey;
     prevMonthKey = keys.monthKey;
+    prevYear = keys.year;
   }
 
   if (!latestKeys) return null;
@@ -390,11 +494,14 @@ export function getOrBuildPeriodBoundaryIndex(
     firstMs,
     lastMs,
     lastOpen,
+    lastHigh,
+    lastLow,
     mode,
     latestKeys,
     dayBoundaries,
     weekBoundaries,
     monthBoundaries,
+    yearBoundaries,
   };
 
   if (!perModeMap) {
@@ -428,8 +535,13 @@ export function extractPeriodAnchorOpens(
   if (!index) return {};
 
   const lastDay = index.dayBoundaries[index.dayBoundaries.length - 1];
+  const prevDay = index.dayBoundaries.length >= 2 ? index.dayBoundaries[index.dayBoundaries.length - 2] : undefined;
   const lastWeek = index.weekBoundaries[index.weekBoundaries.length - 1];
+  const prevWeek = index.weekBoundaries.length >= 2 ? index.weekBoundaries[index.weekBoundaries.length - 2] : undefined;
   const lastMonth = index.monthBoundaries[index.monthBoundaries.length - 1];
+  const prevMonth = index.monthBoundaries.length >= 2 ? index.monthBoundaries[index.monthBoundaries.length - 2] : undefined;
+  const lastYear = index.yearBoundaries[index.yearBoundaries.length - 1];
+  const prevYear = index.yearBoundaries.length >= 2 ? index.yearBoundaries[index.yearBoundaries.length - 2] : undefined;
 
   const hasTrueWeek =
     lastWeek !== undefined &&
@@ -437,6 +549,9 @@ export function extractPeriodAnchorOpens(
   const hasTrueMonth =
     lastMonth !== undefined &&
     (lastMonth.index > 0 || isNaturalPeriodStart(lastMonth.openTimeMs, lastMonth, mode, 'month', '1D'));
+  const hasTrueYear =
+    lastYear !== undefined &&
+    (lastYear.index > 0 || isNaturalPeriodStart(lastYear.openTimeMs, lastYear, mode, 'year', '1D'));
 
   return {
     dayOpen: lastDay?.openPrice,
@@ -448,6 +563,21 @@ export function extractPeriodAnchorOpens(
     monthOpen: hasTrueMonth ? lastMonth.openPrice : undefined,
     monthOpenTimeSec: hasTrueMonth ? lastMonth.timeSec : undefined,
     monthKey: hasTrueMonth ? lastMonth.monthKey : undefined,
+    yearOpen: hasTrueYear ? lastYear.openPrice : undefined,
+    yearOpenTimeSec: hasTrueYear ? lastYear.timeSec : undefined,
+    yearKey: hasTrueYear ? lastYear.year : undefined,
+    prevDayHigh: prevDay?.highPrice,
+    prevDayLow: prevDay?.lowPrice,
+    prevDayTimeSec: prevDay?.timeSec,
+    prevWeekHigh: prevWeek?.highPrice,
+    prevWeekLow: prevWeek?.lowPrice,
+    prevWeekTimeSec: prevWeek?.timeSec,
+    prevMonthHigh: prevMonth?.highPrice,
+    prevMonthLow: prevMonth?.lowPrice,
+    prevMonthTimeSec: prevMonth?.timeSec,
+    prevYearHigh: prevYear?.highPrice,
+    prevYearLow: prevYear?.lowPrice,
+    prevYearTimeSec: prevYear?.timeSec,
     marketMode: mode,
   };
 }
@@ -466,9 +596,26 @@ export function buildPeriodSeparators(params: {
   showWeekHorizontal?: boolean;
   showDayVertical?: boolean;
   showDayHorizontal?: boolean;
+  showYearVertical?: boolean;
+  showYearHorizontal?: boolean;
   showDayOpen?: boolean;
   showWeekOpen?: boolean;
   showMonthOpen?: boolean;
+  showPrevDayHighLow?: boolean;
+  showPrevWeekHighLow?: boolean;
+  showPrevMonthHighLow?: boolean;
+  showPrevYearHighLow?: boolean;
+  dayColor?: string;
+  weekColor?: string;
+  monthColor?: string;
+  yearColor?: string;
+  dayWidth?: number;
+  weekWidth?: number;
+  monthWidth?: number;
+  dayDashArray?: string;
+  weekDashArray?: string;
+  monthDashArray?: string;
+  lineDashArray?: string;
   timeToCoordinate: (timeSec: number) => number | null;
   priceToCoordinate: (price: number) => number | null;
 }): PeriodSeparatorsRenderData {
@@ -486,9 +633,26 @@ export function buildPeriodSeparators(params: {
     showWeekHorizontal,
     showDayVertical,
     showDayHorizontal,
+    showYearVertical = false,
+    showYearHorizontal = false,
     showDayOpen = true,
     showWeekOpen = true,
     showMonthOpen = true,
+    showPrevDayHighLow = false,
+    showPrevWeekHighLow = false,
+    showPrevMonthHighLow = false,
+    showPrevYearHighLow = false,
+    dayColor = '#F23645',
+    weekColor = '#089981',
+    monthColor = '#2962FF',
+    yearColor = '#F59E0B',
+    dayWidth = 1.5,
+    weekWidth = 1.5,
+    monthWidth = 1.5,
+    dayDashArray,
+    weekDashArray,
+    monthDashArray,
+    lineDashArray = '',
     timeToCoordinate,
     priceToCoordinate,
   } = params;
@@ -501,16 +665,28 @@ export function buildPeriodSeparators(params: {
   const isWeekly = timeframe.endsWith('W');
   const isMonthly = timeframe.endsWith('M');
 
+  const showYearV = Boolean(showYearVertical);
+  const showYearH = Boolean(showYearHorizontal);
+  const showYearHL = Boolean(showPrevYearHighLow);
+
   const showMonthV = !isMonthly && (showMonthVertical ?? showMonthOpen ?? true);
   const showMonthH = !isMonthly && (showMonthHorizontal ?? showMonthOpen ?? true);
+  const showMonthHL = !isMonthly && Boolean(showPrevMonthHighLow);
 
   const showWeekV = !isMonthly && (showWeekVertical ?? showWeekOpen ?? true);
   const showWeekH = !isMonthly && (showWeekHorizontal ?? showWeekOpen ?? true);
+  const showWeekHL = !isMonthly && Boolean(showPrevWeekHighLow);
 
   const showDayV = !isWeekly && !isMonthly && (showDayVertical ?? showDayOpen ?? true);
   const showDayH = !isWeekly && !isMonthly && (showDayHorizontal ?? showDayOpen ?? true);
+  const showDayHL = !isWeekly && !isMonthly && Boolean(showPrevDayHighLow);
 
-  if (!showMonthV && !showMonthH && !showWeekV && !showWeekH && !showDayV && !showDayH) {
+  if (
+    !showYearV && !showYearH && !showYearHL &&
+    !showMonthV && !showMonthH && !showMonthHL &&
+    !showWeekV && !showWeekH && !showWeekHL &&
+    !showDayV && !showDayH && !showDayHL
+  ) {
     return { verticalSeparators: [], openLevels: [] };
   }
 
@@ -527,60 +703,117 @@ export function buildPeriodSeparators(params: {
   const openLevels: PeriodOpenLevelRenderItem[] = [];
 
   interface TierConfig {
-    kind: 'day' | 'week' | 'month';
-    levelKind: 'DO' | 'WO' | 'MO';
+    kind: 'day' | 'week' | 'month' | 'year';
+    levelKind: 'DO' | 'WO' | 'MO' | 'YO';
+    highKind: 'PDH' | 'PWH' | 'PMH' | 'PYH';
+    lowKind: 'PDL' | 'PWL' | 'PML' | 'PYL';
     color: string;
+    strokeWidth: number;
+    dashArray: string;
     showV: boolean;
     showH: boolean;
+    showHL: boolean;
     grp: PeriodBoundaryEntry | undefined;
+    prevGrp: PeriodBoundaryEntry | undefined;
     latestKey: number;
     anchorPrice: number | undefined;
     anchorTimeSec: number | undefined;
     anchorKeyExplicit: number | undefined;
+    anchorPrevHigh: number | undefined;
+    anchorPrevLow: number | undefined;
+    anchorPrevTimeSec: number | undefined;
   }
 
   const tiers: TierConfig[] = [
     {
+      kind: 'year',
+      levelKind: 'YO',
+      highKind: 'PYH',
+      lowKind: 'PYL',
+      color: yearColor || '#F59E0B',
+      strokeWidth: monthWidth || 1.5,
+      dashArray: lineDashArray,
+      showV: showYearV,
+      showH: showYearH,
+      showHL: showYearHL,
+      grp: index.yearBoundaries[index.yearBoundaries.length - 1],
+      prevGrp: index.yearBoundaries.length >= 2 ? index.yearBoundaries[index.yearBoundaries.length - 2] : undefined,
+      latestKey: latestKeys.year,
+      anchorPrice: anchorOpens?.yearOpen,
+      anchorTimeSec: anchorOpens?.yearOpenTimeSec,
+      anchorKeyExplicit: anchorOpens?.yearKey,
+      anchorPrevHigh: anchorOpens?.prevYearHigh,
+      anchorPrevLow: anchorOpens?.prevYearLow,
+      anchorPrevTimeSec: anchorOpens?.prevYearTimeSec,
+    },
+    {
       kind: 'month',
       levelKind: 'MO',
-      color: '#2962FF',
+      highKind: 'PMH',
+      lowKind: 'PML',
+      color: monthColor || '#2962FF',
+      strokeWidth: monthWidth || 1.5,
+      dashArray: monthDashArray ?? lineDashArray,
       showV: showMonthV,
       showH: showMonthH,
+      showHL: showMonthHL,
       grp: index.monthBoundaries[index.monthBoundaries.length - 1],
+      prevGrp: index.monthBoundaries.length >= 2 ? index.monthBoundaries[index.monthBoundaries.length - 2] : undefined,
       latestKey: latestKeys.monthKey,
       anchorPrice: anchorOpens?.monthOpen,
       anchorTimeSec: anchorOpens?.monthOpenTimeSec,
       anchorKeyExplicit: anchorOpens?.monthKey,
+      anchorPrevHigh: anchorOpens?.prevMonthHigh,
+      anchorPrevLow: anchorOpens?.prevMonthLow,
+      anchorPrevTimeSec: anchorOpens?.prevMonthTimeSec,
     },
     {
       kind: 'week',
       levelKind: 'WO',
-      color: '#089981',
+      highKind: 'PWH',
+      lowKind: 'PWL',
+      color: weekColor || '#089981',
+      strokeWidth: weekWidth || 1.5,
+      dashArray: weekDashArray ?? lineDashArray,
       showV: showWeekV,
       showH: showWeekH,
+      showHL: showWeekHL,
       grp: index.weekBoundaries[index.weekBoundaries.length - 1],
+      prevGrp: index.weekBoundaries.length >= 2 ? index.weekBoundaries[index.weekBoundaries.length - 2] : undefined,
       latestKey: latestKeys.weekKey,
       anchorPrice: anchorOpens?.weekOpen,
       anchorTimeSec: anchorOpens?.weekOpenTimeSec,
       anchorKeyExplicit: anchorOpens?.weekKey,
+      anchorPrevHigh: anchorOpens?.prevWeekHigh,
+      anchorPrevLow: anchorOpens?.prevWeekLow,
+      anchorPrevTimeSec: anchorOpens?.prevWeekTimeSec,
     },
     {
       kind: 'day',
       levelKind: 'DO',
-      color: '#F23645',
+      highKind: 'PDH',
+      lowKind: 'PDL',
+      color: dayColor || '#F23645',
+      strokeWidth: dayWidth || 1.5,
+      dashArray: dayDashArray ?? lineDashArray,
       showV: showDayV,
       showH: showDayH,
+      showHL: showDayHL,
       grp: index.dayBoundaries[index.dayBoundaries.length - 1],
+      prevGrp: index.dayBoundaries.length >= 2 ? index.dayBoundaries[index.dayBoundaries.length - 2] : undefined,
       latestKey: latestKeys.dayKey,
       anchorPrice: anchorOpens?.dayOpen,
       anchorTimeSec: anchorOpens?.dayOpenTimeSec,
       anchorKeyExplicit: anchorOpens?.dayKey,
+      anchorPrevHigh: anchorOpens?.prevDayHigh,
+      anchorPrevLow: anchorOpens?.prevDayLow,
+      anchorPrevTimeSec: anchorOpens?.prevDayTimeSec,
     },
   ];
 
   for (let i = 0; i < tiers.length; i++) {
     const tier = tiers[i];
-    if (!tier.showV && !tier.showH) continue;
+    if (!tier.showV && !tier.showH && !tier.showHL) continue;
 
     const grp = tier.grp;
     const grpHasTrueBoundary =
@@ -605,11 +838,13 @@ export function buildPeriodSeparators(params: {
       anchorModeCompatible && tier.anchorKeyExplicit !== undefined
         ? tier.anchorKeyExplicit
         : derivedAnchorKeys
-          ? tier.kind === 'month'
-            ? derivedAnchorKeys.monthKey
-            : tier.kind === 'week'
-              ? derivedAnchorKeys.weekKey
-              : derivedAnchorKeys.dayKey
+          ? tier.kind === 'year'
+            ? derivedAnchorKeys.year
+            : tier.kind === 'month'
+              ? derivedAnchorKeys.monthKey
+              : tier.kind === 'week'
+                ? derivedAnchorKeys.weekKey
+                : derivedAnchorKeys.dayKey
           : undefined;
 
     const anchorMatchesCurrent =
@@ -629,29 +864,23 @@ export function buildPeriodSeparators(params: {
 
     const hasOnChartOpeningBar = grpHasTrueBoundary || isHolidayShiftedFirstBar;
 
-    // If neither a true period boundary inside candles nor a matching fresh 1D anchor exists,
-    // skip instead of drawing a fake mid-week/mid-month line on candles[0].
-    if (!hasOnChartOpeningBar && !anchorMatchesCurrent) {
-      continue;
-    }
-
     // 1. Vertical Separator
-    if (tier.showV) {
+    if (tier.showV && (hasOnChartOpeningBar || anchorMatchesCurrent)) {
       let verticalTimeSec: number | undefined;
       let verticalTimeMs: number | undefined;
       let verticalLabel: string | undefined;
 
       if (hasOnChartOpeningBar && grp) {
-        // Lock strictly to the exact plotted opening candle on this chart so intraday
-        // NSE (09:15 IST) & Forex (Sun 22:00 UTC) never miss or interpolate into weekend gaps.
         verticalTimeSec = grp.timeSec;
         verticalTimeMs = grp.openTimeMs;
         verticalLabel =
-          tier.kind === 'month'
-            ? grp.monthLabel
-            : tier.kind === 'week'
-              ? grp.weekLabel
-              : grp.dayLabel;
+          tier.kind === 'year'
+            ? grp.yearLabel
+            : tier.kind === 'month'
+              ? grp.monthLabel
+              : tier.kind === 'week'
+                ? grp.weekLabel
+                : grp.dayLabel;
       } else if (
         anchorMatchesCurrent &&
         hasFiniteAnchorTime &&
@@ -661,11 +890,13 @@ export function buildPeriodSeparators(params: {
         verticalTimeMs = verticalTimeSec * 1000;
         const labels = formatBoundaryLabels(derivedAnchorKeys!);
         verticalLabel =
-          tier.kind === 'month'
-            ? labels.monthLabel
-            : tier.kind === 'week'
-              ? labels.weekLabel
-              : labels.dayLabel;
+          tier.kind === 'year'
+            ? labels.yearLabel
+            : tier.kind === 'month'
+              ? labels.monthLabel
+              : tier.kind === 'week'
+                ? labels.weekLabel
+                : labels.dayLabel;
       }
 
       if (verticalTimeSec !== undefined && verticalTimeMs !== undefined && verticalLabel) {
@@ -678,15 +909,24 @@ export function buildPeriodSeparators(params: {
             kind: tier.kind,
             label: verticalLabel,
             color: tier.color,
-            dashArray: '',
-            strokeWidth: 1.5,
+            dashArray: tier.dashArray,
+            strokeWidth: tier.strokeWidth,
           });
         }
       }
     }
 
-    // 2. Horizontal Open Level (MO / WO / DO)
-    if (tier.showH) {
+    // 2. Horizontal Open Level (YO / MO / WO / DO)
+    let openStartX = 0;
+    if (hasOnChartOpeningBar && grp) {
+      const xRaw = timeToCoordinate(grp.timeSec);
+      openStartX = xRaw !== null && Number.isFinite(xRaw) ? Math.max(0, Math.round(xRaw)) : 0;
+    } else if (anchorMatchesCurrent && hasFiniteAnchorTime && tier.anchorTimeSec! >= firstCandleSec) {
+      const xRaw = timeToCoordinate(tier.anchorTimeSec!);
+      openStartX = xRaw !== null && Number.isFinite(xRaw) ? Math.max(0, Math.round(xRaw)) : 0;
+    }
+
+    if (tier.showH && (hasOnChartOpeningBar || anchorMatchesCurrent)) {
       const effectivePrice =
         anchorMatchesCurrent && hasFiniteAnchorPrice
           ? tier.anchorPrice!
@@ -697,23 +937,12 @@ export function buildPeriodSeparators(params: {
       if (effectivePrice !== undefined && Number.isFinite(effectivePrice)) {
         const y = priceToCoordinate(effectivePrice);
         if (y !== null && Number.isFinite(y) && y >= -20 && y <= plotHeight + 20) {
-          let startX = 0;
-          let openTimeMs = 0;
-          if (hasOnChartOpeningBar && grp) {
-            const xRaw = timeToCoordinate(grp.timeSec);
-            startX = xRaw !== null && Number.isFinite(xRaw) ? Math.max(0, Math.round(xRaw)) : 0;
-            openTimeMs = grp.openTimeMs;
-          } else if (hasFiniteAnchorTime) {
-            openTimeMs = tier.anchorTimeSec! * 1000;
-            if (tier.anchorTimeSec! >= firstCandleSec) {
-              const xRaw = timeToCoordinate(tier.anchorTimeSec!);
-              startX = xRaw !== null && Number.isFinite(xRaw) ? Math.max(0, Math.round(xRaw)) : 0;
-            } else {
-              // Period opened before candles[0]: span cleanly from left edge x=0 across plot
-              startX = 0;
-            }
-          }
-
+          const openTimeMs =
+            hasOnChartOpeningBar && grp
+              ? grp.openTimeMs
+              : hasFiniteAnchorTime
+                ? tier.anchorTimeSec! * 1000
+                : 0;
           const priceText = formatPriceLevel(effectivePrice, pricePrecision);
           openLevels.push({
             id: `lvl-${tier.levelKind}-${openTimeMs}`,
@@ -722,14 +951,61 @@ export function buildPeriodSeparators(params: {
             price: effectivePrice,
             priceText,
             y: Math.round(y) + 0.5,
-            startX,
+            startX: openStartX,
             endX: plotWidth,
             color: tier.color,
-            dashArray: '',
-            strokeWidth: 1.5,
+            dashArray: tier.dashArray,
+            strokeWidth: tier.strokeWidth,
             isCurrent: true,
           });
         }
+      }
+    }
+
+    // 3. Previous Period High / Low (PDH/PDL, PWH/PWL, PMH/PML, PYH/PYL)
+    if (tier.showHL) {
+      const useAnchorHL =
+        anchorMatchesCurrent &&
+        typeof tier.anchorPrevHigh === 'number' &&
+        Number.isFinite(tier.anchorPrevHigh) &&
+        typeof tier.anchorPrevLow === 'number' &&
+        Number.isFinite(tier.anchorPrevLow);
+
+      const prevHigh = useAnchorHL
+        ? tier.anchorPrevHigh!
+        : tier.prevGrp && Number.isFinite(tier.prevGrp.highPrice)
+          ? tier.prevGrp.highPrice
+          : undefined;
+      const prevLow = useAnchorHL
+        ? tier.anchorPrevLow!
+        : tier.prevGrp && Number.isFinite(tier.prevGrp.lowPrice)
+          ? tier.prevGrp.lowPrice
+          : undefined;
+
+      if (prevHigh !== undefined && prevLow !== undefined) {
+        const hlStartX = hasOnChartOpeningBar ? openStartX : 0;
+        const hlDash = lineDashArray || '4,3';
+        const pushHL = (hlKind: PeriodLevelKind, priceVal: number) => {
+          const y = priceToCoordinate(priceVal);
+          if (y === null || !Number.isFinite(y) || y < -20 || y > plotHeight + 20) return;
+          const priceText = formatPriceLevel(priceVal, pricePrecision);
+          openLevels.push({
+            id: `lvl-${hlKind}-${tier.latestKey}`,
+            kind: hlKind,
+            label: `${hlKind} ${priceText}`,
+            price: priceVal,
+            priceText,
+            y: Math.round(y) + 0.5,
+            startX: hlStartX,
+            endX: plotWidth,
+            color: tier.color,
+            dashArray: hlDash,
+            strokeWidth: 1.15,
+            isCurrent: false,
+          });
+        };
+        pushHL(tier.highKind, prevHigh);
+        pushHL(tier.lowKind, prevLow);
       }
     }
   }

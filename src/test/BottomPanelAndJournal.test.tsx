@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
+import { TitleBar } from '../components/layout/TitleBar';
 import { ChartBuySellWidget } from '../components/chart/ChartBuySellWidget';
 import { TradingJournalPanel } from '../components/journal/TradingJournalPanel';
 import { PythonStudioModal } from '../components/scripts/PythonStudioModal';
@@ -48,11 +49,29 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
       ],
       selectedSymbol: 'BTCUSDT',
       selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
+      chartTabs: [
+        {
+          id: 'tab-chart-1',
+          title: 'BTCUSDT · 1h',
+          instrumentId: 'BINANCE:SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          exchange: 'BINANCE',
+          timeframe: '1h',
+          chartType: 'candlestick',
+          tabType: 'chart',
+        },
+      ],
+      activeTabId: 'tab-chart-1',
     });
   });
 
-  it('opens ONLY the clicked bottom panel part ABOVE the fixed bottom dock bar and supports TradingView broker switching', () => {
-    render(<BottomTradingPanel />);
+  it('opens Trading Journal in a new upper TitleBar tab and keeps Paper/Broker bottom drawers above the fixed dock bar', () => {
+    render(
+      <>
+        <TitleBar />
+        <BottomTradingPanel />
+      </>,
+    );
 
     expect(screen.getByTestId('bottom-trading-strip-collapsed')).toBeInTheDocument();
     expect(screen.getByTestId('bottom-panel-toggle-pill')).toHaveTextContent('Paper Trading');
@@ -62,23 +81,39 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     expect(screen.queryByTestId('open-python-studio-bottom-btn')).not.toBeInTheDocument();
     expect(screen.getByTestId('bottom-dock-connect-account-btn')).toHaveTextContent('Switch Account');
 
-    // 1. Click Trading Journal -> ONLY Trading Journal opens ABOVE the fixed bottom dock bar
+    // 1. Click Trading Journal -> opens a NEW upper tab in TitleBar (full workspace, NOT cramped bottom drawer)
     fireEvent.click(screen.getByTestId('bottom-panel-journal-pill'));
-    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(true);
-    expect(useAppStore.getState().bottomTradingMode).toBe('journal');
+    const afterJournalClick = useAppStore.getState();
+    expect(afterJournalClick.activeWorkspace).toBe('journal');
+    expect(afterJournalClick.isPaperBottomPanelOpen).toBe(false);
+    const journalTab = afterJournalClick.chartTabs.find((t) => t.tabType === 'journal');
+    expect(journalTab).toBeDefined();
+    expect(journalTab?.title).toBe('Trading Journal');
+    expect(afterJournalClick.activeTabId).toBe(journalTab?.id);
+    expect(afterJournalClick.selectedSymbol).toBe('BTCUSDT'); // Chart symbol stays intact
+    expect(screen.getByTestId(`chart-tab-${journalTab!.id}`)).toHaveTextContent('Trading Journal');
+
+    // Clicking Trading Journal again switches back to the chart tab cleanly without duplicating tabs
+    fireEvent.click(screen.getByTestId('bottom-panel-journal-pill'));
     expect(useAppStore.getState().activeWorkspace).toBe('chart');
+    expect(useAppStore.getState().activeTabId).toBe('tab-chart-1');
+
+    // Clicking Trading Journal a second time reuses the existing upper tab instead of creating duplicates
+    fireEvent.click(screen.getByTestId('bottom-panel-journal-pill'));
+    expect(useAppStore.getState().chartTabs.filter((t) => t.tabType === 'journal')).toHaveLength(1);
+    expect(useAppStore.getState().activeWorkspace).toBe('journal');
+
+    // Closing the Trading Journal upper tab via X returns cleanly to the chart tab
+    fireEvent.click(screen.getByTestId(`chart-tab-close-${journalTab!.id}`));
+    expect(useAppStore.getState().activeWorkspace).toBe('chart');
+    expect(useAppStore.getState().activeTabId).toBe('tab-chart-1');
+    expect(useAppStore.getState().chartTabs.some((t) => t.tabType === 'journal')).toBe(false);
+
+    // 2. Open Broker Connect panel -> sits ABOVE the fixed bottom dock bar, and FYERS requires Login Modal first
+    fireEvent.click(screen.getByTestId('bottom-dock-connect-account-btn'));
     const drawer = screen.getByTestId('bottom-trading-panel');
     const fixedDock = screen.getByTestId('bottom-trading-strip-dock');
-    // Verify expanded drawer sits ABOVE the fixed bottom dock bar (never pushes dock upward)
     expect(drawer.compareDocumentPosition(fixedDock) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(screen.getByTestId('trading-journal-panel')).toBeInTheDocument();
-    expect(screen.queryByTestId('bottom-panel-nav')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('bottom-live-trading-desk')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('ai-assistant-modal')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('python-studio-modal')).not.toBeInTheDocument();
-
-    // 2. Open Broker Connect panel -> clicking Login & Connect on unauthenticated FYERS opens Login Modal first (never falsely connects!)
-    fireEvent.click(screen.getByTestId('bottom-dock-connect-account-btn'));
     expect(screen.getByTestId('broker-connect-panel')).toBeInTheDocument();
     fireEvent.click(screen.getByTestId('broker-connect-fyers-btn'));
     expect(screen.getByTestId('trading-broker-login-modal')).toBeInTheDocument();
@@ -286,12 +321,12 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     rerender(<BottomTradingPanel />);
     expect(screen.getByTestId('bottom-trading-panel').style.height).toBe('auto');
 
-    // Verify App.tsx mounts BottomTradingPanel inside workspace-center-column strictly between LeftDrawingBar and RightMarketDock
+    // Verify App.tsx mounts BottomTradingPanel (with dockInStatusBar) inside workspace-center-column strictly between LeftDrawingBar and RightMarketDock
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
     const leftIdx = appSource.indexOf('<LeftDrawingBar />');
     const centerIdx = appSource.indexOf('className="workspace-center-column"');
     const chartIdx = appSource.indexOf('<ChartViewportSlot />');
-    const bottomInCenterIdx = appSource.indexOf('<BottomTradingPanel />', chartIdx);
+    const bottomInCenterIdx = appSource.indexOf('<BottomTradingPanel dockInStatusBar />', chartIdx);
     const rightIdx = appSource.indexOf('<RightMarketDock />');
 
     expect(leftIdx).toBeGreaterThan(-1);
@@ -303,6 +338,12 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     // Ensure no outer full-width BottomTradingPanel remains directly before StatusBar
     const statusIdx = appSource.indexOf('<StatusBar />');
     const betweenRightAndStatus = appSource.slice(rightIdx, statusIdx);
-    expect(betweenRightAndStatus).not.toContain('<BottomTradingPanel />');
+    expect(betweenRightAndStatus).not.toContain('<BottomTradingPanel');
+
+    // When dockInStatusBar is enabled and panel is collapsed, BottomTradingPanel occupies 0px (renders null) so StatusBar hosts the tabs cleanly
+    useAppStore.setState({ isPaperBottomPanelOpen: false });
+    rerender(<BottomTradingPanel dockInStatusBar />);
+    expect(screen.queryByTestId('bottom-trading-strip-collapsed')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('bottom-trading-panel')).not.toBeInTheDocument();
   });
 });

@@ -309,7 +309,7 @@ const EquityCurveGraph: React.FC<{
             backgroundColor: palette.panel,
             border: `1px solid ${palette.borderStrong}`,
             fontSize: 11,
-            fontFamily: 'monospace',
+            fontFamily: 'var(--font-ui)',
             fontVariantNumeric: 'tabular-nums',
             color: palette.text,
             boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
@@ -469,7 +469,7 @@ const PeriodBarGraph: React.FC<{
             backgroundColor: palette.panel,
             border: `1px solid ${palette.borderStrong}`,
             fontSize: 11,
-            fontFamily: 'monospace',
+            fontFamily: 'var(--font-ui)',
             fontVariantNumeric: 'tabular-nums',
             color: palette.text,
             boxShadow: '0 8px 24px rgba(0,0,0,0.4)',
@@ -642,7 +642,7 @@ const MonthlyCalendarView: React.FC<{
           </button>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, fontFamily: 'monospace' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 16, fontSize: 12, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
           <span>
             <span style={{ color: palette.textMuted, fontFamily: 'inherit', marginRight: 6 }}>Month P&amp;L:</span>
             <strong style={{ color: monthSummary.pnl >= 0 ? palette.green : palette.red }}>
@@ -734,11 +734,11 @@ const MonthlyCalendarView: React.FC<{
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%' }}>
-                    <span style={{ fontSize: 11, fontFamily: 'monospace', fontWeight: 600, color: palette.textSub }}>
+                    <span style={{ fontSize: 11, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 600, color: palette.textSub }}>
                       {c.day}
                     </span>
                     {has && (
-                      <span style={{ fontSize: 10, fontFamily: 'monospace', color: palette.textSub }}>
+                      <span style={{ fontSize: 10, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub }}>
                         {c.stats!.count}T
                       </span>
                     )}
@@ -748,14 +748,14 @@ const MonthlyCalendarView: React.FC<{
                       <div
                         style={{
                           fontSize: 12.5,
-                          fontFamily: 'monospace',
+                          fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                           fontWeight: 700,
                           color: win ? '#34D399' : '#FB7185',
                         }}
                       >
                         {formatPnlShort(c.stats!.pnl, currencySym)}
                       </div>
-                      <div style={{ fontSize: 9.5, fontFamily: 'monospace', color: palette.textSub }}>
+                      <div style={{ fontSize: 9.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub }}>
                         {((c.stats!.wins / c.stats!.count) * 100).toFixed(0)}% Win
                       </div>
                     </div>
@@ -797,14 +797,14 @@ const MonthlyCalendarView: React.FC<{
                   <div
                     style={{
                       fontSize: 13,
-                      fontFamily: 'monospace',
+                      fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                       fontWeight: 700,
                       color: wk.weekPnl >= 0 ? '#34D399' : '#FB7185',
                     }}
                   >
                     {formatSignedMoney(wk.weekPnl, currencySym, 0)}
                   </div>
-                  <div style={{ fontSize: 10, fontFamily: 'monospace', color: palette.textSub }}>
+                  <div style={{ fontSize: 10, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub }}>
                     {wk.weekTrades} trades
                   </div>
                 </div>
@@ -1792,7 +1792,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                   data-testid="journal-kpi-net-pnl"
                   style={{
                     fontSize: 20,
-                    fontFamily: 'monospace',
+                    fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                     fontWeight: 700,
                     marginTop: 4,
                     color: stats.totalPnl >= 0 ? palette.green : palette.red,
@@ -1800,7 +1800,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 >
                   {formatSignedMoney(stats.totalPnl, summaryCurrencySym, 2)}
                 </div>
-                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                <div style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}>
                   W: +{summaryCurrencySym}{stats.grossWin.toFixed(0)} · L: -{summaryCurrencySym}{stats.grossLoss.toFixed(0)}
                 </div>
               </div>
@@ -1809,13 +1809,13 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Win Rate
                 </div>
-                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4 }}>
+                <div style={{ fontSize: 20, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 4 }}>
                   {stats.winRate.toFixed(1)}%
                 </div>
                 <div style={{ width: '100%', height: 6, backgroundColor: palette.border, borderRadius: 99, overflow: 'hidden', marginTop: 6 }}>
                   <div style={{ height: '100%', backgroundColor: palette.green, width: `${stats.winRate}%` }} />
                 </div>
-                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                <div style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}>
                   {stats.wins} Wins · {stats.losses} Losses
                 </div>
               </div>
@@ -1824,12 +1824,12 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Profit Factor &amp; R
                 </div>
-                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: '#38BDF8' }}>
+                <div style={{ fontSize: 20, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 4, color: '#38BDF8' }}>
                   {stats.pf.toFixed(2)}
                 </div>
                 <div
                   data-testid="journal-kpi-avg-r"
-                  style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}
+                  style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}
                 >
                   {stats.rCount > 0
                     ? `Avg R: ${formatRMultiple(stats.avgR)} · Net ${formatRMultiple(stats.totalR)}`
@@ -1841,10 +1841,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Max Drawdown
                 </div>
-                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: '#FB7185' }}>
+                <div style={{ fontSize: 20, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 4, color: '#FB7185' }}>
                   -{summaryCurrencySym}{stats.maxDd.toFixed(2)}
                 </div>
-                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                <div style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}>
                   Avg W: +{summaryCurrencySym}{stats.avgWin.toFixed(0)} / L: -{summaryCurrencySym}{stats.avgLoss.toFixed(0)}
                 </div>
               </div>
@@ -1853,10 +1853,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Best / Worst Trade
                 </div>
-                <div style={{ fontSize: 14, fontFamily: 'monospace', fontWeight: 700, marginTop: 5, color: palette.green }}>
+                <div style={{ fontSize: 14, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 5, color: palette.green }}>
                   +{summaryCurrencySym}{stats.bestTrade.toFixed(2)}
                 </div>
-                <div style={{ fontSize: 14, fontFamily: 'monospace', fontWeight: 700, marginTop: 2, color: palette.red }}>
+                <div style={{ fontSize: 14, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 2, color: palette.red }}>
                   -{summaryCurrencySym}{Math.abs(stats.worstTrade).toFixed(2)}
                 </div>
               </div>
@@ -1865,10 +1865,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Streaks &amp; Grade
                 </div>
-                <div style={{ fontSize: 20, fontFamily: 'monospace', fontWeight: 700, marginTop: 4, color: palette.amber }}>
+                <div style={{ fontSize: 20, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 4, color: palette.amber }}>
                   {stats.avgRating.toFixed(1)} ★
                 </div>
-                <div style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textSub, marginTop: 4 }}>
+                <div style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}>
                   Max Streak: {stats.maxWinStreak} · Cur: {stats.curWinStreak}
                 </div>
               </div>
@@ -1973,7 +1973,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                         <span
                           style={{
                             textAlign: 'right',
-                            fontFamily: 'monospace',
+                            fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                             fontSize: 11,
                             color: w.count === 0 ? palette.textMuted : w.pnl >= 0 ? '#34D399' : '#FB7185',
                           }}
@@ -2010,11 +2010,11 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <span style={{ fontWeight: 600 }}>{s.setup}</span>
-                          <span style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textMuted }}>
+                          <span style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textMuted }}>
                             {s.count}T · {((s.wins / s.count) * 100).toFixed(0)}% Win
                           </span>
                         </div>
-                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: s.pnl >= 0 ? palette.green : palette.red }}>
+                        <span style={{ fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, color: s.pnl >= 0 ? palette.green : palette.red }}>
                           {formatSignedMoney(s.pnl, summaryCurrencySym, 2)}
                         </span>
                       </div>
@@ -2047,11 +2047,11 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <span style={{ fontWeight: 600 }}>{em.emotion}</span>
-                          <span style={{ fontSize: 10.5, fontFamily: 'monospace', color: palette.textMuted }}>
+                          <span style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textMuted }}>
                             {em.count}T · {((em.wins / em.count) * 100).toFixed(0)}% Win
                           </span>
                         </div>
-                        <span style={{ fontFamily: 'monospace', fontWeight: 700, color: em.pnl >= 0 ? palette.green : palette.red }}>
+                        <span style={{ fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, color: em.pnl >= 0 ? palette.green : palette.red }}>
                           {formatSignedMoney(em.pnl, summaryCurrencySym, 2)}
                         </span>
                       </div>
@@ -2206,7 +2206,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                     </div>
                   </div>
                 ) : (
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'monospace' }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
                     <thead
                       style={{
                         position: 'sticky',
@@ -2381,7 +2381,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                       }}
                     >
                       <div>
-                        <div style={{ fontSize: 13.5, fontWeight: 700, fontFamily: 'monospace' }}>
+                        <div style={{ fontSize: 13.5, fontWeight: 700, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
                           {selectedEntry.symbol} · {selectedEntry.side}
                         </div>
                         <div style={{ fontSize: 11, color: palette.textMuted, marginTop: 2 }}>
@@ -2394,7 +2394,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                         <div
                           style={{
                             fontSize: 14,
-                            fontFamily: 'monospace',
+                            fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                             fontWeight: 700,
                             color: selectedEntry.netPnl >= 0 ? palette.green : palette.red,
                           }}
@@ -2410,7 +2410,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                             data-testid="journal-inspector-r-badge"
                             style={{
                               fontSize: 11,
-                              fontFamily: 'monospace',
+                              fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                               fontWeight: 700,
                               color: selectedEntry.rMultiple >= 0 ? '#34D399' : '#FB7185',
                             }}
@@ -2919,7 +2919,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 fontSize: 12,
-                fontFamily: 'monospace',
+                fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
               }}
             >
               <span style={{ color: palette.textMuted, fontFamily: 'inherit' }}>Estimated Net P&amp;L</span>

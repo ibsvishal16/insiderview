@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   Cloud,
   Plus,
@@ -11,14 +11,26 @@ import { resolveOptionUnderlyingSpot } from '../../services/trading/MobilePaperB
 import { MobileOptionStrikeSheet } from '../MobileOptionStrikeSheet';
 import type { MobileOptionsProvider } from '../MobileOptionChainScreen';
 import type { MobileAppViewContext } from './mobileAppViewTypes';
+import { MobileOverlaysPanel, MobileTemplatesPanel } from './MobileOverlaysAndTemplatesPanel';
 
 export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({ ctx }) => {
+  const [desktopModalTab, setDesktopModalTab] = useState<'indicators' | 'overlays' | 'templates'>('indicators');
   const {
     setSelectedInstrumentId,
     indicatorsModalOpen,
     setIndicatorsModalOpen,
     indicatorSearch,
     setIndicatorSearch,
+    chartSettings,
+    updateChartSettings,
+    indicatorTemplates,
+    activeIndicatorTemplateId,
+    handleSaveIndicatorTemplate,
+    handleApplyIndicatorTemplate,
+    handleToggleFavoriteIndicatorTemplate,
+    handleDeleteIndicatorTemplate,
+    activeExtrasCount,
+    cloudState,
     cloudModalOpen,
     setCloudModalOpen,
     symbolPickerOpen,
@@ -97,52 +109,113 @@ export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({
                 <X size={16} />
               </button>
             </div>
-            <div style={{ padding: '10px 14px', borderBottom: `1px solid ${P.border}` }}>
-              <input
-                type="text"
-                autoFocus
-                value={indicatorSearch}
-                onChange={(e) => setIndicatorSearch(e.target.value)}
-                placeholder="Search EMA, VWAP, RSI, Supertrend, Ichimoku..."
-                style={{
-                  width: '100%',
-                  backgroundColor: P.inputBg,
-                  border: `1px solid ${P.borderStrong}`,
-                  borderRadius: 7,
-                  padding: '8px 10px',
-                  color: P.text,
-                  fontSize: 12.5,
-                }}
-              />
+            <div
+              style={{
+                padding: '8px 14px',
+                borderBottom: `1px solid ${P.border}`,
+                display: 'flex',
+                gap: 6,
+              }}
+            >
+              {(
+                [
+                  { id: 'indicators', label: 'Indicators' },
+                  { id: 'overlays', label: `Overlays${activeExtrasCount > 0 ? ` (${activeExtrasCount})` : ''}` },
+                  { id: 'templates', label: `Templates (${indicatorTemplates.length})` },
+                ] as const
+              ).map((tab) => {
+                const active = desktopModalTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    data-testid={`mobile-web-ind-tab-${tab.id}`}
+                    onClick={() => setDesktopModalTab(tab.id)}
+                    style={{
+                      padding: '5px 10px',
+                      borderRadius: 7,
+                      border: `1px solid ${active ? P.accent : P.borderStrong}`,
+                      backgroundColor: active ? P.accentSoft : P.surfaceAlt,
+                      color: active ? P.accentText : P.muted,
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {tab.label}
+                  </button>
+                );
+              })}
             </div>
-            <div style={{ overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {filteredIndicatorTemplates.map((tpl) => (
-                <button
-                  key={tpl.typeId}
-                  type="button"
-                  onClick={() => handleAddIndicator(tpl)}
+            {desktopModalTab === 'indicators' && (
+              <div style={{ padding: '10px 14px', borderBottom: `1px solid ${P.border}` }}>
+                <input
+                  type="text"
+                  autoFocus
+                  value={indicatorSearch}
+                  onChange={(e) => setIndicatorSearch(e.target.value)}
+                  placeholder="Search EMA, VWAP, RSI, Supertrend..."
                   style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: '9px 12px',
-                    borderRadius: 8,
-                    border: `1px solid ${P.border}`,
+                    width: '100%',
                     backgroundColor: P.inputBg,
-                    color: P.textStrong,
-                    cursor: 'pointer',
+                    border: `1px solid ${P.borderStrong}`,
+                    borderRadius: 7,
+                    padding: '8px 10px',
+                    color: P.text,
+                    fontSize: 12.5,
                   }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: tpl.color }} />
-                    <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tpl.name}</span>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span style={{ fontSize: 10, color: P.muted }}>{tpl.category}</span>
-                    <Plus size={14} color={P.accentText} />
-                  </div>
-                </button>
-              ))}
+                />
+              </div>
+            )}
+            <div style={{ overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 5 }}>
+              {desktopModalTab === 'overlays' ? (
+                <MobileOverlaysPanel
+                  chartSettings={chartSettings}
+                  onUpdateChartSettings={updateChartSettings}
+                  P={P}
+                  isLight={isLight}
+                />
+              ) : desktopModalTab === 'templates' ? (
+                <MobileTemplatesPanel
+                  templates={indicatorTemplates}
+                  activeTemplateId={activeIndicatorTemplateId}
+                  cloudSynced={Boolean(cloudState.user)}
+                  onSaveTemplate={handleSaveIndicatorTemplate}
+                  onApplyTemplate={handleApplyIndicatorTemplate}
+                  onToggleFavorite={handleToggleFavoriteIndicatorTemplate}
+                  onDeleteTemplate={handleDeleteIndicatorTemplate}
+                  P={P}
+                  isLight={isLight}
+                />
+              ) : (
+                filteredIndicatorTemplates.map((tpl) => (
+                  <button
+                    key={tpl.typeId}
+                    type="button"
+                    onClick={() => handleAddIndicator(tpl)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '9px 12px',
+                      borderRadius: 8,
+                      border: `1px solid ${P.border}`,
+                      backgroundColor: P.inputBg,
+                      color: P.textStrong,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: tpl.color }} />
+                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tpl.name}</span>
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: 10, color: P.muted }}>{tpl.category}</span>
+                      <Plus size={14} color={P.accentText} />
+                    </div>
+                  </button>
+                ))
+              )}
             </div>
           </div>
         </div>

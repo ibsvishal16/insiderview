@@ -6,11 +6,11 @@ import {
   Clock,
   Database,
   Download,
-  Globe,
   HardDrive,
   Maximize2,
   Search,
   ShieldCheck,
+  X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { DataStorageManagerModal } from '../settings/DataStorageManagerModal';
@@ -22,6 +22,7 @@ import {
 import { sharedCloudSyncClient, type CloudSyncState } from '../../services/cloudSyncClient';
 import { getGpuRendererTelemetry } from '../../tv-engine';
 import { orderflowWorkerClient } from '../../workers/orderflowWorkerClient';
+import { BottomTradingLeftTabs } from './BottomTradingDockControls';
 import { backendClient } from '../../services/backend-client';
 import { isPlatformV2Enabled } from '../../services/v2-bridge';
 import { resolveStatusBarFeedLabel } from '../../utils/liveDataSource';
@@ -34,12 +35,10 @@ import {
   TRADINGVIEW_TIMEZONES,
   formatStatusBarTimezoneClock,
   formatUtcOffsetFromMinutes,
-  formatZoneWallClock,
   getLiveUtcOffsetMinutes,
   getTimezoneEntry,
   resolveEffectiveIanaTimezone,
   resolveExchangeIanaTimezone,
-  type TimezoneRegion,
 } from '../../utils/timezones';
 import type {
   BackendConnectionState,
@@ -74,13 +73,6 @@ export function formatStorageBytes(bytes?: number | null): string {
   return `${gb.toFixed(2)} GB`;
 }
 
-const TIMEZONE_REGION_ORDER: ReadonlyArray<TimezoneRegion> = [
-  'Special',
-  'Americas',
-  'Europe & Middle East',
-  'Asia-Pacific',
-];
-
 const StatusBarClock: React.FC = React.memo(() => {
   const activeTimezone = useAppStore((s) => s.chartSettings.timezone);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
@@ -93,6 +85,7 @@ const StatusBarClock: React.FC = React.memo(() => {
   const [query, setQuery] = useState('');
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -106,6 +99,10 @@ const StatusBarClock: React.FC = React.memo(() => {
     if (!open) return;
     const focusTimer = setTimeout(() => {
       searchRef.current?.focus();
+      const activeEl = listRef.current?.querySelector<HTMLElement>('.status-tz-row.active');
+      if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+        activeEl.scrollIntoView({ block: 'nearest' });
+      }
     }, 10);
     const onDocDown = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
@@ -139,27 +136,37 @@ const StatusBarClock: React.FC = React.memo(() => {
     [activeTimezone, nowDate, exchangeIana],
   );
 
-  // Minute bucket so the popover list refreshes wall times cleanly once per minute while open
+  // Minute bucket so DST offsets stay exact while open
   const minuteBucket = Math.floor(nowMs / 60_000);
-  const filteredGroups = useMemo(() => {
-    if (!open) return [];
+  const { pinnedItems, cityItems, allFilteredItems } = useMemo(() => {
+    if (!open) {
+      return { pinnedItems: [], cityItems: [], allFilteredItems: [] };
+    }
     const refDate = new Date(minuteBucket * 60_000);
     const q = query.trim().toLowerCase();
     const enriched = TRADINGVIEW_TIMEZONES.map((entry) => {
       const iana = resolveEffectiveIanaTimezone(entry.id, exchangeIana);
       const offsetMin = getLiveUtcOffsetMinutes(iana, refDate);
       const offsetLabel = formatUtcOffsetFromMinutes(offsetMin);
-      const liveTime = formatZoneWallClock(iana, refDate, false);
+      const displayLabel =
+        entry.id === 'UTC'
+          ? 'UTC'
+          : entry.id === 'EXCHANGE'
+            ? 'Exchange'
+            : entry.id === 'LOCAL'
+              ? 'System Local'
+              : `(${offsetLabel}) ${entry.city}`;
       return {
         ...entry,
         iana,
         offsetMin,
         offsetLabel,
-        liveTime,
+        displayLabel,
       };
     }).filter((item) => {
       if (!q) return true;
       return (
+        item.displayLabel.toLowerCase().includes(q) ||
         item.city.toLowerCase().includes(q) ||
         item.id.toLowerCase().includes(q) ||
         item.shortCode.toLowerCase().includes(q) ||
@@ -168,10 +175,23 @@ const StatusBarClock: React.FC = React.memo(() => {
       );
     });
 
-    return TIMEZONE_REGION_ORDER.map((region) => ({
-      region,
-      items: enriched.filter((item) => item.region === region),
-    })).filter((g) => g.items.length > 0);
+    const pinnedOrder: Record<string, number> = { UTC: 0, EXCHANGE: 1, LOCAL: 2 };
+    const pinned = enriched
+      .filter((item) => item.id === 'UTC' || item.id === 'EXCHANGE' || item.id === 'LOCAL')
+      .sort((a, b) => (pinnedOrder[a.id] ?? 9) - (pinnedOrder[b.id] ?? 9));
+
+    const cities = enriched
+      .filter((item) => item.id !== 'UTC' && item.id !== 'EXCHANGE' && item.id !== 'LOCAL')
+      .sort((a, b) => {
+        if (a.offsetMin !== b.offsetMin) return a.offsetMin - b.offsetMin;
+        return a.city.localeCompare(b.city);
+      });
+
+    return {
+      pinnedItems: pinned,
+      cityItems: cities,
+      allFilteredItems: [...pinned, ...cities],
+    };
   }, [open, query, exchangeIana, minuteBucket]);
 
   const handleSelectTimezone = (tzId: ChartTimezoneId) => {
@@ -183,6 +203,26 @@ const StatusBarClock: React.FC = React.memo(() => {
   };
 
   const activeEntry = getTimezoneEntry(activeTimezone);
+
+  const renderTimezoneRow = (item: (typeof allFilteredItems)[number]) => {
+    const isSelected = activeTimezone === item.id;
+    return (
+      <button
+        key={item.id}
+        type="button"
+        role="option"
+        aria-selected={isSelected}
+        className={`status-tz-row ${isSelected ? 'active' : ''}`}
+        data-testid={`tz-option-${item.id}`}
+        onClick={() => handleSelectTimezone(item.id)}
+      >
+        <span className="status-tz-check-gutter" aria-hidden="true">
+          {isSelected && <Check size={14} strokeWidth={2.2} className="status-tz-check" />}
+        </span>
+        <span className="status-tz-label">{item.displayLabel}</span>
+      </button>
+    );
+  };
 
   return (
     <div className="status-tz-wrap" ref={wrapRef}>
@@ -214,88 +254,79 @@ const StatusBarClock: React.FC = React.memo(() => {
           role="dialog"
           aria-label="Select chart timezone"
         >
-          <div className="status-tz-header">
-            <div className="status-tz-title">
-              <Globe size={12} color="var(--accent-primary)" />
-              <span>Timezone</span>
-            </div>
-            <span className="status-tz-active-pill">{clockInfo.offsetLabel}</span>
-          </div>
-
-          <div className="status-tz-search-wrap">
-            <Search size={11} className="status-tz-search-icon" />
-            <input
-              ref={searchRef}
-              type="text"
-              className="status-tz-search-input"
-              data-testid="statusbar-timezone-search"
-              placeholder="Search city, UTC+5:30, IST, NY..."
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  const first = filteredGroups[0]?.items[0];
-                  if (first) {
-                    e.preventDefault();
-                    handleSelectTimezone(first.id);
+          <div className="status-tz-search-bar">
+            <div className="status-tz-search-wrap">
+              <Search size={13} className="status-tz-search-icon" />
+              <input
+                ref={searchRef}
+                type="text"
+                className="status-tz-search-input"
+                data-testid="statusbar-timezone-search"
+                placeholder="Search timezone..."
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const first = allFilteredItems[0];
+                    if (first) {
+                      e.preventDefault();
+                      handleSelectTimezone(first.id);
+                    }
                   }
-                }
-              }}
-            />
+                }}
+              />
+              {query && (
+                <button
+                  type="button"
+                  className="status-tz-search-clear"
+                  aria-label="Clear timezone search"
+                  onClick={() => {
+                    setQuery('');
+                    searchRef.current?.focus();
+                  }}
+                >
+                  <X size={12} />
+                </button>
+              )}
+            </div>
+
+            {!query.trim() && (
+              <div className="status-tz-quick-row">
+                {QUICK_TIMEZONE_IDS.map((tzId) => {
+                  const entry = getTimezoneEntry(tzId);
+                  const isSelected = activeTimezone === tzId;
+                  return (
+                    <button
+                      key={tzId}
+                      type="button"
+                      className={`status-tz-quick-pill ${isSelected ? 'active' : ''}`}
+                      data-testid={`tz-quick-${tzId}`}
+                      onClick={() => handleSelectTimezone(tzId)}
+                    >
+                      {entry.shortCode}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {!query.trim() && (
-            <div className="status-tz-quick-row">
-              {QUICK_TIMEZONE_IDS.map((tzId) => {
-                const entry = getTimezoneEntry(tzId);
-                const isSelected = activeTimezone === tzId;
-                return (
-                  <button
-                    key={tzId}
-                    type="button"
-                    className={`status-tz-quick-pill ${isSelected ? 'active' : ''}`}
-                    data-testid={`tz-quick-${tzId}`}
-                    onClick={() => handleSelectTimezone(tzId)}
-                  >
-                    {entry.shortCode}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          <div className="status-tz-list" role="listbox" aria-label="Timezones">
-            {filteredGroups.length === 0 ? (
+          <div
+            ref={listRef}
+            className="status-tz-list"
+            role="listbox"
+            aria-label="Timezones"
+          >
+            {allFilteredItems.length === 0 ? (
               <div className="status-tz-empty">No matching timezone</div>
             ) : (
-              filteredGroups.map((group) => (
-                <div key={group.region} className="status-tz-group">
-                  <div className="status-tz-group-label">{group.region}</div>
-                  {group.items.map((item) => {
-                    const isSelected = activeTimezone === item.id;
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={`status-tz-row ${isSelected ? 'active' : ''}`}
-                        data-testid={`tz-option-${item.id}`}
-                        onClick={() => handleSelectTimezone(item.id)}
-                      >
-                        <span className="status-tz-row-left">
-                          <span className="status-tz-offset">({item.offsetLabel})</span>
-                          <span className="status-tz-city">{item.city}</span>
-                        </span>
-                        <span className="status-tz-row-right">
-                          <span className="status-tz-live">{item.liveTime}</span>
-                          {isSelected && <Check size={12} className="status-tz-check" />}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ))
+              <>
+                {pinnedItems.map(renderTimezoneRow)}
+                {pinnedItems.length > 0 && cityItems.length > 0 && (
+                  <div className="status-tz-divider" />
+                )}
+                {cityItems.map(renderTimezoneRow)}
+              </>
             )}
           </div>
         </div>
@@ -460,7 +491,9 @@ export const StatusBar: React.FC = () => {
         state.indicators !== prev.indicators ||
         state.alerts !== prev.alerts ||
         state.watchlists !== prev.watchlists ||
-        state.paperAccountsUpdatedAtMs !== prev.paperAccountsUpdatedAtMs;
+        state.paperAccountsUpdatedAtMs !== prev.paperAccountsUpdatedAtMs ||
+        state.indicatorTemplates !== prev.indicatorTemplates ||
+        state.chartOverlaysUpdatedAtMs !== prev.chartOverlaysUpdatedAtMs;
       if (!changed) return;
 
       localDirtySeq += 1;
@@ -757,6 +790,10 @@ export const StatusBar: React.FC = () => {
           />
           <span>{streamLabel}</span>
         </div>
+
+        <div className="status-separator" />
+
+        <BottomTradingLeftTabs compact />
       </div>
 
       <div className="status-group">
@@ -866,7 +903,7 @@ export const StatusBar: React.FC = () => {
           onClick={() => setCommandPaletteOpen(true)}
         >
           <Search size={10} color="var(--text-secondary)" />
-          <span>Ctrl+K</span>
+          <span className="statusbar-chip-label">Ctrl+K</span>
         </button>
 
         <button
@@ -877,7 +914,7 @@ export const StatusBar: React.FC = () => {
           onClick={() => toggleZenMode()}
         >
           <Maximize2 size={10} color="var(--text-secondary)" />
-          <span>Focus</span>
+          <span className="statusbar-chip-label">Focus</span>
         </button>
 
         {/* Clean Engine Diagnostics Popover (keeps technical details accessible without noise) */}
@@ -1089,8 +1126,17 @@ export const StatusBar: React.FC = () => {
             )}
             <div className="diag-row">
               <span>{window.insiderview?.__isWebRuntime ? 'Web Security' : 'Electron Security'}</span>
-              <span className="diag-val" style={{ color: 'var(--color-bullish)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                <ShieldCheck size={12} />
+              <span
+                className="diag-val"
+                style={{
+                  color: 'var(--color-bullish)',
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: 4,
+                }}
+              >
+                <ShieldCheck size={12} style={{ flexShrink: 0 }} />
                 {window.insiderview?.__isWebRuntime ? 'HTTPS + Cloudflare Edge JWT' : 'IPC ContextBridge Isolated'}
               </span>
             </div>

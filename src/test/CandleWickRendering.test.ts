@@ -96,18 +96,18 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
 
       const mainCanvas = container.querySelector('canvas');
       expect(mainCanvas).not.toBeNull();
-      // Desktop (>960px) 2x supersampling floor guarantees crisp 2x backing canvas even on 1x displays
-      expect(mainCanvas!.width).toBe(1200 * 2);
-      expect(mainCanvas!.height).toBe(600 * 2);
+      // Native 1:1 physical DPR matches TradingView (zero bilinear downscaling blur on 1x displays)
+      expect(mainCanvas!.width).toBe(1200);
+      expect(mainCanvas!.height).toBe(600);
 
       const redRects = fillRectCalls.filter((r) => r.fillStyle === '#F23645');
-      // At 2x supersampling: upper/lower wick = 2 dev px (1 CSS px), body = even dev px > 2
-      const wicks = redRects.filter((r) => r.w === 2 && r.h > 0);
-      const bodies = redRects.filter((r) => r.w > 2 && r.w < 80);
+      // At 1x native DPR: upper/lower wick = 1 dev px, body = odd dev px > 1 for exact centering
+      const wicks = redRects.filter((r) => r.w === 1 && r.h > 0);
+      const bodies = redRects.filter((r) => r.w > 1 && r.w < 40);
       expect(wicks.length).toBeGreaterThanOrEqual(2);
       expect(bodies.length).toBeGreaterThanOrEqual(1);
       const body = bodies[0];
-      expect(body.w % 2).toBe(0);
+      expect(body.w % 2).toBe(1);
       // Verify exact horizontal centering of wick inside body
       expect(wicks[0].x - body.x).toBe(body.x + body.w - (wicks[0].x + wicks[0].w));
       chart.remove();
@@ -156,7 +156,7 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
   it('uses TradingView default candle proportions (body/spacing ratio, 1px hairline wick, and 10%/8% margins)', () => {
     const geom = computeCandleGeometryPx(6, 2);
     expect(geom.wickWidthPx).toBe(2); // 1.0 CSS px @ 2x DPR
-    expect(geom.bodyWidthPx).toBe(8); // 4.0 CSS px = 66.7% of 6px slot, 2.0 CSS px clean gap
+    expect(geom.bodyWidthPx).toBe(10); // 5.0 CSS px = 83.3% of 6px slot (TradingView exact), 1.0 CSS px clean gap
     expect(DEFAULT_CHART_SETTINGS.scaleMarginTop).toBe(0.1);
     expect(DEFAULT_CHART_SETTINGS.scaleMarginBottom).toBe(0.08);
   });

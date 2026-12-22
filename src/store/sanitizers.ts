@@ -9,6 +9,8 @@ import {
   type ExchangeFilter,
   type FootprintDisplaySettings,
   type IndicatorConfig,
+  type IndicatorTemplate,
+  type IndicatorTemplateOverlaySnapshot,
   type IndicatorTypeId,
   type RightDockTab,
   type SavedPayoffStrategy,
@@ -38,6 +40,8 @@ import {
   type Timeframe,
   type UserWatchlistCollection,
   type UserWorkspacePreferences,
+  type InstitutionalVolumeBubbleSettings,
+  type VolumeBubbleMode,
   type VolumeProfileSettings,
   type WatchlistViewPrefs,
   type WorkspaceLayoutSettings,
@@ -45,7 +49,9 @@ import {
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   DEFAULT_FRVP_SETTINGS,
   DEFAULT_SVP_SETTINGS,
+  DEFAULT_PVP_SETTINGS,
   DEFAULT_AVP_SETTINGS,
+  DEFAULT_VOLUME_BUBBLE_SETTINGS,
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
   DEFAULT_VDP_SETTINGS,
@@ -89,7 +95,6 @@ import {
   PAPER_BUYSELL_WIDGET_STORAGE_KEY,
   PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
   TRADING_SHOW_BUYSELL_STORAGE_KEY,
-  LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
   persistUserScopedBoolPref,
   resolveUserScopedBoolFallback,
   DEFAULT_WATCHLISTS,
@@ -644,6 +649,21 @@ export function mergeHydratedScannerAndWorkspace(
     persistChartTabs(nextTabs, newId);
     patch.chartTabs = nextTabs;
     patch.activeTabId = newId;
+  } else if (profile.activeWorkspace === 'journal' && !tabsToInspect.some((t) => t.tabType === 'journal')) {
+    const newId = `tab-journal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newTab: ChartTabItem = {
+      id: newId,
+      title: 'Trading Journal',
+      instrumentId: 'JOURNAL',
+      symbol: 'JOURNAL',
+      timeframe: '1D',
+      chartType: 'candlestick',
+      tabType: 'journal',
+    };
+    const nextTabs = [...tabsToInspect, newTab];
+    persistChartTabs(nextTabs, newId);
+    patch.chartTabs = nextTabs;
+    patch.activeTabId = newId;
   }
 
   return patch;
@@ -665,17 +685,12 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   favoriteTimeframes: ['1m', '15m', '1h', '4h', '1D'],
   customTimeframes: [],
   favoriteDrawingTools: [
+    'trendline',
+    'hline',
+    'vline',
     'rectangle',
-    'frvp',
-    'shortPosition',
-    'longPosition',
-    'brush',
     'path',
     'text',
-    'hline',
-    'trendline',
-    'vline',
-    'crosshair',
   ],
   activeDrawingTool: 'crosshair',
   magnetEnabled: false,
@@ -686,7 +701,9 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   volumeProfileSettings: { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
   frvpSettings: { ...DEFAULT_FRVP_SETTINGS },
   svpSettings: { ...DEFAULT_SVP_SETTINGS },
+  pvpSettings: { ...DEFAULT_PVP_SETTINGS },
   avpSettings: { ...DEFAULT_AVP_SETTINGS },
+  volumeBubbleSettings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS },
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
@@ -871,6 +888,8 @@ export function sanitizeDrawingStyleSettings(
     showPriceLabel:
       typeof item.showPriceLabel === 'boolean' ? item.showPriceLabel : defaults.showPriceLabel,
     showStats: typeof item.showStats === 'boolean' ? item.showStats : defaults.showStats,
+    alwaysShowStats:
+      typeof item.alwaysShowStats === 'boolean' ? item.alwaysShowStats : defaults.alwaysShowStats,
     accountSize: clampNum(item.accountSize, 1, 1_000_000_000, defaults.accountSize),
     riskValue: clampNum(item.riskValue, 0, 1, defaults.riskValue),
     feesPct: clampNum(item.feesPct, 0, 25, defaults.feesPct),
@@ -1157,12 +1176,168 @@ export function sanitizeChartTemplates(raw: unknown): ChartSettingsTemplate[] {
   return out;
 }
 
+export function sanitizeIndicatorTemplates(raw: unknown): IndicatorTemplate[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  const out: IndicatorTemplate[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : '';
+    const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 48) : '';
+    if (!id || !name) continue;
+    const rawIndicators = Array.isArray(obj.indicators)
+      ? (obj.indicators as IndicatorConfig[]).filter(
+          (ind) => ind && typeof ind === 'object' && typeof ind.typeId === 'string',
+        )
+      : [];
+    const rawOv =
+      obj.overlays && typeof obj.overlays === 'object' && !Array.isArray(obj.overlays)
+        ? (obj.overlays as Partial<IndicatorTemplateOverlaySnapshot>)
+        : {};
+    const overlays: IndicatorTemplateOverlaySnapshot = {
+      volumeProfileEnabled: Boolean(rawOv.volumeProfileEnabled),
+      svpEnabled: Boolean(rawOv.svpEnabled),
+      pvpEnabled: Boolean(rawOv.pvpEnabled),
+      vdpEnabled: Boolean(rawOv.vdpEnabled),
+      marketProfileEnabled: Boolean(rawOv.marketProfileEnabled),
+      volumeBubblesEnabled: Boolean(rawOv.volumeBubblesEnabled),
+      htfCandlesEnabled: Boolean(rawOv.htfCandlesEnabled),
+      economicNewsEnabled: Boolean(rawOv.economicNewsEnabled),
+      periodSeparatorsEnabled: Boolean(rawOv.periodSeparatorsEnabled),
+      tradingSessionsEnabled: Boolean(rawOv.tradingSessionsEnabled),
+      showVolume: Boolean(rawOv.showVolume),
+      ...(rawOv.htfCandlesMode === 'single' ||
+      rawOv.htfCandlesMode === 'custom' ||
+      rawOv.htfCandlesMode === 'auto'
+        ? { htfCandlesMode: rawOv.htfCandlesMode }
+        : {}),
+      ...(typeof rawOv.htfCandlesCustomTimeframes === 'string'
+        ? { htfCandlesCustomTimeframes: rawOv.htfCandlesCustomTimeframes }
+        : {}),
+      ...(typeof rawOv.periodSeparatorAutoMode === 'boolean'
+        ? { periodSeparatorAutoMode: rawOv.periodSeparatorAutoMode }
+        : {}),
+      ...(typeof rawOv.showDayBreak === 'boolean' ? { showDayBreak: rawOv.showDayBreak } : {}),
+      ...(typeof rawOv.showWeekBreak === 'boolean' ? { showWeekBreak: rawOv.showWeekBreak } : {}),
+      ...(typeof rawOv.showMonthBreak === 'boolean' ? { showMonthBreak: rawOv.showMonthBreak } : {}),
+      ...(typeof rawOv.showYearBreak === 'boolean' ? { showYearBreak: rawOv.showYearBreak } : {}),
+      ...(typeof rawOv.showPrevDayHighLow === 'boolean'
+        ? { showPrevDayHighLow: rawOv.showPrevDayHighLow }
+        : {}),
+      ...(typeof rawOv.showPrevWeekHighLow === 'boolean'
+        ? { showPrevWeekHighLow: rawOv.showPrevWeekHighLow }
+        : {}),
+      ...(typeof rawOv.showPrevMonthHighLow === 'boolean'
+        ? { showPrevMonthHighLow: rawOv.showPrevMonthHighLow }
+        : {}),
+      ...(typeof rawOv.showPrevYearHighLow === 'boolean'
+        ? { showPrevYearHighLow: rawOv.showPrevYearHighLow }
+        : {}),
+      ...(rawOv.pvpPeriod ? { pvpPeriod: rawOv.pvpPeriod } : {}),
+      ...(typeof rawOv.pvpPeriodMultiplier === 'number' && Number.isFinite(rawOv.pvpPeriodMultiplier)
+        ? { pvpPeriodMultiplier: rawOv.pvpPeriodMultiplier }
+        : {}),
+      ...(rawOv.volumeBubbleMode ? { volumeBubbleMode: rawOv.volumeBubbleMode } : {}),
+    };
+    out.push({
+      id,
+      name,
+      favorite: Boolean(obj.favorite),
+      indicators: rawIndicators.map((ind) => ({
+        ...ind,
+        params: { ...(ind.params ?? {}) },
+      })),
+      overlays,
+      rememberTimeframe: Boolean(obj.rememberTimeframe),
+      ...(typeof obj.timeframe === 'string' ? { timeframe: obj.timeframe as Timeframe } : {}),
+      rememberChartType: Boolean(obj.rememberChartType),
+      ...(typeof obj.chartType === 'string' ? { chartType: obj.chartType as ChartType } : {}),
+      createdAt:
+        typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : new Date().toISOString(),
+      updatedAt:
+        typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : new Date().toISOString(),
+    });
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+const VALID_BUBBLE_MODES = new Set<VolumeBubbleMode>(['auto', 'scalp', 'day', 'swing']);
+
+export function sanitizeVolumeBubbleSettings(
+  raw?: Partial<InstitutionalVolumeBubbleSettings> | null,
+): InstitutionalVolumeBubbleSettings {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_VOLUME_BUBBLE_SETTINGS };
+  const d = DEFAULT_VOLUME_BUBBLE_SETTINGS;
+  const clampNum = (v: unknown, min: number, max: number, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
+  const mode: VolumeBubbleMode =
+    typeof raw.mode === 'string' && VALID_BUBBLE_MODES.has(raw.mode as VolumeBubbleMode)
+      ? (raw.mode as VolumeBubbleMode)
+      : d.mode;
+  const minR = Math.round(clampNum(raw.minRadiusPx, 3, 14, d.minRadiusPx));
+  const maxR = Math.round(clampNum(raw.maxRadiusPx, Math.max(minR + 4, 12), 40, d.maxRadiusPx));
+  return {
+    enabled: Boolean(raw.enabled),
+    hidden: Boolean(raw.hidden),
+    mode,
+    percentileCutoff: clampNum(raw.percentileCutoff, 80, 99.8, d.percentileCutoff),
+    minRelativeVolume: clampNum(raw.minRelativeVolume, 1.0, 6.0, d.minRelativeVolume),
+    useTimeOfDayNorm: raw.useTimeOfDayNorm !== false,
+    useNotionalUsd: raw.useNotionalUsd !== false,
+    maxVisibleBubbles: Math.round(clampNum(raw.maxVisibleBubbles, 8, 100, d.maxVisibleBubbles)),
+    minRadiusPx: minR,
+    maxRadiusPx: maxR,
+    collisionMergeRatio: clampNum(raw.collisionMergeRatio, 0.35, 0.95, d.collisionMergeRatio),
+    showDeltaSplit: raw.showDeltaSplit !== false,
+    showTrappedRing: raw.showTrappedRing !== false,
+    showInstitutionalRays: raw.showInstitutionalRays !== false,
+    contextKeyLevelDimming: Boolean(raw.contextKeyLevelDimming),
+    showVolumeText: raw.showVolumeText !== false,
+    opacity: clampNum(raw.opacity, 0.2, 1.0, d.opacity),
+    buyColor: typeof raw.buyColor === 'string' && raw.buyColor.trim() ? raw.buyColor : d.buyColor,
+    sellColor: typeof raw.sellColor === 'string' && raw.sellColor.trim() ? raw.sellColor : d.sellColor,
+    neutralColor:
+      typeof raw.neutralColor === 'string' && raw.neutralColor.trim() ? raw.neutralColor : d.neutralColor,
+    trappedColor:
+      typeof raw.trappedColor === 'string' && raw.trappedColor.trim() ? raw.trappedColor : d.trappedColor,
+    rayColor: typeof raw.rayColor === 'string' && raw.rayColor.trim() ? raw.rayColor : d.rayColor,
+  };
+}
+
+const VALID_PVP_PERIODS = new Set([
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '1D',
+  '1W',
+  '1M',
+  '3M',
+]);
+const VALID_PVP_BOUNDARIES = new Set(['auto', 'utc', 'ny_close', 'ist']);
+
 export function normalizeVolumeProfilePocColor(
   settings?: VolumeProfileSettings | null,
   defaultSettings: VolumeProfileSettings = DEFAULT_VOLUME_PROFILE_SETTINGS,
 ): VolumeProfileSettings {
-  if (!settings || typeof settings !== 'object') return { ...defaultSettings };
-  const merged: VolumeProfileSettings = { ...defaultSettings, ...settings };
+  if (!settings || typeof settings !== 'object') {
+    return {
+      ...defaultSettings,
+      visibility: { ...defaultSettings.visibility },
+    };
+  }
+  const merged: VolumeProfileSettings = {
+    ...defaultSettings,
+    ...settings,
+    visibility:
+      settings.visibility && typeof settings.visibility === 'object'
+        ? { ...defaultSettings.visibility, ...settings.visibility }
+        : { ...defaultSettings.visibility },
+  };
   const poc = merged.pocColor;
   if (!poc || poc === '#131722' || poc === '#E0E3EB' || poc === '#F23645') {
     merged.pocColor = '#FACC15';
@@ -1174,6 +1349,52 @@ export function normalizeVolumeProfilePocColor(
     merged.developingPocColor === '#F23645'
   ) {
     merged.developingPocColor = '#FACC15';
+  }
+  if (typeof merged.rowSize !== 'number' || !Number.isFinite(merged.rowSize)) {
+    merged.rowSize = defaultSettings.rowSize;
+  } else {
+    merged.rowSize = Math.max(10, Math.min(300, Math.round(merged.rowSize)));
+  }
+  if (typeof merged.valueAreaPercent !== 'number' || !Number.isFinite(merged.valueAreaPercent)) {
+    merged.valueAreaPercent = defaultSettings.valueAreaPercent;
+  } else {
+    merged.valueAreaPercent = Math.max(1, Math.min(100, Math.round(merged.valueAreaPercent)));
+  }
+  if (typeof merged.widthPercent !== 'number' || !Number.isFinite(merged.widthPercent)) {
+    merged.widthPercent = defaultSettings.widthPercent;
+  } else {
+    merged.widthPercent = Math.max(5, Math.min(100, Math.round(merged.widthPercent)));
+  }
+  if (typeof merged.valueAreaOpacity !== 'number' || !Number.isFinite(merged.valueAreaOpacity)) {
+    merged.valueAreaOpacity = defaultSettings.valueAreaOpacity;
+  } else {
+    merged.valueAreaOpacity = Math.max(0.05, Math.min(1, merged.valueAreaOpacity));
+  }
+  if (
+    typeof merged.outsideValueAreaOpacity !== 'number' ||
+    !Number.isFinite(merged.outsideValueAreaOpacity)
+  ) {
+    merged.outsideValueAreaOpacity = defaultSettings.outsideValueAreaOpacity;
+  } else {
+    merged.outsideValueAreaOpacity = Math.max(0.02, Math.min(1, merged.outsideValueAreaOpacity));
+  }
+  if (merged.period !== undefined && !VALID_PVP_PERIODS.has(merged.period)) {
+    merged.period = defaultSettings.period ?? '1W';
+  }
+  if (merged.periodMultiplier !== undefined) {
+    merged.periodMultiplier =
+      typeof merged.periodMultiplier === 'number' && Number.isFinite(merged.periodMultiplier)
+        ? Math.max(1, Math.min(12, Math.round(merged.periodMultiplier)))
+        : defaultSettings.periodMultiplier ?? 1;
+  }
+  if (merged.periodBoundary !== undefined && !VALID_PVP_BOUNDARIES.has(merged.periodBoundary)) {
+    merged.periodBoundary = defaultSettings.periodBoundary ?? 'auto';
+  }
+  if (merged.maxPeriods !== undefined) {
+    merged.maxPeriods =
+      typeof merged.maxPeriods === 'number' && Number.isFinite(merged.maxPeriods)
+        ? Math.max(0, Math.min(100, Math.round(merged.maxPeriods)))
+        : defaultSettings.maxPeriods ?? 20;
   }
   return merged;
 }
@@ -1423,9 +1644,16 @@ export function sanitizeUserWorkspacePreferences(
       raw.svpSettings as VolumeProfileSettings | undefined,
       DEFAULT_SVP_SETTINGS,
     ),
+    pvpSettings: normalizeVolumeProfilePocColor(
+      raw.pvpSettings as VolumeProfileSettings | undefined,
+      DEFAULT_PVP_SETTINGS,
+    ),
     avpSettings: normalizeVolumeProfilePocColor(
       raw.avpSettings as VolumeProfileSettings | undefined,
       DEFAULT_AVP_SETTINGS,
+    ),
+    volumeBubbleSettings: sanitizeVolumeBubbleSettings(
+      raw.volumeBubbleSettings as Partial<InstitutionalVolumeBubbleSettings> | undefined,
     ),
     adpSettings:
       raw.adpSettings && typeof raw.adpSettings === 'object'
@@ -1478,7 +1706,9 @@ export function sanitizeUserWorkspacePreferences(
     scannerPreferences: raw.scannerPreferences
       ? sanitizeScannerPreferences(raw.scannerPreferences, DEFAULT_SCANNER_PREFERENCES)
       : loadInitialScannerPreferences(),
-    uiStyle: raw.uiStyle === 'aura' || raw.uiStyle === 'bento' ? raw.uiStyle : undefined,
+    indicatorTemplates: Array.isArray(raw.indicatorTemplates)
+      ? sanitizeIndicatorTemplates(raw.indicatorTemplates)
+      : undefined,
     drawModeLocked: typeof raw.drawModeLocked === 'boolean' ? raw.drawModeLocked : false,
     showFavoriteBar: typeof raw.showFavoriteBar === 'boolean' ? raw.showFavoriteBar : true,
     isCandleVisible: typeof raw.isCandleVisible === 'boolean' ? raw.isCandleVisible : true,
@@ -1618,18 +1848,12 @@ export function hydrateChartAndLayoutWithBuySellPersistence(
     userId,
     false,
   );
-  const fallbackBubblesHidden = resolveUserScopedBoolFallback(
-    LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
-    userId,
-    Boolean(DEFAULT_CHART_SETTINGS.largeOrderBubblesHidden),
-  );
   const chartSettings: ChartSettings = {
     ...sanitizeChartSettings(
       chartRaw as Partial<Record<keyof ChartSettings, unknown>>,
       {
         ...DEFAULT_CHART_SETTINGS,
         tradingShowBuySellButtons: fallbackShowBuySell,
-        largeOrderBubblesHidden: fallbackBubblesHidden,
       },
     ),
     showVolume: false,
@@ -1663,11 +1887,6 @@ export function hydrateChartAndLayoutWithBuySellPersistence(
   persistUserScopedBoolPref(
     PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
     fallbackHistoricalLevels,
-    userId ?? null,
-  );
-  persistUserScopedBoolPref(
-    LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
-    Boolean(chartSettings.largeOrderBubblesHidden),
     userId ?? null,
   );
   return {

@@ -662,11 +662,37 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     expect(pos.points[1].price).toBeGreaterThan(pos.points[0].price);
     expect(pos.points[2].price).toBeLessThan(pos.points[0].price);
 
-    // Verify Target, Stop, and Qty/Risk/Return badges render
-    expect(screen.getByTestId(`position-target-pill-${pos.id}`)).toHaveTextContent('Target:');
-    expect(screen.getByTestId(`position-stop-pill-${pos.id}`)).toHaveTextContent('Stop:');
-    expect(screen.getByTestId(`position-entry-pill-${pos.id}`)).toHaveTextContent('Risk/Return:');
+    // Verify Target, Stop, and Entry/Risk/Return solid-background pills render while selected
+    const targetPill = screen.getByTestId(`position-target-pill-${pos.id}`);
+    const stopPill = screen.getByTestId(`position-stop-pill-${pos.id}`);
+    const entryPill = screen.getByTestId(`position-entry-pill-${pos.id}`);
+    expect(targetPill).toHaveTextContent('Target:');
+    expect(stopPill).toHaveTextContent('Stop:');
+    expect(entryPill).toHaveTextContent('Risk/Return:');
+    expect(targetPill.querySelector('rect')?.getAttribute('fill')).toBe('#089981');
+    expect(stopPill.querySelector('rect')?.getAttribute('fill')).toBe('#F23645');
+    expect(entryPill.querySelector('rect')).not.toBeNull();
     expect(screen.getByTestId('dqt-tool-label')).toHaveTextContent('Long Position');
+
+    // Clicking empty chart hides SL/TP/Entry pills immediately (TradingView clean view)
+    fireEvent.mouseDown(wrapper, { button: 0, clientX: 50, clientY: 50 });
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+    expect(screen.queryByTestId(`position-target-pill-${pos.id}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`position-stop-pill-${pos.id}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`position-entry-pill-${pos.id}`)).not.toBeInTheDocument();
+
+    // Hovering mouse over the position box reveals all 3 colored pills; mouse leave hides them again
+    fireEvent.mouseEnter(screen.getByTestId(`drawing-shape-${pos.id}`));
+    expect(screen.getByTestId(`position-target-pill-${pos.id}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`position-stop-pill-${pos.id}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`position-entry-pill-${pos.id}`)).toBeInTheDocument();
+    fireEvent.mouseLeave(screen.getByTestId(`drawing-shape-${pos.id}`));
+    expect(screen.queryByTestId(`position-target-pill-${pos.id}`)).not.toBeInTheDocument();
+
+    // Re-select position box for Flip / Resize / Settings assertions
+    fireEvent.mouseDown(screen.getByTestId(`drawing-shape-${pos.id}`), { button: 0, clientX: 250, clientY: 250 });
+    fireEvent.mouseUp(window, { clientX: 250, clientY: 250 });
+    expect(useAppStore.getState().selectedDrawingId).toBe(pos.id);
 
     // Flip Long <-> Short via Quick Toolbar button
     fireEvent.click(screen.getByTestId('drawing-quick-flip'));
@@ -841,7 +867,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
 
     const favHraySvg = screen.getByTestId('drawing-fav-quick-hray').querySelector('svg');
     expect(favHraySvg?.getAttribute('width')).toBe('22');
-    expect(favHraySvg?.getAttribute('stroke-width')).toBe('1.8');
+    expect(favHraySvg?.getAttribute('stroke-width')).toBe('1.25');
     expect(screen.getByTestId('drawing-fav-quick-fibRetracement')).toBeInTheDocument();
 
     // Clicking a tool inside the chart floating bar activates it
@@ -880,7 +906,7 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     const favCandleChip = screen.getByTestId('chart-type-btn-candlestick');
     expect(favCandleChip.textContent?.trim()).toBe('');
     expect(favCandleChip.querySelector('svg')).not.toBeNull();
-    expect(favCandleChip.querySelector('svg')?.getAttribute('width')).toBe('19');
+    expect(favCandleChip.querySelector('svg')?.getAttribute('width')).toBe('26');
 
     // Open Chart Types dropdown and verify Volume Candles + custom SVG icons
     fireEvent.click(screen.getByTestId('chart-type-dropdown-btn'));

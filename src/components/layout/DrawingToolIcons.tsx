@@ -13,7 +13,7 @@ export interface DrawingToolItemMeta {
   Icon: React.ComponentType<ToolIconProps>;
 }
 
-const baseSvgProps = (size = 20, strokeWidth = 1.2, className?: string) => ({
+const baseSvgProps = (size = 24, strokeWidth = 1.25, className?: string) => ({
   width: size,
   height: size,
   viewBox: '0 0 24 24',
@@ -25,25 +25,24 @@ const baseSvgProps = (size = 20, strokeWidth = 1.2, className?: string) => ({
   className,
 });
 
-/* 1. Crosshair */
-export const CrosshairToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+/* 1. Crosshair (TradingView exact open 4-line precision crosshair) */
+export const CrosshairToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
-    <line x1="12" y1="2.5" x2="12" y2="9.5" />
-    <line x1="12" y1="14.5" x2="12" y2="21.5" />
-    <line x1="2.5" y1="12" x2="9.5" y2="12" />
-    <line x1="14.5" y1="12" x2="21.5" y2="12" />
-    <circle cx="12" cy="12" r="2.2" />
+    <line x1="12" y1="3" x2="12" y2="9.5" />
+    <line x1="12" y1="14.5" x2="12" y2="21" />
+    <line x1="3" y1="12" x2="9.5" y2="12" />
+    <line x1="14.5" y1="12" x2="21" y2="12" />
   </svg>
 );
 
-export const CursorToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const CursorToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M5.5 3.5L18.5 11.5L12.5 13L10 19.5L5.5 3.5Z" />
   </svg>
 );
 
 /* 2. Trend Line */
-export const TrendLineToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const TrendLineToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="6.5" y1="17.5" x2="17.5" y2="6.5" />
     <circle cx="5" cy="19" r="2" />
@@ -52,7 +51,7 @@ export const TrendLineToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWi
 );
 
 /* 3. Horizontal Line */
-export const HLineToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const HLineToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="2.5" y1="12" x2="9.8" y2="12" />
     <circle cx="12" cy="12" r="2.2" />
@@ -61,7 +60,7 @@ export const HLineToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth 
 );
 
 /* 4. Horizontal Ray */
-export const HRayToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const HRayToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="5.5" cy="12" r="2.2" />
     <line x1="8" y1="12" x2="21.5" y2="12" />
@@ -69,7 +68,7 @@ export const HRayToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth =
 );
 
 /* 5. Vertical Line */
-export const VLineToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const VLineToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="12" y1="2.5" x2="12" y2="9.8" />
     <circle cx="12" cy="12" r="2.2" />
@@ -78,7 +77,7 @@ export const VLineToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth 
 );
 
 /* 6. Ray */
-export const RayToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const RayToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="5.5" cy="18.5" r="2" />
     <line x1="7" y1="17" x2="20" y2="4" />
@@ -86,7 +85,7 @@ export const RayToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 
 );
 
 /* 7. Gann & Fibonacci (3-4 parallel lines with alternating dots) */
-export const FibBarsToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const FibBarsToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="3" y1="6" x2="18.5" y2="6" />
     <circle cx="19.5" cy="6" r="1.8" />
@@ -98,7 +97,7 @@ export const FibBarsToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidt
 );
 
 /* 8. Geometric Shapes (3 vertical lines with circle knobs) */
-export const GeometricShapesToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const GeometricShapesToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="6" y1="4" x2="6" y2="20" />
     <circle cx="6" cy="15" r="1.8" />
@@ -110,7 +109,7 @@ export const GeometricShapesToolIcon: React.FC<ToolIconProps> = ({ size = 20, st
 );
 
 /* 9. Rectangle (Box with 4 corner hollow circles) */
-export const RectangleToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const RectangleToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <rect x="5.5" y="5.5" width="13" height="13" />
     <circle cx="5.5" cy="5.5" r="1.8" fill="var(--bg-panel, currentColor)" />
@@ -121,7 +120,7 @@ export const RectangleToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWi
 );
 
 /* 10. Fixed Range Volume Profile / Volume Profile Icon */
-export const FRVPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const FRVPToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     {/* Left vertical line with bottom circle */}
     <line x1="10.5" y1="4.5" x2="10.5" y2="18" />
@@ -137,7 +136,7 @@ export const FRVPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth =
 );
 
 /* Anchored Volume Profile Icon */
-export const AVPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const AVPToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     {/* Anchor pin / circle at anchor point */}
     <circle cx="6" cy="17.5" r="1.8" />
@@ -151,7 +150,7 @@ export const AVPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 
 );
 
 /* Anchored VWAP (±StdDev Bands) Icon */
-export const AVWAPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const AVWAPToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="5" cy="17.5" r="1.8" />
     <line x1="5" y1="4.5" x2="5" y2="15.7" opacity="0.65" />
@@ -162,7 +161,7 @@ export const AVWAPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth 
 );
 
 /* Anchored Delta Profile Icon (Center-based bidirectional Net Delta with Anchor Pin) */
-export const ADPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
+export const ADPToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="5" cy="17.5" r="1.8" />
     <line x1="5" y1="4" x2="5" y2="15.7" />
@@ -178,7 +177,7 @@ export const ADPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 
 );
 
 /* Fixed Range Delta Profile Icon (Boundaries with Center-based Bidirectional Delta) */
-export const FRDPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
+export const FRDPToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     {/* Left boundary with bottom pin */}
     <line x1="4" y1="4" x2="4" y2="17.5" stroke="#22C55E" opacity="0.7" />
@@ -196,7 +195,7 @@ export const FRDPToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth =
 );
 
 /* 11. Short Position (2 lines with left circles and letter S) */
-export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
+export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="8" y1="6" x2="21" y2="6" />
     <circle cx="6" cy="6" r="1.8" />
@@ -218,7 +217,7 @@ export const ShortPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, stro
 );
 
 /* 12. Long Position (2 lines with left circles and letter L) */
-export const LongPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.2, className }) => (
+export const LongPositionToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="8" y1="6" x2="21" y2="6" />
     <circle cx="6" cy="6" r="1.8" />
@@ -240,7 +239,7 @@ export const LongPositionToolIcon: React.FC<ToolIconProps> = ({ size = 20, strok
 );
 
 /* 13. Brush (Teardrop artistic paintbrush) */
-export const BrushToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const BrushToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M19 4 C20.5 3 21.5 4 20.5 5.5 L12.5 13.5 C11 15 9.5 15.5 8 16.5 C6.5 17.5 5 18.5 4.5 18 C4 17.5 5 16 6 14.5 C7 13 7.5 11.5 9 10 Z" />
     <path d="M14 8 L16.5 10.5" />
@@ -248,7 +247,7 @@ export const BrushToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth 
 );
 
 /* 14. Path (Polyline with 3 node circles and arrowhead) */
-export const PathToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const PathToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="4.5" cy="18" r="1.8" />
     <circle cx="10" cy="10" r="1.8" />
@@ -261,7 +260,7 @@ export const PathToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth =
 );
 
 /* 15. Text Annotation (Serif capital T) */
-export const TextToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const TextToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M5.5 7 L5.5 5 L18.5 5 L18.5 7" />
     <line x1="12" y1="5" x2="12" y2="19" />
@@ -270,7 +269,7 @@ export const TextToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth =
 );
 
 /* 16. Price Range / Measure */
-export const PriceRangeToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const PriceRangeToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="5" y1="4.5" x2="19" y2="4.5" />
     <line x1="5" y1="19.5" x2="19" y2="19.5" />
@@ -280,7 +279,7 @@ export const PriceRangeToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeW
 );
 
 /* 17. Date Range */
-export const DateRangeToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const DateRangeToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <line x1="4.5" y1="5" x2="4.5" y2="19" />
     <line x1="19.5" y1="5" x2="19.5" y2="19" />
@@ -290,7 +289,7 @@ export const DateRangeToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWi
 );
 
 /* 18. Emoji / Smiley Face */
-export const SmileyToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const SmileyToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="12" cy="12" r="9" />
     <circle cx="9" cy="10" r="1.2" fill="currentColor" stroke="none" />
@@ -300,7 +299,7 @@ export const SmileyToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth
 );
 
 /* 19. Measure Ruler */
-export const MeasureRulerToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const MeasureRulerToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M4.5 17.5 L17.5 4.5 L20 7 L7 20 Z" />
     <line x1="9" y1="13" x2="11.5" y2="10.5" />
@@ -310,7 +309,7 @@ export const MeasureRulerToolIcon: React.FC<ToolIconProps> = ({ size = 20, strok
 );
 
 /* 20. Zoom In */
-export const ZoomInToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const ZoomInToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <circle cx="11" cy="11" r="7" />
     <line x1="16" y1="16" x2="21" y2="21" />
@@ -320,7 +319,7 @@ export const ZoomInToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth
 );
 
 /* 21. Magnet */
-export const MagnetToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const MagnetToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M6 4.5 L6 13 C6 16.3 8.7 19 12 19 C15.3 19 18 16.3 18 13 L18 4.5" />
     <line x1="6" y1="8.5" x2="10" y2="8.5" />
@@ -330,7 +329,7 @@ export const MagnetToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth
 );
 
 /* 22. Stay in Drawing Mode (Pencil with Lock) */
-export const DrawLockToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const DrawLockToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M15 3.5 L19.5 8 L8.5 19 L4 19.5 L4.5 15 Z" />
     <rect x="14.5" y="14.5" width="6.5" height="5" rx="0.8" />
@@ -339,14 +338,14 @@ export const DrawLockToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWid
 );
 
 /* 23. Lock All Drawings (Padlock) */
-export const LockDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const LockDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <rect x="5.5" y="10" width="13" height="10" rx="1.5" />
     <path d="M8.5 10 V6 C8.5 4 10 2.5 12 2.5 C14 2.5 15.5 4 15.5 6 V10" />
   </svg>
 );
 
-export const UnlockDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const UnlockDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <rect x="5.5" y="10" width="13" height="10" rx="1.5" />
     <path d="M8.5 10 V6 C8.5 4 10 2.5 12 2.5 C14 2.5 15.5 4 15.5 6" />
@@ -354,7 +353,7 @@ export const UnlockDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 20, str
 );
 
 /* 24. Hide All Drawings (Eye with Brush) */
-export const HideDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const HideDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M2.5 11.5 C5.5 6.5 18.5 6.5 21.5 11.5 C18.5 16.5 5.5 16.5 2.5 11.5 Z" />
     <circle cx="12" cy="11.5" r="3" />
@@ -364,7 +363,7 @@ export const HideDrawingsToolIcon: React.FC<ToolIconProps> = ({ size = 20, strok
 );
 
 /* 25. Trash Can */
-export const TrashToolIcon: React.FC<ToolIconProps> = ({ size = 20, strokeWidth = 1.5, className }) => (
+export const TrashToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
   <svg {...baseSvgProps(size, strokeWidth, className)}>
     <path d="M4 6 H20" />
     <path d="M9 3.5 H15" />

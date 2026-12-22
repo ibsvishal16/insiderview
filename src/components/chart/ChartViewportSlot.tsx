@@ -41,9 +41,9 @@ export const ChartViewportSlot: React.FC = () => {
     gap: '4px',
     width: '100%',
     height: '100%',
-    padding: '2px',
+    padding: '0',
     boxSizing: 'border-box',
-    background: isDark ? '#0B0E14' : 'var(--bg-canvas, #eef2f6)',
+    background: isDark ? '#07090E' : '#EBEBEB',
   };
 
   const pillStyle = (active: boolean): React.CSSProperties => ({
@@ -89,8 +89,10 @@ export const ChartViewportSlot: React.FC = () => {
           justifyContent: 'space-between',
           height: '26px',
           padding: '0 8px',
-          background: isDark ? '#0E121B' : '#F8FAFC',
-          borderBottom: isDark ? '1px solid rgba(255,255,255,0.07)' : '1px solid #E2E8F0',
+          marginBottom: '0',
+          borderRadius: '0',
+          background: isDark ? '#131722' : '#FFFFFF',
+          borderBottom: isDark ? '1px solid rgba(255,255,255,0.07)' : '1px solid #EBEBEB',
           flexShrink: 0,
         }}
       >
@@ -181,14 +183,14 @@ export const ChartViewportSlot: React.FC = () => {
                 minWidth: 0,
                 minHeight: 0,
                 overflow: 'hidden',
-                borderRadius: '4px',
+                borderRadius: '0',
                 border: isActive
                   ? '2px solid var(--accent-primary, #2962FF)'
                   : isDark
-                    ? '1px solid rgba(255, 255, 255, 0.08)'
-                    : '1px solid var(--border-strong, #cbd5e1)',
+                    ? '1px solid var(--border-subtle)'
+                    : 'none',
                 boxSizing: 'border-box',
-                background: isDark ? '#0C0E14' : 'var(--bg-panel, #ffffff)',
+                background: 'var(--bg-canvas)',
               }}
             >
               {isActive ? (

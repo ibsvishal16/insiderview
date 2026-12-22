@@ -17,13 +17,17 @@ import {
   type ChartDrawingObject,
   type DrawingToolTemplate,
 } from '../chart-engine/drawing-tools';
-import { sanitizeDrawingStyleSettings } from '../store/sanitizers';
+import { sanitizeDrawingStyleSettings, sanitizeIndicatorTemplates } from '../store/sanitizers';
 import {
   DEFAULT_CLOUD_SYNC_URL,
+  extractSyncableChartOverlays,
+  hasChartOverlaySettingsDelta,
   isSameInstrumentId,
   matchesInstrumentDrawing,
   normalizeInstrumentIdForSync,
   sharedCloudSyncClient,
+  type CloudSyncedChartOverlaysSnapshot,
+  type CloudSyncedIndicatorTemplatesSnapshot,
   type CloudSyncLocalSnapshot,
   type CloudSyncState,
 } from '../services/cloudSyncClient';
@@ -50,6 +54,8 @@ import type {
   ChartType,
   CrosshairLegendData,
   IndicatorConfig,
+  IndicatorTemplate,
+  IndicatorTemplateOverlaySnapshot,
   PriceAlertCondition,
   PriceAlertItem,
   PriceAlertTriggerMode,
@@ -240,6 +246,12 @@ const LazyMobileOrderflowOverlay = lazy(() =>
     default: m.MobileOrderflowOverlay,
   })),
 );
+
+const LazyMobileChartExtrasOverlay = lazy(() =>
+  import('./MobileChartExtrasOverlay').then((m) => ({
+    default: m.MobileChartExtrasOverlay,
+  })),
+);
 const LazyMobileOptionChainScreen = lazy(() =>
   import('./MobileOptionChainScreen').then((m) => ({
     default: m.MobileOptionChainScreen,
@@ -264,6 +276,16 @@ export const MobileApp: React.FC = () => {
   );
   const [drawingsHidden, setDrawingsHidden] = useState(false);
   const [indicators, setIndicators] = useState<IndicatorConfig[]>(initial.indicators);
+  const [indicatorTemplates, setIndicatorTemplates] = useState<IndicatorTemplate[]>(
+    () => initial.indicatorTemplates ?? [],
+  );
+  const [activeIndicatorTemplateId, setActiveIndicatorTemplateId] = useState<string | null>(null);
+  const indicatorTemplatesRef = useRef<IndicatorTemplate[]>(indicatorTemplates);
+  indicatorTemplatesRef.current = indicatorTemplates;
+  const indicatorTemplatesUpdatedAtRef = useRef<number>(initial.indicatorTemplatesUpdatedAtMs ?? 0);
+  const indicatorTemplateDeletedIdsRef = useRef<Record<string, number>>(
+    initial.indicatorTemplateDeletedIds ? { ...initial.indicatorTemplateDeletedIds } : {},
+  );
   const [alerts, setAlerts] = useState<PriceAlertItem[]>(initial.alerts);
 
   // Responsive viewport mode (Desktop Pro Terminal >= 960px, Mobile Touch UI < 960px)
@@ -395,7 +417,7 @@ export const MobileApp: React.FC = () => {
   const [chartTypeDropdownOpen, setChartTypeDropdownOpen] = useState(false);
   const [indicatorsDropdownOpen, setIndicatorsDropdownOpen] = useState(false);
   const [indicatorCatFilter, setIndicatorCatFilter] = useState<
-    'ALL' | 'ACTIVE' | 'VolumeProfile' | 'Trend' | 'Momentum' | 'Volatility' | 'Volume'
+    'ALL' | 'ACTIVE' | 'Overlays' | 'Templates' | 'VolumeProfile' | 'Trend' | 'Momentum' | 'Volatility' | 'Volume'
   >('ALL');
   const [catalogRefreshing, setCatalogRefreshing] = useState(false);
   const [mobileCatalog, setMobileCatalog] = useState<readonly MobileSymbolEntry[]>(() => {
@@ -424,6 +446,21 @@ export const MobileApp: React.FC = () => {
   const [drawingAlertModalOpen, setDrawingAlertModalOpen] = useState(false);
   const [candleSettingsOpen, setCandleSettingsOpen] = useState(false);
   const [chartSettings, setChartSettings] = useState<ChartSettings>(initial.chartSettings);
+  const chartSettingsRef = useRef<ChartSettings>(chartSettings);
+  chartSettingsRef.current = chartSettings;
+  const chartOverlaysUpdatedAtRef = useRef<number>(initial.chartOverlaysUpdatedAtMs ?? 0);
+  const [chartOverlaysVersion, setChartOverlaysVersion] = useState<number>(0);
+
+  const updateChartSettings = useCallback((partial: Partial<ChartSettings>) => {
+    setChartSettings((prev) => {
+      const next = sanitizeChartSettings(partial, prev);
+      if (hasChartOverlaySettingsDelta(prev, next)) {
+        chartOverlaysUpdatedAtRef.current = Date.now();
+        setChartOverlaysVersion((v) => v + 1);
+      }
+      return next;
+    });
+  }, []);
   const [triggeredToast, setTriggeredToast] = useState<string | null>(null);
 
   // Alert creation form
@@ -1280,23 +1317,23 @@ export const MobileApp: React.FC = () => {
   const isMidnight = appTheme === 'midnight';
   const P = useMemo(
     () => ({
-      bg: isLight ? '#F8FAFC' : isMidnight ? '#05070B' : '#0B0F19',
-      surface: isLight ? '#FFFFFF' : isMidnight ? '#0B0E14' : '#131722',
-      surfaceAlt: isLight ? '#F1F5F9' : isMidnight ? '#131823' : '#1A2030',
-      inputBg: isLight ? '#FFFFFF' : isMidnight ? '#070A10' : '#0B0F19',
-      border: isLight ? '#E2E8F0' : isMidnight ? '#181E2B' : '#1E2536',
-      borderStrong: isLight ? '#CBD5E1' : isMidnight ? '#242D40' : '#2A3245',
-      text: isLight ? '#0F172A' : '#E5E7EB',
-      textStrong: isLight ? '#020617' : '#F8FAFC',
-      muted: isLight ? '#64748B' : '#94A3B8',
+      bg: isLight ? '#FFFFFF' : isMidnight ? '#05070C' : '#0F131C',
+      surface: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#11151F',
+      surfaceAlt: isLight ? '#F2F2F2' : isMidnight ? '#101520' : '#191E2B',
+      inputBg: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#191E2B',
+      border: isLight ? '#EBEBEB' : isMidnight ? '#171D2B' : '#202534',
+      borderStrong: isLight ? '#D6D6D6' : isMidnight ? '#242D40' : '#2C3345',
+      text: isLight ? '#0F0F0F' : isMidnight ? '#B6C0D2' : '#B2B5BE',
+      textStrong: isLight ? '#000000' : isMidnight ? '#E5EBF5' : '#E3E6EE',
+      muted: isLight ? '#787B86' : isMidnight ? '#7A869E' : '#7C818F',
       accent: '#2962FF',
-      accentSoft: isLight ? 'rgba(41, 98, 255, 0.10)' : 'rgba(41, 98, 255, 0.18)',
-      accentText: isLight ? '#1D4ED8' : '#93C5FD',
-      green: isLight ? '#059669' : '#26A69A',
-      red: isLight ? '#DC2626' : '#EF5350',
-      legendBg: isLight ? 'rgba(255, 255, 255, 0.88)' : isMidnight ? 'rgba(5, 7, 11, 0.82)' : 'rgba(11, 15, 25, 0.78)',
-      dangerText: isLight ? '#B91C1C' : '#FCA5A5',
-      warningText: isLight ? '#B45309' : '#F59E0B',
+      accentSoft: isLight ? '#E3EFFD' : 'rgba(41, 98, 255, 0.20)',
+      accentText: isLight ? '#2962FF' : '#5B9CF6',
+      green: '#089981',
+      red: '#F23645',
+      legendBg: isLight ? 'rgba(255, 255, 255, 0.94)' : isMidnight ? 'rgba(5, 7, 12, 0.88)' : 'rgba(15, 19, 28, 0.86)',
+      dangerText: isLight ? '#F23645' : '#FCA5A5',
+      warningText: isLight ? '#D97706' : '#F59E0B',
       infoIcon: isLight ? '#0284C7' : '#38BDF8',
     }),
     [isLight, isMidnight],
@@ -1474,6 +1511,10 @@ export const MobileApp: React.FC = () => {
       drawings,
       drawingTemplates,
       indicators,
+      indicatorTemplates,
+      indicatorTemplatesUpdatedAtMs: indicatorTemplatesUpdatedAtRef.current,
+      indicatorTemplateDeletedIds: indicatorTemplateDeletedIdsRef.current,
+      chartOverlaysUpdatedAtMs: chartOverlaysUpdatedAtRef.current,
       alerts,
       paperEquity,
       paperWallets,
@@ -1500,6 +1541,8 @@ export const MobileApp: React.FC = () => {
       drawings,
       drawingTemplates,
       indicators,
+      indicatorTemplates,
+      chartOverlaysVersion,
       alerts,
       paperEquity,
       paperWallets,
@@ -2376,6 +2419,35 @@ export const MobileApp: React.FC = () => {
           }
         : undefined;
 
+    const hasIndTplPayload =
+      indicatorTemplatesUpdatedAtRef.current > 0 ||
+      indicatorTemplatesRef.current.length > 0 ||
+      Object.keys(indicatorTemplateDeletedIdsRef.current).length > 0;
+    const indicatorTemplatesPayload: CloudSyncedIndicatorTemplatesSnapshot | undefined =
+      hasIndTplPayload
+        ? {
+            templates: indicatorTemplatesRef.current,
+            deletedIds: indicatorTemplateDeletedIdsRef.current,
+            updatedAtMs:
+              indicatorTemplatesUpdatedAtRef.current > 1
+                ? indicatorTemplatesUpdatedAtRef.current
+                : Math.max(
+                    2,
+                    ...indicatorTemplatesRef.current.map(
+                      (t) => Date.parse(t.updatedAt || t.createdAt || '') || 2,
+                    ),
+                  ),
+          }
+        : undefined;
+
+    const chartOverlaysPayload: CloudSyncedChartOverlaysSnapshot | undefined =
+      chartOverlaysUpdatedAtRef.current > 1
+        ? {
+            overlays: extractSyncableChartOverlays(chartSettingsRef.current),
+            updatedAtMs: chartOverlaysUpdatedAtRef.current,
+          }
+        : undefined;
+
     return {
       drawings: drawingsRef.current,
       indicators: indicatorsRef.current,
@@ -2389,6 +2461,8 @@ export const MobileApp: React.FC = () => {
         updatedAtMs: lastPrefChangeMsRef.current,
       },
       paperAccounts: paperAccountsPayload,
+      ...(indicatorTemplatesPayload ? { indicatorTemplates: indicatorTemplatesPayload } : {}),
+      ...(chartOverlaysPayload ? { chartOverlays: chartOverlaysPayload } : {}),
     };
   }, []);
 
@@ -2522,6 +2596,44 @@ export const MobileApp: React.FC = () => {
           setClosedTrades(remotePaper.closedTrades);
         }
       }
+
+      const remoteIndTpls = res.merged.indicatorTemplates;
+      if (remoteIndTpls) {
+        const sanitizedTpls = sanitizeIndicatorTemplates(remoteIndTpls.templates);
+        const nextDel = {
+          ...indicatorTemplateDeletedIdsRef.current,
+          ...(remoteIndTpls.deletedIds ?? {}),
+        };
+        if (
+          JSON.stringify(indicatorTemplatesRef.current) !== JSON.stringify(sanitizedTpls) ||
+          JSON.stringify(indicatorTemplateDeletedIdsRef.current) !== JSON.stringify(nextDel)
+        ) {
+          appliedRemoteState = true;
+          indicatorTemplateDeletedIdsRef.current = nextDel;
+          indicatorTemplatesUpdatedAtRef.current = Math.max(
+            indicatorTemplatesUpdatedAtRef.current,
+            remoteIndTpls.updatedAtMs || Date.now(),
+          );
+          setIndicatorTemplates(sanitizedTpls);
+        }
+      }
+
+      const remoteOverlays = res.merged.chartOverlays;
+      if (
+        remoteOverlays &&
+        typeof remoteOverlays.updatedAtMs === 'number' &&
+        remoteOverlays.updatedAtMs > 0 &&
+        (chartOverlaysUpdatedAtRef.current === 0 ||
+          remoteOverlays.updatedAtMs > chartOverlaysUpdatedAtRef.current) &&
+        Object.keys(remoteOverlays.overlays || {}).length > 0
+      ) {
+        const nextSettings = sanitizeChartSettings(remoteOverlays.overlays, chartSettingsRef.current);
+        chartOverlaysUpdatedAtRef.current = remoteOverlays.updatedAtMs;
+        if (JSON.stringify(chartSettingsRef.current) !== JSON.stringify(nextSettings)) {
+          appliedRemoteState = true;
+          setChartSettings(nextSettings);
+        }
+      }
     } finally {
       if (remoteApplySeqRef.current === seq) {
         if (!appliedRemoteState) {
@@ -2603,6 +2715,8 @@ export const MobileApp: React.FC = () => {
     cloudState.refreshToken,
     drawings,
     indicators,
+    indicatorTemplates,
+    chartOverlaysVersion,
     alerts,
     favorites,
     paperWallets,
@@ -2628,6 +2742,9 @@ export const MobileApp: React.FC = () => {
     cloudSyncPollCountRef.current = 0;
     favoritesUpdatedAtRef.current = 0;
     paperAccountsUpdatedAtRef.current = 0;
+    indicatorTemplatesUpdatedAtRef.current = 0;
+    indicatorTemplateDeletedIdsRef.current = {};
+    chartOverlaysUpdatedAtRef.current = 0;
     remoteWatchlistsRef.current = [];
     lastTriggeredAlertBarRef.current.clear();
     prevQuotePricesRef.current = {};
@@ -2639,6 +2756,9 @@ export const MobileApp: React.FC = () => {
     }
     setDrawings([]);
     setSelectedDrawingId(null);
+    setIndicatorTemplates([]);
+    setActiveIndicatorTemplateId(null);
+    setChartSettings({ ...DEFAULT_CHART_SETTINGS });
     setAlerts([]);
     setPaperPositions([]);
     setClosedTrades([]);
@@ -3005,6 +3125,185 @@ export const MobileApp: React.FC = () => {
       prev.map((ind) => (ind.id === id ? { ...ind, enabled: !ind.enabled, updatedAtMs: Date.now() } : ind)),
     );
   };
+
+  const handleSaveIndicatorTemplate = useCallback(
+    (name: string) => {
+      const clean = name.trim().slice(0, 48);
+      if (!clean) return;
+      const nowIso = new Date().toISOString();
+      const nowMs = Date.now();
+      const cs = chartSettingsRef.current;
+      const overlays: IndicatorTemplateOverlaySnapshot = {
+        volumeProfileEnabled: Boolean(vpConfig.vrvp),
+        svpEnabled: Boolean(vpConfig.svp),
+        pvpEnabled: Boolean(vpConfig.pvp),
+        vdpEnabled: Boolean(vpConfig.vdp),
+        marketProfileEnabled: Boolean(vpConfig.tpo),
+        volumeBubblesEnabled: false,
+        htfCandlesEnabled: Boolean(cs.showHtfCandles && !cs.htfCandlesHidden),
+        economicNewsEnabled: Boolean(cs.eventsShowEconomic && !cs.economicNewsHidden),
+        periodSeparatorsEnabled: Boolean(cs.showPeriodSeparators),
+        tradingSessionsEnabled: Boolean(cs.showTradingSessions),
+        showVolume: Boolean(cs.showVolume),
+        htfCandlesMode: cs.htfCandlesMode,
+        htfCandlesCustomTimeframes: cs.htfCandlesCustomTimeframes,
+        periodSeparatorAutoMode: cs.periodSeparatorAutoMode,
+        showDayBreak: cs.showDayBreak,
+        showWeekBreak: cs.showWeekBreak,
+        showMonthBreak: cs.showMonthBreak,
+        showYearBreak: cs.showYearBreak,
+        showPrevDayHighLow: cs.showPrevDayHighLow,
+        showPrevWeekHighLow: cs.showPrevWeekHighLow,
+        showPrevMonthHighLow: cs.showPrevMonthHighLow,
+        showPrevYearHighLow: cs.showPrevYearHighLow,
+      };
+      const clonedIndicators = indicatorsRef.current.map((ind) => ({
+        ...ind,
+        params: { ...(ind.params ?? {}) },
+      }));
+      let savedId = '';
+      setIndicatorTemplates((prev) => {
+        const existing = prev.find((t) => t.name.toLowerCase() === clean.toLowerCase());
+        let nextList: IndicatorTemplate[];
+        if (existing) {
+          const updated: IndicatorTemplate = {
+            ...existing,
+            name: clean,
+            indicators: clonedIndicators,
+            overlays,
+            updatedAt: nowIso,
+          };
+          savedId = updated.id;
+          nextList = prev.map((t) => (t.id === existing.id ? updated : t));
+        } else {
+          const created: IndicatorTemplate = {
+            id: `ind-tpl-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            name: clean,
+            favorite: false,
+            indicators: clonedIndicators,
+            overlays,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          };
+          savedId = created.id;
+          nextList = [created, ...prev].slice(0, 30);
+        }
+        delete indicatorTemplateDeletedIdsRef.current[savedId];
+        indicatorTemplatesUpdatedAtRef.current = nowMs;
+        return nextList;
+      });
+      if (savedId) setActiveIndicatorTemplateId(savedId);
+      triggerMobileHaptic('success', hapticsEnabled);
+      showToast(`Saved template "${clean}"`, 2_400);
+    },
+    [vpConfig, hapticsEnabled, showToast],
+  );
+
+  const handleApplyIndicatorTemplate = useCallback(
+    (templateId: string) => {
+      const found = indicatorTemplatesRef.current.find((t) => t.id === templateId);
+      if (!found) return;
+      const nowMs = Date.now();
+      const restoredIndicators = found.indicators
+        .filter((ind) => !MOBILE_UNSUPPORTED_INDICATOR_IDS.has(String(ind.typeId)))
+        .map((ind) => ({
+          ...ind,
+          params: { ...(ind.params ?? {}) },
+          updatedAtMs: nowMs,
+        }));
+      const nextIds = new Set(restoredIndicators.map((i) => i.id));
+      for (const cur of indicatorsRef.current) {
+        if (!nextIds.has(cur.id)) {
+          sharedCloudSyncClient.recordLocalDeletion('indicator', cur.id);
+        }
+      }
+      if (restoredIndicators.length > 0) {
+        sharedCloudSyncClient.clearLocalDeletions(
+          restoredIndicators
+            .filter((i) => Boolean(i.id))
+            .map((i) => ({ entityType: 'indicator' as const, entityKey: i.id })),
+        );
+      }
+      setIndicators(restoredIndicators);
+      if (found.rememberTimeframe && found.timeframe) {
+        setTimeframe(found.timeframe);
+      }
+      if (found.rememberChartType && found.chartType) {
+        setChartType(found.chartType);
+      }
+
+      const ov = found.overlays;
+      setVpConfig((prev) => ({
+        ...prev,
+        vrvp: Boolean(ov.volumeProfileEnabled),
+        svp: Boolean(ov.svpEnabled),
+        pvp: Boolean(ov.pvpEnabled),
+        vdp: Boolean(ov.vdpEnabled),
+        tpo: Boolean(ov.marketProfileEnabled),
+      }));
+
+      updateChartSettings({
+        showVolume: Boolean(ov.showVolume),
+        showHtfCandles: Boolean(ov.htfCandlesEnabled),
+        htfCandlesHidden: false,
+        ...(ov.htfCandlesMode ? { htfCandlesMode: ov.htfCandlesMode } : {}),
+        ...(ov.htfCandlesCustomTimeframes
+          ? { htfCandlesCustomTimeframes: ov.htfCandlesCustomTimeframes }
+          : {}),
+        eventsShowEconomic: Boolean(ov.economicNewsEnabled),
+        economicNewsHidden: false,
+        showPeriodSeparators: Boolean(ov.periodSeparatorsEnabled),
+        ...(typeof ov.periodSeparatorAutoMode === 'boolean'
+          ? { periodSeparatorAutoMode: ov.periodSeparatorAutoMode }
+          : {}),
+        ...(typeof ov.showDayBreak === 'boolean' ? { showDayBreak: ov.showDayBreak } : {}),
+        ...(typeof ov.showWeekBreak === 'boolean' ? { showWeekBreak: ov.showWeekBreak } : {}),
+        ...(typeof ov.showMonthBreak === 'boolean' ? { showMonthBreak: ov.showMonthBreak } : {}),
+        ...(typeof ov.showYearBreak === 'boolean' ? { showYearBreak: ov.showYearBreak } : {}),
+        ...(typeof ov.showPrevDayHighLow === 'boolean'
+          ? { showPrevDayHighLow: ov.showPrevDayHighLow }
+          : {}),
+        ...(typeof ov.showPrevWeekHighLow === 'boolean'
+          ? { showPrevWeekHighLow: ov.showPrevWeekHighLow }
+          : {}),
+        ...(typeof ov.showPrevMonthHighLow === 'boolean'
+          ? { showPrevMonthHighLow: ov.showPrevMonthHighLow }
+          : {}),
+        ...(typeof ov.showPrevYearHighLow === 'boolean'
+          ? { showPrevYearHighLow: ov.showPrevYearHighLow }
+          : {}),
+        showTradingSessions: Boolean(ov.tradingSessionsEnabled),
+      });
+      setActiveIndicatorTemplateId(found.id);
+      triggerMobileHaptic('success', hapticsEnabled);
+      showToast(`Applied "${found.name}"`, 2_200);
+    },
+    [updateChartSettings, hapticsEnabled, showToast],
+  );
+
+  const handleToggleFavoriteIndicatorTemplate = useCallback(
+    (templateId: string) => {
+      const nowIso = new Date().toISOString();
+      indicatorTemplatesUpdatedAtRef.current = Date.now();
+      setIndicatorTemplates((prev) =>
+        prev.map((t) => (t.id === templateId ? { ...t, favorite: !t.favorite, updatedAt: nowIso } : t)),
+      );
+      triggerMobileHaptic('light', hapticsEnabled);
+    },
+    [hapticsEnabled],
+  );
+
+  const handleDeleteIndicatorTemplate = useCallback(
+    (templateId: string) => {
+      const nowMs = Date.now();
+      indicatorTemplatesUpdatedAtRef.current = nowMs;
+      indicatorTemplateDeletedIdsRef.current[templateId] = nowMs;
+      setIndicatorTemplates((prev) => prev.filter((t) => t.id !== templateId));
+      setActiveIndicatorTemplateId((prev) => (prev === templateId ? null : prev));
+      triggerMobileHaptic('light', hapticsEnabled);
+    },
+    [hapticsEnabled],
+  );
 
   const handleCreateAlert = (e: React.FormEvent) => {
     e.preventDefault();
@@ -5304,17 +5603,29 @@ export const MobileApp: React.FC = () => {
   const activeVpCount =
     (vpConfig.vrvp ? 1 : 0) +
     (vpConfig.svp ? 1 : 0) +
+    (vpConfig.pvp ? 1 : 0) +
     (vpConfig.vdp ? 1 : 0) +
     (vpConfig.tpo ? 1 : 0) +
-    (vpConfig.volumeBubbles ? 1 : 0) +
     (vpConfig.footprint ? 1 : 0);
   const activeProfileOnlyCount =
     (vpConfig.vrvp ? 1 : 0) +
     (vpConfig.svp ? 1 : 0) +
+    (vpConfig.pvp ? 1 : 0) +
     (vpConfig.vdp ? 1 : 0) +
     (vpConfig.tpo ? 1 : 0);
-  const activeOrderflowOverlay = Boolean(vpConfig.volumeBubbles || vpConfig.footprint);
-  const enabledIndicatorCount = indicators.filter((i) => i.enabled).length + activeVpCount;
+  const activeOrderflowOverlay = Boolean(vpConfig.footprint);
+  const activeExtrasCount =
+    (chartSettings.showPeriodSeparators ||
+    chartSettings.periodSeparatorAutoMode ||
+    chartSettings.showDayBreak ||
+    chartSettings.showWeekBreak ||
+    chartSettings.showMonthBreak ||
+    chartSettings.showYearBreak
+      ? 1
+      : 0) +
+    (chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden ? 1 : 0) +
+    (chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden ? 1 : 0);
+  const enabledIndicatorCount = indicators.filter((i) => i.enabled).length + activeVpCount + activeExtrasCount;
   const filteredVpIndicators = useMemo(() => {
     const q = indicatorSearch.trim().toLowerCase();
     if (!q) return MOBILE_VP_INDICATORS;
@@ -5322,7 +5633,7 @@ export const MobileApp: React.FC = () => {
       (vp) =>
         vp.name.toLowerCase().includes(q) ||
         vp.subtitle.toLowerCase().includes(q) ||
-        'volume profile delta tpo bubbles big trades footprint orderflow'.includes(q),
+        'volume profile delta tpo footprint orderflow'.includes(q),
     );
   }, [indicatorSearch]);
 
@@ -5753,6 +6064,15 @@ export const MobileApp: React.FC = () => {
     setDrawingsHidden,
     indicators,
     setIndicators,
+    chartSettings,
+    updateChartSettings,
+    indicatorTemplates,
+    activeIndicatorTemplateId,
+    handleSaveIndicatorTemplate,
+    handleApplyIndicatorTemplate,
+    handleToggleFavoriteIndicatorTemplate,
+    handleDeleteIndicatorTemplate,
+    activeExtrasCount,
     alerts,
     mobileFullscreen,
     isDesktopWeb,
@@ -5968,10 +6288,11 @@ export const MobileApp: React.FC = () => {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          backgroundColor: P.bg,
-          color: P.muted,
-          fontSize: 12,
-          fontWeight: 700,
+          backgroundColor: '#040508',
+          color: '#94A3B8',
+          fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+          fontSize: 13,
+          fontWeight: 500,
         }}
       >
         Unlocking secure session…
@@ -6124,6 +6445,7 @@ export const MobileApp: React.FC = () => {
   return (
     <div
       data-testid="mobile-companion-app"
+      data-theme={appTheme}
       data-layout-mode={isDesktopWeb ? 'desktop-web' : 'mobile'}
       style={{
         display: 'flex',
@@ -6132,6 +6454,8 @@ export const MobileApp: React.FC = () => {
         height: '100%',
         backgroundColor: P.bg,
         color: P.text,
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+        fontWeight: 500,
         userSelect: 'none',
       }}
     >
@@ -6617,7 +6941,25 @@ export const MobileApp: React.FC = () => {
               </MobileErrorBoundary>
             )}
 
-            {/* Mobile Orderflow Parity: HiDPI Volume Bubbles & Auto-LOD Footprint Overlay */}
+            {/* Mobile Parity Overlays: Period Separators Matrix + HTF Candles + Economic News */}
+            {activeExtrasCount > 0 && (
+              <MobileErrorBoundary sectionName="Chart Overlays">
+                <Suspense fallback={null}>
+                  <LazyMobileChartExtrasOverlay
+                    controller={chartController}
+                    candles={candles}
+                    timeframe={timeframe}
+                    activeSymbol={activeSymbol}
+                    chartSettings={chartSettings}
+                    cloudWorkerUrl={effectiveWorkerUrl}
+                    isLight={isLight}
+                    isOnline={isOnline}
+                  />
+                </Suspense>
+              </MobileErrorBoundary>
+            )}
+
+            {/* Mobile Orderflow Parity: Auto-LOD Footprint Overlay */}
             {activeOrderflowOverlay && (
               <MobileErrorBoundary sectionName="Orderflow">
                 <Suspense fallback={null}>
@@ -6628,7 +6970,6 @@ export const MobileApp: React.FC = () => {
                     symbol={activeSymbol.symbol}
                     provider={activeSymbol.provider}
                     timeframe={timeframe}
-                    showVolumeBubbles={vpConfig.volumeBubbles}
                     showFootprint={vpConfig.footprint}
                     pricePrecision={activeSymbol.pricePrecision}
                   />
@@ -6744,10 +7085,8 @@ export const MobileApp: React.FC = () => {
         open={candleSettingsOpen}
         settings={chartSettings}
         palette={P}
-        onChange={(partial) =>
-          setChartSettings((prev) => sanitizeChartSettings(partial, prev))
-        }
-        onReset={() => setChartSettings({ ...DEFAULT_CHART_SETTINGS })}
+        onChange={updateChartSettings}
+        onReset={() => updateChartSettings({ ...DEFAULT_CHART_SETTINGS })}
         onClose={() => setCandleSettingsOpen(false)}
       />
 

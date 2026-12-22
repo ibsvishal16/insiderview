@@ -39,7 +39,6 @@ import {
 export type AlertsWatchlistScannerSlice = Pick<
   AppState,
   | 'setAppTheme'
-  | 'setUiStyle'
   | 'setRightDockTab'
   | 'setSelectedExchange'
   | 'setActiveWatchlistId'
@@ -95,21 +94,12 @@ export type AlertsWatchlistScannerSlice = Pick<
   | 'setScannerStatus'
   | 'setAllScannerStatuses'
   | 'setSelectedScannerId'
-  | 'setScannerConfigModalOpen'
   | 'setScannerConfigToEdit'
   | 'setInspectedAlertEvent'
 >;
 
 export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet): AlertsWatchlistScannerSlice => ({
   setAppTheme: (appTheme) => set({ appTheme }),
-  setUiStyle: (uiStyle) => {
-    try {
-      if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
-        window.localStorage.setItem('insiderview_ui_style', uiStyle);
-      }
-    } catch {}
-    set({ uiStyle });
-  },
   setRightDockTab: (rightDockTab) =>
     set({
       rightDockTab: VALID_RIGHT_DOCK_TABS.has(rightDockTab) ? rightDockTab : 'watchlist',
@@ -311,17 +301,44 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
   addChartTab: (partialTab) => {
     set((prev) => {
       const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
-      const symbol = partialTab?.symbol ?? activeTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT';
+      const isChartTab = (t?: ChartTabItem) =>
+        Boolean(t && t.tabType !== 'journal' && t.tabType !== 'scanner' && t.tabType !== 'option-chain');
+      const sourceChartTab = isChartTab(activeTab)
+        ? activeTab
+        : prev.chartTabs.find((t) => isChartTab(t));
+      const isNonChartNewTab = partialTab?.tabType === 'journal' || partialTab?.tabType === 'scanner';
+      const symbol =
+        partialTab?.symbol ??
+        (isNonChartNewTab
+          ? partialTab?.tabType === 'journal'
+            ? 'JOURNAL'
+            : 'SCANNER'
+          : sourceChartTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT');
       const instrumentId =
-        partialTab?.instrumentId ?? activeTab?.instrumentId ?? prev.selectedInstrumentId ?? `BINANCE:SPOT:${symbol}`;
-      const timeframe = partialTab?.timeframe ?? activeTab?.timeframe ?? prev.activeTimeframe ?? '1h';
-      const chartType = partialTab?.chartType ?? activeTab?.chartType ?? prev.activeChartType ?? 'candlestick';
+        partialTab?.instrumentId ??
+        (isNonChartNewTab
+          ? symbol
+          : sourceChartTab?.instrumentId ?? prev.selectedInstrumentId ?? `BINANCE:SPOT:${symbol}`);
+      const timeframe =
+        partialTab?.timeframe ??
+        (isNonChartNewTab ? '1D' : sourceChartTab?.timeframe ?? prev.activeTimeframe ?? '1h');
+      const chartType =
+        partialTab?.chartType ??
+        (isNonChartNewTab ? 'candlestick' : sourceChartTab?.chartType ?? prev.activeChartType ?? 'candlestick');
 
-      const tabExchange = partialTab?.exchange || deriveExchangeFromInstrumentId(instrumentId, symbol);
+      const tabExchange = isNonChartNewTab
+        ? undefined
+        : partialTab?.exchange || deriveExchangeFromInstrumentId(instrumentId, symbol);
       const newId = partialTab?.id || `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const newTab: ChartTabItem = {
         id: newId,
-        title: partialTab?.title ?? `${symbol} · ${timeframe}`,
+        title:
+          partialTab?.title ??
+          (partialTab?.tabType === 'journal'
+            ? 'Trading Journal'
+            : partialTab?.tabType === 'scanner'
+              ? 'Scanner'
+              : `${symbol} · ${timeframe}`),
         instrumentId,
         symbol,
         exchange: tabExchange,
@@ -334,6 +351,15 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
 
       const updatedTabs = [...prev.chartTabs, newTab];
       persistChartTabs(updatedTabs, newId);
+
+      if (isNonChartNewTab) {
+        return {
+          chartTabs: updatedTabs,
+          activeTabId: newId,
+          activeWorkspace: partialTab?.tabType === 'journal' ? 'journal' : 'scanner',
+          ...(partialTab?.tabType === 'journal' ? { isPaperBottomPanelOpen: false } : {}),
+        };
+      }
 
       // Register option instrument in instruments if not present
       let updatedInstruments = prev.instruments;
@@ -365,12 +391,10 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         activeWorkspace:
           partialTab?.tabType === 'option-chain'
             ? 'options'
-            : partialTab?.tabType === 'scanner'
-              ? 'scanner'
-              : 'chart',
+            : 'chart',
         selectedInstrumentId: instrumentId,
         selectedSymbol: symbol,
-        selectedExchange: tabExchange !== 'ALL' ? tabExchange : prev.selectedExchange,
+        selectedExchange: tabExchange && tabExchange !== 'ALL' ? tabExchange : prev.selectedExchange,
         activeTimeframe: timeframe,
         activeChartType: chartType,
         candleLoadError: null,
@@ -483,6 +507,14 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           };
         }
 
+        if (nextActiveTab.tabType === 'journal') {
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'journal',
+          };
+        }
+
         return {
           chartTabs: updatedTabs,
           activeTabId: nextActiveId,
@@ -521,11 +553,13 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           ? 'options'
           : targetTab.tabType === 'scanner'
             ? 'scanner'
-            : 'chart';
+            : targetTab.tabType === 'journal'
+              ? 'journal'
+              : 'chart';
       if (
         prev.activeTabId === tabId &&
-        prev.selectedSymbol === targetTab.symbol &&
-        prev.activeWorkspace === targetWorkspace
+        prev.activeWorkspace === targetWorkspace &&
+        (targetWorkspace !== 'chart' || prev.selectedSymbol === targetTab.symbol)
       ) {
         return prev;
       }
@@ -550,6 +584,14 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         return {
           activeTabId: tabId,
           activeWorkspace: 'scanner',
+        };
+      }
+
+      if (targetTab.tabType === 'journal') {
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'journal',
+          isPaperBottomPanelOpen: false,
         };
       }
 
@@ -1120,6 +1162,83 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           activeTabId: newId,
         };
       }
+      if (activeWorkspace === 'journal') {
+        const existingJournalTab = prev.chartTabs.find((t) => t.tabType === 'journal');
+        if (existingJournalTab) {
+          persistChartTabs(prev.chartTabs, existingJournalTab.id);
+          return {
+            activeWorkspace: 'journal',
+            activeTabId: existingJournalTab.id,
+            isPaperBottomPanelOpen: false,
+          };
+        }
+        const newId = `tab-journal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newTab: ChartTabItem = {
+          id: newId,
+          title: 'Trading Journal',
+          instrumentId: 'JOURNAL',
+          symbol: 'JOURNAL',
+          timeframe: '1D',
+          chartType: 'candlestick',
+          tabType: 'journal',
+        };
+        const nextTabs = [...prev.chartTabs, newTab];
+        persistChartTabs(nextTabs, newId);
+        return {
+          activeWorkspace: 'journal',
+          chartTabs: nextTabs,
+          activeTabId: newId,
+          isPaperBottomPanelOpen: false,
+        };
+      }
+      if (activeWorkspace === 'chart') {
+        const currentTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
+        if (currentTab?.tabType === 'journal') {
+          const firstChartTab = prev.chartTabs.find(
+            (t) =>
+              t.tabType !== 'journal' &&
+              t.tabType !== 'option-chain' &&
+              t.tabType !== 'scanner',
+          );
+          if (firstChartTab) {
+            persistChartTabs(prev.chartTabs, firstChartTab.id);
+            return {
+              activeWorkspace: 'chart',
+              activeTabId: firstChartTab.id,
+              selectedInstrumentId: firstChartTab.instrumentId,
+              selectedSymbol: firstChartTab.symbol,
+              activeTimeframe: firstChartTab.timeframe,
+              activeChartType: firstChartTab.chartType,
+            };
+          }
+          const fallbackSymbol = prev.selectedSymbol || 'BTCUSDT';
+          const fallbackInstId = prev.selectedInstrumentId || `BINANCE:SPOT:${fallbackSymbol}`;
+          const fallbackTf = prev.activeTimeframe || '1h';
+          const fallbackType = prev.activeChartType || 'candlestick';
+          const fallbackId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          const fallbackTab: ChartTabItem = {
+            id: fallbackId,
+            title: `${fallbackSymbol} · ${fallbackTf}`,
+            instrumentId: fallbackInstId,
+            symbol: fallbackSymbol,
+            exchange: deriveExchangeFromInstrumentId(fallbackInstId, fallbackSymbol),
+            timeframe: fallbackTf,
+            chartType: fallbackType,
+            tabType: 'chart',
+          };
+          const nextTabs = [...prev.chartTabs, fallbackTab];
+          persistChartTabs(nextTabs, fallbackId);
+          return {
+            activeWorkspace: 'chart',
+            chartTabs: nextTabs,
+            activeTabId: fallbackId,
+            selectedInstrumentId: fallbackInstId,
+            selectedSymbol: fallbackSymbol,
+            activeTimeframe: fallbackTf,
+            activeChartType: fallbackType,
+          };
+        }
+      }
       return { activeWorkspace };
     }),
   updateScannerPreferences: (partial) =>
@@ -1187,8 +1306,6 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
     }),
 
   setSelectedScannerId: (selectedScannerId) => set({ selectedScannerId }),
-
-  setScannerConfigModalOpen: (isScannerConfigModalOpen) => set({ isScannerConfigModalOpen }),
 
   setScannerConfigToEdit: (scannerConfigToEdit) => set({ scannerConfigToEdit }),
 

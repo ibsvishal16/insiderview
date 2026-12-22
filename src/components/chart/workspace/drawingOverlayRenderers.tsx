@@ -70,13 +70,14 @@ export function renderDrawingScaleBadges(ctx: DrawingOverlayContext): React.Reac
       });
     }
 
-    return drawingsWithBadges.map((drawing) => {
+    const boundsH = plotBounds.height > 0 ? plotBounds.height : wrapper.clientHeight || 500;
+
+    const lineBadges = drawingsWithBadges.map((drawing) => {
       const price = drawing.points[0]?.price;
       if (price === undefined || !Number.isFinite(price)) return null;
 
       const y = controller.priceToCoordinate(price);
       if (y === null || !Number.isFinite(y)) return null;
-      const boundsH = plotBounds.height > 0 ? plotBounds.height : wrapper.clientHeight || 500;
       if (y < -10 || y > boundsH + 10) return null;
 
       const badgeY = Math.round(y - badgeH / 2);
@@ -195,6 +196,144 @@ export function renderDrawingScaleBadges(ctx: DrawingOverlayContext): React.Reac
         </g>
       );
     });
+
+    // TradingView-style price-axis badges + selection highlight strip for Long & Short Position tools
+    const positionBadges = visibleDrawings.map((drawing) => {
+      if (
+        (drawing.tool !== 'longPosition' && drawing.tool !== 'shortPosition') ||
+        !drawing.points ||
+        drawing.points.length < 3 ||
+        drawing.showPriceLabel === false
+      ) {
+        return null;
+      }
+      const entryPrice = drawing.points[0]?.price;
+      const targetPrice = drawing.points[1]?.price;
+      const stopPrice = drawing.points[2]?.price;
+      if (
+        !Number.isFinite(entryPrice) ||
+        !Number.isFinite(targetPrice) ||
+        !Number.isFinite(stopPrice)
+      ) {
+        return null;
+      }
+      const entryY = controller.priceToCoordinate(entryPrice);
+      const targetY = controller.priceToCoordinate(targetPrice);
+      const stopY = controller.priceToCoordinate(stopPrice);
+      if (entryY === null || targetY === null || stopY === null) return null;
+
+      const isSelected = selectedDrawingId === drawing.id;
+      const isHovered = hoveredDrawingId === drawing.id;
+      const isActive = isSelected || isHovered;
+      const scaleX = isLeftOnly ? -leftScaleW : width;
+      const scaleW = isLeftOnly ? leftScaleW : rightScaleW;
+
+      const bandTop = Math.max(0, Math.min(targetY, stopY, entryY));
+      const bandBottom = Math.min(boundsH, Math.max(targetY, stopY, entryY));
+      const bandH = Math.max(0, bandBottom - bandTop);
+
+      const levels = [
+        {
+          key: 'target',
+          label: 'Target',
+          price: targetPrice,
+          y: targetY,
+          color: drawing.targetFillColor || '#089981',
+        },
+        {
+          key: 'entry',
+          label: 'Entry',
+          price: entryPrice,
+          y: entryY,
+          color: drawing.color || '#787B86',
+        },
+        {
+          key: 'stop',
+          label: 'Stop',
+          price: stopPrice,
+          y: stopY,
+          color: drawing.stopFillColor || '#F23645',
+        },
+      ];
+
+      return (
+        <g key={`pos-scale-group-${drawing.id}`} data-testid={`position-scale-badges-${drawing.id}`}>
+          {isActive && bandH > 1 && (
+            <rect
+              x={scaleX}
+              y={bandTop}
+              width={scaleW}
+              height={bandH}
+              fill="rgba(41, 98, 255, 0.16)"
+              style={{ pointerEvents: 'none' }}
+            />
+          )}
+          {levels.map((lvl) => {
+            if (lvl.y < -10 || lvl.y > boundsH + 10) return null;
+            const badgeY = Math.round(lvl.y - badgeH / 2);
+            const formattedPrice = lvl.price.toLocaleString('en-US', {
+              minimumFractionDigits: effectivePrecision,
+              maximumFractionDigits: effectivePrecision,
+            });
+            const textColor = getContrastTextColor(lvl.color);
+            return (
+              <g
+                key={`pos-scale-${drawing.id}-${lvl.key}`}
+                data-testid={`position-scale-badge-${drawing.id}-${lvl.key}`}
+                transform={
+                  isLeftOnly
+                    ? `translate(${-leftScaleW + 2}, ${badgeY})`
+                    : `translate(${width + 2}, ${badgeY})`
+                }
+                style={{
+                  pointerEvents: drawingsLocked ? 'none' : 'all',
+                  cursor: drawing.locked ? 'default' : 'pointer',
+                }}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setSelectedDrawingId(drawing.id);
+                }}
+                onMouseEnter={() => setHoveredDrawingId(drawing.id)}
+                onMouseLeave={() =>
+                  setHoveredDrawingId((curr) => (curr === drawing.id ? null : curr))
+                }
+              >
+                <title>{`${lvl.label}: ${formattedPrice}`}</title>
+                <rect
+                  x={0}
+                  y={0}
+                  width={badgeW}
+                  height={badgeH}
+                  rx={2}
+                  fill={lvl.color}
+                />
+                <text
+                  x={badgeW / 2}
+                  y={badgeH / 2}
+                  textAnchor="middle"
+                  dominantBaseline="central"
+                  fill={textColor}
+                  fontSize={11}
+                  fontWeight={600}
+                  fontFamily="var(--font-ui)"
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
+                  letterSpacing="-0.02em"
+                >
+                  {formattedPrice}
+                </text>
+              </g>
+            );
+          })}
+        </g>
+      );
+    });
+
+    return (
+      <>
+        {lineBadges}
+        {positionBadges}
+      </>
+    );
 }
 
 export function renderDrawingTimeScaleBadges(ctx: DrawingOverlayContext): React.ReactNode {
@@ -250,7 +389,7 @@ export function renderDrawingTimeScaleBadges(ctx: DrawingOverlayContext): React.
       });
     }
 
-    return drawingsWithTimeBadges.map((drawing) => {
+    const vlineBadges = drawingsWithTimeBadges.map((drawing) => {
       const timeSec = drawing.points[0]?.timeSec;
       if (timeSec === undefined || !Number.isFinite(timeSec)) return null;
 
@@ -353,6 +492,126 @@ export function renderDrawingTimeScaleBadges(ctx: DrawingOverlayContext): React.
         </g>
       );
     });
+
+    // TradingView-style blue time-axis selection band + start/end date pills when a Long/Short Position is hovered or selected
+    const isTimeScaleVisible = chartSettings.timeScaleVisible !== false;
+    const positionTimeHighlights = isTimeScaleVisible
+      ? visibleDrawings.map((drawing) => {
+          if (
+            (drawing.tool !== 'longPosition' && drawing.tool !== 'shortPosition') ||
+            !drawing.points ||
+            drawing.points.length < 2
+          ) {
+            return null;
+          }
+          const isActive = selectedDrawingId === drawing.id || hoveredDrawingId === drawing.id;
+          if (!isActive) return null;
+          const tStart = drawing.points[0]?.timeSec;
+          const tEnd = drawing.points[1]?.timeSec;
+          if (!Number.isFinite(tStart) || !Number.isFinite(tEnd)) return null;
+          const xStart = controller.timeToCoordinate(tStart);
+          const xEnd = controller.timeToCoordinate(tEnd);
+          if (xStart === null || xEnd === null) return null;
+
+          const leftX = Math.min(xStart, xEnd);
+          const rightX = Math.max(xStart, xEnd);
+          const leftTime = xStart <= xEnd ? tStart : tEnd;
+          const rightTime = xStart <= xEnd ? tEnd : tStart;
+
+          const tz = resolveExchangeIanaTimezone(activeInstrument);
+          const leftLabel = formatVerticalLineBadgeText(
+            leftTime,
+            activeTimeframe,
+            chartSettings.timezone,
+            tz,
+          ).fullText;
+          const rightLabel = formatVerticalLineBadgeText(
+            rightTime,
+            activeTimeframe,
+            chartSettings.timezone,
+            tz,
+          ).fullText;
+
+          const badgeH = 20;
+          const badgeY = height + 1;
+          const charW = 6.4;
+          const leftW = Math.max(106, Math.round(leftLabel.length * charW + 14));
+          const rightW = Math.max(106, Math.round(rightLabel.length * charW + 14));
+          let leftBadgeX = Math.max(2, Math.min(width - leftW - 2, Math.round(leftX - leftW / 2)));
+          let rightBadgeX = Math.max(2, Math.min(width - rightW - 2, Math.round(rightX - rightW / 2)));
+          if (rightBadgeX < leftBadgeX + leftW + 4) {
+            // Keep pills separated cleanly when box is narrow
+            const mid = (leftX + rightX) / 2;
+            leftBadgeX = Math.max(2, Math.round(mid - leftW - 2));
+            rightBadgeX = Math.min(width - rightW - 2, leftBadgeX + leftW + 4);
+          }
+
+          const clampedBandLeft = Math.max(0, leftX);
+          const clampedBandRight = Math.min(width, rightX);
+          const bandW = Math.max(0, clampedBandRight - clampedBandLeft);
+
+          return (
+            <g
+              key={`pos-time-highlight-${drawing.id}`}
+              data-testid={`position-time-badges-${drawing.id}`}
+              style={{ pointerEvents: 'none' }}
+            >
+              {bandW > 1 && (
+                <rect
+                  x={clampedBandLeft}
+                  y={height}
+                  width={bandW}
+                  height={24}
+                  fill="rgba(41, 98, 255, 0.16)"
+                />
+              )}
+              {leftLabel && leftX >= -60 && leftX <= width + 60 && (
+                <g transform={`translate(${leftBadgeX}, ${badgeY})`}>
+                  <rect x={0} y={0} width={leftW} height={badgeH} rx={2} fill="#2962FF" />
+                  <text
+                    x={leftW / 2}
+                    y={badgeH / 2}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill="#FFFFFF"
+                    fontSize={10.5}
+                    fontWeight={600}
+                    fontFamily="var(--font-ui)"
+                    style={{ fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {leftLabel}
+                  </text>
+                </g>
+              )}
+              {rightLabel && rightX >= -60 && rightX <= width + 60 && (
+                <g transform={`translate(${rightBadgeX}, ${badgeY})`}>
+                  <rect x={0} y={0} width={rightW} height={badgeH} rx={2} fill="#2962FF" />
+                  <text
+                    x={rightW / 2}
+                    y={badgeH / 2}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    fill="#FFFFFF"
+                    fontSize={10.5}
+                    fontWeight={600}
+                    fontFamily="var(--font-ui)"
+                    style={{ fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {rightLabel}
+                  </text>
+                </g>
+              )}
+            </g>
+          );
+        })
+      : null;
+
+    return (
+      <>
+        {vlineBadges}
+        {positionTimeHighlights}
+      </>
+    );
 }
 
 export function renderVolumeProfileCursorGuideline(ctx: DrawingOverlayContext): React.ReactNode {

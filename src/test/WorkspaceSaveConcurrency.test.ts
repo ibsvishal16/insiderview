@@ -270,7 +270,7 @@ describe('Workspace Save Concurrency & Logical Range Debounce Suite', () => {
     expect(saveKeySpy.mock.calls.length).toBe(initialCalls);
 
     // Mutate only chartSettings -> flush saves only the modified key
-    useAppStore.getState().updateChartSettings({ bigTradesOpacity: 0.5 });
+    useAppStore.getState().updateChartSettings({ gridOpacity: 0.5 });
     const thirdOk = await backendClient.flushAllWorkspaceState();
     expect(thirdOk).toBe(true);
     expect(saveKeySpy.mock.calls.length).toBe(initialCalls + 1);

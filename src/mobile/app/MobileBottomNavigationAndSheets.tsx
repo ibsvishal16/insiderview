@@ -32,6 +32,7 @@ import {
   DesktopIstClock,
 } from './mobileAppConstants';
 import type { MobileAppViewContext } from './mobileAppViewTypes';
+import { MobileOverlaysPanel, MobileTemplatesPanel } from './MobileOverlaysAndTemplatesPanel';
 
 export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewContext }> = ({ ctx }) => {
   const {
@@ -42,6 +43,15 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
     drawingsHidden,
     setDrawingsHidden,
     indicators,
+    chartSettings,
+    updateChartSettings,
+    indicatorTemplates,
+    activeIndicatorTemplateId,
+    handleSaveIndicatorTemplate,
+    handleApplyIndicatorTemplate,
+    handleToggleFavoriteIndicatorTemplate,
+    handleDeleteIndicatorTemplate,
+    activeExtrasCount,
     mobileFullscreen,
     isDesktopWeb,
     mobileKeyboardOpen,
@@ -504,8 +514,10 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                     {(
                       [
                         { id: 'ALL', label: `All (${MOBILE_INDICATOR_TEMPLATES.length + MOBILE_VP_INDICATORS.length})` },
+                        { id: 'Overlays', label: `Overlays${activeExtrasCount > 0 ? ` (${activeExtrasCount})` : ''}` },
+                        { id: 'Templates', label: `Templates (${indicatorTemplates.length})` },
                         { id: 'VolumeProfile', label: `Volume Profile (${MOBILE_VP_INDICATORS.length})` },
-                        { id: 'ACTIVE', label: `Active (${indicators.length + activeVpCount})` },
+                        { id: 'ACTIVE', label: `Active (${indicators.length + activeVpCount + activeExtrasCount})` },
                         { id: 'Trend', label: 'Trend' },
                         { id: 'Momentum', label: 'Momentum' },
                         { id: 'Volatility', label: 'Volatility' },
@@ -541,6 +553,29 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                   {...indicatorsSheetSwipe.containerTouchHandlers}
                   style={{ flex: 1, overflowY: 'auto', padding: 8, display: 'flex', flexDirection: 'column', gap: 5 }}
                 >
+                  {indicatorCatFilter === 'Overlays' && (
+                    <MobileOverlaysPanel
+                      chartSettings={chartSettings}
+                      onUpdateChartSettings={updateChartSettings}
+                      P={P}
+                      isLight={isLight}
+                    />
+                  )}
+
+                  {indicatorCatFilter === 'Templates' && (
+                    <MobileTemplatesPanel
+                      templates={indicatorTemplates}
+                      activeTemplateId={activeIndicatorTemplateId}
+                      cloudSynced={Boolean(cloudState.user)}
+                      onSaveTemplate={handleSaveIndicatorTemplate}
+                      onApplyTemplate={handleApplyIndicatorTemplate}
+                      onToggleFavorite={handleToggleFavoriteIndicatorTemplate}
+                      onDeleteTemplate={handleDeleteIndicatorTemplate}
+                      P={P}
+                      isLight={isLight}
+                    />
+                  )}
+
                   {(indicatorCatFilter === 'ALL' || indicatorCatFilter === 'VolumeProfile' || indicatorCatFilter === 'Volume') &&
                     filteredVpIndicators.map((vp) => {
                       const isOn = vp.toggleKey ? vpConfig[vp.toggleKey] : activeTool === vp.drawingTool;
@@ -600,12 +635,98 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                     })}
 
                   {indicatorCatFilter === 'ACTIVE' ? (
-                    indicators.length === 0 && activeVpCount === 0 ? (
+                    indicators.length === 0 && activeVpCount === 0 && activeExtrasCount === 0 ? (
                       <div style={{ padding: 20, textAlign: 'center', color: P.muted, fontSize: 12 }}>
-                        No active indicators yet. Switch to All or Volume Profile to add.
+                        No active indicators yet. Switch to All, Overlays, or Volume Profile to add.
                       </div>
                     ) : (
                       <>
+                        {(chartSettings.showPeriodSeparators ||
+                          chartSettings.periodSeparatorAutoMode ||
+                          chartSettings.showDayBreak ||
+                          chartSettings.showWeekBreak ||
+                          chartSettings.showMonthBreak ||
+                          chartSettings.showYearBreak) && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.accent}`,
+                            }}
+                          >
+                            <span style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                              Period Separators &amp; Key Levels
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateChartSettings({
+                                  showPeriodSeparators: false,
+                                  periodSeparatorAutoMode: false,
+                                  showDayBreak: false,
+                                  showWeekBreak: false,
+                                  showMonthBreak: false,
+                                  showYearBreak: false,
+                                })
+                              }
+                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        )}
+                        {chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.accent}`,
+                            }}
+                          >
+                            <span style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                              HTF Candles ({chartSettings.htfCandlesCustomTimeframes || '4h'})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateChartSettings({ showHtfCandles: false })}
+                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        )}
+                        {chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.accent}`,
+                            }}
+                          >
+                            <span style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                              Economic News Markers
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateChartSettings({ eventsShowEconomic: false })}
+                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        )}
                         {MOBILE_VP_INDICATORS.filter((vp) => vp.toggleKey && vpConfig[vp.toggleKey]).map((vp) => (
                           <div
                             key={vp.id}
@@ -674,7 +795,9 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                         ))}
                       </>
                     )
-                  ) : indicatorCatFilter !== 'VolumeProfile' ? (
+                  ) : indicatorCatFilter !== 'VolumeProfile' &&
+                    indicatorCatFilter !== 'Overlays' &&
+                    indicatorCatFilter !== 'Templates' ? (
                     filteredIndicatorTemplates
                       .filter((t) => indicatorCatFilter === 'ALL' || t.category === indicatorCatFilter)
                       .map((tpl) => {

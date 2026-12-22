@@ -11,8 +11,6 @@ export interface MobileVolumeProfileConfig {
   developingLevels: boolean;
   /** Market Profile (TPO Distribution + IB + POC + VA) */
   tpo: boolean;
-  /** Institutional Volume Bubbles (Big Trades & Whale Prints with Split Buy/Sell Delta Ring) */
-  volumeBubbles: boolean;
   /** Lightweight Mobile Footprint (Auto-LOD Bid × Ask Ladder, POC & Bar Delta) */
   footprint: boolean;
 }
@@ -24,6 +22,5 @@ export const DEFAULT_MOBILE_VP_CONFIG: MobileVolumeProfileConfig = {
   vdp: false,
   developingLevels: false,
   tpo: false,
-  volumeBubbles: false,
   footprint: false,
 };

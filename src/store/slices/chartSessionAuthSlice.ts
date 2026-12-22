@@ -1,4 +1,8 @@
-import { sharedCloudSyncClient } from '../../services/cloudSyncClient';
+import {
+  hasChartOverlaySettingsDelta,
+  mergeIndicatorTemplatesLww,
+  sharedCloudSyncClient,
+} from '../../services/cloudSyncClient';
 import { resolveExchangeIanaTimezone, toChartTimezoneId, toV2TimezoneSelection } from '../../utils/timezones';
 import { v2Bridge } from '../../services/v2-bridge';
 import { isCandleMatchingChart, resolveActiveInstrument } from '../../utils/live-price';
@@ -7,6 +11,8 @@ import type { TimezoneDisplaySelection } from '@v2/index';
 import {
   type ChartSettings,
   type ChartSettingsTemplate,
+  type IndicatorTemplate,
+  type IndicatorTemplateOverlaySnapshot,
   type ChartTabItem,
   type ChartType,
   type ExchangeFilter,
@@ -18,7 +24,9 @@ import {
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   DEFAULT_FRVP_SETTINGS,
   DEFAULT_SVP_SETTINGS,
+  DEFAULT_PVP_SETTINGS,
   DEFAULT_AVP_SETTINGS,
+  DEFAULT_VOLUME_BUBBLE_SETTINGS,
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
   DEFAULT_VDP_SETTINGS,
@@ -43,18 +51,18 @@ import {
   persistChartTabs,
   capLogicalRangesRecord,
   persistStoredCustomScripts,
+  loadStoredIndicatorTemplates,
+  persistIndicatorTemplates,
   clearUiSessionSnapshot,
   PAPER_BUYSELL_WIDGET_STORAGE_KEY,
   PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
   TRADING_SHOW_BUYSELL_STORAGE_KEY,
-  LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
   persistUserScopedBoolPref,
   clearUserScopedBoolPref,
   DEFAULT_WATCHLISTS,
   DEFAULT_WATCHLIST_VIEW_PREFS,
   DEFAULT_INDICATORS,
   normalizeStoredOptionProvider,
-  readSavedUiStyle,
 } from '../storageHelpers';
 import {
   DEFAULT_SCANNER_PREFERENCES,
@@ -67,7 +75,9 @@ import {
   sanitizeUserDrawings,
   mergeSameUserHydratedDrawings,
   sanitizeChartTemplates,
+  sanitizeIndicatorTemplates,
   normalizeVolumeProfilePocColor,
+  sanitizeVolumeBubbleSettings,
   sanitizeUserWorkspacePreferences,
   sanitizeWorkspaceLayout,
   hydrateChartAndLayoutWithBuySellPersistence,
@@ -141,6 +151,12 @@ export type ChartSessionAuthSlice = Pick<
   | 'toggleFRVP'
   | 'updateSVPSettings'
   | 'toggleSVP'
+  | 'updatePVPSettings'
+  | 'togglePVP'
+  | 'updateVolumeBubbleSettings'
+  | 'toggleVolumeBubbles'
+  | 'resetVolumeBubbleSettings'
+  | 'setVolumeBubbleSettingsModalOpen'
   | 'updateAVPSettings'
   | 'toggleAVP'
   | 'updateADPSettings'
@@ -155,6 +171,12 @@ export type ChartSessionAuthSlice = Pick<
   | 'applyChartTemplate'
   | 'renameChartTemplate'
   | 'deleteChartTemplate'
+  | 'saveIndicatorTemplate'
+  | 'applyIndicatorTemplate'
+  | 'renameIndicatorTemplate'
+  | 'toggleFavoriteIndicatorTemplate'
+  | 'deleteIndicatorTemplate'
+  | 'clearAllIndicatorsAndOverlays'
   | 'setSettingsModalOpen'
   | 'setZenMode'
   | 'toggleZenMode'
@@ -344,7 +366,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
         t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner'
+        t.tabType !== 'scanner' &&
+        t.tabType !== 'journal'
           ? {
               ...t,
               instrumentId: instId,
@@ -419,7 +442,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
         t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner'
+        t.tabType !== 'scanner' &&
+        t.tabType !== 'journal'
           ? {
               ...t,
               instrumentId: nextInstId,
@@ -476,7 +500,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
         t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner'
+        t.tabType !== 'scanner' &&
+        t.tabType !== 'journal'
           ? {
               ...t,
               timeframe: activeTimeframe,
@@ -819,7 +844,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       if (prev.multiChartLayout !== '1x' && (patch.symbol === true || patch.timeframe === true)) {
         const updatedTabs = prev.chartTabs.map((t, idx) => {
-          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner') return t;
+          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner' || t.tabType === 'journal') return t;
           const nextSym = patch.symbol === true ? prev.selectedSymbol : t.symbol;
           const nextInst = patch.symbol === true ? prev.selectedInstrumentId : t.instrumentId;
           const nextTf = patch.timeframe === true ? prev.activeTimeframe : t.timeframe;
@@ -870,7 +895,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
         t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner'
+        t.tabType !== 'scanner' &&
+        t.tabType !== 'journal'
           ? {
               ...t,
               instrumentId: nextInstId,
@@ -1066,17 +1092,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           prev.currentUser?.id ?? null,
         );
       }
-      if (
-        typeof partial?.largeOrderBubblesHidden === 'boolean' ||
-        Boolean(nextSettings.largeOrderBubblesHidden) !==
-          Boolean(prev.chartSettings.largeOrderBubblesHidden)
-      ) {
-        persistUserScopedBoolPref(
-          LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY,
-          Boolean(nextSettings.largeOrderBubblesHidden),
-          prev.currentUser?.id ?? null,
-        );
-      }
       const scaleTabChanged =
         nextSettings.priceScaleMode !== prev.chartSettings.priceScaleMode ||
         nextSettings.logScale !== prev.chartSettings.logScale ||
@@ -1096,6 +1111,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         nextTabsPatch = { chartTabs: updatedTabs };
       }
 
+      const overlayChanged = hasChartOverlaySettingsDelta(prev.chartSettings, nextSettings);
+      const overlayTsPatch = overlayChanged ? { chartOverlaysUpdatedAtMs: Date.now() } : {};
+
       const tzChanged = nextSettings.timezone !== prev.chartSettings.timezone;
       if (tzChanged) {
         const activeInst = resolveActiveInstrument(
@@ -1111,11 +1129,13 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         return {
           chartSettings: nextSettings,
           v2TimezoneSelection: nextV2Tz,
+          ...overlayTsPatch,
           ...nextTabsPatch,
         };
       }
       return {
         chartSettings: nextSettings,
+        ...overlayTsPatch,
         ...nextTabsPatch,
       };
     }),
@@ -1211,16 +1231,75 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       },
     })),
   updateSVPSettings: (partial) =>
-    set((prev) => ({
-      svpSettings: { ...prev.svpSettings, ...partial },
-    })),
+    set((prev) => {
+      const next = { ...prev.svpSettings, ...partial };
+      return {
+        svpSettings: next,
+        ...(prev.selectedVolumeProfileId === 'svp' && (!next.enabled || next.hidden)
+          ? { selectedVolumeProfileId: null }
+          : {}),
+      };
+    }),
   toggleSVP: () =>
+    set((prev) => {
+      const nextEnabled = !prev.svpSettings.enabled;
+      return {
+        svpSettings: {
+          ...prev.svpSettings,
+          enabled: nextEnabled,
+        },
+        ...(prev.selectedVolumeProfileId === 'svp' && !nextEnabled
+          ? { selectedVolumeProfileId: null }
+          : {}),
+      };
+    }),
+  updatePVPSettings: (partial) =>
+    set((prev) => {
+      const next = { ...prev.pvpSettings, ...partial };
+      return {
+        pvpSettings: next,
+        ...(prev.selectedVolumeProfileId === 'pvp' && (!next.enabled || next.hidden)
+          ? { selectedVolumeProfileId: null }
+          : {}),
+      };
+    }),
+  togglePVP: () =>
+    set((prev) => {
+      const nextEnabled = !prev.pvpSettings.enabled;
+      return {
+        pvpSettings: {
+          ...prev.pvpSettings,
+          enabled: nextEnabled,
+        },
+        ...(prev.selectedVolumeProfileId === 'pvp' && !nextEnabled
+          ? { selectedVolumeProfileId: null }
+          : {}),
+      };
+    }),
+  updateVolumeBubbleSettings: (partial) =>
     set((prev) => ({
-      svpSettings: {
-        ...prev.svpSettings,
-        enabled: !prev.svpSettings.enabled,
+      volumeBubbleSettings: sanitizeVolumeBubbleSettings({
+        ...prev.volumeBubbleSettings,
+        ...partial,
+      }),
+    })),
+  toggleVolumeBubbles: () =>
+    set((prev) => ({
+      volumeBubbleSettings: {
+        ...prev.volumeBubbleSettings,
+        enabled: !prev.volumeBubbleSettings.enabled,
       },
     })),
+  resetVolumeBubbleSettings: () =>
+    set((prev) => ({
+      volumeBubbleSettings: {
+        ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+        enabled: prev.volumeBubbleSettings.enabled,
+        hidden: prev.volumeBubbleSettings.hidden,
+      },
+    })),
+  setVolumeBubbleSettingsModalOpen: (isVolumeBubbleSettingsModalOpen) =>
+    set({ isVolumeBubbleSettingsModalOpen }),
   updateAVPSettings: (partial) =>
     set((prev) => ({
       avpSettings: { ...prev.avpSettings, ...partial },
@@ -1331,6 +1410,272 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     set((prev) => ({
       chartTemplates: prev.chartTemplates.filter((t) => t.id !== templateId),
     })),
+  saveIndicatorTemplate: (name, options) => {
+    const clean = name.trim().slice(0, 48);
+    if (!clean) return null;
+    const now = new Date().toISOString();
+    let saved: IndicatorTemplate | null = null;
+    set((prev) => {
+      const overlays: IndicatorTemplateOverlaySnapshot = {
+        volumeProfileEnabled: Boolean(prev.volumeProfileSettings.enabled),
+        svpEnabled: Boolean(prev.svpSettings.enabled),
+        pvpEnabled: Boolean(prev.pvpSettings.enabled),
+        vdpEnabled: Boolean(prev.vdpSettings.enabled),
+        marketProfileEnabled: Boolean(prev.isMarketProfileActive),
+        volumeBubblesEnabled: Boolean(prev.volumeBubbleSettings.enabled),
+        htfCandlesEnabled: Boolean(prev.chartSettings.showHtfCandles),
+        economicNewsEnabled: Boolean(prev.chartSettings.eventsShowEconomic),
+        periodSeparatorsEnabled: Boolean(prev.chartSettings.showPeriodSeparators),
+        tradingSessionsEnabled: Boolean(prev.chartSettings.showTradingSessions),
+        showVolume: Boolean(prev.chartSettings.showVolume),
+        htfCandlesMode: prev.chartSettings.htfCandlesMode,
+        htfCandlesCustomTimeframes: prev.chartSettings.htfCandlesCustomTimeframes,
+        periodSeparatorAutoMode: prev.chartSettings.periodSeparatorAutoMode,
+        showDayBreak: prev.chartSettings.showDayBreak,
+        showWeekBreak: prev.chartSettings.showWeekBreak,
+        showMonthBreak: prev.chartSettings.showMonthBreak,
+        showYearBreak: prev.chartSettings.showYearBreak,
+        showPrevDayHighLow: prev.chartSettings.showPrevDayHighLow,
+        showPrevWeekHighLow: prev.chartSettings.showPrevWeekHighLow,
+        showPrevMonthHighLow: prev.chartSettings.showPrevMonthHighLow,
+        showPrevYearHighLow: prev.chartSettings.showPrevYearHighLow,
+        pvpPeriod: prev.pvpSettings.period,
+        pvpPeriodMultiplier: prev.pvpSettings.periodMultiplier,
+        volumeBubbleMode: prev.volumeBubbleSettings.mode,
+      };
+      const clonedIndicators = prev.indicators.map((ind) => ({
+        ...ind,
+        params: { ...(ind.params ?? {}) },
+      }));
+      const existing = prev.indicatorTemplates.find(
+        (t) => t.name.toLowerCase() === clean.toLowerCase(),
+      );
+      let nextTemplates: IndicatorTemplate[];
+      if (existing) {
+        saved = {
+          ...existing,
+          name: clean,
+          indicators: clonedIndicators,
+          overlays,
+          rememberTimeframe: Boolean(options?.rememberTimeframe),
+          timeframe: options?.rememberTimeframe ? prev.activeTimeframe : undefined,
+          rememberChartType: Boolean(options?.rememberChartType),
+          chartType: options?.rememberChartType ? prev.activeChartType : undefined,
+          updatedAt: now,
+        };
+        nextTemplates = prev.indicatorTemplates.map((t) => (t.id === existing.id ? saved! : t));
+      } else {
+        saved = {
+          id: `ind-tpl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          name: clean,
+          favorite: false,
+          indicators: clonedIndicators,
+          overlays,
+          rememberTimeframe: Boolean(options?.rememberTimeframe),
+          timeframe: options?.rememberTimeframe ? prev.activeTimeframe : undefined,
+          rememberChartType: Boolean(options?.rememberChartType),
+          chartType: options?.rememberChartType ? prev.activeChartType : undefined,
+          createdAt: now,
+          updatedAt: now,
+        };
+        nextTemplates = [saved, ...prev.indicatorTemplates].slice(0, 30);
+      }
+      persistIndicatorTemplates(nextTemplates, prev.currentUser?.id ?? null);
+      const nextDeleted = { ...prev.indicatorTemplateDeletedIds };
+      delete nextDeleted[saved.id];
+      return {
+        indicatorTemplates: nextTemplates,
+        indicatorTemplatesUpdatedAtMs: Date.now(),
+        indicatorTemplateDeletedIds: nextDeleted,
+        activeIndicatorTemplateId: saved.id,
+      };
+    });
+    return saved;
+  },
+  applyIndicatorTemplate: (templateId) => {
+    let applied: IndicatorTemplate | null = null;
+    set((prev) => {
+      const found = prev.indicatorTemplates.find((t) => t.id === templateId);
+      if (!found) return prev;
+      applied = found;
+      const ov = found.overlays;
+      const nextChartSettings = sanitizeChartSettings(
+        {
+          showVolume: Boolean(ov.showVolume),
+          showHtfCandles: Boolean(ov.htfCandlesEnabled),
+          htfCandlesHidden: false,
+          ...(ov.htfCandlesMode ? { htfCandlesMode: ov.htfCandlesMode } : {}),
+          ...(ov.htfCandlesCustomTimeframes
+            ? { htfCandlesCustomTimeframes: ov.htfCandlesCustomTimeframes }
+            : {}),
+          eventsShowEconomic: Boolean(ov.economicNewsEnabled),
+          economicNewsHidden: false,
+          showPeriodSeparators: Boolean(ov.periodSeparatorsEnabled),
+          ...(typeof ov.periodSeparatorAutoMode === 'boolean'
+            ? { periodSeparatorAutoMode: ov.periodSeparatorAutoMode }
+            : {}),
+          ...(typeof ov.showDayBreak === 'boolean' ? { showDayBreak: ov.showDayBreak } : {}),
+          ...(typeof ov.showWeekBreak === 'boolean' ? { showWeekBreak: ov.showWeekBreak } : {}),
+          ...(typeof ov.showMonthBreak === 'boolean' ? { showMonthBreak: ov.showMonthBreak } : {}),
+          ...(typeof ov.showYearBreak === 'boolean' ? { showYearBreak: ov.showYearBreak } : {}),
+          ...(typeof ov.showPrevDayHighLow === 'boolean'
+            ? { showPrevDayHighLow: ov.showPrevDayHighLow }
+            : {}),
+          ...(typeof ov.showPrevWeekHighLow === 'boolean'
+            ? { showPrevWeekHighLow: ov.showPrevWeekHighLow }
+            : {}),
+          ...(typeof ov.showPrevMonthHighLow === 'boolean'
+            ? { showPrevMonthHighLow: ov.showPrevMonthHighLow }
+            : {}),
+          ...(typeof ov.showPrevYearHighLow === 'boolean'
+            ? { showPrevYearHighLow: ov.showPrevYearHighLow }
+            : {}),
+          showTradingSessions: Boolean(ov.tradingSessionsEnabled),
+        },
+        prev.chartSettings,
+      );
+      const nowMs = Date.now();
+      const restoredIndicators = found.indicators.map((ind) => ({
+        ...ind,
+        params: { ...(ind.params ?? {}) },
+        updatedAtMs: nowMs,
+      }));
+      if (sharedCloudSyncClient.hasActiveSession()) {
+        const nextIds = new Set(restoredIndicators.map((i) => i.id));
+        const removedEntries = prev.indicators
+          .filter((i) => i.id && !nextIds.has(i.id))
+          .map((i) => ({ entityType: 'indicator' as const, entityKey: i.id, deletedAtMs: nowMs }));
+        if (removedEntries.length > 0) {
+          sharedCloudSyncClient.recordLocalDeletions(removedEntries);
+        }
+        const restoredEntries = restoredIndicators
+          .filter((i) => Boolean(i.id))
+          .map((i) => ({ entityType: 'indicator' as const, entityKey: i.id }));
+        if (restoredEntries.length > 0) {
+          sharedCloudSyncClient.clearLocalDeletions(restoredEntries);
+        }
+      }
+      return {
+        indicators: restoredIndicators,
+        chartSettings: nextChartSettings,
+        chartOverlaysUpdatedAtMs: nowMs,
+        volumeProfileSettings: {
+          ...prev.volumeProfileSettings,
+          enabled: Boolean(ov.volumeProfileEnabled),
+          hidden: false,
+        },
+        svpSettings: {
+          ...prev.svpSettings,
+          enabled: Boolean(ov.svpEnabled),
+          hidden: false,
+        },
+        pvpSettings: {
+          ...prev.pvpSettings,
+          enabled: Boolean(ov.pvpEnabled),
+          hidden: false,
+          ...(ov.pvpPeriod ? { period: ov.pvpPeriod } : {}),
+          ...(ov.pvpPeriodMultiplier ? { periodMultiplier: ov.pvpPeriodMultiplier } : {}),
+        },
+        vdpSettings: {
+          ...prev.vdpSettings,
+          enabled: Boolean(ov.vdpEnabled),
+          hidden: false,
+        },
+        isMarketProfileActive: Boolean(ov.marketProfileEnabled),
+        volumeBubbleSettings: {
+          ...prev.volumeBubbleSettings,
+          enabled: Boolean(ov.volumeBubblesEnabled),
+          hidden: false,
+          ...(ov.volumeBubbleMode ? { mode: ov.volumeBubbleMode } : {}),
+        },
+        ...(found.rememberTimeframe && found.timeframe ? { activeTimeframe: found.timeframe } : {}),
+        ...(found.rememberChartType && found.chartType ? { activeChartType: found.chartType } : {}),
+        activeIndicatorTemplateId: found.id,
+      };
+    });
+    return applied;
+  },
+  renameIndicatorTemplate: (templateId, name) =>
+    set((prev) => {
+      const clean = name.trim().slice(0, 48);
+      if (!clean) return prev;
+      const now = new Date().toISOString();
+      const nextTemplates = prev.indicatorTemplates.map((t) =>
+        t.id === templateId ? { ...t, name: clean, updatedAt: now } : t,
+      );
+      persistIndicatorTemplates(nextTemplates, prev.currentUser?.id ?? null);
+      return {
+        indicatorTemplates: nextTemplates,
+        indicatorTemplatesUpdatedAtMs: Date.now(),
+      };
+    }),
+  toggleFavoriteIndicatorTemplate: (templateId) =>
+    set((prev) => {
+      const now = new Date().toISOString();
+      const nextTemplates = prev.indicatorTemplates.map((t) =>
+        t.id === templateId ? { ...t, favorite: !t.favorite, updatedAt: now } : t,
+      );
+      persistIndicatorTemplates(nextTemplates, prev.currentUser?.id ?? null);
+      return {
+        indicatorTemplates: nextTemplates,
+        indicatorTemplatesUpdatedAtMs: Date.now(),
+      };
+    }),
+  deleteIndicatorTemplate: (templateId) =>
+    set((prev) => {
+      const nowMs = Date.now();
+      const nextTemplates = prev.indicatorTemplates.filter((t) => t.id !== templateId);
+      persistIndicatorTemplates(nextTemplates, prev.currentUser?.id ?? null);
+      return {
+        indicatorTemplates: nextTemplates,
+        indicatorTemplatesUpdatedAtMs: nowMs,
+        indicatorTemplateDeletedIds: {
+          ...prev.indicatorTemplateDeletedIds,
+          [templateId]: nowMs,
+        },
+        activeIndicatorTemplateId:
+          prev.activeIndicatorTemplateId === templateId ? null : prev.activeIndicatorTemplateId,
+      };
+    }),
+  clearAllIndicatorsAndOverlays: () =>
+    set((prev) => {
+      const nowMs = Date.now();
+      if (sharedCloudSyncClient.hasActiveSession() && prev.indicators.length > 0) {
+        sharedCloudSyncClient.recordLocalDeletions(
+          prev.indicators
+            .filter((i) => Boolean(i.id))
+            .map((i) => ({ entityType: 'indicator' as const, entityKey: i.id, deletedAtMs: nowMs })),
+        );
+      }
+      return {
+      indicators: [],
+      chartOverlaysUpdatedAtMs: nowMs,
+      chartSettings: sanitizeChartSettings(
+        {
+          showVolume: false,
+          showHtfCandles: false,
+          htfCandlesHidden: false,
+          eventsShowEconomic: false,
+          economicNewsHidden: false,
+          showPeriodSeparators: false,
+          periodSeparatorAutoMode: false,
+          showDayBreak: false,
+          showWeekBreak: false,
+          showMonthBreak: false,
+          showYearBreak: false,
+          showTradingSessions: false,
+        },
+        prev.chartSettings,
+      ),
+      volumeProfileSettings: { ...prev.volumeProfileSettings, enabled: false },
+      svpSettings: { ...prev.svpSettings, enabled: false },
+      pvpSettings: { ...prev.pvpSettings, enabled: false },
+      vdpSettings: { ...prev.vdpSettings, enabled: false },
+      isMarketProfileActive: false,
+      volumeBubbleSettings: { ...prev.volumeBubbleSettings, enabled: false },
+      activeIndicatorTemplateId: null,
+      };
+    }),
   setSettingsModalOpen: (isSettingsModalOpen, section = null) =>
     set({
       isSettingsModalOpen,
@@ -1764,7 +2109,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       if (layout !== '1x' && (prev.multiChartSync.symbol || prev.multiChartSync.timeframe)) {
         const slotCount = layout === '4x' ? 4 : 2;
         nextTabs = nextTabs.map((t, idx) => {
-          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner') return t;
+          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner' || t.tabType === 'journal') return t;
           const nextSym = prev.multiChartSync.symbol ? prev.selectedSymbol : t.symbol;
           const nextInst = prev.multiChartSync.symbol ? prev.selectedInstrumentId : t.instrumentId;
           const nextTf = prev.multiChartSync.timeframe ? prev.activeTimeframe : t.timeframe;
@@ -1838,9 +2183,24 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const drawingsRaw = drawingsObj?.drawings ?? null;
       const drawingDefaultsRaw = drawingsObj?.toolDefaults ?? null;
       const drawingTemplatesRaw = drawingsObj?.templates ?? null;
-      const templatesRaw =
-        (workspace?.chart_templates?.value as { templates?: unknown } | undefined)?.templates ?? null;
       const profile = sanitizeUserWorkspacePreferences(profileRaw);
+      const templatesRaw =
+        (workspace?.chart_templates?.value as { templates?: unknown; indicatorTemplates?: unknown } | undefined)?.templates ?? null;
+      const serverIndTemplatesRaw =
+        (workspace?.chart_templates?.value as { indicatorTemplates?: unknown } | undefined)
+          ?.indicatorTemplates ??
+        profile.indicatorTemplates ??
+        null;
+      const localStoredIndTemplates = sanitizeIndicatorTemplates(
+        loadStoredIndicatorTemplates(prev.currentUser?.id ?? null),
+      );
+      const hydratedIndTemplates = Array.isArray(serverIndTemplatesRaw)
+        ? mergeIndicatorTemplatesLww(
+            localStoredIndTemplates,
+            sanitizeIndicatorTemplates(serverIndTemplatesRaw),
+            prev.indicatorTemplateDeletedIds,
+          ).templates
+        : localStoredIndTemplates;
       const { chartSettings, workspaceLayout, isPaperBuySellWidgetOpen, isHistoricalTradeLevelsVisible } =
         hydrateChartAndLayoutWithBuySellPersistence(
           chartRaw,
@@ -1858,7 +2218,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       };
       return {
         appTheme: profile.theme,
-        ...(profile.uiStyle ? { uiStyle: profile.uiStyle } : {}),
         watchlists: profile.watchlists,
         activeWatchlistId: profile.activeWatchlistId,
         watchlistViewPrefs: sanitizeWatchlistViewPrefs(profile.watchlistViewPrefs, DEFAULT_WATCHLIST_VIEW_PREFS),
@@ -1894,7 +2253,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
+        pvpSettings: normalizeVolumeProfilePocColor(profile.pvpSettings, DEFAULT_PVP_SETTINGS),
         avpSettings: normalizeVolumeProfilePocColor(profile.avpSettings, DEFAULT_AVP_SETTINGS),
+        volumeBubbleSettings: sanitizeVolumeBubbleSettings(profile.volumeBubbleSettings),
+        isVolumeBubbleSettingsModalOpen: false,
         adpSettings: profile.adpSettings ? { ...DEFAULT_ADP_SETTINGS, ...profile.adpSettings } : { ...DEFAULT_ADP_SETTINGS },
         frdpSettings: profile.frdpSettings ? { ...DEFAULT_FRDP_SETTINGS, ...profile.frdpSettings } : { ...DEFAULT_FRDP_SETTINGS },
         vdpSettings: profile.vdpSettings ? { ...DEFAULT_VDP_SETTINGS, ...profile.vdpSettings } : { ...DEFAULT_VDP_SETTINGS },
@@ -1906,6 +2268,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           ...(((ws?.chart_logical_range?.value as { savedLogicalRanges?: Record<string, { from: number; to: number }> } | undefined)?.savedLogicalRanges) ?? {}),
         }),
         chartTemplates: sanitizeChartTemplates(templatesRaw),
+        indicatorTemplates: hydratedIndTemplates,
+        activeIndicatorTemplateId: null,
         workspaceLayout: syncedWorkspaceLayout,
         multiChartLayout: resolvedMultiLayout,
         isPaperBuySellWidgetOpen,
@@ -1962,7 +2326,22 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const drawingDefaultsRaw = drawingsObj?.toolDefaults ?? null;
       const drawingTemplatesRaw = drawingsObj?.templates ?? null;
       const templatesRaw =
-        (ws.chart_templates?.value as { templates?: unknown } | undefined)?.templates ?? null;
+        (ws.chart_templates?.value as { templates?: unknown; indicatorTemplates?: unknown } | undefined)?.templates ?? null;
+      const sessionServerIndTemplatesRaw =
+        (ws.chart_templates?.value as { indicatorTemplates?: unknown } | undefined)
+          ?.indicatorTemplates ??
+        profile.indicatorTemplates ??
+        null;
+      const sessionLocalIndTemplates = sanitizeIndicatorTemplates(
+        loadStoredIndicatorTemplates(session.user?.id ?? prev.currentUser?.id ?? null),
+      );
+      const sessionHydratedIndTemplates = Array.isArray(sessionServerIndTemplatesRaw)
+        ? mergeIndicatorTemplatesLww(
+            sessionLocalIndTemplates,
+            sanitizeIndicatorTemplates(sessionServerIndTemplatesRaw),
+            prev.indicatorTemplateDeletedIds,
+          ).templates
+        : sessionLocalIndTemplates;
       const { chartSettings, workspaceLayout, isPaperBuySellWidgetOpen, isHistoricalTradeLevelsVisible } =
         hydrateChartAndLayoutWithBuySellPersistence(
           ws.chart_settings?.value ?? null,
@@ -1988,7 +2367,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         legacyImportAvailable: Boolean(session.legacyImportAvailable),
         cloudSyncActive: Boolean(session.cloudSyncActive),
         appTheme: hasSavedProfile ? profile.theme : prev.appTheme,
-        ...(profile.uiStyle ? { uiStyle: profile.uiStyle } : {}),
         watchlists: profile.watchlists,
         activeWatchlistId: profile.activeWatchlistId,
         watchlistViewPrefs: sanitizeWatchlistViewPrefs(profile.watchlistViewPrefs, DEFAULT_WATCHLIST_VIEW_PREFS),
@@ -2031,7 +2409,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
+        pvpSettings: normalizeVolumeProfilePocColor(profile.pvpSettings, DEFAULT_PVP_SETTINGS),
         avpSettings: normalizeVolumeProfilePocColor(profile.avpSettings, DEFAULT_AVP_SETTINGS),
+        volumeBubbleSettings: sanitizeVolumeBubbleSettings(profile.volumeBubbleSettings),
+        isVolumeBubbleSettingsModalOpen: false,
         adpSettings: profile.adpSettings ? { ...DEFAULT_ADP_SETTINGS, ...profile.adpSettings } : { ...DEFAULT_ADP_SETTINGS },
         frdpSettings: profile.frdpSettings ? { ...DEFAULT_FRDP_SETTINGS, ...profile.frdpSettings } : { ...DEFAULT_FRDP_SETTINGS },
         vdpSettings: profile.vdpSettings ? { ...DEFAULT_VDP_SETTINGS, ...profile.vdpSettings } : { ...DEFAULT_VDP_SETTINGS },
@@ -2043,6 +2424,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           ...(((ws?.chart_logical_range?.value as { savedLogicalRanges?: Record<string, { from: number; to: number }> } | undefined)?.savedLogicalRanges) ?? {}),
         }),
         chartTemplates: sanitizeChartTemplates(templatesRaw),
+        indicatorTemplates: sessionHydratedIndTemplates,
+        activeIndicatorTemplateId: null,
         workspaceLayout: syncedWorkspaceLayout,
         multiChartLayout: resolvedMultiLayout,
         isPaperBuySellWidgetOpen,
@@ -2080,7 +2463,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     clearUserScopedBoolPref(PAPER_BUYSELL_WIDGET_STORAGE_KEY);
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
     clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
-    clearUserScopedBoolPref(LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY);
     clearUiSessionSnapshot();
     const defaultTab = createDefaultChartTab();
     persistChartTabs([defaultTab], defaultTab.id);
@@ -2094,7 +2476,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       chartTabs: [defaultTab],
       activeTabId: defaultTab.id,
       appTheme: DEFAULT_USER_WORKSPACE_PREFERENCES.theme,
-  uiStyle: readSavedUiStyle(),
       watchlists: DEFAULT_WATCHLISTS.map((w) => ({ ...w, symbols: [...w.symbols] })),
       activeWatchlistId: DEFAULT_USER_WORKSPACE_PREFERENCES.activeWatchlistId,
       watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
@@ -2131,7 +2512,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       volumeProfileSettings: { ...DEFAULT_VOLUME_PROFILE_SETTINGS },
   frvpSettings: { ...DEFAULT_FRVP_SETTINGS },
   svpSettings: { ...DEFAULT_SVP_SETTINGS },
+  pvpSettings: { ...DEFAULT_PVP_SETTINGS },
   avpSettings: { ...DEFAULT_AVP_SETTINGS },
+  volumeBubbleSettings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS },
+  isVolumeBubbleSettingsModalOpen: false,
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
@@ -2141,6 +2525,11 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   deltaProfileSettingsModalTarget: 'adp',
   selectedDeltaProfileDrawingId: null,
       chartTemplates: [],
+      indicatorTemplates: sanitizeIndicatorTemplates(loadStoredIndicatorTemplates(null)),
+      indicatorTemplatesUpdatedAtMs: 0,
+      indicatorTemplateDeletedIds: {},
+      chartOverlaysUpdatedAtMs: 0,
+      activeIndicatorTemplateId: null,
       workspaceLayout: { ...DEFAULT_WORKSPACE_LAYOUT },
       isPaperBuySellWidgetOpen: DEFAULT_WORKSPACE_LAYOUT.paperBuySellWidgetOpen ?? true,
       isHistoricalTradeLevelsVisible: false,

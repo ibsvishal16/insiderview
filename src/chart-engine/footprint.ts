@@ -1861,6 +1861,7 @@ export const FOOTPRINT_PRO_TEMPLATES: readonly FootprintProTemplate[] = [
     builtIn: true,
     patch: {
       styleMode: 'profile-bid-ask',
+      showVolumeHistogram: true,
       imbalanceMode: 'diagonal',
       imbalanceRatio: 3.0,
       highlightPoc: true,

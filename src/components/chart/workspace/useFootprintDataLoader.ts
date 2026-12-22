@@ -8,7 +8,6 @@ import type {
   FootprintAvailability,
   FootprintCandle,
   Timeframe,
-  ChartSettings,
   Instrument,
   BackendConnectionState,
   OrderflowMarkersSettings,
@@ -16,7 +15,7 @@ import type {
 import { getNominalTimeframeDurationSec } from '../../../utils/timeframe';
 import { rendererFrameCapController } from '../../../utils/frameRateLimiter';
 import type { FootprintCanvasHandle } from '../FootprintCanvasOverlay';
-import { isForexInstrument } from '../../../chart-engine/volume-bubbles';
+import { isForexInstrument } from '../../../utils/orderflowTarget';
 import type { AppState } from '../../../store/types';
 import type { FootprintMetaState } from './drawingRenderTypes';
 
@@ -28,7 +27,6 @@ export interface UseFootprintDataLoaderParams {
   activeTimeframe: Timeframe;
   activeInstrument: Instrument | undefined;
   connectionState: BackendConnectionState;
-  chartSettings: ChartSettings;
   orderflowMarkersSettings: OrderflowMarkersSettings;
   isOrderflowBarFootprintActiveRef: React.MutableRefObject<boolean>;
   footprintCandlesMapRef: React.MutableRefObject<Map<number, FootprintCandle>>;
@@ -50,7 +48,6 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     activeTimeframe,
     activeInstrument,
     connectionState,
-    chartSettings,
     orderflowMarkersSettings,
     isOrderflowBarFootprintActiveRef,
     footprintCandlesMapRef,
@@ -68,14 +65,12 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     footprintCandlesMapRef.current.clear();
     footprintCandlesSortedRef.current = [];
     footprintOverlayRef.current?.clear();
-    const showVolumeBubbles = Boolean(chartSettings.showLargeOrderBubbles);
     const isForex = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
     const wantsOrderflowMarkersFp =
       Boolean(orderflowMarkersSettings.divergenceMarkersEnabled) && !isForex;
     if (
       !isFootprintActive &&
       !hasDeltaProfileTool &&
-      (!showVolumeBubbles || isForex) &&
       !wantsOrderflowMarkersFp
     ) {
       return;
@@ -257,7 +252,6 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     activeInstrument?.productType,
     connectionState,
     hasDeltaProfileTool,
-    chartSettings.showLargeOrderBubbles,
     orderflowMarkersSettings.divergenceMarkersEnabled,
     setCandlesAndGaps,
   ]);

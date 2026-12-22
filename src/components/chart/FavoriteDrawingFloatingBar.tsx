@@ -67,7 +67,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
     >
-      {/* 6-dot drag grip handle */}
+      {/* TradingView exact 8-dot (2×4) delicate drag grip handle */}
       <button
         type="button"
         className="dqt-drag-grip"
@@ -90,13 +90,15 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
           setIsDragging(true);
         }}
       >
-        <svg width="12" height="20" viewBox="0 0 10 18" fill="currentColor">
-          <circle cx="2.5" cy="3" r="1.3" />
-          <circle cx="7.5" cy="3" r="1.3" />
-          <circle cx="2.5" cy="9" r="1.3" />
-          <circle cx="7.5" cy="9" r="1.3" />
-          <circle cx="2.5" cy="15" r="1.3" />
-          <circle cx="7.5" cy="15" r="1.3" />
+        <svg width="10" height="18" viewBox="0 0 10 18" fill="currentColor" aria-hidden="true">
+          <circle cx="3" cy="3" r="0.95" />
+          <circle cx="7" cy="3" r="0.95" />
+          <circle cx="3" cy="7" r="0.95" />
+          <circle cx="7" cy="7" r="0.95" />
+          <circle cx="3" cy="11" r="0.95" />
+          <circle cx="7" cy="11" r="0.95" />
+          <circle cx="3" cy="15" r="0.95" />
+          <circle cx="7" cy="15" r="0.95" />
         </svg>
       </button>
 
@@ -112,7 +114,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
             aria-label={label}
             onClick={() => setActiveDrawingTool(id)}
           >
-            <Icon size={22} strokeWidth={1.8} />
+            <Icon size={22} strokeWidth={1.25} />
           </button>
         );
       })}
@@ -127,7 +129,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
         aria-label="Hide Favorites Toolbar"
         onClick={() => setShowFavoriteBar(false)}
       >
-        <X size={13} />
+        <X size={13} strokeWidth={1.4} />
       </button>
     </div>
   );

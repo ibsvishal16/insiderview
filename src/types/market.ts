@@ -112,7 +112,7 @@ export interface ChartTabItem {
   visibleLogicalRange?: { from: number; to: number } | null;
   priceScaleMode?: PriceScaleModeId;
   autoScale?: boolean;
-  tabType?: 'chart' | 'option-chain' | 'scanner';
+  tabType?: 'chart' | 'option-chain' | 'scanner' | 'journal';
   optionChainUnderlying?: string;
   optionChainProvider?: string;
 }
@@ -527,7 +527,12 @@ export interface VolumeProfileSettings {
   lvnZThreshold?: number; // default -0.6
 
   // Periodic Volume Profile options
-  period?: '1D' | '1W' | '1M' | '4h' | '1h';
+  period?: PeriodicVolumeProfilePeriod;
+  periodMultiplier?: number; // 1..12 multiplier (e.g., 2 x 1D = 2D, 2 x 1W = Bi-Weekly)
+  periodBoundary?: PeriodicVolumeProfileBoundary; // 'auto' | 'utc' | 'ny_close' | 'ist'
+  maxPeriods?: number; // 0 = all loaded, or 5/10/20/50 most recent periods
+  showPeriodSeparators?: boolean; // vertical boundary line + period label
+  extendPocRight?: boolean; // extend POC line right across subsequent bars
 
   // Coordinates Tab
   coordinateBar1: number; // e.g. 238
@@ -536,6 +541,19 @@ export interface VolumeProfileSettings {
   // Visibility Tab
   visibility: VolumeProfileVisibilitySettings;
 }
+
+export type PeriodicVolumeProfilePeriod =
+  | '15m'
+  | '30m'
+  | '1h'
+  | '2h'
+  | '4h'
+  | '1D'
+  | '1W'
+  | '1M'
+  | '3M';
+
+export type PeriodicVolumeProfileBoundary = 'auto' | 'utc' | 'ny_close' | 'ist';
 
 export const DEFAULT_VOLUME_PROFILE_VISIBILITY: VolumeProfileVisibilitySettings = {
   ticks: true,
@@ -618,6 +636,136 @@ export const DEFAULT_SVP_SETTINGS: VolumeProfileSettings = {
   isFixedRange: false,
   placement: 'left',
   widthPercent: 30,
+};
+
+export const DEFAULT_PVP_SETTINGS: VolumeProfileSettings = {
+  ...DEFAULT_VOLUME_PROFILE_SETTINGS,
+  enabled: false,
+  isFixedRange: false,
+  placement: 'left',
+  widthPercent: 35,
+  rowSize: 32,
+  showVah: true,
+  vahColor: '#A855F7',
+  showVal: true,
+  valColor: '#A855F7',
+  vahValColor: '#A855F7',
+  showPoc: true,
+  pocColor: '#FACC15',
+  showLabels: true,
+  showNakedPoc: true,
+  showHvnLvn: true,
+  showDevelopingPoc: false,
+  showDevelopingVa: false,
+  period: '1W',
+  periodMultiplier: 1,
+  periodBoundary: 'auto',
+  maxPeriods: 20,
+  showPeriodSeparators: true,
+  extendPocRight: false,
+};
+
+export type VolumeBubbleMode = 'auto' | 'scalp' | 'day' | 'swing';
+
+export interface InstitutionalVolumeBubbleSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  /** 'auto' selects scalp (<1m), day (1m–5m), swing (>=15m); or pin explicitly */
+  mode: VolumeBubbleMode;
+  /** Rolling / time-of-day percentile cutoff (85..99.5) */
+  percentileCutoff: number;
+  /** Minimum relative volume vs session time-of-day baseline (1.0..5.0) */
+  minRelativeVolume: number;
+  /** Normalize against same time-of-day seasonality curve over last 10–20 sessions */
+  useTimeOfDayNorm: boolean;
+  /** Normalize volume to USD Notional (Volume × Price) */
+  useNotionalUsd: boolean;
+  /** Strict Top-N visible bubbles cap per viewport (anti-clutter LOD) */
+  maxVisibleBubbles: number;
+  /** Clamped bubble radius bounds in CSS px */
+  minRadiusPx: number;
+  maxRadiusPx: number;
+  /** Pixel-space overlap ratio (0.40..0.90) for Dominant-Anchor collision lock */
+  collisionMergeRatio: number;
+  /** Delta pie split + neutral battle ring (Tier 1 real orderflow only) */
+  showDeltaSplit: boolean;
+  /** Stage 1 Live Absorption halo + Stage 2 Confirmed Trapped warning ring */
+  showTrappedRing: boolean;
+  /** Swing top-1% untested horizontal institutional rays (ATR body-close invalidation) */
+  showInstitutionalRays: boolean;
+  /** Boost bubbles near Session/Periodic VP or VWAP to 100%, dim mid-chop to 25% */
+  contextKeyLevelDimming: boolean;
+  /** Render compact formatted volume/notional text inside large bubbles */
+  showVolumeText: boolean;
+  opacity: number;
+  buyColor: string;
+  sellColor: string;
+  neutralColor: string;
+  trappedColor: string;
+  rayColor: string;
+}
+
+export const VOLUME_BUBBLE_MODE_PRESETS: Record<
+  Exclude<VolumeBubbleMode, 'auto'>,
+  Pick<
+    InstitutionalVolumeBubbleSettings,
+    | 'percentileCutoff'
+    | 'minRelativeVolume'
+    | 'maxVisibleBubbles'
+    | 'minRadiusPx'
+    | 'maxRadiusPx'
+    | 'showInstitutionalRays'
+  >
+> = {
+  scalp: {
+    percentileCutoff: 92,
+    minRelativeVolume: 1.2,
+    maxVisibleBubbles: 60,
+    minRadiusPx: 4,
+    maxRadiusPx: 18,
+    showInstitutionalRays: false,
+  },
+  day: {
+    percentileCutoff: 95,
+    minRelativeVolume: 1.4,
+    maxVisibleBubbles: 45,
+    minRadiusPx: 4,
+    maxRadiusPx: 22,
+    showInstitutionalRays: false,
+  },
+  swing: {
+    percentileCutoff: 98.5,
+    minRelativeVolume: 2.0,
+    maxVisibleBubbles: 22,
+    minRadiusPx: 6,
+    maxRadiusPx: 26,
+    showInstitutionalRays: true,
+  },
+};
+
+export const DEFAULT_VOLUME_BUBBLE_SETTINGS: InstitutionalVolumeBubbleSettings = {
+  enabled: false,
+  hidden: false,
+  mode: 'auto',
+  percentileCutoff: 95,
+  minRelativeVolume: 1.3,
+  useTimeOfDayNorm: true,
+  useNotionalUsd: true,
+  maxVisibleBubbles: 30,
+  minRadiusPx: 5,
+  maxRadiusPx: 24,
+  collisionMergeRatio: 0.65,
+  showDeltaSplit: true,
+  showTrappedRing: true,
+  showInstitutionalRays: true,
+  contextKeyLevelDimming: false,
+  showVolumeText: true,
+  opacity: 0.88,
+  buyColor: '#089981',
+  sellColor: '#F23645',
+  neutralColor: '#F59E0B',
+  trappedColor: '#FACC15',
+  rayColor: '#38BDF8',
 };
 
 export const DEFAULT_AVP_SETTINGS: VolumeProfileSettings = {
@@ -947,29 +1095,102 @@ export type ChartTimezoneId =
   | 'UTC'
   | 'EXCHANGE'
   | 'LOCAL'
+  | 'Pacific/Honolulu'
+  | 'America/Anchorage'
+  | 'America/Juneau'
   | 'America/Los_Angeles'
+  | 'America/Vancouver'
+  | 'America/Denver'
   | 'America/Phoenix'
   | 'America/Chicago'
+  | 'America/Mexico_City'
+  | 'America/El_Salvador'
+  | 'America/Bogota'
+  | 'America/Lima'
   | 'America/New_York'
   | 'America/Toronto'
+  | 'America/Caracas'
+  | 'America/Halifax'
+  | 'America/Argentina/Buenos_Aires'
+  | 'America/Santiago'
   | 'America/Sao_Paulo'
+  | 'Atlantic/Azores'
+  | 'Africa/Casablanca'
+  | 'Europe/Dublin'
+  | 'Europe/Lisbon'
   | 'Europe/London'
-  | 'Europe/Paris'
+  | 'Atlantic/Reykjavik'
+  | 'Europe/Amsterdam'
+  | 'Europe/Belgrade'
   | 'Europe/Berlin'
+  | 'Europe/Bratislava'
+  | 'Europe/Brussels'
+  | 'Europe/Budapest'
+  | 'Europe/Copenhagen'
+  | 'Africa/Lagos'
+  | 'Europe/Ljubljana'
+  | 'Europe/Luxembourg'
+  | 'Europe/Madrid'
+  | 'Europe/Malta'
+  | 'Europe/Oslo'
+  | 'Europe/Paris'
+  | 'Europe/Prague'
+  | 'Europe/Rome'
+  | 'Europe/Stockholm'
+  | 'Africa/Tunis'
+  | 'Europe/Vienna'
+  | 'Europe/Warsaw'
+  | 'Europe/Zagreb'
   | 'Europe/Zurich'
   | 'Europe/Athens'
+  | 'Europe/Bucharest'
+  | 'Africa/Cairo'
+  | 'Europe/Helsinki'
+  | 'Asia/Jerusalem'
+  | 'Africa/Johannesburg'
+  | 'Asia/Nicosia'
+  | 'Europe/Riga'
+  | 'Europe/Sofia'
+  | 'Europe/Tallinn'
+  | 'Europe/Vilnius'
+  | 'Asia/Bahrain'
   | 'Europe/Istanbul'
+  | 'Asia/Kuwait'
   | 'Europe/Moscow'
+  | 'Africa/Nairobi'
+  | 'Asia/Qatar'
+  | 'Asia/Riyadh'
+  | 'Asia/Tehran'
   | 'Asia/Dubai'
+  | 'Asia/Muscat'
+  | 'Asia/Ashgabat'
+  | 'Asia/Karachi'
+  | 'Asia/Colombo'
   | 'Asia/Kolkata'
+  | 'Asia/Kathmandu'
+  | 'Asia/Almaty'
+  | 'Asia/Dhaka'
+  | 'Asia/Yangon'
   | 'Asia/Bangkok'
-  | 'Asia/Singapore'
+  | 'Asia/Ho_Chi_Minh'
+  | 'Asia/Jakarta'
+  | 'Asia/Chongqing'
   | 'Asia/Hong_Kong'
+  | 'Asia/Kuala_Lumpur'
+  | 'Asia/Manila'
+  | 'Australia/Perth'
   | 'Asia/Shanghai'
+  | 'Asia/Singapore'
+  | 'Asia/Taipei'
   | 'Asia/Seoul'
   | 'Asia/Tokyo'
+  | 'Australia/Adelaide'
+  | 'Australia/Brisbane'
   | 'Australia/Sydney'
-  | 'Pacific/Auckland';
+  | 'Pacific/Auckland'
+  | 'Pacific/Fiji'
+  | 'Pacific/Chatham'
+  | 'Pacific/Fakaofo';
 export type ChartPrecisionSetting =
   | 'default'
   | '0'
@@ -980,11 +1201,6 @@ export type ChartPrecisionSetting =
   | '5'
   | '6'
   | '8';
-
-export type BigTradeShape = 'circle' | 'square' | 'diamond' | 'triangle';
-export type BigTradeSizeMode = 'proportional' | 'fixed';
-export type BigTradeLabelMode = 'qty' | 'notional' | 'both' | 'none';
-export type BigTradeSideFilter = 'ALL' | 'BUY' | 'SELL';
 
 export interface ChartSettings {
   // Core Appearance / Legacy Compatibility
@@ -1106,33 +1322,21 @@ export interface ChartSettings {
   showPeriodSeparators: boolean;
   showOiLevels?: boolean;
   showGexLevels?: boolean;
-  showLargeOrderBubbles?: boolean;
-  largeOrderBubblesHidden?: boolean;
-  bigTradesMinQty?: number;
-  bigTradesMaxQty?: number;
-  bigTradesMinNotional?: number;
-  bigTradesLookbackDays?: number;
-  bigTradesAggregationMs?: number;
-  bigTradesSideFilter?: BigTradeSideFilter;
-  bigTradesShape?: BigTradeShape;
-  bigTradesSizeMode?: BigTradeSizeMode;
-  bigTradesLabelMode?: BigTradeLabelMode;
-  bigTradesMinRadius?: number;
-  bigTradesMaxRadius?: number;
-  bigTradesWhaleHighlight?: boolean;
-  bigTradesBuyColor?: string;
-  bigTradesSellColor?: string;
-  bigTradesAudioAlert?: boolean;
-  bigTradesOpacity?: number;
   showMonthVertical: boolean;
   showMonthHorizontal: boolean;
   showWeekVertical: boolean;
   showWeekHorizontal: boolean;
   showDayVertical: boolean;
   showDayHorizontal: boolean;
+  showYearVertical: boolean;
+  showYearHorizontal: boolean;
   showDayOpen: boolean;
   showWeekOpen: boolean;
   showMonthOpen: boolean;
+  showPrevDayHighLow: boolean;
+  showPrevWeekHighLow: boolean;
+  showPrevMonthHighLow: boolean;
+  showPrevYearHighLow: boolean;
   daySeparatorColor: string;
   daySeparatorWidth: number;
   daySeparatorStyle: ChartLineStyleId;
@@ -1142,6 +1346,7 @@ export interface ChartSettings {
   monthSeparatorColor: string;
   monthSeparatorWidth: number;
   monthSeparatorStyle: ChartLineStyleId;
+  yearSeparatorColor: string;
   showDayBreak: boolean;
   dayBreakColor: string;
   dayBreakWidth: number;
@@ -1154,6 +1359,20 @@ export interface ChartSettings {
   monthBreakColor: string;
   monthBreakWidth: number;
   monthBreakStyle: ChartLineStyleId;
+  showYearBreak: boolean;
+  periodSeparatorAutoMode: boolean;
+  periodSeparatorOpacity: number;
+  periodSeparatorAlignment: 'auto' | 'utc' | 'ny' | 'ist';
+  showHtfCandles: boolean;
+  htfCandlesHidden: boolean;
+  htfCandlesMode: 'single' | 'custom' | 'auto';
+  htfCandlesCustomTimeframes: string;
+  htfCandlesCount: number;
+  htfCandlesShowTimer: boolean;
+  htfCandlesShowLevelsOnHover: boolean;
+  htfCandlesShowOpenLine: boolean;
+  htfCandlesOpacity: number;
+  htfCandlesRightOffset: number;
   showTradingSessions?: boolean;
   showTokyoSession?: boolean;
   showLondonSession?: boolean;
@@ -1221,6 +1440,12 @@ export interface ChartSettings {
 
   // Section 7: Events
   eventsShowEconomic: boolean;
+  economicNewsHidden: boolean;
+  economicNewsImpactFilter: 'high' | 'high_medium';
+  economicNewsCurrencyScope: 'auto' | 'all_major';
+  economicNewsShowVerticalLines: boolean;
+  economicNewsShowCountdown: boolean;
+  economicNewsShowPast: boolean;
   eventsShowEarnings: boolean;
   eventsShowDividends: boolean;
   eventsShowSplits: boolean;
@@ -1238,8 +1463,49 @@ export interface ChartSettingsTemplate {
   updatedAt: string;
 }
 
+export interface IndicatorTemplateOverlaySnapshot {
+  volumeProfileEnabled: boolean;
+  svpEnabled: boolean;
+  pvpEnabled: boolean;
+  vdpEnabled: boolean;
+  marketProfileEnabled: boolean;
+  volumeBubblesEnabled: boolean;
+  htfCandlesEnabled: boolean;
+  economicNewsEnabled: boolean;
+  periodSeparatorsEnabled: boolean;
+  tradingSessionsEnabled: boolean;
+  showVolume: boolean;
+  htfCandlesMode?: 'single' | 'custom' | 'auto';
+  htfCandlesCustomTimeframes?: string;
+  periodSeparatorAutoMode?: boolean;
+  showDayBreak?: boolean;
+  showWeekBreak?: boolean;
+  showMonthBreak?: boolean;
+  showYearBreak?: boolean;
+  showPrevDayHighLow?: boolean;
+  showPrevWeekHighLow?: boolean;
+  showPrevMonthHighLow?: boolean;
+  showPrevYearHighLow?: boolean;
+  pvpPeriod?: VolumeProfileSettings['period'];
+  pvpPeriodMultiplier?: number;
+  volumeBubbleMode?: InstitutionalVolumeBubbleSettings['mode'];
+}
+
+export interface IndicatorTemplate {
+  id: string;
+  name: string;
+  favorite?: boolean;
+  indicators: IndicatorConfig[];
+  overlays: IndicatorTemplateOverlaySnapshot;
+  rememberTimeframe?: boolean;
+  timeframe?: Timeframe;
+  rememberChartType?: boolean;
+  chartType?: ChartType;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AppThemeId = 'dark' | 'light' | 'midnight';
-export type UIStyleId = 'aura' | 'bento';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
@@ -1704,7 +1970,6 @@ export interface WatchlistViewPrefs {
 
 export interface UserWorkspacePreferences {
   theme: AppThemeId;
-  uiStyle?: UIStyleId;
   watchlists: UserWatchlistCollection[];
   activeWatchlistId: string;
   watchlistViewPrefs?: WatchlistViewPrefs;
@@ -1734,7 +1999,9 @@ export interface UserWorkspacePreferences {
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;
+  pvpSettings?: VolumeProfileSettings;
   avpSettings?: VolumeProfileSettings;
+  volumeBubbleSettings?: InstitutionalVolumeBubbleSettings;
   adpSettings?: DeltaProfileSettings;
   frdpSettings?: DeltaProfileSettings;
   vdpSettings?: DeltaProfileSettings;
@@ -1754,6 +2021,7 @@ export interface UserWorkspacePreferences {
   savedLogicalRanges?: Record<string, { from: number; to: number }>;
   activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
   scannerPreferences?: ScannerWorkspacePrefs;
+  indicatorTemplates?: IndicatorTemplate[];
   compareOverlayConfig?: CompareOverlayConfig;
   telegramAlertConfig?: TelegramAlertConfig;
 }
@@ -2953,6 +3221,24 @@ export interface InsiderviewBridge {
       categoryFilter?: string;
       refresh?: boolean;
     }) => Promise<CorporateEventsResponse>;
+    economicNews?: (params?: {
+      refresh?: boolean;
+    }) => Promise<{
+      items: Array<{
+        id: string;
+        title: string;
+        shortTitle: string;
+        currency: string;
+        impact: 'high' | 'medium' | 'low';
+        timeMs: number;
+        forecast?: string;
+        previous?: string;
+        actual?: string;
+        source: 'LIVE_FEED' | 'SCHEDULED';
+      }>;
+      source: 'LIVE_FEED' | 'UNAVAILABLE';
+      updatedAtMs: number;
+    }>;
     orderflow?: (params?: {
       market?: 'CRYPTO' | 'NSE' | string;
       signalFilter?: string;

@@ -87,10 +87,20 @@ export class PriceScaleModel implements IPriceScaleApi {
       tickMarkDensity: initial.tickMarkDensity ?? 2.2,
       labelAlign: initial.labelAlign ?? 'inner',
       compactPadding: initial.compactPadding ?? false,
-      scaleMargins: {
-        top: initial.scaleMargins?.top ?? 0.1,
-        bottom: initial.scaleMargins?.bottom ?? 0.08,
-      },
+      scaleMargins: (() => {
+        let top = Number.isFinite(initial.scaleMargins?.top)
+          ? Math.max(0, Math.min(0.95, initial.scaleMargins!.top))
+          : 0.1;
+        let bottom = Number.isFinite(initial.scaleMargins?.bottom)
+          ? Math.max(0, Math.min(0.95, initial.scaleMargins!.bottom))
+          : 0.08;
+        if (top + bottom > 0.95) {
+          const k = 0.95 / (top + bottom);
+          top *= k;
+          bottom *= k;
+        }
+        return { top, bottom };
+      })(),
     };
     const minFloor = this.opts.compactPadding ? 44 : 56;
     this.measuredWidth = this.opts.visible ? Math.max(minFloor, this.opts.minimumWidth) : 0;
@@ -133,12 +143,17 @@ export class PriceScaleModel implements IPriceScaleApi {
       this.opts.compactPadding = options.compactPadding;
     }
     if (options.scaleMargins) {
-      const top = Number.isFinite(options.scaleMargins.top)
-        ? Math.max(0, Math.min(0.45, options.scaleMargins.top))
+      let top = Number.isFinite(options.scaleMargins.top)
+        ? Math.max(0, Math.min(0.95, options.scaleMargins.top))
         : this.opts.scaleMargins.top;
-      const bottom = Number.isFinite(options.scaleMargins.bottom)
-        ? Math.max(0, Math.min(0.45, options.scaleMargins.bottom))
+      let bottom = Number.isFinite(options.scaleMargins.bottom)
+        ? Math.max(0, Math.min(0.95, options.scaleMargins.bottom))
         : this.opts.scaleMargins.bottom;
+      if (top + bottom > 0.95) {
+        const k = 0.95 / (top + bottom);
+        top *= k;
+        bottom *= k;
+      }
       this.opts.scaleMargins = { top, bottom };
     }
     const minFloor = this.opts.compactPadding ? 44 : 56;

@@ -126,6 +126,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
         if (tab.optionChainProvider) q.set('provider', tab.optionChainProvider);
       } else if (tab.tabType === 'scanner') {
         q.set('view', 'scanner');
+      } else if (tab.tabType === 'journal') {
+        q.set('view', 'journal');
       }
       if (windowLinkGroup) q.set('linkGroup', windowLinkGroup);
       q.set('popout', '1');
@@ -541,6 +543,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
               const isActive = tab.id === activeTabId;
               const isOptionChainTab = tab.tabType === 'option-chain';
               const isScannerTab = tab.tabType === 'scanner';
+              const isJournalTab = tab.tabType === 'journal';
               const isDraggingThis = tab.id === draggedTabId;
               const isOverThis = dragOverIndex === idx;
               const overClass = isOverThis ? (dragOverPos === 'left' ? 'drag-over-left' : 'drag-over-right') : '';
@@ -551,7 +554,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                   role="tab"
                   aria-selected={isActive}
                   data-testid={`chart-tab-${tab.id}`}
-                  className={`titlebar-tab-item ${isActive ? 'active' : ''} ${isOptionChainTab ? 'option-chain-tab' : ''} ${isScannerTab ? 'scanner-tab' : ''} ${isDraggingThis ? 'is-dragging' : ''} ${overClass}`}
+                  className={`titlebar-tab-item ${isActive ? 'active' : ''} ${isOptionChainTab ? 'option-chain-tab' : ''} ${isScannerTab ? 'scanner-tab' : ''} ${isJournalTab ? 'journal-tab' : ''} ${isDraggingThis ? 'is-dragging' : ''} ${overClass}`}
                   draggable={true}
                   onDragStart={(e) => handleDragStart(e, tab)}
                   onDrag={(e) => handleDrag(e)}
@@ -564,7 +567,9 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                       ? `Option Chain · ${tab.optionChainUnderlying || tab.symbol} (Drag to reorder or drag outside to pop out)`
                       : isScannerTab
                         ? `${tab.title || 'Scanner'} (Drag to reorder or drag outside to pop out)`
-                        : `${tab.symbol} · ${tab.timeframe} (Drag to reorder or drag outside to pop out)`
+                        : isJournalTab
+                          ? `${tab.title || 'Trading Journal'} (Drag to reorder or drag outside to pop out)`
+                          : `${tab.symbol} · ${tab.timeframe} (Drag to reorder or drag outside to pop out)`
                   }
                 >
                   {isOptionChainTab ? (
@@ -578,6 +583,16 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                       }}
                     >
                       SCN
+                    </span>
+                  ) : isJournalTab ? (
+                    <span
+                      className="titlebar-tab-badge-opt"
+                      style={{
+                        background: 'rgba(56, 189, 248, 0.16)',
+                        color: '#38BDF8',
+                      }}
+                    >
+                      JRN
                     </span>
                   ) : (
                     <span className="titlebar-tab-dot" aria-hidden="true" />
@@ -629,18 +644,19 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
             WebkitAppRegion: 'no-drag',
           } as React.CSSProperties}
         >
-          {/* Multi-Monitor Window Symbol Link Group */}
+          {/* Multi-Monitor Window Symbol Link Group (Calm flat TradingView-grade trigger) */}
           <label
+            className="titlebar-util-chip"
             title="Multi-Monitor Window Link Group (syncs symbol across popped-out DOM / Tape / Chart windows)"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
-              gap: '4px',
-              padding: '2px 7px',
+              gap: '5px',
+              height: '22px',
+              padding: '0 7px',
               borderRadius: '5px',
-              border: isLight ? `1px solid ${activeLinkGroupObj.color}66` : `1px solid ${activeLinkGroupObj.color}55`,
-              background: isLight ? '#FFFFFF' : `${activeLinkGroupObj.color}18`,
-              boxShadow: isLight ? '0 1px 2px rgba(15, 23, 42, 0.05)' : undefined,
+              border: '1px solid transparent',
+              background: 'transparent',
               cursor: 'pointer',
             }}
           >
@@ -651,6 +667,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                 borderRadius: '50%',
                 background: activeLinkGroupObj.color,
                 display: 'inline-block',
+                flexShrink: 0,
               }}
             />
             <select
@@ -659,11 +676,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
               onChange={(e) => setWindowLinkGroup(e.target.value as WindowLinkGroup)}
               style={{
                 background: 'transparent',
-                color: isLight ? '#0F172A' : '#cbd5e1',
+                color: isLight ? '#0f0f0f' : 'var(--text-primary)',
                 border: 'none',
                 outline: 'none',
-                fontSize: '10.5px',
-                fontWeight: 600,
+                fontSize: '11.5px',
+                fontWeight: 500,
                 cursor: 'pointer',
               }}
             >
@@ -672,8 +689,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                   key={g.id}
                   value={g.id}
                   style={{
-                    background: isLight ? '#FFFFFF' : '#111622',
-                    color: isLight ? '#0F172A' : '#e2e8f0',
+                    background: isLight ? '#FFFFFF' : '#1E222D',
+                    color: isLight ? '#0F0F0F' : '#E2E8F0',
                   }}
                 >
                   {g.label}
@@ -685,25 +702,26 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
           {/* Institutional Hotkey Manager Trigger */}
           <button
             type="button"
+            className="titlebar-util-chip"
             data-testid="titlebar-hotkeys-btn"
             onClick={() => setHotkeyModalOpen(true)}
             title="Institutional Hotkey Manager (Ctrl+Shift+K)"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
-              gap: '4px',
-              padding: '2px 8px',
+              gap: '5px',
+              height: '22px',
+              padding: '0 8px',
               borderRadius: '5px',
-              border: isLight ? '1px solid #CBD5E1' : '1px solid rgba(148, 163, 184, 0.25)',
-              background: isLight ? '#FFFFFF' : 'rgba(148, 163, 184, 0.08)',
-              color: isLight ? '#1E293B' : '#cbd5e1',
-              boxShadow: isLight ? '0 1px 2px rgba(15, 23, 42, 0.05)' : undefined,
-              fontSize: '10.5px',
-              fontWeight: 600,
+              border: '1px solid transparent',
+              background: 'transparent',
+              color: isLight ? '#0f0f0f' : 'var(--text-primary)',
+              fontSize: '11.5px',
+              fontWeight: 500,
               cursor: 'pointer',
             }}
           >
-            <Keyboard size={12} color={isLight ? '#334155' : undefined} />
+            <Keyboard size={13} strokeWidth={1.6} color={isLight ? '#0f0f0f' : undefined} />
             <span>Hotkeys</span>
           </button>
         </div>

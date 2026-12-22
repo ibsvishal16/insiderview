@@ -1147,13 +1147,13 @@ function renderOAuthCallbackHtml(opts: {
         </script>`
           : '';
 
-  const accent = opts.ok ? '#10B981' : '#EF4444';
+  const accent = opts.ok ? '#089981' : '#F23645';
   const icon = opts.ok ? '✓' : '!';
   const mobileReturnBtn =
     opts.clientType === 'mobile'
-      ? `<a href="${escapeHtml(mobileDeepLink)}" style="display:inline-block;margin-top:18px;padding:10px 18px;border-radius:10px;background:#2563EB;color:#fff;font-size:13px;font-weight:700;text-decoration:none;">Return to Insiderview App</a>`
+      ? `<a href="${escapeHtml(mobileDeepLink)}" style="display:inline-block;margin-top:18px;padding:10px 18px;border-radius:10px;background:#2962FF;color:#fff;font-size:13px;font-weight:600;text-decoration:none;">Return to Insiderview App</a>`
       : opts.clientType === 'desktop'
-        ? `<button id="iv-close-btn" type="button" onclick="try{window.open('','_self');}catch(e){}try{window.close();}catch(e){}" style="display:${opts.ok ? 'none' : 'inline-block'};margin-top:18px;padding:10px 18px;border:0;border-radius:10px;background:#2563EB;color:#fff;font-size:13px;font-weight:700;cursor:pointer;">Close Window</button>`
+        ? `<button id="iv-close-btn" type="button" onclick="try{window.open('','_self');}catch(e){}try{window.close();}catch(e){}" style="display:${opts.ok ? 'none' : 'inline-block'};margin-top:18px;padding:10px 18px;border:0;border-radius:10px;background:#2962FF;color:#fff;font-size:13px;font-weight:600;cursor:pointer;">Close Window</button>`
         : '';
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -1162,11 +1162,11 @@ function renderOAuthCallbackHtml(opts: {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(opts.title)} — Insiderview</title>
   <style>
-    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0B0F19;color:#E2E8F0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:24px;box-sizing:border-box;}
-    .card{max-width:420px;width:100%;background:#111827;border:1px solid #1E293B;border-radius:14px;padding:28px;text-align:center;box-shadow:0 20px 50px rgba(0,0,0,.45);}
-    .badge{width:52px;height:52px;border-radius:50%;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:800;color:#fff;background:${accent};}
-    h1{margin:0 0 8px;font-size:19px;color:#fff;}
-    p{margin:0;font-size:13.5px;line-height:1.55;color:#94A3B8;}
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(ellipse 68% 42% at 50% 40%,rgba(41,98,255,0.09) 0%,#05060A 56%,#040508 100%);color:#B6C0D2;font-family:-apple-system,BlinkMacSystemFont,'Trebuchet MS',Roboto,Ubuntu,sans-serif;padding:24px;box-sizing:border-box;}
+    .card{max-width:420px;width:100%;background:#0B0D14;border:1px solid rgba(255,255,255,0.08);border-radius:14px;padding:28px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.72);}
+    .badge{width:52px;height:52px;border-radius:50%;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;color:#fff;background:${accent};}
+    h1{margin:0 0 8px;font-size:19px;font-weight:600;color:#E5EBF5;}
+    p{margin:0;font-size:13.5px;line-height:1.55;color:#8B94A7;}
   </style>
 </head>
 <body>

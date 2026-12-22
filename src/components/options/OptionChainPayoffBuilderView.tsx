@@ -448,7 +448,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
             </div>
             <div
               data-testid={card.testId}
-              style={{ fontSize: 12.5, fontFamily: 'monospace', fontWeight: 700, color: card.color, marginTop: 2 }}
+              style={{ fontSize: 12.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, color: card.color, marginTop: 2 }}
             >
               {card.val}
             </div>
@@ -475,7 +475,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
               {data.underlying} Payoff · Spot {currencySymbol}
               {data.spotPrice.toLocaleString('en-US', { maximumFractionDigits: 2 })} · Lot {lotSize}
             </span>
-            <span style={{ color: palette.sub, fontFamily: 'monospace' }}>
+            <span style={{ color: palette.sub, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
               {hoveredPoint
                 ? `Spot ${hoveredPoint.spot.toFixed(1)} · Exp ${fmtMoney(hoveredPoint.expiryPnl, currencySymbol, true)} · T+${daysForward.toFixed(1)}d ${fmtMoney(hoveredPoint.targetPnl, currencySymbol, true)}`
                 : 'Hover chart to inspect P&L'}
@@ -747,7 +747,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
                       border: `1px solid ${palette.border}`,
                       color: palette.text,
                       fontSize: 11,
-                      fontFamily: 'monospace',
+                      fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                     }}
                   >
                     {availableStrikes.map((st) => (
@@ -773,7 +773,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
                       border: `1px solid ${palette.border}`,
                       color: palette.text,
                       fontSize: 11,
-                      fontFamily: 'monospace',
+                      fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                     }}
                   />
                   <input
@@ -792,7 +792,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
                       border: `1px solid ${palette.border}`,
                       color: palette.text,
                       fontSize: 11,
-                      fontFamily: 'monospace',
+                      fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                     }}
                   />
                   <button

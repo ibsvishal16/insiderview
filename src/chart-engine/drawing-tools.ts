@@ -174,6 +174,7 @@ export interface DrawingStyleSettings {
   arrowEnd?: boolean;
   showPriceLabel?: boolean;
   showStats?: boolean;
+  alwaysShowStats?: boolean;
   accountSize?: number;
   riskValue?: number;
   feesPct?: number;
@@ -297,6 +298,7 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     | 'arrowEnd'
     | 'showPriceLabel'
     | 'showStats'
+    | 'alwaysShowStats'
     | 'accountSize'
     | 'riskValue'
     | 'feesPct'
@@ -339,7 +341,7 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
         : tool === 'rectangle'
           ? '#9C27B0'
           : tool === 'longPosition' || tool === 'shortPosition'
-            ? '#475569'
+            ? '#787B86'
             : '#2962FF',
     opacity: 1,
     lineWidth: (tool === 'longPosition' || tool === 'shortPosition' ? 1 : 2) as 1 | 2 | 3 | 4,
@@ -365,20 +367,26 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
     showMiddleLine: false,
     arrowStart: false,
     arrowEnd: tool === 'path',
-    showPriceLabel: tool === 'hline' || tool === 'hray' || tool === 'vline',
+    showPriceLabel:
+      tool === 'hline' ||
+      tool === 'hray' ||
+      tool === 'vline' ||
+      tool === 'longPosition' ||
+      tool === 'shortPosition',
     showStats:
       tool === 'measure' ||
       tool === 'dateRange' ||
       tool === 'longPosition' ||
       tool === 'shortPosition',
+    alwaysShowStats: false,
     accountSize: 1000,
     riskValue: 0.25,
     feesPct: 0,
     compress: false,
     targetFillColor: '#089981',
-    targetFillOpacity: 0.28,
+    targetFillOpacity: 0.2,
     stopFillColor: '#F23645',
-    stopFillOpacity: 0.28,
+    stopFillOpacity: 0.2,
     infoOpacity: 0.92,
     fibLevels: cloneDefaultFibLevels(),
     fibShowLevels: true,
@@ -628,6 +636,7 @@ export function extractDrawingStylePayload(d: ChartDrawingObject): Partial<Drawi
     arrowEnd: d.arrowEnd,
     showPriceLabel: d.showPriceLabel,
     showStats: d.showStats,
+    alwaysShowStats: d.alwaysShowStats,
     accountSize: d.accountSize,
     riskValue: d.riskValue,
     feesPct: d.feesPct,

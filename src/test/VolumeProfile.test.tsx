@@ -334,51 +334,20 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
   });
 
-  it('portals Chart Layers popover into app-shell cleanly across Aura Bento and Bento Matrix OS styles', () => {
+  it('portals Chart Layers popover into app-shell cleanly in Aura Bento', () => {
     const origInnerHeight = window.innerHeight;
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 });
 
-    // 1. Aura Bento inside .app-shell -> popover is portaled into .app-shell
     useAppStore.setState({
-      uiStyle: 'aura',
       workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
     });
-    const { unmount } = render(
+    render(
       <div className="app-shell" data-ui-style="aura">
         <RightMarketDock />
       </div>,
     );
     const auraLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
     vi.spyOn(auraLayersBtn, 'getBoundingClientRect').mockReturnValue({
-      top: 416,
-      bottom: 464,
-      height: 48,
-      left: 1200,
-      right: 1244,
-      width: 44,
-      x: 1200,
-      y: 416,
-      toJSON: () => ({}),
-    } as DOMRect);
-    fireEvent.click(auraLayersBtn);
-
-    const auraPopover = screen.getByTestId('chart-layers-popover');
-    expect(auraPopover.parentElement).toHaveClass('app-shell');
-    expect(auraPopover.closest('.right-watchlist')).toBeNull();
-    unmount();
-
-    // 2. Bento Matrix OS collapsed rail -> popover portals cleanly into .app-shell
-    useAppStore.setState({
-      uiStyle: 'bento',
-      workspaceLayout: { ...useAppStore.getState().workspaceLayout, watchlistCollapsed: true },
-    });
-    render(
-      <div className="app-shell" data-ui-style="bento">
-        <RightMarketDock />
-      </div>,
-    );
-    const bentoLayersBtn = screen.getByTestId('chart-layers-dropdown-btn');
-    vi.spyOn(bentoLayersBtn, 'getBoundingClientRect').mockReturnValue({
       top: 426,
       bottom: 474,
       height: 48,
@@ -389,12 +358,13 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
       y: 426,
       toJSON: () => ({}),
     } as DOMRect);
-    fireEvent.click(bentoLayersBtn);
+    fireEvent.click(auraLayersBtn);
 
-    const bentoPopover = screen.getByTestId('chart-layers-popover');
-    expect(bentoPopover.parentElement).toHaveClass('app-shell');
-    expect(bentoPopover.style.top).toBe('330px');
-    expect(bentoPopover.style.right).toBe('50px');
+    const auraPopover = screen.getByTestId('chart-layers-popover');
+    expect(auraPopover.parentElement).toHaveClass('app-shell');
+    expect(auraPopover.closest('.right-watchlist')).toBeNull();
+    expect(auraPopover.style.top).toBe('330px');
+    expect(auraPopover.style.right).toBe('50px');
 
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
   });

@@ -199,32 +199,36 @@ export function setCanvasDash(ctx: CanvasRenderingContext2D, style: LineStyle | 
 }
 
 /**
- * Slim TradingView candlestick body width in device pixels (matches `iv-slim-candle-v3` geometry).
+ * Exact TradingView `optimalCandlestickWidth` proportions in physical device pixels.
+ * Uses TradingView's smooth `atan` 0.80–0.86 body-to-slot ratio with guaranteed ≥1px gap.
  */
 export function computeOptimalCandleBodyWidthPx(barSpacing: number, dpr: number): number {
-  const unitPx = Math.max(1, Math.round(dpr));
+  const unitPx = Math.max(1, Math.floor(dpr));
   if (barSpacing < 1.5) {
     return unitPx;
   }
-  const ratio =
-    barSpacing <= 4
-      ? 0.625
-      : barSpacing <= 8
-        ? 0.625 + ((barSpacing - 4) / 4) * 0.045
-        : 0.67 + Math.min(0.05, ((barSpacing - 8) / 40) * 0.05);
-  const rawPx = Math.round(barSpacing * ratio * dpr);
-  const maxPx = Math.max(unitPx, Math.floor((barSpacing - 1) * dpr));
+  const scaledBarSpacing = Math.floor(barSpacing * dpr);
+  const maxPx = Math.max(unitPx, scaledBarSpacing - unitPx);
+  if (barSpacing >= 2.5 && barSpacing <= 4) {
+    return Math.max(unitPx, Math.min(Math.floor(3 * dpr), maxPx));
+  }
+  const barSpacingSpecialCaseTo = 4;
+  const coeff =
+    1 -
+    (0.2 * Math.atan(Math.max(barSpacingSpecialCaseTo, barSpacing) - barSpacingSpecialCaseTo)) /
+      (Math.PI * 0.5);
+  const rawPx = Math.floor(barSpacing * coeff * dpr);
   return Math.max(unitPx, Math.min(rawPx, maxPx));
 }
 
 /**
- * Compute odd/even parity-matched body width & razor-sharp 1px hairline wick width in device pixels.
+ * Compute odd/even parity-matched TradingView body width & razor-sharp 1px hairline wick width in physical pixels.
  */
 export function computeCandleGeometryPx(
   barSpacing: number,
   dpr: number,
 ): { bodyWidthPx: number; wickWidthPx: number } {
-  const wickWidthPx = Math.max(1, Math.round(dpr));
+  const wickWidthPx = Math.max(1, Math.floor(dpr));
   let bodyWidthPx = computeOptimalCandleBodyWidthPx(barSpacing, dpr);
   if (bodyWidthPx >= 2 && bodyWidthPx % 2 !== wickWidthPx % 2) {
     bodyWidthPx -= 1;
@@ -329,9 +333,12 @@ export function renderMainLayer(params: {
   const devW = Math.round(totalWidth * dpr);
   const devH = Math.round(totalHeight * dpr);
   const layout = chartOptions.layout ?? {};
-  const fontSize = layout.fontSize ?? 11;
-  const fontFamily = layout.fontFamily ?? "'Inter', 'Segoe UI', sans-serif";
-  const axisFont = `${Math.round(fontSize * dpr)}px ${fontFamily}`;
+  const fontSize = Math.max(8, Math.min(20, layout.fontSize ?? 12));
+  const fontFamily =
+    layout.fontFamily ??
+    "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
+  const axisFont = `500 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
+  const boldTimeAxisFont = `700 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
   const textColor = layout.textColor ?? '#868993';
   const hairlinePx = Math.max(1, Math.round(dpr));
   let lodColumnsRendered = 0;
@@ -484,6 +491,7 @@ export function renderMainLayer(params: {
       gpuComposited = true;
       const drawnRects = gpuRenderer.endFrame();
       if (drawnRects > 0) {
+        ctx.imageSmoothingEnabled = false;
         ctx.drawImage(gpuRenderer.canvas, 0, 0);
       }
     };
@@ -736,6 +744,8 @@ export function renderMainLayer(params: {
     const labelY = Math.round((ty + timeAxisHeight * 0.52) * dpr);
     for (const t of timeTicks) {
       const lx = Math.round((plotLeft + t.x) * dpr);
+      const isMajorTimeTick = /^[A-Z][a-z]{2}\b|^\d{4}$/.test(t.label);
+      ctx.font = isMajorTimeTick ? boldTimeAxisFont : axisFont;
       ctx.fillText(t.label, lx, labelY);
     }
     ctx.restore();
@@ -808,14 +818,41 @@ function renderPriceAxisColumn(params: {
       ? Math.round((x + width - edgePad) * dpr)
       : Math.round((x + edgePad) * dpr);
 
+    // TradingView-style bold emphasis on major round price levels (e.g., 3600 / 3700 / 3800)
+    let majorStep = 0;
+    if (ticks.length >= 4) {
+      const step = Math.abs(ticks[1].price - ticks[0].price);
+      if (Number.isFinite(step) && step > 0) {
+        const exp = Math.floor(Math.log10(step));
+        const pow10 = Math.pow(10, exp);
+        const mantissa = Math.round((step / pow10) * 10) / 10;
+        if (mantissa <= 1.05) {
+          majorStep = 5 * pow10;
+        } else if (mantissa <= 2.55) {
+          majorStep = 10 * pow10;
+        } else {
+          const cand50 = 50 * pow10;
+          const cand25 = 25 * pow10;
+          const hits50 = ticks.some((tk) => Math.abs(tk.price / cand50 - Math.round(tk.price / cand50)) < 1e-5);
+          majorStep = hits50 ? cand50 : cand25;
+        }
+      }
+    }
+    const boldAxisFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '700 ') : `700 ${font}`;
+
     for (const t of ticks) {
       const ty = Math.round((top + t.y) * dpr);
+      const isMajor =
+        majorStep > 0 && Math.abs(t.price / majorStep - Math.round(t.price / majorStep)) < 1e-5;
+      ctx.font = isMajor ? boldAxisFont : font;
       ctx.fillText(t.label, textX, ty);
     }
+    ctx.font = font;
   }
 
   // Render axis price pills with simple vertical collision avoidance
   const pillH = Math.max(18, fontSize + 7);
+  const pillFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '600 ') : `600 ${font}`;
   const placedPills: Array<{ y: number; pill: { y: number; text: string; title?: string; bg: string; fg: string; priority: number } }> = [];
   const sortedPills = [...pills].sort((a, b) => a.priority - b.priority);
   const pillAlignRight = isEdgeAligned ? side === 'right' : side === 'left';
@@ -830,7 +867,7 @@ function renderPriceAxisColumn(params: {
     }
     if (targetY < top + pillH * 0.4 || targetY > top + height - pillH * 0.4) continue;
     placedPills.push({ y: targetY, pill });
-    drawAxisPill(ctx, pillX, targetY, pillW, pillH, pill.bg, pill.text, pill.fg, font, dpr, pillAlignRight, edgePad);
+    drawAxisPill(ctx, pillX, targetY, pillW, pillH, pill.bg, pill.text, pill.fg, pillFont, dpr, pillAlignRight, edgePad);
   }
 
   ctx.restore();
@@ -841,13 +878,13 @@ function renderPriceAxisColumn(params: {
     ctx.beginPath();
     ctx.rect(0, Math.round(top * dpr), ctx.canvas.width, Math.round(height * dpr));
     ctx.clip();
-    ctx.font = font;
+    ctx.font = pillFont;
     for (const { y: targetY, pill } of placedPills) {
       if (!pill.title) continue;
       const measuredW = ctx.measureText(pill.title).width / dpr;
       const tagW = Math.ceil(measuredW + 14);
       const tagX = side === 'right' ? x - tagW : x + width;
-      drawAxisPill(ctx, tagX, targetY, tagW, pillH, pill.bg, pill.title, pill.fg, font, dpr, side === 'right');
+      drawAxisPill(ctx, tagX, targetY, tagW, pillH, pill.bg, pill.title, pill.fg, pillFont, dpr, side === 'right');
     }
     ctx.restore();
   }
@@ -953,7 +990,7 @@ function renderSeries(params: {
       const halfWickPx = Math.floor(wickWidthPx / 2);
       const wickVisible = opts.wickVisible !== false;
       const borderVisible = opts.borderVisible !== false && bodyWidthPx >= Math.max(3, Math.round(3 * dpr));
-      const borderWidthPx = Math.max(1, Math.round(dpr));
+      const borderWidthPx = Math.max(1, Math.floor(dpr));
 
       const defUp = opts.upColor ?? '#089981';
       const defDown = opts.downColor ?? '#F23645';
@@ -1063,7 +1100,7 @@ function renderSeries(params: {
 
           const topPx = Math.min(openPx, closePx);
           const botPx = Math.max(openPx, closePx);
-          const bodyHeightPx = Math.max(Math.max(1, Math.round(dpr)), botPx - topPx);
+          const bodyHeightPx = Math.max(Math.max(1, Math.floor(dpr)), botPx - topPx);
 
           // 1. Centered hairline wicks (strictly above and below body so transparent/hollow bodies stay clean)
           if (wickVisible && wickCol !== 'rgba(0, 0, 0, 0)') {
@@ -1087,13 +1124,17 @@ function renderSeries(params: {
           }
 
           // 2. Candle body (supports native WebGL2/Canvas2D Equivolume proportional width scaling)
-          const effBodyWidthPx =
+          let effBodyWidthPx =
             override?.widthScale && Number.isFinite(override.widthScale) && override.widthScale > 0
               ? Math.max(
                   Math.max(1, Math.round(dpr)),
                   Math.min(Math.floor(barSpacing * dpr * 0.94), Math.round(bodyWidthPx * override.widthScale)),
                 )
               : bodyWidthPx;
+          // Preserve odd/even parity with wickWidthPx so Volume Candle wicks stay dead-center on device pixels
+          if (effBodyWidthPx >= 2 && effBodyWidthPx % 2 !== wickWidthPx % 2) {
+            effBodyWidthPx = Math.max(1, effBodyWidthPx - 1);
+          }
           const effHalfBodyPx = Math.floor(effBodyWidthPx / 2);
           const bx = cxPx - effHalfBodyPx;
           if (bodyCol !== 'rgba(0, 0, 0, 0)') {
@@ -1105,19 +1146,29 @@ function renderSeries(params: {
             }
           }
 
-          // 3. Inner border (essential for Hollow Candles and crisp edges)
+          // 3. Inner border (essential for Hollow Candles and crisp edges; non-overlapping strips prevent corner alpha double-blend)
           if (borderVisible && borderCol !== 'rgba(0, 0, 0, 0)' && borderCol !== bodyCol) {
+            const innerH = bodyHeightPx - borderWidthPx * 2;
+            const drawBottom = bodyHeightPx > borderWidthPx;
             if (gpuRenderer) {
-              gpuRenderer.pushRectCss(bx, topPx, effBodyWidthPx, borderWidthPx, borderCol);
-              gpuRenderer.pushRectCss(bx, topPx + bodyHeightPx - borderWidthPx, effBodyWidthPx, borderWidthPx, borderCol);
-              gpuRenderer.pushRectCss(bx, topPx, borderWidthPx, bodyHeightPx, borderCol);
-              gpuRenderer.pushRectCss(bx + effBodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx, borderCol);
+              gpuRenderer.pushRectCss(bx, topPx, effBodyWidthPx, Math.min(borderWidthPx, bodyHeightPx), borderCol);
+              if (drawBottom) {
+                gpuRenderer.pushRectCss(bx, topPx + bodyHeightPx - borderWidthPx, effBodyWidthPx, borderWidthPx, borderCol);
+              }
+              if (innerH > 0) {
+                gpuRenderer.pushRectCss(bx, topPx + borderWidthPx, borderWidthPx, innerH, borderCol);
+                gpuRenderer.pushRectCss(bx + effBodyWidthPx - borderWidthPx, topPx + borderWidthPx, borderWidthPx, innerH, borderCol);
+              }
             } else {
               ctx.fillStyle = borderCol;
-              ctx.fillRect(bx, topPx, effBodyWidthPx, borderWidthPx);
-              ctx.fillRect(bx, topPx + bodyHeightPx - borderWidthPx, effBodyWidthPx, borderWidthPx);
-              ctx.fillRect(bx, topPx, borderWidthPx, bodyHeightPx);
-              ctx.fillRect(bx + effBodyWidthPx - borderWidthPx, topPx, borderWidthPx, bodyHeightPx);
+              ctx.fillRect(bx, topPx, effBodyWidthPx, Math.min(borderWidthPx, bodyHeightPx));
+              if (drawBottom) {
+                ctx.fillRect(bx, topPx + bodyHeightPx - borderWidthPx, effBodyWidthPx, borderWidthPx);
+              }
+              if (innerH > 0) {
+                ctx.fillRect(bx, topPx + borderWidthPx, borderWidthPx, innerH);
+                ctx.fillRect(bx + effBodyWidthPx - borderWidthPx, topPx + borderWidthPx, borderWidthPx, innerH);
+              }
             }
           }
         }
@@ -1616,9 +1667,11 @@ export function renderTopLayer(params: {
   }
 
   const layout = chartOptions.layout ?? {};
-  const fontSize = layout.fontSize ?? 11;
-  const fontFamily = layout.fontFamily ?? "'Inter', 'Segoe UI', sans-serif";
-  const axisFont = `${Math.round(fontSize * dpr)}px ${fontFamily}`;
+  const fontSize = Math.max(8, Math.min(20, layout.fontSize ?? 12));
+  const fontFamily =
+    layout.fontFamily ??
+    "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
+  const axisFont = `600 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
 
   const totalPanesH = totalHeight - timeAxisHeight;
   const cxAbs = plotLeft + crosshair.x;

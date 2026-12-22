@@ -8,12 +8,12 @@ import {
   type PaperAccountId,
 } from '../services/trading/DualPaperAccounts';
 import type {
-  UIStyleId,
   ChartTabItem,
   ChartType,
   JournalTradeEntry,
   ExchangeFilter,
   IndicatorConfig,
+  IndicatorTemplate,
   PriceAlertItem,
   PaperAccount,
   PaperOrder,
@@ -50,6 +50,39 @@ export const DEFAULT_WORKSPACE_LAYOUT: WorkspaceLayoutSettings = {
   paperBuySellWidgetOpen: true,
 };
 
+export function loadStoredIndicatorTemplates(userId?: string | null): IndicatorTemplate[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const scopedKey = userId
+      ? `insiderview_indicator_templates::${userId}`
+      : 'insiderview_indicator_templates::guest';
+    const raw =
+      window.localStorage.getItem(scopedKey) ??
+      window.localStorage.getItem('insiderview_indicator_templates');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as IndicatorTemplate[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function persistIndicatorTemplates(
+  templates: readonly IndicatorTemplate[],
+  userId?: string | null,
+): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    const serialized = JSON.stringify(templates);
+    const scopedKey = userId
+      ? `insiderview_indicator_templates::${userId}`
+      : 'insiderview_indicator_templates::guest';
+    window.localStorage.setItem(scopedKey, serialized);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function createDefaultChartTab(): ChartTabItem {
   return {
     id: 'tab-1',
@@ -69,13 +102,16 @@ export function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId
         const viewParam = searchParams.get('view');
         const isOpt = viewParam === 'option-chain';
         const isScanner = viewParam === 'scanner';
+        const isJournal = viewParam === 'journal';
         const instId = searchParams.get('instrumentId') || '';
-        const sym = isScanner
-          ? 'SCANNER'
-          : searchParams.get('symbol') ||
-            (instId.includes(':') ? instId.split(':').pop()! : instId) ||
-            'BTCUSDT';
-        const finalInstId = isScanner ? 'SCANNER' : instId || sym;
+        const sym = isJournal
+          ? 'JOURNAL'
+          : isScanner
+            ? 'SCANNER'
+            : searchParams.get('symbol') ||
+              (instId.includes(':') ? instId.split(':').pop()! : instId) ||
+              'BTCUSDT';
+        const finalInstId = isJournal ? 'JOURNAL' : isScanner ? 'SCANNER' : instId || sym;
         const exchangeParam =
           searchParams.get('exchange') ||
           deriveExchangeFromInstrumentId(finalInstId, sym);
@@ -84,13 +120,19 @@ export function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId
         const ct = (rawCt === 'footprint-inner' ? 'footprint' : rawCt) as ChartType;
         const popoutTab: ChartTabItem = {
           id: `tab-popout-${Date.now()}`,
-          title: isScanner ? 'Scanner' : isOpt ? `Option Chain · ${sym}` : `${sym} · ${tf}`,
+          title: isJournal
+            ? 'Trading Journal'
+            : isScanner
+              ? 'Scanner'
+              : isOpt
+                ? `Option Chain · ${sym}`
+                : `${sym} · ${tf}`,
           instrumentId: finalInstId,
           symbol: sym,
           exchange: exchangeParam as ExchangeFilter,
           timeframe: tf,
           chartType: ct,
-          tabType: isScanner ? 'scanner' : isOpt ? 'option-chain' : 'chart',
+          tabType: isJournal ? 'journal' : isScanner ? 'scanner' : isOpt ? 'option-chain' : 'chart',
           optionChainUnderlying: searchParams.get('underlying') || sym,
           optionChainProvider: normalizeStoredOptionProvider(searchParams.get('provider')),
         };
@@ -401,12 +443,12 @@ export function persistUiSessionSnapshot(state: AppState): void {
       volumeProfileSettings: state.volumeProfileSettings,
       frvpSettings: state.frvpSettings,
       svpSettings: state.svpSettings,
+      pvpSettings: state.pvpSettings,
       avpSettings: state.avpSettings,
+      volumeBubbleSettings: state.volumeBubbleSettings,
       adpSettings: state.adpSettings,
       frdpSettings: state.frdpSettings,
       vdpSettings: state.vdpSettings,
-      showLargeOrderBubbles: Boolean(state.chartSettings.showLargeOrderBubbles),
-      largeOrderBubblesHidden: Boolean(state.chartSettings.largeOrderBubblesHidden),
       isPaperBottomPanelOpen: state.isPaperBottomPanelOpen,
       bottomTradingMode: state.bottomTradingMode,
       paperBottomPanelHeight: state.paperBottomPanelHeight,
@@ -706,7 +748,6 @@ export function persistPaperTrading(
 export const PAPER_BUYSELL_WIDGET_STORAGE_KEY = 'insiderview_paper_buysell_widget_open';
 export const PAPER_HISTORICAL_LEVELS_STORAGE_KEY = 'insiderview_paper_historical_levels_visible';
 export const TRADING_SHOW_BUYSELL_STORAGE_KEY = 'insiderview_trading_show_buysell';
-export const LARGE_ORDER_BUBBLES_HIDDEN_STORAGE_KEY = 'insiderview_large_order_bubbles_hidden';
 
 
 export function readUserScopedBoolPref(storageKey: string): UserScopedBoolPref | null {
@@ -803,21 +844,5 @@ export function deriveExchangeFromInstrumentId(instrumentId?: string, symbol?: s
   if (idUpper.startsWith('FYERS:')) return 'FYERS';
   if (idUpper.startsWith('DERIBIT:') || idUpper.startsWith('OPTION:') || symUpper.startsWith('C-') || symUpper.startsWith('P-') || symUpper.includes('-C') || symUpper.includes('-P') || symUpper.includes('-CE') || symUpper.includes('-PE')) return 'COINDCX';
   return 'ALL';
-}
-
-export const UI_STYLE_STORAGE_KEY = 'insiderview_ui_style';
-
-
-export function readSavedUiStyle(): UIStyleId {
-  try {
-    const saved =
-      typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function'
-        ? window.localStorage.getItem(UI_STYLE_STORAGE_KEY)
-        : null;
-    if (saved === 'aura' || saved === 'bento') {
-      return saved;
-    }
-  } catch {}
-  return 'aura';
 }
 

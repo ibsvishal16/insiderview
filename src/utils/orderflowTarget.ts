@@ -127,3 +127,45 @@ export function getProviderBadgeStyle(provider: OrderflowProviderFamily): {
   }
   return { background: 'rgba(41, 98, 255, 0.15)', color: '#2962FF' };
 }
+
+/**
+ * Returns true if the instrument is an OTC Forex / Spot Metal / Energy CFD feed
+ * (Exness / Swissquote / Dukascopy) without centralized exchange trade tape.
+ */
+export function isForexInstrument(
+  instrument: { assetCategory?: string | null; productType?: string | null; dataProvider?: string | null; id?: string | null } | null | undefined,
+  instrumentId?: string | null,
+): boolean {
+  const category = String(instrument?.assetCategory || '').trim().toUpperCase();
+  const product = String(instrument?.productType || '').trim().toUpperCase();
+  const provider = String(instrument?.dataProvider || '').trim().toUpperCase();
+  if (
+    category === 'FOREX' ||
+    product === 'FOREX' ||
+    provider === 'EXNESS_API' ||
+    provider === 'SWISSQUOTE' ||
+    provider === 'DUKASCOPY'
+  ) {
+    return true;
+  }
+  if (
+    category === 'CRYPTO' ||
+    category === 'STOCK' ||
+    category === 'INDEX' ||
+    category === 'OPTIONS' ||
+    product === 'SPOT' ||
+    product === 'FUTURES' ||
+    product === 'STOCK' ||
+    product === 'INDEX' ||
+    product === 'OPTIONS'
+  ) {
+    return false;
+  }
+  const instKey = String(instrumentId || instrument?.id || '').trim().toUpperCase();
+  return (
+    instKey.startsWith('EXNESS:') ||
+    instKey.startsWith('EXNESS_API:') ||
+    instKey.startsWith('SWISSQUOTE:') ||
+    instKey.startsWith('DUKASCOPY:')
+  );
+}

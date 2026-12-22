@@ -166,8 +166,8 @@ export class InsiderviewChart implements IChartApi {
         layout: {
           background: { type: ColorType.Solid, color: '#0C0E14' },
           textColor: '#868993',
-          fontFamily: "'Inter', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif",
-          fontSize: 11,
+          fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+          fontSize: 12,
           panes: {
             enableResize: true,
             separatorColor: '#2B2B43',
@@ -341,22 +341,20 @@ export class InsiderviewChart implements IChartApi {
   }
 
   /**
-   * 2× supersampling floor for razor-sharp wicks, thin gridlines, and footprint text
-   * on 100%/125% DPI screens, dropping floor to 1.5× only on ultra-large >4M-px canvases
-   * to protect GPU VRAM.
+   * Exact native 1:1 physical devicePixelRatio matching TradingView's canvas pipeline.
+   * Rendering at true display DPR eliminates Chromium bilinear downscaling blur on 100%/125%
+   * desktop monitors so every candlestick body and 1px hairline wick lands on exact hardware pixels.
    */
   private resolveEffectiveDpr(): number {
     const rawDpr =
       typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
         ? window.devicePixelRatio
         : 1;
-    // On mobile screens, respect native DPR capped at 2x (avoids forced 4x pixel fill on 1x GPUs)
+    // On mobile screens, cap at 2x to keep GPU fill-rate fast; on desktop cap at 3x
     if (this.totalWidth > 0 && this.totalWidth <= 960) {
       return Math.max(1, Math.min(2, rawDpr));
     }
-    const cssArea = this.totalWidth * this.totalHeight;
-    const minSupersample = cssArea > 4_000_000 ? 1.5 : 2;
-    return Math.max(minSupersample, Math.min(3, rawDpr));
+    return Math.max(1, Math.min(3, rawDpr));
   }
 
   private applyCanvasDimensions(): void {
@@ -560,7 +558,9 @@ export class InsiderviewChart implements IChartApi {
 
       // Measure dynamic axis width so large prices (e.g. BTC 98500.00) never clip
       const fontSize = this.opts.layout?.fontSize ?? 11;
-      const fontFamily = this.opts.layout?.fontFamily ?? "'Inter', 'Segoe UI', sans-serif";
+      const fontFamily =
+        this.opts.layout?.fontFamily ??
+        "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
       for (const side of ['right', 'left'] as const) {
         const sc = pane.getOrCreatePriceScale(side);
         if (!sc.options().visible) continue;
@@ -590,6 +590,11 @@ export class InsiderviewChart implements IChartApi {
         }
       }
     }
+
+    // Keep TimeScale plotWidth in exact lockstep whenever dynamic price-axis label width
+    // grows or shrinks (e.g. switching BTCUSDT 98500.00 <-> USOIL 84.50 or crossing 99.99 -> 100.00).
+    const { plotWidth } = this.getAxisMetrics();
+    this.timeScaleModel.setPlotWidth(plotWidth);
   }
 
   private captureScaleStateSignature(): string {
@@ -656,6 +661,7 @@ export class InsiderviewChart implements IChartApi {
           this.renderStats.lastLodColumns = baseRes.lodColumnsRendered;
         }
         this.mainCtx.clearRect(0, 0, devW, devH);
+        this.mainCtx.imageSmoothingEnabled = false;
         this.mainCtx.drawImage(this.baseCanvas, 0, 0);
         renderMainLayer({
           ctx: this.mainCtx,

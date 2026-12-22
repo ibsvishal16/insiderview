@@ -1539,6 +1539,33 @@ export const MobileCandleSettingsModal: React.FC<{
               checked: settings.showCurrentPriceLine,
               onToggle: (v: boolean) => onChange({ showCurrentPriceLine: v }),
             },
+            {
+              label: 'Period Separators & Key Levels (DO/WO/MO)',
+              checked: Boolean(settings.showPeriodSeparators || settings.periodSeparatorAutoMode),
+              onToggle: (v: boolean) =>
+                onChange(
+                  v
+                    ? { showPeriodSeparators: true, periodSeparatorAutoMode: true }
+                    : {
+                        showPeriodSeparators: false,
+                        periodSeparatorAutoMode: false,
+                        showDayBreak: false,
+                        showWeekBreak: false,
+                        showMonthBreak: false,
+                        showYearBreak: false,
+                      },
+                ),
+            },
+            {
+              label: `HTF Candles Overlay (${settings.htfCandlesCustomTimeframes || '4h'})`,
+              checked: Boolean(settings.showHtfCandles && !settings.htfCandlesHidden),
+              onToggle: (v: boolean) => onChange({ showHtfCandles: v, htfCandlesHidden: false }),
+            },
+            {
+              label: 'Economic News Markers (CPI / NFP / FOMC)',
+              checked: Boolean(settings.eventsShowEconomic && !settings.economicNewsHidden),
+              onToggle: (v: boolean) => onChange({ eventsShowEconomic: v, economicNewsHidden: false }),
+            },
           ].map((opt) => (
             <label
               key={opt.label}

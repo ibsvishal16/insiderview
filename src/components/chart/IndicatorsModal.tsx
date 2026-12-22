@@ -37,11 +37,14 @@ interface ScriptItem {
     | 'frvp'
     | 'vrvp'
     | 'svp'
+    | 'pvp'
     | 'avp'
     | 'vdp'
     | 'tpo'
-    | 'volume_bubbles'
     | 'avwap'
+    | 'volume_bubbles'
+    | 'htf_candles'
+    | 'economic_news'
     | 'sweep_divergence_markers'
     | 'compare_symbol_overlay';
   description?: string;
@@ -86,6 +89,14 @@ const ALL_SCRIPTS: ScriptItem[] = [
     category: 'profiles',
     isAction: 'avp',
     description: 'Unified single-point anchored profile forward in time with Volume & Delta modes',
+  },
+  {
+    id: 'periodic_volume_profile',
+    name: 'Periodic volume profile',
+    category: 'profiles',
+    isAction: 'pvp',
+    description:
+      'Advanced multi-period volume profile (15m–3M, custom multiplier, NY/IST/UTC alignment, HVN/LVN, nPOC & dPOC)',
   },
   {
     id: 'session_volume_profile',
@@ -177,11 +188,13 @@ const ALL_SCRIPTS: ScriptItem[] = [
     description: 'Cumulative aggressor delta tracking divergence against price highs/lows',
   },
   {
-    id: 'volume_bubbles',
-    name: 'Volume Bubbles (Trade Delta Circles)',
+    id: 'institutional_volume_bubbles',
+    name: 'Big Trade Bubbles',
     category: 'indicators',
+    alsoInDeltaProfiles: true,
     isAction: 'volume_bubbles',
-    description: 'Colored green/red circular volume & delta print bubbles directly on candles',
+    description:
+      'Institutional Big Trade Bubbles (Day/Swing/Scalp) with USD notional, Time-of-Day P95/P99 seasonality, Live Absorption & Trapped halos, Untested ATR rays & Buyers vs Sellers breakdown',
   },
   {
     id: 'atas_sweep_divergence',
@@ -191,6 +204,22 @@ const ALL_SCRIPTS: ScriptItem[] = [
     alsoInDeltaProfiles: true,
     isAction: 'sweep_divergence_markers',
     description: 'Plots Swing Delta Divergences (DIV ↑ / DIV ↓) directly on the price chart for intraday & swing reversals',
+  },
+  {
+    id: 'htf_candles_overlay',
+    name: 'HTF Candles Overlay (Multi-Timeframe)',
+    category: 'indicators',
+    isAction: 'htf_candles',
+    description:
+      'Live Higher-Timeframe candles (15m / 1H / 4H / 1D / 1W / 1M) on the right chart margin with countdown timer & hover H/O/L guides',
+  },
+  {
+    id: 'economic_news_markers',
+    name: 'Economic News & Event Markers (CPI / NFP / FOMC / RBI)',
+    category: 'indicators',
+    isAction: 'economic_news',
+    description:
+      'High-impact macro news markers on the chart timeline with hover details, symbol-aware currency filters & upcoming event countdown',
   },
   {
     id: 'compare_symbol_overlay',
@@ -228,8 +257,13 @@ export const IndicatorsModal: React.FC = () => {
   const toggleVolumeProfile = useAppStore((s) => s.toggleVolumeProfile);
   const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const toggleSVP = useAppStore((s) => s.toggleSVP);
+  const togglePVP = useAppStore((s) => s.togglePVP);
+  const toggleVolumeBubbles = useAppStore((s) => s.toggleVolumeBubbles);
+  const setVolumeBubbleSettingsModalOpen = useAppStore((s) => s.setVolumeBubbleSettingsModalOpen);
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
@@ -248,8 +282,6 @@ export const IndicatorsModal: React.FC = () => {
 
   const favoriteIndicators = useAppStore((s) => s.favoriteIndicators);
   const toggleFavoriteIndicator = useAppStore((s) => s.toggleFavoriteIndicator);
-  const chartSettings = useAppStore((s) => s.chartSettings);
-  const updateChartSettings = useAppStore((s) => s.updateChartSettings);
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
   const updateOrderflowMarkersSettings = useAppStore((s) => s.updateOrderflowMarkersSettings);
   const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
@@ -259,8 +291,9 @@ export const IndicatorsModal: React.FC = () => {
     (s) => s.setOrderflowMarkersSettingsModalOpen,
   );
   const drawings = useAppStore((s) => s.drawings);
-  const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+  const chartSettings = useAppStore((s) => s.chartSettings);
+  const updateChartSettings = useAppStore((s) => s.updateChartSettings);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<IndicatorCategoryPill>('profiles');
@@ -272,19 +305,20 @@ export const IndicatorsModal: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const themeColors = {
-    cardBg: isMidnight ? '#0B101D' : isDark ? '#1E222D' : '#FFFFFF',
-    sidebarBg: isMidnight ? '#080C15' : isDark ? '#141824' : '#F4F6FA',
-    border: isMidnight ? '#1E293B' : isDark ? '#2A2E39' : '#E0E3EB',
-    text: isDark ? '#E0E3EB' : '#131722',
-    subText: isDark ? '#848E9C' : '#787B86',
-    inputBg: isMidnight ? '#060A12' : isDark ? '#131722' : '#FFFFFF',
-    inputBorder: isMidnight ? '#1E293B' : isDark ? '#2A2E39' : '#D1D4DC',
-    inputText: isDark ? '#E0E3EB' : '#131722',
-    tabActiveBg: '#2962FF',
-    tabActiveText: '#FFFFFF',
-    tabHoverBg: isDark ? 'rgba(255, 255, 255, 0.06)' : 'rgba(0, 0, 0, 0.05)',
-    rowHoverBg: isDark ? 'rgba(41, 98, 255, 0.14)' : '#EDF2FE',
-    headerBg: isMidnight ? '#0E1525' : isDark ? '#181C27' : '#F8F9FD',
+    cardBg: isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
+    sidebarBg: isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
+    border: isMidnight ? '#171D2B' : isDark ? '#232938' : '#EBEBEB',
+    headingText: isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
+    text: isMidnight ? '#C4CDDD' : isDark ? '#C4C8D2' : '#0F0F0F',
+    subText: isMidnight ? '#7A869E' : isDark ? '#7C818F' : '#787B86',
+    inputBg: isMidnight ? '#080B11' : isDark ? '#11151F' : '#FFFFFF',
+    inputBorder: isMidnight ? '#242D40' : isDark ? '#2C3345' : '#EBEBEB',
+    inputText: isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
+    tabActiveBg: isMidnight ? '#192030' : isDark ? '#232938' : '#F0F0F0',
+    tabActiveText: isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
+    tabHoverBg: isMidnight ? '#151B29' : isDark ? '#202634' : '#F5F5F5',
+    rowHoverBg: isDark ? 'rgba(41, 98, 255, 0.14)' : '#E3EFFD',
+    headerBg: isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
   };
 
   useEffect(() => {
@@ -470,20 +504,34 @@ export const IndicatorsModal: React.FC = () => {
       toggleSVP();
       return;
     }
+    if (item.isAction === 'pvp') {
+      togglePVP();
+      return;
+    }
+    if (item.isAction === 'volume_bubbles') {
+      toggleVolumeBubbles();
+      return;
+    }
+    if (item.isAction === 'htf_candles') {
+      updateChartSettings({
+        showHtfCandles: !chartSettings.showHtfCandles,
+        htfCandlesHidden: false,
+      });
+      return;
+    }
+    if (item.isAction === 'economic_news') {
+      updateChartSettings({
+        eventsShowEconomic: !chartSettings.eventsShowEconomic,
+        economicNewsHidden: false,
+      });
+      return;
+    }
     if (item.isAction === 'vdp') {
       toggleVDP();
       return;
     }
     if (item.isAction === 'tpo') {
       toggleMarketProfile();
-      return;
-    }
-    if (item.isAction === 'volume_bubbles') {
-      const nextShow = !chartSettings.showLargeOrderBubbles;
-      updateChartSettings({
-        showLargeOrderBubbles: nextShow,
-        ...(nextShow ? { largeOrderBubblesHidden: false } : { largeOrderBubblesHidden: false }),
-      });
       return;
     }
     if (item.isAction === 'sweep_divergence_markers') {
@@ -512,9 +560,10 @@ export const IndicatorsModal: React.FC = () => {
       openMarketProfileSettingsModal();
       return;
     }
-    if (item.isAction === 'vrvp' || item.isAction === 'svp') {
+    if (item.isAction === 'vrvp' || item.isAction === 'svp' || item.isAction === 'pvp') {
       if (item.isAction === 'vrvp' && !volumeProfileSettings.enabled) toggleVolumeProfile();
       if (item.isAction === 'svp' && !svpSettings.enabled) toggleSVP();
+      if (item.isAction === 'pvp' && !pvpSettings.enabled) togglePVP();
       openFRVPSettingsModal(item.isAction);
       return;
     }
@@ -531,6 +580,28 @@ export const IndicatorsModal: React.FC = () => {
       openDeltaProfileSettingsModal('vdp');
       return;
     }
+    if (item.isAction === 'volume_bubbles') {
+      if (!volumeBubbleSettings.enabled) toggleVolumeBubbles();
+      setIndicatorsModalOpen(false);
+      setVolumeBubbleSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'htf_candles') {
+      if (!chartSettings.showHtfCandles) {
+        updateChartSettings({ showHtfCandles: true, htfCandlesHidden: false });
+      }
+      setIndicatorsModalOpen(false);
+      window.dispatchEvent(new CustomEvent('insiderview:open-htf-settings'));
+      return;
+    }
+    if (item.isAction === 'economic_news') {
+      if (!chartSettings.eventsShowEconomic) {
+        updateChartSettings({ eventsShowEconomic: true, economicNewsHidden: false });
+      }
+      setIndicatorsModalOpen(false);
+      window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
+      return;
+    }
     if (item.isAction === 'avwap') {
       const existingAvwap = drawings.find((d) => d.tool === 'avwap');
       if (existingAvwap) {
@@ -539,14 +610,6 @@ export const IndicatorsModal: React.FC = () => {
         setActiveDrawingTool('avwap');
       }
       setIndicatorsModalOpen(false);
-      return;
-    }
-    if (item.isAction === 'volume_bubbles') {
-      if (!chartSettings.showLargeOrderBubbles) {
-        updateChartSettings({ showLargeOrderBubbles: true, largeOrderBubblesHidden: false });
-      }
-      setIndicatorsModalOpen(false);
-      setSettingsModalOpen(true, 'big-trades');
       return;
     }
     if (item.isAction === 'sweep_divergence_markers') {
@@ -590,14 +653,23 @@ export const IndicatorsModal: React.FC = () => {
     if (item.isAction === 'svp') {
       return Boolean(svpSettings.enabled);
     }
+    if (item.isAction === 'pvp') {
+      return Boolean(pvpSettings.enabled);
+    }
+    if (item.isAction === 'volume_bubbles') {
+      return Boolean(volumeBubbleSettings.enabled);
+    }
+    if (item.isAction === 'htf_candles') {
+      return Boolean(chartSettings.showHtfCandles);
+    }
+    if (item.isAction === 'economic_news') {
+      return Boolean(chartSettings.eventsShowEconomic);
+    }
     if (item.isAction === 'vdp') {
       return Boolean(vdpSettings.enabled);
     }
     if (item.isAction === 'tpo') {
       return Boolean(isMarketProfileActive);
-    }
-    if (item.isAction === 'volume_bubbles') {
-      return Boolean(chartSettings.showLargeOrderBubbles);
     }
     if (item.isAction === 'sweep_divergence_markers') {
       return Boolean(orderflowMarkersSettings.divergenceMarkersEnabled);
@@ -653,9 +725,9 @@ export const IndicatorsModal: React.FC = () => {
           boxShadow: isDark
             ? '0 20px 48px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.05)'
             : '0 20px 48px rgba(0, 0, 0, 0.16)',
-          width: 660,
+          width: 780,
           maxWidth: '94vw',
-          height: 520,
+          height: 580,
           maxHeight: '86vh',
           display: 'flex',
           flexDirection: 'column',
@@ -665,7 +737,7 @@ export const IndicatorsModal: React.FC = () => {
           userSelect: 'none',
         }}
       >
-        {/* Header (Draggable) */}
+        {/* Header (Draggable — exact TradingView bold 20px title + sleek X) */}
         <div
           data-testid="indicators-modal-header"
           onMouseDown={(e) => {
@@ -684,8 +756,7 @@ export const IndicatorsModal: React.FC = () => {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            padding: '14px 20px 12px',
-            borderBottom: `1px solid ${themeColors.border}`,
+            padding: '20px 24px 12px',
             background: themeColors.headerBg,
             cursor: 'move',
           }}
@@ -693,7 +764,13 @@ export const IndicatorsModal: React.FC = () => {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <span
               data-testid="indicators-modal-title"
-              style={{ fontSize: 16, fontWeight: 600, letterSpacing: -0.2, color: themeColors.text }}
+              style={{
+                fontSize: 20,
+                fontWeight: 700,
+                letterSpacing: '-0.015em',
+                color: themeColors.headingText,
+                fontFamily: 'var(--font-ui)',
+              }}
             >
               Indicators, metrics, and strategies
             </span>
@@ -704,29 +781,89 @@ export const IndicatorsModal: React.FC = () => {
               data-testid="indicators-modal-close-btn"
               title="Close (Esc)"
               onClick={() => setIndicatorsModalOpen(false)}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: themeColors.headingText,
+                cursor: 'pointer',
+                padding: 5,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                borderRadius: 6,
+                transition: 'background-color 0.15s, color 0.15s',
+              }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.backgroundColor = isDark ? 'rgba(255, 255, 255, 0.08)' : '#F2F2F2';
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'transparent';
+              }}
+            >
+              <X size={21} strokeWidth={1.4} />
+            </button>
+          </div>
+        </div>
+
+        {/* Full-Width Sleek Search Bar (Exact TradingView placement right below header) */}
+        <div style={{ padding: '4px 24px 14px', borderBottom: `1px solid ${themeColors.border}` }}>
+          <div
             style={{
-              background: 'transparent',
-              border: 'none',
-              color: themeColors.subText,
-              cursor: 'pointer',
-              padding: 5,
               display: 'flex',
               alignItems: 'center',
-              justifyContent: 'center',
-              borderRadius: 6,
-              transition: 'background-color 0.15s, color 0.15s',
+              background: themeColors.inputBg,
+              border: `1px solid ${themeColors.inputBorder}`,
+              borderRadius: 8,
+              height: 40,
+              padding: '0 14px',
+              gap: 10,
+              transition: 'border-color 0.15s, box-shadow 0.15s',
             }}
-            onMouseEnter={(e) => {
-              e.currentTarget.style.backgroundColor = isDark ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)';
-              e.currentTarget.style.color = themeColors.text;
+            onFocus={(e) => {
+              e.currentTarget.style.borderColor = '#2962FF';
+              e.currentTarget.style.boxShadow = '0 0 0 2px rgba(41, 98, 255, 0.14)';
             }}
-            onMouseLeave={(e) => {
-              e.currentTarget.style.backgroundColor = 'transparent';
-              e.currentTarget.style.color = themeColors.subText;
+            onBlur={(e) => {
+              e.currentTarget.style.borderColor = themeColors.inputBorder;
+              e.currentTarget.style.boxShadow = 'none';
             }}
           >
-            <X size={18} />
-          </button>
+            <Search size={17} strokeWidth={1.6} color={themeColors.subText} />
+            <input
+              ref={searchInputRef}
+              type="text"
+              data-testid="indicators-search-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Search"
+              style={{
+                background: 'transparent',
+                border: 'none',
+                outline: 'none',
+                color: themeColors.inputText,
+                fontFamily: 'var(--font-ui)',
+                fontSize: 15,
+                fontWeight: 500,
+                width: '100%',
+              }}
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: themeColors.subText,
+                  cursor: 'pointer',
+                  padding: 2,
+                  display: 'flex',
+                  alignItems: 'center',
+                }}
+              >
+                <X size={15} strokeWidth={1.6} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -744,25 +881,25 @@ export const IndicatorsModal: React.FC = () => {
           <div
             data-testid="indicators-pill-row"
             style={{
-              width: 175,
-              minWidth: 175,
+              width: 212,
+              minWidth: 212,
               background: themeColors.sidebarBg,
-              borderRight: `1px solid ${themeColors.border}`,
-              padding: '12px 10px',
+              padding: '14px 12px',
               display: 'flex',
               flexDirection: 'column',
-              gap: 4,
+              gap: 3,
               overflowY: 'auto',
             }}
           >
             <div
               style={{
-                fontSize: 10,
+                fontSize: 11,
                 fontWeight: 600,
-                letterSpacing: '0.6px',
+                letterSpacing: '0.06em',
                 textTransform: 'uppercase',
                 color: themeColors.subText,
-                padding: '4px 8px 6px',
+                padding: '4px 12px 6px',
+                fontFamily: 'var(--font-ui)',
               }}
             >
               Categories
@@ -786,15 +923,16 @@ export const IndicatorsModal: React.FC = () => {
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     width: '100%',
-                    padding: '8px 10px',
-                    borderRadius: 6,
+                    padding: '9px 12px',
+                    borderRadius: 8,
                     border: 'none',
                     background: isActive ? themeColors.tabActiveBg : 'transparent',
                     color: isActive ? themeColors.tabActiveText : themeColors.text,
                     cursor: 'pointer',
-                    fontSize: 13,
-                    fontWeight: 600,
-                    transition: 'all 0.12s ease',
+                    fontFamily: 'var(--font-ui)',
+                    fontSize: 14.5,
+                    fontWeight: isActive ? 600 : 500,
+                    transition: 'background-color 0.12s ease, color 0.12s ease',
                     textAlign: 'left',
                   }}
                   onMouseEnter={(e) => {
@@ -808,27 +946,21 @@ export const IndicatorsModal: React.FC = () => {
                     }
                   }}
                 >
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                     <Icon
-                      size={15}
-                      fill={tab.id === 'favorites' ? (isActive ? '#FFFFFF' : '#FFB703') : 'none'}
-                      stroke={tab.id === 'favorites' ? (isActive ? '#FFFFFF' : '#FFB703') : 'currentColor'}
+                      size={18}
+                      fill={tab.id === 'favorites' ? (isActive ? 'currentColor' : '#FFB703') : 'none'}
+                      stroke={tab.id === 'favorites' ? (isActive ? 'currentColor' : '#FFB703') : 'currentColor'}
                     />
                     <span>{tab.label}</span>
                   </div>
 
                   <span
                     style={{
-                      fontSize: 10,
-                      fontWeight: 600,
-                      padding: '1px 6px',
-                      borderRadius: 10,
-                      background: isActive
-                        ? 'rgba(0, 0, 0, 0.22)'
-                        : isDark
-                          ? 'rgba(255, 255, 255, 0.08)'
-                          : 'rgba(0, 0, 0, 0.06)',
-                      color: isActive ? '#FFFFFF' : themeColors.subText,
+                      fontSize: 11.5,
+                      fontWeight: 500,
+                      color: themeColors.subText,
+                      fontVariantNumeric: 'tabular-nums',
                     }}
                   >
                     {count}
@@ -841,8 +973,7 @@ export const IndicatorsModal: React.FC = () => {
               style={{
                 height: 1,
                 background: themeColors.border,
-                margin: '8px 4px 6px',
-                opacity: 0.7,
+                margin: '10px 8px 8px',
               }}
             />
 
@@ -861,32 +992,33 @@ export const IndicatorsModal: React.FC = () => {
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 width: '100%',
-                padding: '8px 10px',
-                borderRadius: 6,
-                border: '1px solid rgba(56, 189, 248, 0.35)',
-                background: 'rgba(56, 189, 248, 0.12)',
-                color: '#38BDF8',
+                padding: '9px 12px',
+                borderRadius: 8,
+                border: '1px solid transparent',
+                background: isDark ? 'rgba(41, 98, 255, 0.14)' : '#E3EFFD',
+                color: isDark ? '#5B9CF6' : '#2962FF',
                 cursor: 'pointer',
-                fontSize: 12.5,
+                fontFamily: 'var(--font-ui)',
+                fontSize: 14,
                 fontWeight: 600,
-                transition: 'all 0.12s ease',
+                transition: 'background-color 0.12s ease',
                 textAlign: 'left',
               }}
               onMouseEnter={(e) => {
-                e.currentTarget.style.background = 'rgba(56, 189, 248, 0.2)';
+                e.currentTarget.style.background = isDark ? 'rgba(41, 98, 255, 0.22)' : '#D6E6FC';
               }}
               onMouseLeave={(e) => {
-                e.currentTarget.style.background = 'rgba(56, 189, 248, 0.12)';
+                e.currentTarget.style.background = isDark ? 'rgba(41, 98, 255, 0.14)' : '#E3EFFD';
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <Code2 size={15} />
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <Code2 size={18} strokeWidth={1.5} />
                 <span>Custom Script</span>
               </div>
             </button>
           </div>
 
-          {/* Right Main Content Area: Search Bar + Column Header + Scripts List */}
+          {/* Right Main Content Area: Column Header + Scripts List */}
           <div
             style={{
               flex: 1,
@@ -897,79 +1029,19 @@ export const IndicatorsModal: React.FC = () => {
               background: themeColors.cardBg,
             }}
           >
-            {/* Search Bar */}
-            <div style={{ padding: '12px 18px 8px' }}>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  background: themeColors.inputBg,
-                  border: `1px solid ${themeColors.inputBorder}`,
-                  borderRadius: 8,
-                  padding: '8px 12px',
-                  gap: 10,
-                  transition: 'border-color 0.15s, box-shadow 0.15s',
-                }}
-                onFocus={(e) => {
-                  e.currentTarget.style.borderColor = '#2962FF';
-                  e.currentTarget.style.boxShadow = '0 0 0 2px rgba(41, 98, 255, 0.2)';
-                }}
-                onBlur={(e) => {
-                  e.currentTarget.style.borderColor = themeColors.inputBorder;
-                  e.currentTarget.style.boxShadow = 'none';
-                }}
-              >
-                <Search size={15} color={themeColors.subText} />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  data-testid="indicators-search-input"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search indicators, profiles, VWAP..."
-                  style={{
-                    background: 'transparent',
-                    border: 'none',
-                    outline: 'none',
-                    color: themeColors.inputText,
-                    fontSize: 13,
-                    width: '100%',
-                  }}
-                />
-                {searchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery('')}
-                    style={{
-                      background: 'none',
-                      border: 'none',
-                      color: themeColors.subText,
-                      cursor: 'pointer',
-                      padding: 2,
-                      display: 'flex',
-                      alignItems: 'center',
-                    }}
-                  >
-                    <X size={14} />
-                  </button>
-                )}
-              </div>
-            </div>
-
             {/* Column Header: SCRIPT NAME */}
             <div
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                padding: '6px 18px',
+                padding: '16px 24px 8px 20px',
                 fontSize: 11,
                 fontWeight: 600,
+                fontFamily: 'var(--font-ui)',
                 color: themeColors.subText,
-                letterSpacing: '0.6px',
+                letterSpacing: '0.06em',
                 textTransform: 'uppercase',
-                borderBottom: `1px solid ${themeColors.border}`,
-                background: isDark ? 'rgba(0, 0, 0, 0.12)' : 'rgba(0, 0, 0, 0.02)',
               }}
             >
               <span>SCRIPT NAME</span>
@@ -979,8 +1051,9 @@ export const IndicatorsModal: React.FC = () => {
             {/* Script Items List */}
             <div
               data-testid="indicators-modal-list"
+              onMouseLeave={() => setHoveredId(null)}
               style={{
-                padding: '6px 12px',
+                padding: '2px 14px 14px 10px',
                 overflowY: 'auto',
                 flex: 1,
                 display: 'flex',
@@ -1100,7 +1173,7 @@ export const IndicatorsModal: React.FC = () => {
                           display: 'flex',
                           alignItems: 'center',
                           justifyContent: 'space-between',
-                          padding: '8px 10px',
+                          padding: '9px 12px',
                           borderRadius: 6,
                           cursor: isBusy ? 'wait' : 'pointer',
                           backgroundColor: isHovered ? themeColors.rowHoverBg : 'transparent',
@@ -1108,13 +1181,15 @@ export const IndicatorsModal: React.FC = () => {
                         }}
                       >
                         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
-                          <Code2 size={15} color={isStrat ? '#10B981' : '#38BDF8'} />
+                          <Code2 size={16} strokeWidth={1.5} color={isStrat ? '#089981' : '#2962FF'} />
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
                             <span
                               style={{
-                                fontSize: 13,
+                                fontFamily: 'var(--font-ui)',
+                                fontSize: 14.5,
                                 color: themeColors.text,
-                                fontWeight: 600,
+                                fontWeight: 500,
+                                letterSpacing: '-0.005em',
                                 overflow: 'hidden',
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',
@@ -1230,7 +1305,7 @@ export const IndicatorsModal: React.FC = () => {
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'space-between',
-                        padding: '8px 10px',
+                        padding: '9px 12px',
                         borderRadius: 6,
                         cursor: 'pointer',
                         backgroundColor: isHovered ? themeColors.rowHoverBg : 'transparent',
@@ -1238,7 +1313,7 @@ export const IndicatorsModal: React.FC = () => {
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0 }}>
-                        {/* Favorite Star Button - always clean, gold when active */}
+                        {/* Favorite Star Button — sleek on hover or when starred */}
                         <button
                           type="button"
                           data-testid={`script-fav-btn-${item.id}`}
@@ -1251,27 +1326,28 @@ export const IndicatorsModal: React.FC = () => {
                           style={{
                             background: 'transparent',
                             border: 'none',
-                            padding: 4,
+                            padding: 3,
                             cursor: 'pointer',
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
                             borderRadius: 4,
-                            color: isFav ? '#FFB703' : isHovered ? themeColors.text : themeColors.subText,
-                            transition: 'transform 0.15s ease, color 0.15s ease',
+                            opacity: isFav || isHovered ? 1 : 0,
+                            color: isFav ? '#FFB703' : themeColors.subText,
+                            transition: 'opacity 0.12s ease, transform 0.15s ease, color 0.15s ease',
                           }}
                           onMouseEnter={(e) => {
-                            e.currentTarget.style.transform = 'scale(1.2)';
+                            e.currentTarget.style.transform = 'scale(1.15)';
                           }}
                           onMouseLeave={(e) => {
                             e.currentTarget.style.transform = 'scale(1)';
                           }}
                         >
                           <Star
-                            size={16}
+                            size={15}
                             fill={isFav ? '#FFB703' : 'none'}
                             stroke={isFav ? '#FFB703' : 'currentColor'}
-                            strokeWidth={isFav ? 1 : 1.7}
+                            strokeWidth={isFav ? 1 : 1.6}
                           />
                         </button>
 
@@ -1279,9 +1355,11 @@ export const IndicatorsModal: React.FC = () => {
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                             <span
                               style={{
-                                fontSize: 13,
+                                fontFamily: 'var(--font-ui)',
+                                fontSize: 14.5,
                                 color: themeColors.text,
-                                fontWeight: 600,
+                                fontWeight: 500,
+                                letterSpacing: '-0.005em',
                                 overflow: 'hidden',
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap',

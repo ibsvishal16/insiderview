@@ -207,19 +207,15 @@ describe('Indicators, metrics, and strategies Modal', () => {
     expect(useAppStore.getState().isIndicatorSettingsModalOpen).toBe(true);
   });
 
-  it('toggles Big Trades (ATAS Whale Tracker) from Indicators Modal', () => {
+  it('keeps Volume Bubbles and Big Trades completely removed from Indicators Modal', () => {
     useAppStore.setState({
       isIndicatorsModalOpen: true,
-      chartSettings: {
-        ...useAppStore.getState().chartSettings,
-        showLargeOrderBubbles: false,
-      },
     });
     render(<IndicatorsModal />);
 
-    // Big Trades should be completely removed from Profiles
-    const bigTradesRow = screen.queryByText('Big Trades (ATAS Whale Tracker)');
-    expect(bigTradesRow).toBeNull();
+    expect(screen.queryByTestId('script-row-volume_bubbles')).toBeNull();
+    expect(screen.queryByText('Volume Bubbles')).toBeNull();
+    expect(screen.queryByText('Big Trades (ATAS Whale Tracker)')).toBeNull();
   });
 
   it('uses dark theme palette in both dark and midnight modes instead of white light background', () => {
@@ -231,16 +227,16 @@ describe('Indicators, metrics, and strategies Modal', () => {
 
     const modalMidnight = screen.getByTestId('indicators-modal');
     const sidebarMidnight = screen.getByTestId('indicators-pill-row');
-    expect(modalMidnight.style.background).toBe('rgb(11, 16, 29)');
-    expect(sidebarMidnight.style.background).toBe('rgb(8, 12, 21)');
+    expect(modalMidnight.style.background).toBe('rgb(16, 21, 32)');
+    expect(sidebarMidnight.style.background).toBe('rgb(16, 21, 32)');
 
     useAppStore.setState({ appTheme: 'dark' });
     rerender(<IndicatorsModal />);
 
     const modalDark = screen.getByTestId('indicators-modal');
     const sidebarDark = screen.getByTestId('indicators-pill-row');
-    expect(modalDark.style.background).toBe('rgb(30, 34, 45)');
-    expect(sidebarDark.style.background).toBe('rgb(20, 24, 36)');
+    expect(modalDark.style.background).toBe('rgb(25, 30, 43)');
+    expect(sidebarDark.style.background).toBe('rgb(25, 30, 43)');
   });
 
   it('renders dedicated Delta Profile, VWAP, and sidebar Python Studio panels', () => {

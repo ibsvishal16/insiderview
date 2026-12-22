@@ -13,10 +13,16 @@ import {
   X,
 } from 'lucide-react';
 import {
+  extractSyncableChartOverlays,
   sharedCloudSyncClient,
+  type CloudSyncedChartOverlaysSnapshot,
+  type CloudSyncedIndicatorTemplatesSnapshot,
   type CloudSyncLocalSnapshot,
   type CloudSyncState,
 } from '../../services/cloudSyncClient';
+import { sanitizeChartSettings } from '../../chart-engine/chart-settings';
+import { sanitizeIndicatorTemplates } from '../../store/sanitizers';
+import { persistIndicatorTemplates } from '../../store/storageHelpers';
 import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
@@ -141,6 +147,33 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
         }
       : undefined;
 
+  const hasLocalIndicatorTemplatePayload =
+    st.indicatorTemplatesUpdatedAtMs > 0 ||
+    st.indicatorTemplates.length > 0 ||
+    Object.keys(st.indicatorTemplateDeletedIds || {}).length > 0;
+  const indicatorTemplates: CloudSyncedIndicatorTemplatesSnapshot | undefined =
+    hasLocalIndicatorTemplatePayload
+      ? {
+          templates: st.indicatorTemplates,
+          deletedIds: st.indicatorTemplateDeletedIds,
+          updatedAtMs:
+            st.indicatorTemplatesUpdatedAtMs > 1
+              ? st.indicatorTemplatesUpdatedAtMs
+              : Math.max(
+                  2,
+                  ...st.indicatorTemplates.map((t) => Date.parse(t.updatedAt || t.createdAt || '') || 2),
+                ),
+        }
+      : undefined;
+
+  const chartOverlays: CloudSyncedChartOverlaysSnapshot | undefined =
+    st.chartOverlaysUpdatedAtMs > 1
+      ? {
+          overlays: extractSyncableChartOverlays(st.chartSettings),
+          updatedAtMs: st.chartOverlaysUpdatedAtMs,
+        }
+      : undefined;
+
   return {
     drawings: st.drawings,
     indicators: st.indicators,
@@ -154,6 +187,8 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
       updatedAtMs: lastPreferenceChangeMs,
     },
     ...(paperAccounts ? { paperAccounts } : {}),
+    ...(indicatorTemplates ? { indicatorTemplates } : {}),
+    ...(chartOverlays ? { chartOverlays } : {}),
   };
 }
 
@@ -204,11 +239,49 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
         remotePaper.updatedAtMs > prev.paperAccountsUpdatedAtMs,
     );
 
-    if (!drawingsChanged && !indicatorsChanged && !alertsChanged && !watchlistsChanged && !shouldApplyPaper) {
+    const remoteIndTemplates = merged.indicatorTemplates;
+    const sanitizedRemoteIndTemplates = remoteIndTemplates
+      ? sanitizeIndicatorTemplates(remoteIndTemplates.templates)
+      : null;
+    const nextDeletedIds = remoteIndTemplates?.deletedIds
+      ? { ...prev.indicatorTemplateDeletedIds, ...remoteIndTemplates.deletedIds }
+      : prev.indicatorTemplateDeletedIds;
+    const indicatorTemplatesChanged = Boolean(
+      sanitizedRemoteIndTemplates &&
+        (JSON.stringify(prev.indicatorTemplates) !== JSON.stringify(sanitizedRemoteIndTemplates) ||
+          JSON.stringify(prev.indicatorTemplateDeletedIds) !== JSON.stringify(nextDeletedIds)),
+    );
+
+    const remoteOverlays = merged.chartOverlays;
+    const shouldApplyOverlays = Boolean(
+      remoteOverlays &&
+        typeof remoteOverlays.updatedAtMs === 'number' &&
+        remoteOverlays.updatedAtMs > 0 &&
+        remoteOverlays.updatedAtMs > prev.chartOverlaysUpdatedAtMs &&
+        Object.keys(remoteOverlays.overlays || {}).length > 0,
+    );
+    const nextChartSettings = shouldApplyOverlays && remoteOverlays
+      ? sanitizeChartSettings(remoteOverlays.overlays, prev.chartSettings)
+      : prev.chartSettings;
+    const overlaysActuallyChanged =
+      shouldApplyOverlays && JSON.stringify(prev.chartSettings) !== JSON.stringify(nextChartSettings);
+
+    if (
+      !drawingsChanged &&
+      !indicatorsChanged &&
+      !alertsChanged &&
+      !watchlistsChanged &&
+      !shouldApplyPaper &&
+      !indicatorTemplatesChanged &&
+      !overlaysActuallyChanged
+    ) {
       return prev;
     }
 
     didMutate = true;
+    if (indicatorTemplatesChanged && sanitizedRemoteIndTemplates) {
+      persistIndicatorTemplates(sanitizedRemoteIndTemplates, prev.currentUser?.id ?? null);
+    }
     const paperPatch: Record<string, unknown> = {};
     if (shouldApplyPaper && remotePaper) {
       const normWallets = normalizePaperWalletsRecord(remotePaper.accounts);
@@ -316,6 +389,22 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       ...(indicatorsChanged ? { indicators: nextIndicators } : {}),
       ...(alertsChanged ? { alerts: nextAlerts } : {}),
       ...(watchlistsChanged ? { watchlists: nextWatchlists } : {}),
+      ...(indicatorTemplatesChanged && sanitizedRemoteIndTemplates
+        ? {
+            indicatorTemplates: sanitizedRemoteIndTemplates,
+            indicatorTemplateDeletedIds: nextDeletedIds,
+            indicatorTemplatesUpdatedAtMs: Math.max(
+              prev.indicatorTemplatesUpdatedAtMs,
+              remoteIndTemplates?.updatedAtMs ?? Date.now(),
+            ),
+          }
+        : {}),
+      ...(overlaysActuallyChanged && remoteOverlays
+        ? {
+            chartSettings: nextChartSettings,
+            chartOverlaysUpdatedAtMs: remoteOverlays.updatedAtMs,
+          }
+        : {}),
       ...paperPatch,
     };
   });

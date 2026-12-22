@@ -43,6 +43,7 @@ export function renderBasicDrawing(
     dash,
     isSelected,
     isHovered,
+    isDraggingThis,
     showHandles,
     isItemLocked,
     effectiveStrokeW,
@@ -1360,7 +1361,7 @@ export function renderBasicDrawing(
       const p2 = controller.pointToCoordinate(pt2.timeSec, pt2.price);
       if (!p2) return null;
 
-      const isLong = drawing.tool === 'longPosition';
+      const isLongPos = drawing.tool === 'longPosition';
       const boxLeft = Math.min(p0.x, p1.x);
       const boxRight = Math.max(p0.x, p1.x);
       const boxW = Math.max(40, boxRight - boxLeft);
@@ -1375,13 +1376,15 @@ export function renderBasicDrawing(
       const sZoneTop = Math.min(entryY, stopY);
       const sZoneH = Math.max(3, Math.abs(stopY - entryY));
 
+      const targetBaseColor = drawing.targetFillColor ?? defaults.targetFillColor ?? '#089981';
+      const stopBaseColor = drawing.stopFillColor ?? defaults.stopFillColor ?? '#F23645';
       const targetFill = hexToRgba(
-        drawing.targetFillColor ?? defaults.targetFillColor ?? '#089981',
-        drawing.targetFillOpacity ?? defaults.targetFillOpacity ?? 0.28,
+        targetBaseColor,
+        drawing.targetFillOpacity ?? defaults.targetFillOpacity ?? 0.2,
       );
       const stopFill = hexToRgba(
-        drawing.stopFillColor ?? defaults.stopFillColor ?? '#F23645',
-        drawing.stopFillOpacity ?? defaults.stopFillOpacity ?? 0.28,
+        stopBaseColor,
+        drawing.stopFillOpacity ?? defaults.stopFillOpacity ?? 0.2,
       );
 
       const accountSize = Math.max(0, drawing.accountSize ?? defaults.accountSize ?? 1000);
@@ -1396,9 +1399,20 @@ export function renderBasicDrawing(
       const stopPct = pt0.price !== 0 ? (stopDiff / pt0.price) * 100 : 0;
       const qty = stopDiff > 0 ? riskAmount / stopDiff : 0;
       const feeFactor = Math.max(0, 1 - feesPct / 100);
-      const targetAmount = Math.round(accountSize + qty * targetDiff * feeFactor);
-      const stopAmount = Math.round(accountSize - riskAmount);
+      const targetAmount = Math.round((accountSize + qty * targetDiff * feeFactor) * 100) / 100;
+      const stopAmount = Math.round((accountSize - riskAmount) * 100) / 100;
       const rr = stopDiff > 0 ? targetDiff / stopDiff : 0;
+
+      const latestClose =
+        candles.length > 0 && Number.isFinite(candles[candles.length - 1]?.close)
+          ? candles[candles.length - 1].close
+          : null;
+      const openPnl =
+        latestClose !== null
+          ? isLongPos
+            ? latestClose - pt0.price
+            : pt0.price - latestClose
+          : null;
 
       const lpPipInfoTarget = formatPipMovement(
         targetDiff,
@@ -1415,39 +1429,101 @@ export function renderBasicDrawing(
         drawing.instrumentId,
       );
 
+      const qtyDisplay = qty >= 100 ? qty.toFixed(0) : qty >= 10 ? qty.toFixed(1) : qty.toFixed(2);
       const targetText = compress
         ? `TP ${targetDiff.toFixed(effectivePrecision)}${lpPipInfoTarget.isExness ? ` (${lpPipInfoTarget.pipsStr})` : ''} (${targetPct.toFixed(2)}%) · ${targetAmount}`
         : `Target: ${targetDiff.toFixed(effectivePrecision)}${lpPipInfoTarget.isExness ? ` (${lpPipInfoTarget.pipsStr})` : ''} (${targetPct.toFixed(2)}%), Amount: ${targetAmount}`;
       const stopText = compress
         ? `SL ${stopDiff.toFixed(effectivePrecision)}${lpPipInfoStop.isExness ? ` (${lpPipInfoStop.pipsStr})` : ''} (${stopPct.toFixed(2)}%) · ${stopAmount}`
         : `Stop: ${stopDiff.toFixed(effectivePrecision)}${lpPipInfoStop.isExness ? ` (${lpPipInfoStop.pipsStr})` : ''} (${stopPct.toFixed(2)}%), Amount: ${stopAmount}`;
-      const entryText = compress
-        ? `Qty: ${qty.toFixed(2)} · RR: ${rr.toFixed(2)}`
-        : `Qty: ${qty.toFixed(2)} Risk/Return: ${rr.toFixed(2)}`;
 
-      const pillH = compress ? 19 : 22;
-      const targetPillW = Math.max(150, Math.ceil(targetText.length * 6.6 + 18));
-      const stopPillW = Math.max(140, Math.ceil(stopText.length * 6.6 + 18));
-      const entryPillW = Math.max(140, Math.ceil(entryText.length * 6.8 + 18));
+      const openPnlText =
+        openPnl !== null
+          ? `Open PnL: ${openPnl > 0 ? '+' : ''}${openPnl.toFixed(effectivePrecision)}, Qty: ${qtyDisplay}`
+          : `Qty: ${qtyDisplay}`;
+      const entryLine2Text = `Risk/Return: ${rr.toFixed(2)}`;
+      const entryCompactText = compress
+        ? `Qty: ${qtyDisplay} · RR: ${rr.toFixed(2)}`
+        : `${openPnlText} · ${entryLine2Text}`;
+
+      const fontSizePx = compress ? 10 : 11;
+      const charW = compress ? 6.1 : 6.65;
+      const pillH = compress ? 20 : 22;
+      const targetPillW = Math.max(112, Math.round(targetText.length * charW + 18));
+      const stopPillW = Math.max(112, Math.round(stopText.length * charW + 18));
+
+      const useTwoLineEntry = !compress && Math.max(tZoneH, sZoneH) >= 44;
+      const entryPillH = useTwoLineEntry ? 34 : pillH;
+      const entryPillW = useTwoLineEntry
+        ? Math.max(120, Math.round(Math.max(openPnlText.length, entryLine2Text.length) * charW + 20))
+        : Math.max(112, Math.round(entryCompactText.length * charW + 18));
 
       const targetPillOnTop = targetY <= entryY;
       const targetPillY = targetPillOnTop ? tZoneTop - pillH - 4 : tZoneTop + tZoneH + 4;
       const stopPillOnBottom = stopY >= entryY;
       const stopPillY = stopPillOnBottom ? sZoneTop + sZoneH + 4 : sZoneTop - pillH - 4;
-      // Avoid Entry Risk/Reward pill colliding with Target pill when TP zone is narrow
-      const rawEntryPillY = targetPillOnTop ? entryY - pillH - 4 : entryY + 4;
+      // Place center pill right above entry line inside profit zone (Long) or right below (Short), matching TradingView
+      const preferredEntryY = targetPillOnTop ? entryY - entryPillH - 6 : entryY + 6;
+      const entryOverlapsTarget =
+        preferredEntryY < targetPillY + pillH + 3 && preferredEntryY + entryPillH > targetPillY - 3;
+      const entryOverlapsStop =
+        preferredEntryY < stopPillY + pillH + 3 && preferredEntryY + entryPillH > stopPillY - 3;
       const entryPillY =
-        Math.abs(rawEntryPillY - targetPillY) < pillH + 2
-          ? entryY - pillH * 0.5
-          : rawEntryPillY;
+        entryOverlapsTarget || entryOverlapsStop ? entryY - entryPillH / 2 : preferredEntryY;
+
       const showPositionStats = drawing.showStats ?? defaults.showStats ?? true;
+      const alwaysShowPositionStats = Boolean(drawing.alwaysShowStats ?? defaults.alwaysShowStats);
+      const isPositionInteractiveVisible = isDraft || isSelected || isHovered || isDraggingThis;
+      const shouldRenderPositionPills =
+        showPositionStats && (alwaysShowPositionStats || isPositionInteractiveVisible);
+
       const posInfoOpacity = Math.max(
         0.05,
         Math.min(1, drawing.infoOpacity ?? defaults.infoOpacity ?? 0.92),
       );
+      const entryPillBg =
+        openPnl !== null && Math.abs(openPnl) > 1e-9
+          ? openPnl > 0
+            ? targetBaseColor
+            : stopBaseColor
+          : '#787B86';
+      const pillTextColor = drawing.textColor || '#FFFFFF';
       const entryStrokeColor = hexToRgba(
-        drawing.color || '#F59E0B',
+        drawing.color || '#787B86',
         drawing.opacity ?? defaults.opacity ?? 1,
+      );
+
+      const renderPositionHandle = (
+        cx: number,
+        cy: number,
+        pointIdx: number,
+        keySuffix: string,
+        syncWidth = false,
+      ) => (
+        <circle
+          key={`anchor-${drawing.id}-${keySuffix}`}
+          data-testid={`drawing-anchor-${drawing.id}-${keySuffix}`}
+          cx={cx}
+          cy={cy}
+          r={isSelected ? 5 : 4.5}
+          fill="#FFFFFF"
+          stroke="#2962FF"
+          strokeWidth={1.8}
+          style={{
+            pointerEvents: isItemLocked || isDraft ? 'none' : 'all',
+            cursor: isItemLocked ? 'default' : syncWidth ? 'ew-resize' : 'grab',
+          }}
+          onMouseDown={(ev) => {
+            if (isItemLocked || isDraft) return;
+            ev.stopPropagation();
+            setSelectedDrawingId(drawing.id);
+            setDragAnchor(
+              syncWidth
+                ? { drawingId: drawing.id, pointIndex: pointIdx, syncPositionWidth: true }
+                : { drawingId: drawing.id, pointIndex: pointIdx },
+            );
+          }}
+        />
       );
 
       return (
@@ -1458,160 +1534,170 @@ export function renderBasicDrawing(
           {...selectHandlers}
           style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
         >
-          {/* Profit / Target zone */}
+          {/* Profit / Target zone (clean borderless TradingView translucent fill) */}
           <rect
             x={boxLeft}
             y={tZoneTop}
             width={boxW}
             height={tZoneH}
             fill={targetFill}
-            stroke={drawing.targetFillColor ?? '#089981'}
-            strokeOpacity={0.55}
-            strokeWidth={1}
+            stroke="none"
           />
-          {/* Loss / Stop zone */}
+          {/* Loss / Stop zone (clean borderless TradingView translucent fill) */}
           <rect
             x={boxLeft}
             y={sZoneTop}
             width={boxW}
             height={sZoneH}
             fill={stopFill}
-            stroke={drawing.stopFillColor ?? '#F23645'}
-            strokeOpacity={0.55}
-            strokeWidth={1}
+            stroke="none"
           />
-          {/* Entry dividing horizontal line */}
+          {/* Entry dividing horizontal line (crisp TradingView grey divider) */}
           <line
             x1={boxLeft}
             y1={entryY}
             x2={boxRight}
             y2={entryY}
             stroke={entryStrokeColor}
-            strokeWidth={effectiveStrokeW}
+            strokeWidth={Math.max(1, strokeWidth)}
             strokeDasharray={dash}
           />
 
-          {showPositionStats && (
+          {/* TradingView-style solid colored SL / TP / Entry pills — shown ONLY on hover/select/drag (or Always Show Stats) */}
+          {shouldRenderPositionPills && (
             <>
-              {/* Target badge */}
-              <g data-testid={`position-target-pill-${drawing.id}`} opacity={posInfoOpacity}>
+              {/* Target Pill (solid green background + crisp white text) */}
+              <g
+                data-testid={`position-target-pill-${drawing.id}`}
+                opacity={posInfoOpacity}
+                style={{ pointerEvents: 'none' }}
+              >
                 <rect
                   x={midX - targetPillW / 2}
                   y={targetPillY}
                   width={targetPillW}
                   height={pillH}
                   rx={4}
-                  fill={isLong ? 'rgba(13, 148, 136, 0.95)' : 'rgba(8, 153, 129, 0.95)'}
-                  stroke="#34D399"
-                  strokeWidth={1}
+                  ry={4}
+                  fill={targetBaseColor}
                 />
                 <text
                   x={midX}
-                  y={targetPillY + (compress ? 13 : 14.5)}
-                  fill="#FFFFFF"
-                  fontSize={compress ? 10 : 11}
+                  y={targetPillY + pillH / 2}
+                  fill={pillTextColor}
+                  fontSize={fontSizePx}
                   fontFamily="var(--font-ui)"
                   fontWeight={600}
                   textAnchor="middle"
+                  dominantBaseline="central"
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
                 >
                   {targetText}
                 </text>
               </g>
 
-              {/* Stop badge */}
-              <g data-testid={`position-stop-pill-${drawing.id}`} opacity={posInfoOpacity}>
+              {/* Stop Pill (solid red background + crisp white text) */}
+              <g
+                data-testid={`position-stop-pill-${drawing.id}`}
+                opacity={posInfoOpacity}
+                style={{ pointerEvents: 'none' }}
+              >
                 <rect
                   x={midX - stopPillW / 2}
                   y={stopPillY}
                   width={stopPillW}
                   height={pillH}
                   rx={4}
-                  fill="rgba(225, 29, 72, 0.95)"
-                  stroke="#FB7185"
-                  strokeWidth={1}
+                  ry={4}
+                  fill={stopBaseColor}
                 />
                 <text
                   x={midX}
-                  y={stopPillY + (compress ? 13 : 14.5)}
-                  fill="#FFFFFF"
-                  fontSize={compress ? 10 : 11}
+                  y={stopPillY + pillH / 2}
+                  fill={pillTextColor}
+                  fontSize={fontSizePx}
                   fontFamily="var(--font-ui)"
                   fontWeight={600}
                   textAnchor="middle"
+                  dominantBaseline="central"
+                  style={{ fontVariantNumeric: 'tabular-nums' }}
                 >
                   {stopText}
                 </text>
               </g>
 
-              {/* Entry Risk/Return badge */}
-              <g data-testid={`position-entry-pill-${drawing.id}`} opacity={posInfoOpacity}>
+              {/* Entry / Open PnL / Risk-Return Pill (solid dynamic background + crisp white text) */}
+              <g
+                data-testid={`position-entry-pill-${drawing.id}`}
+                opacity={posInfoOpacity}
+                style={{ pointerEvents: 'none' }}
+              >
                 <rect
                   x={midX - entryPillW / 2}
                   y={entryPillY}
                   width={entryPillW}
-                  height={pillH}
+                  height={entryPillH}
                   rx={4}
-                  fill="#F59E0B"
-                  stroke="#FDE68A"
-                  strokeWidth={1}
+                  ry={4}
+                  fill={entryPillBg}
                 />
-                <text
-                  x={midX}
-                  y={entryPillY + (compress ? 13 : 14.5)}
-                  fill="#111827"
-                  fontSize={compress ? 10 : 11}
-                  fontFamily="var(--font-ui)"
-                  fontWeight={600}
-                  textAnchor="middle"
-                >
-                  {entryText}
-                </text>
+                {useTwoLineEntry ? (
+                  <>
+                    <text
+                      x={midX}
+                      y={entryPillY + 11.5}
+                      fill={pillTextColor}
+                      fontSize={fontSizePx}
+                      fontFamily="var(--font-ui)"
+                      fontWeight={600}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      style={{ fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      {openPnlText}
+                    </text>
+                    <text
+                      x={midX}
+                      y={entryPillY + 24.5}
+                      fill={pillTextColor}
+                      fontSize={fontSizePx}
+                      fontFamily="var(--font-ui)"
+                      fontWeight={600}
+                      textAnchor="middle"
+                      dominantBaseline="central"
+                      style={{ fontVariantNumeric: 'tabular-nums' }}
+                    >
+                      {entryLine2Text}
+                    </text>
+                  </>
+                ) : (
+                  <text
+                    x={midX}
+                    y={entryPillY + entryPillH / 2}
+                    fill={pillTextColor}
+                    fontSize={fontSizePx}
+                    fontFamily="var(--font-ui)"
+                    fontWeight={600}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                    style={{ fontVariantNumeric: 'tabular-nums' }}
+                  >
+                    {entryCompactText}
+                  </text>
+                )}
               </g>
-            </>
-          )}
-
-          {drawing.showPriceLabel && (
-            <>
-              <text x={boxRight + 6} y={targetY + 4} fill={drawing.targetFillColor ?? '#089981'} fontSize={10} fontFamily="var(--font-ui)">
-                {pt1.price.toFixed(effectivePrecision)}
-              </text>
-              <text x={boxRight + 6} y={entryY + 4} fill="#F59E0B" fontSize={10} fontFamily="var(--font-ui)">
-                {pt0.price.toFixed(effectivePrecision)}
-              </text>
-              <text x={boxRight + 6} y={stopY + 4} fill={drawing.stopFillColor ?? '#F23645'} fontSize={10} fontFamily="var(--font-ui)">
-                {pt2.price.toFixed(effectivePrecision)}
-              </text>
             </>
           )}
 
           {drawing.showText && drawing.text?.trim() && renderOptionalLabel(boxLeft + 8, targetY + 18)}
 
-          {/* Resize handles: Entry start, Target price, Stop price, Right edge width */}
+          {/* Resize handles: TradingView white circles with #2962FF blue stroke (only on hover/select/drag) */}
           {showHandles && (
             <>
-              {renderHandle({ x: p0.x, y: entryY }, 0)}
-              {renderHandle({ x: boxLeft, y: targetY }, 1)}
-              {renderHandle({ x: boxLeft, y: stopY }, 2)}
-              <circle
-                key={`anchor-${drawing.id}-width`}
-                data-testid={`drawing-anchor-${drawing.id}-width`}
-                cx={boxRight}
-                cy={entryY}
-                r={isSelected ? 5.5 : 4.8}
-                fill="#FFFFFF"
-                stroke="#F59E0B"
-                strokeWidth={isSelected ? 2 : 1.8}
-                style={{
-                  pointerEvents: isItemLocked || isDraft ? 'none' : 'all',
-                  cursor: isItemLocked ? 'default' : 'ew-resize',
-                }}
-                onMouseDown={(ev) => {
-                  if (isItemLocked || isDraft) return;
-                  ev.stopPropagation();
-                  setSelectedDrawingId(drawing.id);
-                  setDragAnchor({ drawingId: drawing.id, pointIndex: 1, syncPositionWidth: true });
-                }}
-              />
+              {renderPositionHandle(p0.x, entryY, 0, '0')}
+              {renderPositionHandle(boxLeft, targetY, 1, '1')}
+              {renderPositionHandle(boxLeft, stopY, 2, '2')}
+              {renderPositionHandle(boxRight, entryY, 1, 'width', true)}
             </>
           )}
         </g>

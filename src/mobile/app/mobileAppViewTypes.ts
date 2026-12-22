@@ -7,9 +7,11 @@ import type {
   AlertSoundType,
   AlertSourceKind,
   CanonicalCandle,
+  ChartSettings,
   ChartType,
   CrosshairLegendData,
   IndicatorConfig,
+  IndicatorTemplate,
   IndicatorTypeId,
   PriceAlertCondition,
   PriceAlertItem,
@@ -52,6 +54,15 @@ export interface MobileAppViewContext {
   setDrawingsHidden: React.Dispatch<React.SetStateAction<boolean>>;
   indicators: IndicatorConfig[];
   setIndicators: React.Dispatch<React.SetStateAction<IndicatorConfig[]>>;
+  chartSettings: ChartSettings;
+  updateChartSettings: (partial: Partial<ChartSettings>) => void;
+  indicatorTemplates: IndicatorTemplate[];
+  activeIndicatorTemplateId: string | null;
+  handleSaveIndicatorTemplate: (name: string) => void;
+  handleApplyIndicatorTemplate: (templateId: string) => void;
+  handleToggleFavoriteIndicatorTemplate: (templateId: string) => void;
+  handleDeleteIndicatorTemplate: (templateId: string) => void;
+  activeExtrasCount: number;
   alerts: PriceAlertItem[];
   mobileFullscreen: boolean;
   isDesktopWeb: boolean;
@@ -132,8 +143,8 @@ export interface MobileAppViewContext {
   setChartTypeDropdownOpen: React.Dispatch<React.SetStateAction<boolean>>;
   indicatorsDropdownOpen: boolean;
   setIndicatorsDropdownOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  indicatorCatFilter: "ALL" | "ACTIVE" | "VolumeProfile" | "Trend" | "Momentum" | "Volatility" | "Volume";
-  setIndicatorCatFilter: React.Dispatch<React.SetStateAction<"ALL" | "ACTIVE" | "VolumeProfile" | "Trend" | "Momentum" | "Volatility" | "Volume">>;
+  indicatorCatFilter: "ALL" | "ACTIVE" | "Overlays" | "Templates" | "VolumeProfile" | "Trend" | "Momentum" | "Volatility" | "Volume";
+  setIndicatorCatFilter: React.Dispatch<React.SetStateAction<"ALL" | "ACTIVE" | "Overlays" | "Templates" | "VolumeProfile" | "Trend" | "Momentum" | "Volatility" | "Volume">>;
   catalogRefreshing: boolean;
   mobileCatalog: readonly MobileSymbolEntry[];
   activeTool: DrawingToolId;

@@ -1,14 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  AlertCircle,
   Bell,
   Calendar,
   CandlestickChart,
   Check,
   ChevronDown,
   GripHorizontal,
-  Info,
   Layers,
   Pencil,
   RotateCcw,
@@ -16,21 +14,14 @@ import {
   SlidersHorizontal,
   Trash2,
   TrendingUp,
-  Volume2,
   Wallet,
   X,
-  Zap,
 } from 'lucide-react';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../../chart-engine/chart-settings';
-import { playBigTradeChime } from '../../utils/bigTradesAudio';
 import { getChartSettingsTimezoneOptions } from '../../utils/timezones';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import type {
-  BigTradeLabelMode,
-  BigTradeShape,
-  BigTradeSideFilter,
-  BigTradeSizeMode,
   CanvasBackgroundType,
   ChartButtonsVisibility,
   ChartLineStyleId,
@@ -53,7 +44,6 @@ type SettingsSectionId =
   | 'line-break'
   | 'range-bars'
   | 'point-and-figure'
-  | 'big-trades'
   | 'status-line'
   | 'scales'
   | 'canvas'
@@ -74,7 +64,6 @@ const NAV_SECTIONS: ReadonlyArray<NavSectionMeta> = [
   { id: 'line-break', label: 'Line Break', testId: 'settings-nav-line-break', icon: <SlidersHorizontal size={15} /> },
   { id: 'range-bars', label: 'Range', testId: 'settings-nav-range-bars', icon: <SlidersHorizontal size={15} /> },
   { id: 'point-and-figure', label: 'Point & Figure', testId: 'settings-nav-point-and-figure', icon: <SlidersHorizontal size={15} /> },
-  { id: 'big-trades', label: 'Big Trades', testId: 'settings-nav-big-trades', icon: <Zap size={15} /> },
   { id: 'status-line', label: 'Status line', testId: 'settings-nav-status-line', icon: <Activity size={15} /> },
   { id: 'scales', label: 'Scales and lines', testId: 'settings-nav-scales', icon: <SlidersHorizontal size={15} /> },
   { id: 'canvas', label: 'Canvas', testId: 'settings-nav-canvas', icon: <Layers size={15} /> },
@@ -212,26 +201,6 @@ const SECTION_DEFAULT_KEYS: Record<SettingsSectionId, ReadonlyArray<keyof ChartS
     'pnfSource',
     'bullishColor',
     'bearishColor',
-  ],
-  'big-trades': [
-    'showLargeOrderBubbles',
-    'largeOrderBubblesHidden',
-    'bigTradesSideFilter',
-    'bigTradesMinQty',
-    'bigTradesMaxQty',
-    'bigTradesMinNotional',
-    'bigTradesAggregationMs',
-    'bigTradesLookbackDays',
-    'bigTradesShape',
-    'bigTradesSizeMode',
-    'bigTradesLabelMode',
-    'bigTradesMinRadius',
-    'bigTradesMaxRadius',
-    'bigTradesWhaleHighlight',
-    'bigTradesBuyColor',
-    'bigTradesSellColor',
-    'bigTradesOpacity',
-    'bigTradesAudioAlert',
   ],
   'status-line': [
     'statusShowSymbol',
@@ -652,6 +621,9 @@ export const ChartSettingsModal: React.FC = () => {
   const setActiveTimeframe = useAppStore((s) => s.setActiveTimeframe);
   const paperAccount = useAppStore((s) => s.paperAccount);
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
+  const alerts = useAppStore((s) => s.alerts);
+  const setRightDockTab = useAppStore((s) => s.setRightDockTab);
+  const setWorkspaceLayout = useAppStore((s) => s.setWorkspaceLayout);
 
   const [activeSection, setActiveSection] = useState<SettingsSectionId>('symbol');
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -686,12 +658,11 @@ export const ChartSettingsModal: React.FC = () => {
       setPendingOverwriteConfirm(null);
       setRenamingId(null);
       setDragOffset({ x: 0, y: 0 });
-      const normalizedSection = settingsModalSection === 'orderflow' ? 'big-trades' : settingsModalSection;
       if (
-        normalizedSection &&
-        NAV_SECTIONS.some((sec) => sec.id === normalizedSection)
+        settingsModalSection &&
+        NAV_SECTIONS.some((sec) => sec.id === settingsModalSection)
       ) {
-        setActiveSection(normalizedSection as SettingsSectionId);
+        setActiveSection(settingsModalSection as SettingsSectionId);
       } else if (
         activeChartType === 'renko' ||
         activeChartType === 'line-break' ||
@@ -1530,224 +1501,6 @@ export const ChartSettingsModal: React.FC = () => {
               </div>
             )}
 
-            {/* 1F. BIG TRADES (ATAS Institutional Big Trades & Whale Prints) */}
-            {activeSection === 'big-trades' && (
-              <div data-testid="settings-section-big-trades" className="tv-settings-group">
-                <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Big Trades &amp; Whale Filter</div>
-                  <SettingToggleRow
-                    label="Show Big Trades on Chart"
-                    checked={Boolean(chartSettings.showLargeOrderBubbles)}
-                    onChange={(v) =>
-                      applyAndPersist({ showLargeOrderBubbles: v, largeOrderBubblesHidden: false })
-                    }
-                    testId="setting-bigtrades-enabled"
-                  />
-                  <SettingSelectRow
-                    label="Trade Side Filter"
-                    value={chartSettings.bigTradesSideFilter ?? 'ALL'}
-                    testId="setting-bigtrades-side-filter"
-                    options={[
-                      { value: 'ALL', label: 'Both (Buy & Sell)' },
-                      { value: 'BUY', label: 'Aggressive Buys Only' },
-                      { value: 'SELL', label: 'Aggressive Sells Only' },
-                    ]}
-                    onChange={(val) =>
-                      applyAndPersist({ bigTradesSideFilter: val as BigTradeSideFilter })
-                    }
-                  />
-                  <div className="tv-setting-row">
-                    <span>Min Quantity (0 = Auto Adaptive)</span>
-                    <RenkoNumericInput
-                      value={chartSettings.bigTradesMinQty ?? 0}
-                      testId="setting-bigtrades-min-qty"
-                      ariaLabel="Big Trades Min Quantity"
-                      allowDecimal
-                      commitOnBlurOnly
-                      min={0}
-                      onCommit={(v) => applyAndPersist({ bigTradesMinQty: Math.max(0, v) })}
-                    />
-                  </div>
-                  <div className="tv-setting-row">
-                    <span>Max Quantity (0 = Unlimited)</span>
-                    <RenkoNumericInput
-                      value={chartSettings.bigTradesMaxQty ?? 0}
-                      testId="setting-bigtrades-max-qty"
-                      ariaLabel="Big Trades Max Quantity"
-                      allowDecimal
-                      commitOnBlurOnly
-                      min={0}
-                      onCommit={(v) => applyAndPersist({ bigTradesMaxQty: Math.max(0, v) })}
-                    />
-                  </div>
-                  <div className="tv-setting-row">
-                    <span>Min Notional Value (0 = Auto)</span>
-                    <RenkoNumericInput
-                      value={chartSettings.bigTradesMinNotional ?? 0}
-                      testId="setting-bigtrades-min-notional"
-                      ariaLabel="Big Trades Min Notional"
-                      commitOnBlurOnly
-                      min={0}
-                      onCommit={(v) => applyAndPersist({ bigTradesMinNotional: Math.max(0, Math.round(v)) })}
-                    />
-                  </div>
-                  <SettingSelectRow
-                    label="Split-Order Aggregation Window"
-                    value={String(chartSettings.bigTradesAggregationMs ?? 0)}
-                    testId="setting-bigtrades-agg-ms"
-                    options={[
-                      { value: '0', label: 'Auto (15s on Auto / Off on Manual)' },
-                      { value: '150', label: '150 ms (HFT Sweep)' },
-                      { value: '500', label: '500 ms (Algo Split)' },
-                      { value: '1000', label: '1 Second' },
-                      { value: '5000', label: '5 Seconds' },
-                      { value: '15000', label: '15 Seconds' },
-                    ]}
-                    onChange={(val) => applyAndPersist({ bigTradesAggregationMs: Number(val) })}
-                  />
-                  <SettingSelectRow
-                    label="Historical Lookback"
-                    value={String(chartSettings.bigTradesLookbackDays ?? 30)}
-                    testId="setting-bigtrades-lookback-days"
-                    options={[
-                      { value: '30', label: '30 Days' },
-                      { value: '60', label: '60 Days' },
-                      { value: '90', label: '90 Days' },
-                      { value: '180', label: '180 Days' },
-                    ]}
-                    onChange={(val) => applyAndPersist({ bigTradesLookbackDays: Number(val) })}
-                  />
-                </div>
-
-                <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Visual Style &amp; Alerts</div>
-                  <SettingSelectRow
-                    label="Marker Shape"
-                    value={chartSettings.bigTradesShape ?? 'circle'}
-                    testId="setting-bigtrades-shape"
-                    options={[
-                      { value: 'circle', label: 'Circle / 3D Sphere' },
-                      { value: 'square', label: 'Square / Box' },
-                      { value: 'diamond', label: 'Diamond (Whale)' },
-                      { value: 'triangle', label: 'Directional Triangle (▲ / ▼)' },
-                    ]}
-                    onChange={(val) => applyAndPersist({ bigTradesShape: val as BigTradeShape })}
-                  />
-                  <SettingSelectRow
-                    label="Bubble Scaling Mode"
-                    value={chartSettings.bigTradesSizeMode ?? 'proportional'}
-                    testId="setting-bigtrades-size-mode"
-                    options={[
-                      { value: 'proportional', label: 'Proportional to Size' },
-                      { value: 'fixed', label: 'Fixed Uniform Size' },
-                    ]}
-                    onChange={(val) => applyAndPersist({ bigTradesSizeMode: val as BigTradeSizeMode })}
-                  />
-                  <div className="tv-setting-row">
-                    <span>Radius Range (Min / Max px)</span>
-                    <div className="tv-setting-controls" style={{ gap: 6 }}>
-                      <RenkoNumericInput
-                        value={chartSettings.bigTradesMinRadius ?? 10}
-                        testId="setting-bigtrades-min-radius"
-                        ariaLabel="Big Trades Min Radius"
-                        min={6}
-                        max={20}
-                        onCommit={(v) => applyAndPersist({ bigTradesMinRadius: Math.round(v) })}
-                      />
-                      <span style={{ opacity: 0.6 }}>–</span>
-                      <RenkoNumericInput
-                        value={chartSettings.bigTradesMaxRadius ?? 20}
-                        testId="setting-bigtrades-max-radius"
-                        ariaLabel="Big Trades Max Radius"
-                        min={10}
-                        max={36}
-                        onCommit={(v) => applyAndPersist({ bigTradesMaxRadius: Math.round(v) })}
-                      />
-                    </div>
-                  </div>
-                  <SettingSelectRow
-                    label="Text Label Inside Marker"
-                    value={chartSettings.bigTradesLabelMode ?? 'qty'}
-                    testId="setting-bigtrades-label-mode"
-                    options={[
-                      { value: 'qty', label: 'Quantity (e.g. 2.5K)' },
-                      { value: 'notional', label: 'Notional Value (e.g. $120K)' },
-                      { value: 'both', label: 'Qty · Notional' },
-                      { value: 'none', label: 'Hidden (Clean Glyph)' },
-                    ]}
-                    onChange={(val) => applyAndPersist({ bigTradesLabelMode: val as BigTradeLabelMode })}
-                  />
-                  <div className="tv-setting-row">
-                    <span>Buy / Sell Colors</span>
-                    <div className="tv-setting-controls">
-                      <TradingViewColorPicker
-                        color={chartSettings.bigTradesBuyColor ?? '#22C55E'}
-                        showOpacity={false}
-                        testId="setting-bigtrades-buy-color"
-                        ariaLabel="Big Trades Buy Color"
-                        onApply={(hex) => applyAndPersist({ bigTradesBuyColor: hex })}
-                      />
-                      <TradingViewColorPicker
-                        color={chartSettings.bigTradesSellColor ?? '#EF4444'}
-                        showOpacity={false}
-                        testId="setting-bigtrades-sell-color"
-                        ariaLabel="Big Trades Sell Color"
-                        onApply={(hex) => applyAndPersist({ bigTradesSellColor: hex })}
-                      />
-                    </div>
-                  </div>
-                  <div className="tv-setting-row">
-                    <span>Opacity ({Math.round((chartSettings.bigTradesOpacity ?? 1) * 100)}%)</span>
-                    <input
-                      type="range"
-                      data-testid="setting-bigtrades-opacity"
-                      min={0.15}
-                      max={1}
-                      step={0.05}
-                      value={chartSettings.bigTradesOpacity ?? 1}
-                      onChange={(e) => applyAndPersist({ bigTradesOpacity: Number(e.target.value) })}
-                      style={{ width: 130 }}
-                    />
-                  </div>
-                  <SettingToggleRow
-                    label="Highlight Ultra-Whale Prints (Gold Halo)"
-                    checked={chartSettings.bigTradesWhaleHighlight !== false}
-                    onChange={(v) => applyAndPersist({ bigTradesWhaleHighlight: v })}
-                    testId="setting-bigtrades-whale-highlight"
-                  />
-                  <SettingToggleRow
-                    label="Live Audio Alert Chime"
-                    checked={Boolean(chartSettings.bigTradesAudioAlert)}
-                    onChange={(v) => applyAndPersist({ bigTradesAudioAlert: v })}
-                    testId="setting-bigtrades-audio-alert"
-                  >
-                    <button
-                      type="button"
-                      className="tv-setting-btn"
-                      data-testid="setting-bigtrades-test-chime"
-                      title="Test Big Trade Alert Sound"
-                      onClick={() => playBigTradeChime('BUY', true, { force: true })}
-                      style={{
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 4,
-                        padding: '3px 8px',
-                        fontSize: 11,
-                        borderRadius: 4,
-                        border: '1px solid var(--color-border, #363c4e)',
-                        background: 'var(--color-bg-secondary, #1e222d)',
-                        color: 'var(--color-text-primary, #d1d4dc)',
-                        cursor: 'pointer',
-                      }}
-                    >
-                      <Volume2 size={12} />
-                      <span>Test</span>
-                    </button>
-                  </SettingToggleRow>
-                </div>
-              </div>
-            )}
-
             {/* 2. STATUS LINE */}
             {activeSection === 'status-line' && (
               <div data-testid="settings-section-status-line" className="tv-settings-group">
@@ -1854,11 +1607,10 @@ export const ChartSettingsModal: React.FC = () => {
                   />
                   <SettingToggleRow
                     label="Bid/Ask values"
-                    checked={false}
-                    disabled
-                    onChange={() => {}}
+                    checked={Boolean(chartSettings.statusShowBidAsk)}
+                    onChange={(v) => applyAndPersist({ statusShowBidAsk: v })}
                     testId="setting-status-bid-ask"
-                    hint="No L1 quote feed connected"
+                    hint="Shown in status line when live L1 Bid/Ask is available"
                   />
                 </div>
               </div>
@@ -1930,13 +1682,13 @@ export const ChartSettingsModal: React.FC = () => {
                         type="number"
                         className="tv-setting-input narrow"
                         data-testid="setting-scale-margin-top"
-                        min={0}
-                        max={40}
+                        min={1}
+                        max={35}
                         step={1}
                         value={Math.round(chartSettings.scaleMarginTop * 100)}
                         onChange={(e) =>
                           applyAndPersist({
-                            scaleMarginTop: Math.max(0, Math.min(0.4, Number(e.target.value) / 100)),
+                            scaleMarginTop: Math.max(0.01, Math.min(0.35, Number(e.target.value) / 100)),
                           })
                         }
                       />
@@ -1944,13 +1696,13 @@ export const ChartSettingsModal: React.FC = () => {
                         type="number"
                         className="tv-setting-input narrow"
                         data-testid="setting-scale-margin-bottom"
-                        min={0}
-                        max={40}
+                        min={1}
+                        max={35}
                         step={1}
                         value={Math.round(chartSettings.scaleMarginBottom * 100)}
                         onChange={(e) =>
                           applyAndPersist({
-                            scaleMarginBottom: Math.max(0, Math.min(0.4, Number(e.target.value) / 100)),
+                            scaleMarginBottom: Math.max(0.01, Math.min(0.35, Number(e.target.value) / 100)),
                           })
                         }
                       />
@@ -2170,13 +1922,6 @@ export const ChartSettingsModal: React.FC = () => {
                       ))}
                     </select>
                   </SettingToggleRow>
-                  <SettingSelectRow
-                    label="Timezone"
-                    value={chartSettings.timezone}
-                    testId="setting-scales-timezone"
-                    options={TIMEZONE_OPTIONS}
-                    onChange={(val) => applyAndPersist({ timezone: val as ChartTimezoneId })}
-                  />
                 </div>
 
                 <div className="tv-settings-group">
@@ -2539,8 +2284,8 @@ export const ChartSettingsModal: React.FC = () => {
                       </span>
                     </div>
                     <div style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4, marginBottom: 8 }}>
-                      Balance: <strong>${paperAccount.balance.toLocaleString('en-US', { minimumFractionDigits: 2 })} USD</strong>
-                      {' · '}Equity: <strong>${paperAccount.equity.toLocaleString('en-US', { minimumFractionDigits: 2 })} USD</strong>.
+                      Balance: <strong>{paperAccount.currency === 'INR' ? '₹' : '$'}{paperAccount.balance.toLocaleString('en-US', { minimumFractionDigits: 2 })} {paperAccount.currency || 'USD'}</strong>
+                      {' · '}Equity: <strong>{paperAccount.currency === 'INR' ? '₹' : '$'}{paperAccount.equity.toLocaleString('en-US', { minimumFractionDigits: 2 })} {paperAccount.currency || 'USD'}</strong>.
                       The checkboxes below directly control the visibility of instant buy/sell buttons, position lines, working orders, stop-loss / take-profit labels, and execution markers on your chart.
                     </div>
                     <div style={{ display: 'flex', gap: 8 }}>
@@ -2592,7 +2337,9 @@ export const ChartSettingsModal: React.FC = () => {
                     label="Executed trades"
                     checked={chartSettings.tradingShowExecutedTrades}
                     onChange={(v) => {
-                      useAppStore.getState().setHistoricalTradeLevelsVisible(v);
+                      useAppStore
+                        .getState()
+                        .setHistoricalTradeLevelsVisible(v || chartSettings.tradingShowExecutionMarkers);
                       applyAndPersist({ tradingShowExecutedTrades: v });
                     }}
                     testId="setting-trading-executed"
@@ -2653,7 +2400,9 @@ export const ChartSettingsModal: React.FC = () => {
                     label="Execution markers"
                     checked={chartSettings.tradingShowExecutionMarkers}
                     onChange={(v) => {
-                      useAppStore.getState().setHistoricalTradeLevelsVisible(v);
+                      useAppStore
+                        .getState()
+                        .setHistoricalTradeLevelsVisible(v || chartSettings.tradingShowExecutedTrades);
                       applyAndPersist({ tradingShowExecutionMarkers: v });
                     }}
                     testId="setting-trading-exec-markers"
@@ -2663,14 +2412,61 @@ export const ChartSettingsModal: React.FC = () => {
             )}
 
             {/* 6. ALERTS */}
-            {activeSection === 'alerts' && (
+            {activeSection === 'alerts' && (() => {
+              const activeAlertCount = alerts.filter((a) => a.status === 'ACTIVE').length;
+              return (
               <div data-testid="settings-section-alerts" className="tv-settings-group">
-                <div className="tv-settings-banner" data-testid="alerts-engine-banner">
-                  <Info size={16} style={{ flexShrink: 0, marginTop: 1 }} />
-                  <div>
-                    <strong>Alert Engine Not Connected:</strong> No local or server-side price alert
-                    evaluator is active yet. Alert chart preferences are persisted per user without
-                    generating synthetic alert triggers.
+                <div
+                  className="tv-settings-banner"
+                  data-testid="alerts-engine-banner"
+                  style={{
+                    background: 'rgba(245, 158, 11, 0.08)',
+                    borderColor: 'rgba(245, 158, 11, 0.35)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Bell size={16} color="#F59E0B" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                      <strong style={{ fontSize: '12px' }}>Price Alerts Engine Active</strong>
+                      <span
+                        style={{
+                          fontSize: '9.5px',
+                          background: 'rgba(245, 158, 11, 0.16)',
+                          color: '#F59E0B',
+                          border: '1px solid rgba(245, 158, 11, 0.35)',
+                          padding: '1px 5px',
+                          borderRadius: '3px',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {activeAlertCount} ACTIVE
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4, marginBottom: 8 }}>
+                      Controls live chart alert lines, markers, labels, triggered candle markers, and popup notifications for your price &amp; drawing alerts.
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="alerts-settings-open-panel-btn"
+                      onClick={() => {
+                        setRightDockTab('alerts');
+                        setWorkspaceLayout({ watchlistCollapsed: false });
+                        setSettingsModalOpen(false);
+                      }}
+                      style={{
+                        background: '#2962ff',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        padding: '4px 10px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Open Alerts Panel
+                    </button>
                   </div>
                 </div>
 
@@ -2745,17 +2541,65 @@ export const ChartSettingsModal: React.FC = () => {
                   />
                 </div>
               </div>
-            )}
+              );
+            })()}
 
             {/* 7. EVENTS */}
             {activeSection === 'events' && (
               <div data-testid="settings-section-events" className="tv-settings-group">
-                <div className="tv-settings-banner warn" data-testid="events-provider-banner">
-                  <AlertCircle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
-                  <div>
-                    <strong>Event Provider Not Connected:</strong> Neither {providerLabel} nor any
-                    economic/corporate-action feed is connected. Insiderview will never draw fake
-                    earnings, dividend, split, or economic markers.
+                <div
+                  className="tv-settings-banner"
+                  data-testid="events-provider-banner"
+                  style={{
+                    background: 'rgba(242, 54, 69, 0.08)',
+                    borderColor: 'rgba(242, 54, 69, 0.32)',
+                    color: 'var(--text-primary)',
+                  }}
+                >
+                  <Calendar size={16} color="#F23645" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <div style={{ flex: 1 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                      <strong style={{ fontSize: '12px' }}>Economic Calendar Connected</strong>
+                      <span
+                        style={{
+                          fontSize: '9.5px',
+                          background: 'rgba(8, 153, 129, 0.16)',
+                          color: '#089981',
+                          border: '1px solid rgba(8, 153, 129, 0.35)',
+                          padding: '1px 5px',
+                          borderRadius: '3px',
+                          fontWeight: 600,
+                        }}
+                      >
+                        CPI · NFP · FOMC · RBI
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '11px', color: 'var(--text-secondary)', lineHeight: 1.4, marginBottom: 8 }}>
+                      Live economic events &amp; official central-bank catalysts are plotted directly on your chart timeline. Corporate actions (earnings, dividends, splits) are unavailable for {providerLabel} spot/perp/forex feeds.
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="events-settings-open-news-btn"
+                      onClick={() => {
+                        if (!chartSettings.eventsShowEconomic) {
+                          applyAndPersist({ eventsShowEconomic: true, economicNewsHidden: false });
+                        }
+                        setSettingsModalOpen(false);
+                        window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
+                      }}
+                      style={{
+                        background: '#2962ff',
+                        color: '#ffffff',
+                        border: 'none',
+                        borderRadius: '4px',
+                        padding: '4px 10px',
+                        fontSize: '11px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Configure News Filters &amp; Schedule
+                    </button>
                   </div>
                 </div>
 
@@ -2764,13 +2608,19 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Economic events"
                     checked={chartSettings.eventsShowEconomic}
-                    onChange={(v) => applyAndPersist({ eventsShowEconomic: v })}
+                    onChange={(v) =>
+                      applyAndPersist({
+                        eventsShowEconomic: v,
+                        ...(v ? { economicNewsHidden: false } : {}),
+                      })
+                    }
                     testId="setting-events-economic"
-                    hint="Provider unavailable"
+                    hint="Live macro calendar + FOMC / CPI / NFP / RBI"
                   />
                   <SettingToggleRow
                     label="Earnings"
                     checked={chartSettings.eventsShowEarnings}
+                    disabled
                     onChange={(v) => applyAndPersist({ eventsShowEarnings: v })}
                     testId="setting-events-earnings"
                     hint="Not supported for crypto/forex"
@@ -2778,6 +2628,7 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Dividends"
                     checked={chartSettings.eventsShowDividends}
+                    disabled
                     onChange={(v) => applyAndPersist({ eventsShowDividends: v })}
                     testId="setting-events-dividends"
                     hint="Not supported for crypto/forex"
@@ -2785,15 +2636,10 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Splits"
                     checked={chartSettings.eventsShowSplits}
+                    disabled
                     onChange={(v) => applyAndPersist({ eventsShowSplits: v })}
                     testId="setting-events-splits"
                     hint="Not supported for crypto/forex"
-                  />
-                  <SettingToggleRow
-                    label="Other supported instrument events"
-                    checked={chartSettings.eventsShowOther}
-                    onChange={(v) => applyAndPersist({ eventsShowOther: v })}
-                    testId="setting-events-other"
                   />
                 </div>
 
@@ -2802,12 +2648,14 @@ export const ChartSettingsModal: React.FC = () => {
                   <SettingToggleRow
                     label="Event markers visibility"
                     checked={chartSettings.eventsMarkersVisible}
+                    disabled={!chartSettings.eventsShowEconomic}
                     onChange={(v) => applyAndPersist({ eventsMarkersVisible: v })}
                     testId="setting-events-markers"
                   />
                   <SettingToggleRow
                     label="Event labels"
                     checked={chartSettings.eventsLabelsVisible}
+                    disabled={!chartSettings.eventsShowEconomic || !chartSettings.eventsMarkersVisible}
                     onChange={(v) => applyAndPersist({ eventsLabelsVisible: v })}
                     testId="setting-events-labels"
                   />
@@ -2817,6 +2665,7 @@ export const ChartSettingsModal: React.FC = () => {
                       <TradingViewColorPicker
                         color={chartSettings.eventsColor}
                         showOpacity={false}
+                        disabled={!chartSettings.eventsShowEconomic}
                         testId="setting-events-color"
                         ariaLabel="Event marker color"
                         onApply={(hex) => applyAndPersist({ eventsColor: hex })}

@@ -98,7 +98,7 @@ export class MobileErrorBoundary extends React.Component<
           justifyContent: 'center',
           padding: 20,
           boxSizing: 'border-box',
-          fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+          fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
         }}
       >
         <div

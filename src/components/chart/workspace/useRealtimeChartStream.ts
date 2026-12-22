@@ -26,8 +26,7 @@ import { rendererFrameCapController } from '../../../utils/frameRateLimiter';
 import { buildQuoteTickerSnapshot } from '../../../utils/live-price';
 import type { FootprintCanvasHandle } from '../FootprintCanvasOverlay';
 import type { OrderflowMarkersCanvasHandle } from '../OrderflowMarkersCanvasOverlay';
-import type { VolumeBubblesOverlayHandle } from '../VolumeBubblesOverlay';
-import { isForexInstrument } from '../../../chart-engine/volume-bubbles';
+import { isForexInstrument } from '../../../utils/orderflowTarget';
 import type { ChartViewportSvgHostHandle } from '../ChartViewportSvgHost';
 import type { AppState } from '../../../store/types';
 import type { FootprintMetaState } from './drawingRenderTypes';
@@ -52,7 +51,6 @@ export interface UseRealtimeChartStreamParams {
   footprintSummaryTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
   lastLiveFootprintSyncMsRef: React.MutableRefObject<number>;
   orderflowMarkersOverlayRef: React.MutableRefObject<OrderflowMarkersCanvasHandle | null>;
-  volumeBubblesOverlayRef: React.MutableRefObject<VolumeBubblesOverlayHandle | null>;
   svgViewportHostRef: React.MutableRefObject<ChartViewportSvgHostHandle | null>;
   activeSeriesKeyRef: React.MutableRefObject<string>;
   drawingsRef: React.MutableRefObject<ChartDrawingObject[]>;
@@ -86,7 +84,6 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
     footprintSummaryTimerRef,
     lastLiveFootprintSyncMsRef,
     orderflowMarkersOverlayRef,
-    volumeBubblesOverlayRef,
     svgViewportHostRef,
     activeSeriesKeyRef,
     drawingsRef,
@@ -188,14 +185,13 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             const st = useAppStore.getState();
             setCandlesAndGaps(rec.candles, st.dataGaps, st.candleCoverage, null);
           }
-          const isForexForBubbles = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
+          const isForex = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
           const ofmRec = useAppStore.getState().orderflowMarkersSettings;
           const wantsOrderflowMarkersRec =
-            Boolean(ofmRec?.divergenceMarkersEnabled) && !isForexForBubbles;
+            Boolean(ofmRec?.divergenceMarkersEnabled) && !isForex;
           const needsFootprintClusters =
             isTradeFootprintActive ||
             isOrderflowBarFootprintActiveRef.current ||
-            (Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) && !isForexForBubbles) ||
             wantsOrderflowMarkersRec ||
             drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
           if (isMatch && needsFootprintClusters) {
@@ -644,13 +640,10 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
               String(fpEvent?.symbol || '').toUpperCase() === selectedSymbol.toUpperCase()));
 
         const hasDeltaProfile = drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
-        const isForexForBubbles = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
-        const showVolumeBubbles =
-          Boolean(useAppStore.getState().chartSettings.showLargeOrderBubbles) && !isForexForBubbles;
         const ofm = useAppStore.getState().orderflowMarkersSettings;
         const wantsOrderflowMarkersFp = Boolean(ofm?.divergenceMarkersEnabled);
         const wantsLiveFp = isTradeFootprintActive || isOrderflowBarFootprintActiveRef.current;
-        if ((wantsLiveFp || hasDeltaProfile || showVolumeBubbles || wantsOrderflowMarkersFp) && isActiveFpMatch && fpEvent?.candle) {
+        if ((wantsLiveFp || hasDeltaProfile || wantsOrderflowMarkersFp) && isActiveFpMatch && fpEvent?.candle) {
           historicalDataManager.applyLiveFootprint(eventInstId, eventTf, fpEvent);
           const merged = mergeLiveFootprintUpdate(footprintCandlesMapRef.current, fpEvent, {
             expectedInstrumentId: effectiveInstrumentId,
@@ -668,12 +661,11 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             } else if (isTradeFootprintActive) {
               footprintOverlayRef.current?.applyLiveUpdate(fpEvent);
             }
-            if (hasDeltaProfile || showVolumeBubbles || wantsOrderflowMarkersFp) {
+            if (hasDeltaProfile || wantsOrderflowMarkersFp) {
               const now = Date.now();
               if (now - lastSvgTickTimeRef.current >= 80) {
                 lastSvgTickTimeRef.current = now;
                 svgViewportHostRef.current?.syncNow(false);
-                volumeBubblesOverlayRef.current?.syncNow(false);
                 orderflowMarkersOverlayRef.current?.requestDraw();
               }
             }

@@ -5,12 +5,20 @@ import {
   DEFAULT_FRVP_SETTINGS,
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   DEFAULT_SVP_SETTINGS,
+  DEFAULT_PVP_SETTINGS,
   DEFAULT_AVP_SETTINGS,
   DEFAULT_VOLUME_PROFILE_VISIBILITY,
+  type PeriodicVolumeProfileBoundary,
+  type PeriodicVolumeProfilePeriod,
   type VolumeProfileRowsLayout,
   type VolumeProfileSettings,
   type VolumeProfileVolumeMode,
 } from '../../types/market';
+import {
+  formatPeriodicPeriodLabel,
+  getPeriodDurationMinutes,
+  getTimeframeDurationMinutes,
+} from '../../utils/periodicVolumeProfile';
 import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
 
 type FRVPTabId = 'inputs' | 'style' | 'coordinates' | 'visibility';
@@ -21,15 +29,18 @@ export const FRVPSettingsModal: React.FC = () => {
   const vrvpSettings = useAppStore((s) => s.volumeProfileSettings);
   const frvpSettings = useAppStore((s) => s.frvpSettings);
   const svpSettings = useAppStore((s) => s.svpSettings);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
   const avpSettings = useAppStore((s) => s.avpSettings);
   const updateVolumeProfileSettings = useAppStore((s) => s.updateVolumeProfileSettings);
   const updateFRVPSettings = useAppStore((s) => s.updateFRVPSettings);
   const updateSVPSettings = useAppStore((s) => s.updateSVPSettings);
+  const updatePVPSettings = useAppStore((s) => s.updatePVPSettings);
   const updateAVPSettings = useAppStore((s) => s.updateAVPSettings);
   const closeFRVPSettingsModal = useAppStore((s) => s.closeFRVPSettingsModal);
   const selectedDrawingId = useAppStore((s) => s.selectedDrawingId);
   const drawings = useAppStore((s) => s.drawings);
   const candles = useAppStore((s) => s.candles);
+  const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const updateDrawing = useAppStore((s) => s.updateDrawing);
 
   const selectedFrvp =
@@ -43,9 +54,11 @@ export const FRVPSettingsModal: React.FC = () => {
       ? vrvpSettings
       : target === 'svp'
         ? svpSettings
-        : target === 'avp'
-          ? avpSettings
-          : frvpSettings;
+        : target === 'pvp'
+          ? pvpSettings
+          : target === 'avp'
+            ? avpSettings
+            : frvpSettings;
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
 
@@ -145,9 +158,11 @@ export const FRVPSettingsModal: React.FC = () => {
           ? DEFAULT_VOLUME_PROFILE_SETTINGS
           : target === 'svp'
             ? DEFAULT_SVP_SETTINGS
-            : target === 'avp'
-              ? DEFAULT_AVP_SETTINGS
-              : DEFAULT_FRVP_SETTINGS;
+            : target === 'pvp'
+              ? DEFAULT_PVP_SETTINGS
+              : target === 'avp'
+                ? DEFAULT_AVP_SETTINGS
+                : DEFAULT_FRVP_SETTINGS;
       setDraft({
         ...defaultSet,
         ...activeSettings,
@@ -181,6 +196,8 @@ export const FRVPSettingsModal: React.FC = () => {
       updateVolumeProfileSettings(draft);
     } else if (target === 'svp') {
       updateSVPSettings(draft);
+    } else if (target === 'pvp') {
+      updatePVPSettings(draft);
     } else if (target === 'avp') {
       updateAVPSettings(draft);
       if (selectedAvp && selectedAvp.points.length >= 1 && candles.length > 0) {
@@ -211,11 +228,14 @@ export const FRVPSettingsModal: React.FC = () => {
         ? DEFAULT_VOLUME_PROFILE_SETTINGS
         : target === 'svp'
           ? DEFAULT_SVP_SETTINGS
-          : target === 'avp'
-            ? DEFAULT_AVP_SETTINGS
-            : DEFAULT_FRVP_SETTINGS;
+          : target === 'pvp'
+            ? DEFAULT_PVP_SETTINGS
+            : target === 'avp'
+              ? DEFAULT_AVP_SETTINGS
+              : DEFAULT_FRVP_SETTINGS;
     setDraft({
       ...defaultSet,
+      enabled: draft.enabled,
       hidden: draft.hidden,
       coordinateBar1: draft.coordinateBar1,
       coordinateBar2: draft.coordinateBar2,
@@ -293,9 +313,11 @@ export const FRVPSettingsModal: React.FC = () => {
               ? 'Visible Range Volume Profile'
               : target === 'svp'
                 ? 'Session Volume Profile'
-                : target === 'avp'
-                  ? 'Anchored Volume Profile'
-                  : 'FRVP'}
+                : target === 'pvp'
+                  ? 'Periodic Volume Profile'
+                  : target === 'avp'
+                    ? 'Anchored Volume Profile'
+                    : 'FRVP'}
           </span>
           <button
             type="button"
@@ -325,12 +347,18 @@ export const FRVPSettingsModal: React.FC = () => {
           }}
         >
           {(
-            [
-              { id: 'inputs', label: 'Inputs' },
-              { id: 'style', label: 'Style' },
-              { id: 'coordinates', label: 'Coordinates' },
-              { id: 'visibility', label: 'Visibility' },
-            ] as const
+            target === 'pvp'
+              ? ([
+                  { id: 'inputs', label: 'Inputs' },
+                  { id: 'style', label: 'Style' },
+                  { id: 'visibility', label: 'Visibility' },
+                ] as const)
+              : ([
+                  { id: 'inputs', label: 'Inputs' },
+                  { id: 'style', label: 'Style' },
+                  { id: 'coordinates', label: 'Coordinates' },
+                  { id: 'visibility', label: 'Visibility' },
+                ] as const)
           ).map((tab) => {
             const isActive = activeTab === tab.id;
             return (
@@ -371,6 +399,222 @@ export const FRVPSettingsModal: React.FC = () => {
           {/* TAB 1: INPUTS */}
           {activeTab === 'inputs' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              {/* Dedicated Periodic Volume Profile Interval & Boundary Settings */}
+              {target === 'pvp' && (
+                <div
+                  data-testid="pvp-periodic-inputs-section"
+                  style={{
+                    paddingBottom: 12,
+                    borderBottom: `1px solid ${themeColors.border}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 12,
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 700,
+                        letterSpacing: 0.5,
+                        color: '#2962FF',
+                        textTransform: 'uppercase',
+                      }}
+                    >
+                      Periodic Interval & Alignment
+                    </span>
+                    <span
+                      data-testid="pvp-resolved-period-badge"
+                      style={{
+                        fontSize: 11,
+                        fontWeight: 600,
+                        padding: '2px 8px',
+                        borderRadius: 4,
+                        background: isDark ? 'rgba(41, 98, 255, 0.16)' : 'rgba(41, 98, 255, 0.10)',
+                        color: '#2962FF',
+                      }}
+                    >
+                      Every {formatPeriodicPeriodLabel(draft)}
+                    </span>
+                  </div>
+
+                  {/* Period */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: 13, color: themeColors.text }}>Period</span>
+                    <select
+                      data-testid="pvp-input-period"
+                      value={draft.period ?? '1W'}
+                      onChange={(e) =>
+                        setDraft({ ...draft, period: e.target.value as PeriodicVolumeProfilePeriod })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 6,
+                        color: themeColors.inputText,
+                        padding: '6px 10px',
+                        fontSize: 13,
+                        minWidth: 165,
+                      }}
+                    >
+                      <option value="15m">15 Minutes (15m)</option>
+                      <option value="30m">30 Minutes (30m)</option>
+                      <option value="1h">1 Hour (1h)</option>
+                      <option value="2h">2 Hours (2h)</option>
+                      <option value="4h">4 Hours (4h)</option>
+                      <option value="1D">Daily (1D)</option>
+                      <option value="1W">Weekly (1W)</option>
+                      <option value="1M">Monthly (1M)</option>
+                      <option value="3M">Quarterly (3M)</option>
+                    </select>
+                  </div>
+
+                  {/* Period Multiplier */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: 13, color: themeColors.text }}>Period Multiplier</span>
+                    <select
+                      data-testid="pvp-input-period-multiplier"
+                      value={String(draft.periodMultiplier ?? 1)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          periodMultiplier: Math.max(1, Math.min(12, Math.round(Number(e.target.value) || 1))),
+                        })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 6,
+                        color: themeColors.inputText,
+                        padding: '6px 10px',
+                        fontSize: 13,
+                        minWidth: 165,
+                      }}
+                    >
+                      {[1, 2, 3, 4, 5, 6, 8, 10, 12].map((m) => (
+                        <option key={m} value={String(m)}>
+                          {m}× ({formatPeriodicPeriodLabel({ period: draft.period ?? '1W', periodMultiplier: m })})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {/* Timeframe compatibility hint when chart TF >= selected PVP period */}
+                  {getTimeframeDurationMinutes(activeTimeframe) >=
+                    getPeriodDurationMinutes(draft.period ?? '1W', draft.periodMultiplier ?? 1) && (
+                    <div
+                      data-testid="pvp-timeframe-gate-warning"
+                      style={{
+                        fontSize: 11.5,
+                        lineHeight: 1.4,
+                        padding: '6px 10px',
+                        borderRadius: 6,
+                        background: isDark ? 'rgba(245, 158, 11, 0.12)' : 'rgba(245, 158, 11, 0.10)',
+                        border: '1px solid rgba(245, 158, 11, 0.35)',
+                        color: isDark ? '#FBBF24' : '#B45309',
+                      }}
+                    >
+                      Chart timeframe ({activeTimeframe}) must be lower than period ({formatPeriodicPeriodLabel(draft)}) for Periodic Volume Profile to display.
+                    </div>
+                  )}
+
+                  {/* Session Boundary Alignment */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: 13, color: themeColors.text }}>Boundary Alignment</span>
+                    <select
+                      data-testid="pvp-input-boundary"
+                      value={draft.periodBoundary ?? 'auto'}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          periodBoundary: e.target.value as PeriodicVolumeProfileBoundary,
+                        })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 6,
+                        color: themeColors.inputText,
+                        padding: '6px 10px',
+                        fontSize: 13,
+                        minWidth: 165,
+                      }}
+                    >
+                      <option value="auto">Auto (Market Native)</option>
+                      <option value="utc">UTC (00:00)</option>
+                      <option value="ny_close">Forex NY Close (17:00)</option>
+                      <option value="ist">India IST (+05:30)</option>
+                    </select>
+                  </div>
+
+                  {/* Max Periods Lookback */}
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <span style={{ fontSize: 13, color: themeColors.text }}>Max Periods Shown</span>
+                    <select
+                      data-testid="pvp-input-max-periods"
+                      value={String(draft.maxPeriods ?? 20)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          maxPeriods: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                        })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 6,
+                        color: themeColors.inputText,
+                        padding: '6px 10px',
+                        fontSize: 13,
+                        minWidth: 165,
+                      }}
+                    >
+                      <option value="5">Last 5 Periods</option>
+                      <option value="10">Last 10 Periods</option>
+                      <option value="20">Last 20 Periods</option>
+                      <option value="50">Last 50 Periods</option>
+                      <option value="0">All Loaded Periods</option>
+                    </select>
+                  </div>
+
+                  {/* Show Period Separator Lines */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <input
+                      type="checkbox"
+                      id="pvp-period-separators-chk"
+                      data-testid="pvp-input-period-separators"
+                      checked={draft.showPeriodSeparators !== false}
+                      onChange={(e) => setDraft({ ...draft, showPeriodSeparators: e.target.checked })}
+                      style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
+                    />
+                    <label
+                      htmlFor="pvp-period-separators-chk"
+                      style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}
+                    >
+                      Period Separator Lines & Date Tags
+                    </label>
+                  </div>
+
+                  {/* Extend POC Right */}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                    <input
+                      type="checkbox"
+                      id="pvp-extend-poc-right-chk"
+                      data-testid="pvp-input-extend-poc-right"
+                      checked={Boolean(draft.extendPocRight)}
+                      onChange={(e) => setDraft({ ...draft, extendPocRight: e.target.checked })}
+                      style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
+                    />
+                    <label
+                      htmlFor="pvp-extend-poc-right-chk"
+                      style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}
+                    >
+                      Extend POC Lines Right
+                    </label>
+                  </div>
+                </div>
+              )}
+
               {/* Rows Layout */}
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <span style={{ fontSize: 13, color: themeColors.text }}>Rows Layout</span>
@@ -473,7 +717,7 @@ export const FRVPSettingsModal: React.FC = () => {
                   style={{ accentColor: '#2962FF', width: 16, height: 16, cursor: 'pointer' }}
                 />
                 <label htmlFor="frvp-extend-right-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
-                  Extend Right
+                  {target === 'pvp' ? 'Extend VAH / VAL Right' : 'Extend Right'}
                 </label>
               </div>
 
@@ -724,11 +968,32 @@ export const FRVPSettingsModal: React.FC = () => {
                       VAH
                     </label>
                   </div>
-                  <TradingViewColorPicker
-                    color={draft.vahColor}
-                    onApply={(c) => setDraft({ ...draft, vahColor: c, vahValColor: c })}
-                    testId="frvp-color-vah"
-                  />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <select
+                      data-testid="frvp-style-vah-line-style"
+                      value={draft.vahLineStyle ?? 'dashed'}
+                      onChange={(e) =>
+                        setDraft({ ...draft, vahLineStyle: e.target.value as VolumeProfileSettings['vahLineStyle'] })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 5,
+                        color: themeColors.inputText,
+                        padding: '3px 6px',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <option value="solid">Solid</option>
+                      <option value="dashed">Dashed</option>
+                      <option value="dotted">Dotted</option>
+                    </select>
+                    <TradingViewColorPicker
+                      color={draft.vahColor}
+                      onApply={(c) => setDraft({ ...draft, vahColor: c, vahValColor: c })}
+                      testId="frvp-color-vah"
+                    />
+                  </div>
                 </div>
 
                 {/* VAL */}
@@ -746,11 +1011,32 @@ export const FRVPSettingsModal: React.FC = () => {
                       VAL
                     </label>
                   </div>
-                  <TradingViewColorPicker
-                    color={draft.valColor}
-                    onApply={(c) => setDraft({ ...draft, valColor: c })}
-                    testId="frvp-color-val"
-                  />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <select
+                      data-testid="frvp-style-val-line-style"
+                      value={draft.valLineStyle ?? 'dashed'}
+                      onChange={(e) =>
+                        setDraft({ ...draft, valLineStyle: e.target.value as VolumeProfileSettings['valLineStyle'] })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 5,
+                        color: themeColors.inputText,
+                        padding: '3px 6px',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <option value="solid">Solid</option>
+                      <option value="dashed">Dashed</option>
+                      <option value="dotted">Dotted</option>
+                    </select>
+                    <TradingViewColorPicker
+                      color={draft.valColor}
+                      onApply={(c) => setDraft({ ...draft, valColor: c })}
+                      testId="frvp-color-val"
+                    />
+                  </div>
                 </div>
 
                 {/* POC */}
@@ -768,11 +1054,32 @@ export const FRVPSettingsModal: React.FC = () => {
                       POC
                     </label>
                   </div>
-                  <TradingViewColorPicker
-                    color={draft.pocColor}
-                    onApply={(c) => setDraft({ ...draft, pocColor: c })}
-                    testId="frvp-color-poc"
-                  />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <select
+                      data-testid="frvp-style-poc-line-style"
+                      value={draft.pocLineStyle ?? 'solid'}
+                      onChange={(e) =>
+                        setDraft({ ...draft, pocLineStyle: e.target.value as VolumeProfileSettings['pocLineStyle'] })
+                      }
+                      style={{
+                        background: themeColors.inputBg,
+                        border: `1px solid ${themeColors.inputBorder}`,
+                        borderRadius: 5,
+                        color: themeColors.inputText,
+                        padding: '3px 6px',
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <option value="solid">Solid</option>
+                      <option value="dashed">Dashed</option>
+                      <option value="dotted">Dotted</option>
+                    </select>
+                    <TradingViewColorPicker
+                      color={draft.pocColor}
+                      onApply={(c) => setDraft({ ...draft, pocColor: c })}
+                      testId="frvp-color-poc"
+                    />
+                  </div>
                 </div>
 
                 {/* Developing POC */}
@@ -862,6 +1169,68 @@ export const FRVPSettingsModal: React.FC = () => {
                     onApply={(c) => setDraft({ ...draft, boxBorderColor: c })}
                     testId="frvp-color-box-border"
                   />
+                </div>
+
+                {/* Value Area Opacity */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontSize: 13, color: themeColors.text }}>Value Area Opacity</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="range"
+                      data-testid="frvp-style-va-opacity"
+                      min={10}
+                      max={100}
+                      step={5}
+                      value={Math.round((draft.valueAreaOpacity ?? 0.65) * 100)}
+                      onChange={(e) =>
+                        setDraft({ ...draft, valueAreaOpacity: Math.max(0.1, Math.min(1, Number(e.target.value) / 100)) })
+                      }
+                      style={{ width: 88, accentColor: '#2962FF', cursor: 'pointer' }}
+                    />
+                    <span style={{ fontSize: 12, color: themeColors.subText, minWidth: 32, textAlign: 'right' }}>
+                      {Math.round((draft.valueAreaOpacity ?? 0.65) * 100)}%
+                    </span>
+                  </div>
+                </div>
+
+                {/* Outside VA Opacity */}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+                  <span style={{ fontSize: 13, color: themeColors.text }}>Outside VA Opacity</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="range"
+                      data-testid="frvp-style-outside-opacity"
+                      min={5}
+                      max={100}
+                      step={5}
+                      value={Math.round((draft.outsideValueAreaOpacity ?? 0.22) * 100)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          outsideValueAreaOpacity: Math.max(0.05, Math.min(1, Number(e.target.value) / 100)),
+                        })
+                      }
+                      style={{ width: 88, accentColor: '#2962FF', cursor: 'pointer' }}
+                    />
+                    <span style={{ fontSize: 12, color: themeColors.subText, minWidth: 32, textAlign: 'right' }}>
+                      {Math.round((draft.outsideValueAreaOpacity ?? 0.22) * 100)}%
+                    </span>
+                  </div>
+                </div>
+
+                {/* Price & Period Labels */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <input
+                    type="checkbox"
+                    id="frvp-style-labels-chk"
+                    data-testid="frvp-style-labels-chk"
+                    checked={draft.showLabels !== false}
+                    onChange={(e) => setDraft({ ...draft, showLabels: e.target.checked })}
+                    style={{ accentColor: '#2962FF', width: 15, height: 15, cursor: 'pointer' }}
+                  />
+                  <label htmlFor="frvp-style-labels-chk" style={{ fontSize: 13, color: themeColors.text, cursor: 'pointer' }}>
+                    Show Level & Period Labels (POC / VAH / VAL / nPOC)
+                  </label>
                 </div>
               </div>
             </div>

@@ -6,7 +6,6 @@ import { TopToolbar } from '../components/layout/TopToolbar';
 import { StatusBar } from '../components/layout/StatusBar';
 import { TitleBar } from '../components/layout/TitleBar';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
-import { UI_STYLE_PRESETS } from '../components/layout/UserProfileMenu';
 import { CommandPaletteModal } from '../components/layout/CommandPaletteModal';
 import { useAppStore, DEFAULT_WORKSPACE_LAYOUT } from '../store/useAppStore';
 
@@ -70,7 +69,7 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     });
   });
 
-  it('exposes visible Settings/Camera controls and switches cleanly across all 4 structural UI layouts', () => {
+  it('exposes visible Settings/Camera/Workspace Theme controls and omits removed UI Design Style switcher', () => {
     render(
       <>
         <TitleBar />
@@ -85,23 +84,15 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     expect(screen.queryByTestId('toolbar-command-palette-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('toolbar-ui-style-btn')).not.toBeInTheDocument();
 
-    // Top-right User Profile dropdown exposes Chart Settings, Chart Snapshot, and UI Style Gallery
+    // Top-right User Profile dropdown exposes Chart Settings, Chart Snapshot, and Workspace Theme, without UI Design Style switcher
     const profileBtn = screen.getByTestId('titlebar-user-badge');
     expect(screen.getByTestId('top-toolbar').contains(profileBtn)).toBe(true);
     fireEvent.click(profileBtn);
     expect(screen.getByTestId('menu-chart-settings-btn')).toBeVisible();
     expect(screen.getByTestId('profile-sub-snapshot')).toBeVisible();
-    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
-    expect(screen.getByTestId('ui-style-menu')).toBeInTheDocument();
-    expect(UI_STYLE_PRESETS.map((p) => p.id)).toEqual(['aura', 'bento']);
-
-    fireEvent.click(screen.getByTestId('ui-style-option-bento'));
-    expect(useAppStore.getState().uiStyle).toBe('bento');
-
-    fireEvent.click(profileBtn);
-    fireEvent.click(screen.getByTestId('profile-sub-uistyle'));
-    fireEvent.click(screen.getByTestId('ui-style-option-aura'));
-    expect(useAppStore.getState().uiStyle).toBe('aura');
+    expect(screen.getByTestId('profile-sub-theme')).toBeVisible();
+    expect(screen.queryByTestId('profile-sub-uistyle')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('ui-style-menu')).not.toBeInTheDocument();
   });
 
   it('renders TitleBar status dot and clean StatusBar with diagnostics popover and UTC/IST toggle', () => {
@@ -153,24 +144,14 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     expect(screen.queryByTestId('volume-degraded-badge')).not.toBeInTheDocument();
   });
 
-  it('uses blue/indigo accents across Aura Bento and Bento Matrix OS styles without legacy yellow/amber', () => {
-    const auraPreset = UI_STYLE_PRESETS.find((p) => p.id === 'aura');
-    const bentoPreset = UI_STYLE_PRESETS.find((p) => p.id === 'bento');
-    expect(auraPreset?.swatches[1]).toBe('#6366f1');
-    expect(bentoPreset?.swatches[1]).toBe('#2962ff');
-
+  it('keeps legacy Bento Matrix OS and removed UI styles purged from aura.css', () => {
     const auraCss = readFileSync(resolve(process.cwd(), 'src/styles/aura.css'), 'utf-8');
+    expect(auraCss).not.toContain("data-ui-style='bento'");
     expect(auraCss).not.toContain("data-ui-style='cockpit'");
     expect(auraCss).not.toContain("data-ui-style='zen'");
     expect(auraCss).not.toContain("data-ui-style='studio'");
     expect(auraCss).not.toContain("data-ui-style='command'");
-
-    const bentoStart = auraCss.indexOf(".app-shell[data-ui-style='bento']");
-    expect(bentoStart).toBeGreaterThan(-1);
-    const nextSectionStart = auraCss.indexOf('/* ==========================================================================', bentoStart);
-    const bentoCss = nextSectionStart > bentoStart ? auraCss.slice(bentoStart, nextSectionStart) : auraCss.slice(bentoStart);
-    expect(bentoCss).toContain('#2962ff');
-    expect(bentoCss).not.toMatch(/#(?:eab308|f59e0b|fbbf24|fde047|d97706|b45309|ca8a04|92400e)/i);
+    expect(auraCss).not.toContain('.ui-style-card-btn');
   });
 
   it('opens Quick Command Palette from StatusBar, filters commands & symbols, and toggles Zen Focus Mode', () => {

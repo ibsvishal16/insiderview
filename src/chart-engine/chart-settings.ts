@@ -3,6 +3,10 @@
  */
 
 import { VALID_CHART_TIMEZONES } from '../utils/timezones';
+import {
+  parseCustomHtfTimeframes,
+  serializeCustomHtfTimeframes,
+} from './htf-candles';
 import type {
   ChartButtonsVisibility,
   ChartLineStyleId,
@@ -28,7 +32,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   logScale: false,
   rightPriceScaleVisible: true,
   showVolume: false,
-  volumeOpacity: 0.38,
+  volumeOpacity: 0.5,
   renkoMethod: 'ATR',
   renkoVariant: 'classic',
   renkoSource: 'CLOSE',
@@ -126,33 +130,21 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   showPeriodSeparators: false,
   showOiLevels: false,
   showGexLevels: false,
-  showLargeOrderBubbles: false,
-  largeOrderBubblesHidden: false,
-  bigTradesMinQty: 0,
-  bigTradesMaxQty: 0,
-  bigTradesMinNotional: 0,
-  bigTradesLookbackDays: 30,
-  bigTradesAggregationMs: 0,
-  bigTradesSideFilter: 'ALL',
-  bigTradesShape: 'circle',
-  bigTradesSizeMode: 'proportional',
-  bigTradesLabelMode: 'qty',
-  bigTradesMinRadius: 10,
-  bigTradesMaxRadius: 20,
-  bigTradesWhaleHighlight: true,
-  bigTradesBuyColor: '#22C55E',
-  bigTradesSellColor: '#EF4444',
-  bigTradesAudioAlert: false,
-  bigTradesOpacity: 1,
   showMonthVertical: true,
   showMonthHorizontal: true,
   showWeekVertical: true,
   showWeekHorizontal: true,
   showDayVertical: true,
   showDayHorizontal: true,
+  showYearVertical: false,
+  showYearHorizontal: false,
   showDayOpen: true,
   showWeekOpen: true,
   showMonthOpen: true,
+  showPrevDayHighLow: false,
+  showPrevWeekHighLow: false,
+  showPrevMonthHighLow: false,
+  showPrevYearHighLow: false,
   daySeparatorColor: '#F23645',
   daySeparatorWidth: 1.5,
   daySeparatorStyle: 'solid',
@@ -162,6 +154,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   monthSeparatorColor: '#2962FF',
   monthSeparatorWidth: 1.5,
   monthSeparatorStyle: 'solid',
+  yearSeparatorColor: '#F59E0B',
   showDayBreak: false,
   dayBreakColor: '#F23645',
   dayBreakWidth: 1,
@@ -174,6 +167,20 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   monthBreakColor: '#2962FF',
   monthBreakWidth: 1,
   monthBreakStyle: 'dashed',
+  showYearBreak: false,
+  periodSeparatorAutoMode: false,
+  periodSeparatorOpacity: 0.85,
+  periodSeparatorAlignment: 'auto',
+  showHtfCandles: false,
+  htfCandlesHidden: false,
+  htfCandlesMode: 'single',
+  htfCandlesCustomTimeframes: '4h',
+  htfCandlesCount: 2,
+  htfCandlesShowTimer: true,
+  htfCandlesShowLevelsOnHover: true,
+  htfCandlesShowOpenLine: false,
+  htfCandlesOpacity: 0.9,
+  htfCandlesRightOffset: 18,
   showTradingSessions: false,
   showTokyoSession: true,
   showLondonSession: true,
@@ -230,22 +237,28 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
 
   // Section 6: Alerts
   alertsShowMarkers: false,
-  alertsShowLabels: false,
-  alertsShowPriceLines: false,
+  alertsShowLabels: true,
+  alertsShowPriceLines: true,
   alertsShowTriggerMarkers: false,
-  alertsShowActive: false,
+  alertsShowActive: true,
   alertsShowExpired: false,
   alertsMarkerColor: '#F59E0B',
   alertsLineStyle: 'dashed',
-  alertsNotificationsVisible: false,
+  alertsNotificationsVisible: true,
 
   // Section 7: Events
   eventsShowEconomic: false,
+  economicNewsHidden: false,
+  economicNewsImpactFilter: 'high',
+  economicNewsCurrencyScope: 'auto',
+  economicNewsShowVerticalLines: true,
+  economicNewsShowCountdown: true,
+  economicNewsShowPast: true,
   eventsShowEarnings: false,
   eventsShowDividends: false,
   eventsShowSplits: false,
   eventsShowOther: false,
-  eventsMarkersVisible: false,
+  eventsMarkersVisible: true,
   eventsLabelsVisible: false,
   eventsColor: '#2962FF',
 });
@@ -313,21 +326,31 @@ const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'showPeriodSeparators',
   'showOiLevels',
   'showGexLevels',
-  'showLargeOrderBubbles',
-  'largeOrderBubblesHidden',
-  'bigTradesAudioAlert',
   'showMonthVertical',
   'showMonthHorizontal',
   'showWeekVertical',
   'showWeekHorizontal',
   'showDayVertical',
   'showDayHorizontal',
+  'showYearVertical',
+  'showYearHorizontal',
   'showDayOpen',
   'showWeekOpen',
   'showMonthOpen',
+  'showPrevDayHighLow',
+  'showPrevWeekHighLow',
+  'showPrevMonthHighLow',
+  'showPrevYearHighLow',
   'showDayBreak',
   'showWeekBreak',
   'showMonthBreak',
+  'showYearBreak',
+  'periodSeparatorAutoMode',
+  'showHtfCandles',
+  'htfCandlesHidden',
+  'htfCandlesShowTimer',
+  'htfCandlesShowLevelsOnHover',
+  'htfCandlesShowOpenLine',
   'showTradingSessions',
   'showTokyoSession',
   'showLondonSession',
@@ -362,6 +385,10 @@ const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'alertsShowExpired',
   'alertsNotificationsVisible',
   'eventsShowEconomic',
+  'economicNewsHidden',
+  'economicNewsShowVerticalLines',
+  'economicNewsShowCountdown',
+  'economicNewsShowPast',
   'eventsShowEarnings',
   'eventsShowDividends',
   'eventsShowSplits',
@@ -392,6 +419,7 @@ const HEX_COLOR_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'daySeparatorColor',
   'weekSeparatorColor',
   'monthSeparatorColor',
+  'yearSeparatorColor',
   'dayBreakColor',
   'weekBreakColor',
   'monthBreakColor',
@@ -575,6 +603,56 @@ export function sanitizeChartSettings(
   next.bullishColorOpacity = clampOpacity(partial.bullishColorOpacity, base.bullishColorOpacity, 0.1);
   next.bearishColorOpacity = clampOpacity(partial.bearishColorOpacity, base.bearishColorOpacity, 0.1);
   next.watermarkOpacity = clampOpacity(partial.watermarkOpacity, base.watermarkOpacity, 0.04);
+  next.periodSeparatorOpacity = clampOpacity(
+    partial.periodSeparatorOpacity,
+    base.periodSeparatorOpacity,
+    0.15,
+  );
+  if (
+    partial.periodSeparatorAlignment === 'auto' ||
+    partial.periodSeparatorAlignment === 'utc' ||
+    partial.periodSeparatorAlignment === 'ny' ||
+    partial.periodSeparatorAlignment === 'ist'
+  ) {
+    next.periodSeparatorAlignment = partial.periodSeparatorAlignment;
+  }
+  if (
+    partial.htfCandlesMode === 'single' ||
+    partial.htfCandlesMode === 'custom' ||
+    partial.htfCandlesMode === 'auto'
+  ) {
+    next.htfCandlesMode = partial.htfCandlesMode;
+  }
+  if (typeof partial.htfCandlesCustomTimeframes === 'string') {
+    next.htfCandlesCustomTimeframes = serializeCustomHtfTimeframes(
+      parseCustomHtfTimeframes(partial.htfCandlesCustomTimeframes),
+    );
+  }
+  if (typeof partial.htfCandlesCount === 'number' && Number.isFinite(partial.htfCandlesCount)) {
+    next.htfCandlesCount = Math.max(1, Math.min(3, Math.round(partial.htfCandlesCount)));
+  }
+  next.htfCandlesOpacity = clampOpacity(partial.htfCandlesOpacity, base.htfCandlesOpacity, 0.3);
+  if (
+    typeof partial.htfCandlesRightOffset === 'number' &&
+    Number.isFinite(partial.htfCandlesRightOffset)
+  ) {
+    next.htfCandlesRightOffset = Math.max(
+      8,
+      Math.min(120, Math.round(partial.htfCandlesRightOffset)),
+    );
+  }
+  if (
+    partial.economicNewsImpactFilter === 'high' ||
+    partial.economicNewsImpactFilter === 'high_medium'
+  ) {
+    next.economicNewsImpactFilter = partial.economicNewsImpactFilter;
+  }
+  if (
+    partial.economicNewsCurrencyScope === 'auto' ||
+    partial.economicNewsCurrencyScope === 'all_major'
+  ) {
+    next.economicNewsCurrencyScope = partial.economicNewsCurrencyScope;
+  }
 
   if (typeof partial.scaleMarginTop === 'number' && Number.isFinite(partial.scaleMarginTop)) {
     next.scaleMarginTop = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginTop.toFixed(2))));
@@ -908,72 +986,6 @@ export function sanitizeChartSettings(
     next.renkoLockedAnchors = areRenkoAnchorMapsEqual(base.renkoLockedAnchors, cleanAnchors)
       ? base.renkoLockedAnchors
       : cleanAnchors;
-  }
-
-  // Big Trades (ATAS Institutional Big Trades filters, shapes, scaling, colors & audio alerts)
-  if (typeof partial.bigTradesMinQty === 'number' && Number.isFinite(partial.bigTradesMinQty)) {
-    next.bigTradesMinQty = Math.max(0, Math.min(1_000_000_000, partial.bigTradesMinQty));
-  }
-  if (typeof partial.bigTradesMaxQty === 'number' && Number.isFinite(partial.bigTradesMaxQty)) {
-    next.bigTradesMaxQty = Math.max(0, Math.min(1_000_000_000, partial.bigTradesMaxQty));
-  }
-  if ((next.bigTradesMaxQty ?? 0) > 0 && (next.bigTradesMaxQty ?? 0) < (next.bigTradesMinQty ?? 0)) {
-    next.bigTradesMaxQty = next.bigTradesMinQty;
-  }
-  if (typeof partial.bigTradesAggregationMs === 'number' && Number.isFinite(partial.bigTradesAggregationMs)) {
-    next.bigTradesAggregationMs = Math.max(0, Math.min(15_000, Math.round(partial.bigTradesAggregationMs)));
-  }
-  if (partial.bigTradesSideFilter === 'ALL' || partial.bigTradesSideFilter === 'BUY' || partial.bigTradesSideFilter === 'SELL') {
-    next.bigTradesSideFilter = partial.bigTradesSideFilter;
-  }
-  if (
-    partial.bigTradesShape === 'circle' ||
-    partial.bigTradesShape === 'square' ||
-    partial.bigTradesShape === 'diamond' ||
-    partial.bigTradesShape === 'triangle'
-  ) {
-    next.bigTradesShape = partial.bigTradesShape;
-  }
-  if (partial.bigTradesSizeMode === 'proportional' || partial.bigTradesSizeMode === 'fixed') {
-    next.bigTradesSizeMode = partial.bigTradesSizeMode;
-  }
-  if (
-    partial.bigTradesLabelMode === 'qty' ||
-    partial.bigTradesLabelMode === 'notional' ||
-    partial.bigTradesLabelMode === 'both' ||
-    partial.bigTradesLabelMode === 'none'
-  ) {
-    next.bigTradesLabelMode = partial.bigTradesLabelMode;
-  }
-  if (typeof partial.bigTradesMinRadius === 'number' && Number.isFinite(partial.bigTradesMinRadius)) {
-    next.bigTradesMinRadius = Math.max(6, Math.min(20, Math.round(partial.bigTradesMinRadius)));
-  }
-  if (typeof partial.bigTradesMaxRadius === 'number' && Number.isFinite(partial.bigTradesMaxRadius)) {
-    next.bigTradesMaxRadius = Math.max(10, Math.min(36, Math.round(partial.bigTradesMaxRadius)));
-  }
-  if ((next.bigTradesMaxRadius ?? 20) < (next.bigTradesMinRadius ?? 10)) {
-    next.bigTradesMaxRadius = next.bigTradesMinRadius;
-  }
-  if (typeof partial.bigTradesWhaleHighlight === 'boolean') {
-    next.bigTradesWhaleHighlight = partial.bigTradesWhaleHighlight;
-  }
-  if (typeof partial.bigTradesBuyColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(partial.bigTradesBuyColor.trim())) {
-    next.bigTradesBuyColor = partial.bigTradesBuyColor.trim().toUpperCase();
-  }
-  if (typeof partial.bigTradesSellColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(partial.bigTradesSellColor.trim())) {
-    next.bigTradesSellColor = partial.bigTradesSellColor.trim().toUpperCase();
-  }
-  if (typeof partial.bigTradesAudioAlert === 'boolean') {
-    next.bigTradesAudioAlert = partial.bigTradesAudioAlert;
-  }
-  if (typeof partial.bigTradesOpacity === 'number' && Number.isFinite(partial.bigTradesOpacity)) {
-    next.bigTradesOpacity = Math.round(Math.max(0.1, Math.min(1, partial.bigTradesOpacity)) * 100) / 100;
-  }
-  if (typeof partial.bigTradesMinNotional === 'number' && Number.isFinite(partial.bigTradesMinNotional)) {
-    next.bigTradesMinNotional = Math.max(0, Math.min(1_000_000_000_000, Math.round(partial.bigTradesMinNotional)));
-  }
-  if (typeof partial.bigTradesLookbackDays === 'number' && Number.isFinite(partial.bigTradesLookbackDays)) {
-    next.bigTradesLookbackDays = Math.max(30, Math.min(180, Math.round(partial.bigTradesLookbackDays)));
   }
 
   return next;

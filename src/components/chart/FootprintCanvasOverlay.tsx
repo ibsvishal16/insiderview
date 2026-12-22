@@ -62,6 +62,7 @@ interface HoveredFootprintCellInfo {
   isBidImb: boolean;
   isAskImb: boolean;
   isWhale: boolean;
+  isEstimated?: boolean;
   imbalanceRatioLabel: string;
 }
 
@@ -908,7 +909,8 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       const bidImbColor = settings.bidImbalanceColor ?? '#FF6B78';
       const askImbColor = settings.askImbalanceColor ?? '#22C55E';
       const showCellColor = settings.showCellColor !== false;
-      const showHistogramBars = settings.showVolumeHistogram === true || isBidAskProfileMode;
+      const showHistogramBars =
+        settings.showVolumeHistogram === true || isBidAskProfileMode || isProfileBidAskSplitMode;
       const isHorizImbMode = settings.imbalanceMode === 'horizontal';
       const buyCellColor = settings.buyCellColor ?? '#089981';
       const sellCellColor = settings.sellCellColor ?? '#F23645';
@@ -1193,24 +1195,8 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           }
         }
 
-        // Keep candle-derived footprints visibly distinct from actual trade prints at bar level.
-        if (fpCandle.isEstimated && metrics.levels.length > 0) {
-          const highY = mapPriceToY(metrics.levels[0].priceLevel + effectiveTickStep);
-          const markerY = Math.max(1, Math.min(Math.max(1, h - 9), highY ?? 1));
-          ctx.save();
-          if (colWidth >= 26) {
-            ctx.fillStyle = 'rgba(120, 72, 0, 0.94)';
-            ctx.fillRect(colLeft + 2, markerY, Math.min(22, colWidth - 4), 9);
-            ctx.font = '700 7px ui-monospace, "JetBrains Mono", Consolas, monospace';
-            ctx.fillStyle = '#FDE68A';
-            ctx.textAlign = 'left';
-            ctx.fillText('EST', colLeft + 4, markerY + 6.8);
-          } else {
-            ctx.fillStyle = '#F59E0B';
-            ctx.fillRect(colLeft + 1, markerY, Math.max(2, colWidth - 2), 2);
-          }
-          ctx.restore();
-        }
+        // Estimated (OHLC-derived) footprint provenance is surfaced cleanly in the cell hover inspector
+        // instead of stamping repetitive "EST" boxes over every candle wick.
 
         // Compute 70% Value Area bounds (VAH / VAL) around POC for Allrounder blue left VA rail
         let vaTopPrice: number | null = null;
@@ -1515,6 +1501,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 isBidImb: bidImb,
                 isAskImb: askImb,
                 isWhale: isWhaleCell,
+                isEstimated: Boolean(fpCandle.isEstimated),
                 imbalanceRatioLabel: imbRatio,
               });
             }
@@ -1648,35 +1635,48 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               : Math.max(2.5, Math.min(3.5, colWidth * 0.06))
             : 1;
           const cellGap = showNumericLabels ? 4 : 2;
-          const padX = isCompactZoom ? 2 : 4;
+          const hasLeftVaRail =
+            showNumericLabels &&
+            settings.showValueArea === true &&
+            vaTopPrice !== null &&
+            vaBottomPrice !== null;
+          const padX = isCompactZoom ? 2 : hasLeftVaRail && clusterAlignment === 'right' ? 8 : 4;
           let spineLeft: number;
           let bidTrackX: number;
           let bidTrackRight: number;
           let askTrackLeft: number;
-          let sideW: number;
+          let leftTrackW: number;
+          let rightTrackW: number;
           let shadeLeft: number;
           let shadeW: number;
+          const leftSplitRatio = isProfileBidAskSplitMode
+            ? 0.34
+            : isBidAskDeltaSplitMode
+              ? 0.62
+              : 0.5;
           if (clusterAlignment === 'right') {
             spineLeft = colLeft + padX;
             const clusterLeft = Math.round(ohlcCandle ? spineLeft + spineW + (isCompactZoom ? 2 : 3) : colLeft + 3);
             const clusterRight = Math.round(colRight - 2);
-            const innerGap = showNumericLabels ? 3 : 2;
+            const innerGap = showNumericLabels ? 4 : 2;
             const availW = Math.max(10, clusterRight - clusterLeft - innerGap);
-            sideW = Math.max(4, Math.floor(availW * 0.5));
+            leftTrackW = Math.max(4, Math.floor(availW * leftSplitRatio));
+            rightTrackW = Math.max(4, availW - leftTrackW);
             bidTrackX = clusterLeft;
-            bidTrackRight = bidTrackX + sideW;
+            bidTrackRight = bidTrackX + leftTrackW;
             askTrackLeft = bidTrackRight + innerGap;
             shadeLeft = spineLeft + spineW;
             shadeW = Math.max(2, clusterRight - shadeLeft);
           } else if (clusterAlignment === 'left') {
             spineLeft = colRight - padX - spineW;
-            const clusterLeft = Math.round(colLeft + 2);
+            const clusterLeft = Math.round(colLeft + (hasLeftVaRail ? 8 : 2));
             const clusterRight = Math.round(ohlcCandle ? spineLeft - (isCompactZoom ? 2 : 3) : colRight - 3);
-            const innerGap = showNumericLabels ? 3 : 2;
+            const innerGap = showNumericLabels ? 4 : 2;
             const availW = Math.max(10, clusterRight - clusterLeft - innerGap);
-            sideW = Math.max(4, Math.floor(availW * 0.5));
+            leftTrackW = Math.max(4, Math.floor(availW * leftSplitRatio));
+            rightTrackW = Math.max(4, availW - leftTrackW);
             bidTrackX = clusterLeft;
-            bidTrackRight = bidTrackX + sideW;
+            bidTrackRight = bidTrackX + leftTrackW;
             askTrackLeft = bidTrackRight + innerGap;
             shadeLeft = clusterLeft;
             shadeW = Math.max(2, spineLeft - shadeLeft);
@@ -1684,12 +1684,13 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             spineLeft = centerX - spineW * 0.5;
             bidTrackRight = Math.round(centerX - cellGap);
             askTrackLeft = Math.round(centerX + cellGap);
-            sideW = Math.max(4, Math.round((colWidth - 6) * 0.5 - cellGap));
-            bidTrackX = Math.round(bidTrackRight - sideW);
+            leftTrackW = Math.max(4, Math.round((colWidth - 6) * 0.5 - cellGap));
+            rightTrackW = leftTrackW;
+            bidTrackX = Math.round(bidTrackRight - leftTrackW);
             shadeLeft = bidTrackX;
-            shadeW = Math.max(2, sideW * 2 + cellGap * 2);
+            shadeW = Math.max(2, leftTrackW + rightTrackW + cellGap * 2);
           }
-          const fullRowW = Math.max(8, askTrackLeft + sideW - bidTrackX);
+          const fullRowW = Math.max(8, askTrackLeft + rightTrackW - bidTrackX);
           if (ohlcCandle && !isCompactZoom) {
             drawFootprintBodyShade(
               ctx,
@@ -1807,6 +1808,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 isBidImb: bidImb,
                 isAskImb: askImb,
                 isWhale: isWhaleCell,
+                isEstimated: Boolean(fpCandle.isEstimated),
                 imbalanceRatioLabel: imbRatio,
               });
             }
@@ -1846,7 +1848,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
 
             // Route Bid/Ask imbalance edge markers to the exact side displaying Bid×Ask numbers
             const bidImbTrackX = isProfileBidAskSplitMode ? askTrackLeft : bidTrackX;
+            const bidImbTrackW = isProfileBidAskSplitMode ? rightTrackW : leftTrackW;
             const askImbTrackX = isBidAskDeltaSplitMode ? bidTrackX : askTrackLeft;
+            const askImbTrackW = isBidAskDeltaSplitMode ? leftTrackW : rightTrackW;
 
             if (settings.showBidAskCells && showCellColor) {
               const bidFill = isWhaleCell
@@ -1866,27 +1870,31 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                     )
                   : hexToRgba(rightColor, isLight ? 0.03 : 0.05);
 
-              const clampW = (rawW: number) => Math.max(1, Math.min(sideW, Math.round(rawW)));
+              const clampLeftW = (rawW: number) => Math.max(1, Math.min(leftTrackW, Math.round(rawW)));
+              const clampRightW = (rawW: number) => Math.max(1, Math.min(rightTrackW, Math.round(rawW)));
               const bidBarW = isMacroLodZoom
-                ? clampW(Math.max(2, bidIntensity * sideW))
+                ? clampLeftW(Math.max(2, bidIntensity * leftTrackW))
                 : showNumericLabels && !isBidAskProfileMode && !isProfileBidAskSplitMode
-                  ? sideW
+                  ? leftTrackW
                   : bidImb && !isProfileBidAskSplitMode
-                    ? clampW(Math.max(6, Math.max(0.55, bidIntensity) * sideW))
-                    : clampW(Math.max(2, bidIntensity * sideW));
+                    ? clampLeftW(Math.max(6, Math.max(0.55, bidIntensity) * leftTrackW))
+                    : clampLeftW(Math.max(2, bidIntensity * leftTrackW));
               const askBarW = isMacroLodZoom
-                ? clampW(Math.max(2, askIntensity * sideW))
+                ? clampRightW(Math.max(2, askIntensity * rightTrackW))
                 : showNumericLabels && !isBidAskProfileMode
-                  ? sideW
+                  ? rightTrackW
                   : askImb
-                    ? clampW(Math.max(6, Math.max(0.55, askIntensity) * sideW))
-                    : clampW(Math.max(2, askIntensity * sideW));
-              const bidCellX = Math.round(bidTrackRight - bidBarW);
+                    ? clampRightW(Math.max(6, Math.max(0.55, askIntensity) * rightTrackW))
+                    : clampRightW(Math.max(2, askIntensity * rightTrackW));
+              // In Profile|B×A mode, grow Volume Profile bars left-to-right from the spine; in Bid×Ask modes grow inward from center
+              const bidCellX = isProfileBidAskSplitMode
+                ? bidTrackX
+                : Math.round(bidTrackRight - bidBarW);
 
               // Left cell (Bid, Volume Profile, or Bid×Ask) + optional proportional histogram bar
               if ((isBidAskProfileMode || isProfileBidAskSplitMode) && !isMacroLodZoom) {
                 const profLeftColor = isWhaleCell ? whaleColor : leftColor;
-                fillCellBatch(bidTrackX, drawTop, sideW, drawH, cellRad, hexToRgba(profLeftColor, (isLight ? 0.04 : 0.06) * dimFactor));
+                fillCellBatch(bidTrackX, drawTop, leftTrackW, drawH, cellRad, hexToRgba(profLeftColor, (isLight ? 0.04 : 0.06) * dimFactor));
                 if (leftHasData) {
                   fillCellBatch(
                     bidCellX,
@@ -1900,7 +1908,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               } else {
                 fillCellBatch(bidCellX, drawTop, bidBarW, drawH, cellRad, bidFill);
                 if (!isMacroLodZoom && showHistogramBars && showNumericLabels && leftHasData && !isNoiseDimmed) {
-                  const innerBidW = clampW(Math.max(2, bidIntensity * sideW));
+                  const innerBidW = clampLeftW(Math.max(2, bidIntensity * leftTrackW));
                   fillCellBatch(
                     Math.round(bidTrackRight - innerBidW),
                     drawTop,
@@ -1912,13 +1920,13 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 }
               }
               if (bidImb && !isMacroLodZoom) {
-                drawImbEdgeBatch(bidImbTrackX, drawTop, sideW, drawH, 'left', bidImbColor);
+                drawImbEdgeBatch(bidImbTrackX, drawTop, bidImbTrackW, drawH, 'left', bidImbColor);
               }
 
               // Right cell (Ask, Signed Delta, or Bid×Ask) + optional proportional histogram bar
               if (isBidAskProfileMode && showNumericLabels && !isMacroLodZoom) {
                 const profRightColor = isWhaleCell ? whaleColor : rightColor;
-                fillCellBatch(askTrackLeft, drawTop, sideW, drawH, cellRad, hexToRgba(profRightColor, (isLight ? 0.04 : 0.06) * dimFactor));
+                fillCellBatch(askTrackLeft, drawTop, rightTrackW, drawH, cellRad, hexToRgba(profRightColor, (isLight ? 0.04 : 0.06) * dimFactor));
                 if (rightHasData) {
                   fillCellBatch(
                     askTrackLeft,
@@ -1932,7 +1940,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               } else {
                 fillCellBatch(askTrackLeft, drawTop, askBarW, drawH, cellRad, askFill);
                 if (!isMacroLodZoom && showHistogramBars && showNumericLabels && rightHasData && !isNoiseDimmed) {
-                  const innerAskW = clampW(Math.max(2, askIntensity * sideW));
+                  const innerAskW = clampRightW(Math.max(2, askIntensity * rightTrackW));
                   fillCellBatch(
                     askTrackLeft,
                     drawTop,
@@ -1944,7 +1952,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                 }
               }
               if (askImb && !isMacroLodZoom) {
-                drawImbEdgeBatch(askImbTrackX, drawTop, sideW, drawH, 'right', askImbColor);
+                drawImbEdgeBatch(askImbTrackX, drawTop, askImbTrackW, drawH, 'right', askImbColor);
               }
 
               // Full-row amber/gold POC outline
@@ -1974,7 +1982,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               // Unclassified volume indicator
               if (lv.unclassifiedVolume > 0 && !isMacroLodZoom) {
                 const unclW = Math.max(2, colWidth * 0.35 * lv.unclassifiedShare);
-                const unclCenter = (bidTrackX + askTrackLeft + sideW) * 0.5;
+                const unclCenter = (bidTrackX + askTrackLeft + rightTrackW) * 0.5;
                 fillCellBatch(
                   unclCenter - unclW * 0.5,
                   drawTop + drawH - 2,
@@ -1987,18 +1995,24 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
             } else {
               if (!isMacroLodZoom && settings.showBidAskCells && showHistogramBars && showNumericLabels && !isNoiseDimmed) {
                 if (leftHasData) {
-                  const innerBidW = Math.max(1, Math.min(sideW, Math.round(bidIntensity * sideW)));
+                  const innerBidW = Math.max(2, Math.min(leftTrackW, Math.round(bidIntensity * leftTrackW)));
+                  const profX = isProfileBidAskSplitMode ? bidTrackX : Math.round(bidTrackRight - innerBidW);
                   fillCellBatch(
-                    Math.round(bidTrackRight - innerBidW),
+                    profX,
                     drawTop,
                     innerBidW,
                     drawH,
                     cellRad,
-                    hexToRgba(leftColor, (isLight ? 0.16 : 0.24) * settings.cellOpacity),
+                    hexToRgba(
+                      leftColor,
+                      (isProfileBidAskSplitMode
+                        ? isLight ? 0.28 + 0.26 * bidIntensity : 0.34 + 0.32 * bidIntensity
+                        : isLight ? 0.16 : 0.24) * settings.cellOpacity,
+                    ),
                   );
                 }
-                if (rightHasData) {
-                  const innerAskW = Math.max(1, Math.min(sideW, Math.round(askIntensity * sideW)));
+                if (rightHasData && !isProfileBidAskSplitMode) {
+                  const innerAskW = Math.max(1, Math.min(rightTrackW, Math.round(askIntensity * rightTrackW)));
                   fillCellBatch(
                     askTrackLeft,
                     drawTop,
@@ -2011,10 +2025,10 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               }
               if (settings.highlightImbalance && !isMacroLodZoom) {
                 if (bidImb) {
-                  drawImbEdgeBatch(bidImbTrackX, drawTop, sideW, drawH, 'left', bidImbColor);
+                  drawImbEdgeBatch(bidImbTrackX, drawTop, bidImbTrackW, drawH, 'left', bidImbColor);
                 }
                 if (askImb) {
-                  drawImbEdgeBatch(askImbTrackX, drawTop, sideW, drawH, 'right', askImbColor);
+                  drawImbEdgeBatch(askImbTrackX, drawTop, askImbTrackW, drawH, 'right', askImbColor);
                 }
               }
               if (isPocRow) {
@@ -2047,7 +2061,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               const cellFontPx = Math.round(Math.max(6.5, Math.min(settings.fontSize, rawH - 1.5)) * 2) / 2;
               const labelAlpha = Math.max(0.2, Math.min(1, settings.cellOpacity)) * dimFactor;
               if (isProfileBidAskSplitMode) {
-                // Volume Profile bar on Left + Bid×Ask text on Right
+                // Volume Profile bar on Left + Bid×Ask text cleanly padded inside Right track (never overlaps POC border or imbalance stripe)
                 const pairText = `${formatFootprintCellVolume(lv.bidVolume)}×${formatFootprintCellVolume(lv.askVolume)}`;
                 const pairFont = `${askImb || bidImb || isPocRow ? 700 : 500} ${Math.max(7.5, cellFontPx - 0.5)}px ${FP_FONT_FAMILY}`;
                 const pairColor = askImb
@@ -2057,9 +2071,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                     : isLight ? '#0f172a' : '#e2e8f0';
                 queueCellLabel(
                   pairText,
-                  Math.round(askTrackLeft + sideW * 0.5),
+                  Math.round(askTrackLeft + rightTrackW * 0.5),
                   centerY,
-                  sideW - 2,
+                  Math.max(8, rightTrackW - 10),
                   pairFont,
                   pairColor,
                   labelAlpha,
@@ -2075,9 +2089,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                     : isLight ? '#1e293b' : '#cbd5e1';
                 queueCellLabel(
                   pairText,
-                  Math.round(bidTrackX + sideW * 0.5),
+                  Math.round(bidTrackX + leftTrackW * 0.5),
                   centerY,
-                  sideW - 2,
+                  Math.max(8, leftTrackW - 10),
                   pairFont,
                   pairColor,
                   labelAlpha,
@@ -2089,9 +2103,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                     : isLight ? '#be123c' : '#fca5a5';
                 queueCellLabel(
                   `${lv.delta >= 0 ? '+' : '-'}${formatFootprintCellVolume(Math.abs(lv.delta))}`,
-                  Math.round(askTrackLeft + sideW * 0.5),
+                  Math.round(askTrackLeft + rightTrackW * 0.5),
                   centerY,
-                  sideW - 3,
+                  Math.max(8, rightTrackW - 6),
                   dFont,
                   dColor,
                   labelAlpha,
@@ -2101,9 +2115,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                   const vFont = `${isPocRow || isWhaleCell ? 700 : 400} ${cellFontPx}px ${FP_FONT_FAMILY}`;
                   queueCellLabel(
                     formatFootprintVolume(lv.totalVolume),
-                    Math.round(bidTrackX + sideW * 0.5),
+                    Math.round(bidTrackX + leftTrackW * 0.5),
                     centerY,
-                    sideW - 3,
+                    Math.max(8, leftTrackW - 8),
                     vFont,
                     isWhaleCell
                       ? isLight
@@ -2126,9 +2140,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                       : '#fca5a5';
                 queueCellLabel(
                   `${lv.delta >= 0 ? '+' : '-'}${formatFootprintCellVolume(Math.abs(lv.delta))}`,
-                  Math.round(askTrackLeft + sideW * 0.5),
+                  Math.round(askTrackLeft + rightTrackW * 0.5),
                   centerY,
-                  sideW - 3,
+                  Math.max(8, rightTrackW - 8),
                   dFont,
                   dColor,
                   labelAlpha,
@@ -2145,9 +2159,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                       : '#fca5a5';
                   queueCellLabel(
                     formatFootprintVolume(lv.bidVolume),
-                    Math.round(bidTrackX + sideW * 0.5),
+                    Math.round(bidTrackX + leftTrackW * 0.5),
                     centerY,
-                    sideW - 3,
+                    Math.max(8, leftTrackW - 8),
                     bidFont,
                     bidColor,
                     labelAlpha,
@@ -2164,9 +2178,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                       : '#6ee7b7';
                   queueCellLabel(
                     formatFootprintVolume(lv.askVolume),
-                    Math.round(askTrackLeft + sideW * 0.5),
+                    Math.round(askTrackLeft + rightTrackW * 0.5),
                     centerY,
-                    sideW - 3,
+                    Math.max(8, rightTrackW - 8),
                     askFont,
                     askColor,
                     labelAlpha,
@@ -4486,6 +4500,14 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
                   {c.isWhale && (
                     <span style={{ padding: '0 4px', borderRadius: 3, fontSize: 9, fontWeight: 700, background: 'rgba(245, 158, 11, 0.22)', color: '#F59E0B' }}>
                       WHALE
+                    </span>
+                  )}
+                  {c.isEstimated && (
+                    <span
+                      title="OHLC-estimated footprint (full exchange tick tape unavailable for this bar)"
+                      style={{ padding: '0 4px', borderRadius: 3, fontSize: 9, fontWeight: 700, background: 'rgba(245, 158, 11, 0.16)', color: '#FBBF24' }}
+                    >
+                      EST
                     </span>
                   )}
                 </div>

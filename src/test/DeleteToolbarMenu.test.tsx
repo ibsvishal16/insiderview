@@ -259,7 +259,6 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
         ],
         chartSettings: {
           ...useAppStore.getState().chartSettings,
-          showLargeOrderBubbles: true,
           showOiLevels: true,
           showGexLevels: true,
           showVolume: true,
@@ -282,14 +281,13 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     expect(st.compareOverlayConfig.enabled).toBe(false);
     expect(st.activePythonOverlays).toHaveLength(0);
     expect(st.activePythonMarkers).toHaveLength(0);
-    expect(st.chartSettings.showLargeOrderBubbles).toBe(false);
     expect(st.chartSettings.showOiLevels).toBe(false);
     expect(st.chartSettings.showGexLevels).toBe(false);
     expect(st.chartSettings.showVolume).toBe(false);
     expect(st.chartSettings.orderflowBarFootprintOverlay).toBe(false);
   });
 
-  it('enables trash button when only Volume Bubbles is active and option 2 removes indicator-anchored AVWAP while keeping regular trendlines', () => {
+  it('enables trash button when only OI Levels is active and option 2 removes indicator-anchored AVWAP while keeping regular trendlines', () => {
     act(() => {
       useAppStore.setState({
         selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
@@ -299,7 +297,7 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
         indicators: [],
         chartSettings: {
           ...useAppStore.getState().chartSettings,
-          showLargeOrderBubbles: true,
+          showOiLevels: true,
         },
       });
     });
@@ -341,15 +339,17 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     fireEvent.click(screen.getByTestId('drawing-delete-indicators-btn'));
 
     const st = useAppStore.getState();
-    expect(st.chartSettings.showLargeOrderBubbles).toBe(false);
+    expect(st.chartSettings.showOiLevels).toBe(false);
     expect(st.drawings.map((d) => d.id)).toEqual(['d-trend-keep']);
   });
 
-  it('keeps L2 Heatmap, Order Book (DOM), and Time & Sales completely removed from IndicatorsModal and RightMarketDock', () => {
+  it('keeps Volume Bubbles, L2 Heatmap, Order Book (DOM), and Time & Sales completely removed from IndicatorsModal and RightMarketDock', () => {
     act(() => {
       useAppStore.setState({ isIndicatorsModalOpen: true });
     });
     const indRender = render(<IndicatorsModal />);
+    expect(screen.queryByTestId('script-row-volume_bubbles')).toBeNull();
+    expect(screen.queryByText(/Volume Bubbles/i)).toBeNull();
     expect(screen.queryByTestId('script-row-l2_heatmap')).toBeNull();
     expect(screen.queryByText(/L2 Liquidity Heatmap/i)).toBeNull();
     indRender.unmount();

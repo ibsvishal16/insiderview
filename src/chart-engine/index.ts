@@ -151,37 +151,7 @@ export {
   type LocalPythonRunInput,
 } from './local-python-strategy-engine';
 
-export {
-  VOLUME_BUBBLES_DAY_MS,
-  VOLUME_BUBBLES_MIN_LOOKBACK_DAYS,
-  alignBubbleBucketOpenMs,
-  computeAdaptiveBubbleFloors,
-  computeAdaptivePriceStep,
-  computeBubblePercentile,
-  computeVolumeBubbles,
-  declutterAndPositionBubbles,
-  findContainingCandle,
-  findContainingCandleMs,
-  formatBubblePrice,
-  formatBubbleTimestamp,
-  formatCompactBubbleValue,
-  formatCompactNotional,
-  inferBubbleCandleIntervalMs,
-  isForexInstrument,
-  mergeInstitutionalLiveSweeps,
-  normalizeAndDeduplicateBubbleTrades,
-  resolveBubbleScreenXY,
-  type AdaptiveBubbleFloors,
-  type BubbleCandidate,
-  type BubbleCoordinateProjector,
-  type MergedLiveSweepPrint,
-  type PersistedLargeOrderBubble,
-  type PositionedBubble,
-  type StoredBubbleTrade,
-  type VolumeBubbleEngineInput,
-  type VolumeBubbleEngineResult,
-  type VolumeBubbleEngineStats,
-} from './volume-bubbles';
+export { isForexInstrument } from '../utils/orderflowTarget';
 
 export {
   ALLOWED_TICK_MULTIPLIERS,
@@ -218,12 +188,15 @@ export {
   getMarketPeriodKeys,
   getOrBuildPeriodBoundaryIndex,
   getUtcPeriodKeys,
+  resolveEffectivePeriodMarketMode,
   resolvePeriodMarketMode,
   formatPriceLevel,
+  type PeriodAlignmentOverride,
   type PeriodAnchorOpens,
   type PeriodBoundaryEntry,
   type PeriodBoundaryIndex,
   type PeriodKeys,
+  type PeriodLevelKind,
   type PeriodMarketContext,
   type PeriodMarketMode,
   type PeriodOpenLevelRenderItem,
@@ -233,9 +206,49 @@ export {
 
 export {
   buildPeriodicBreaks,
+  dedupePeriodicBreaksForRender,
   getBreakDashArray,
+  resolveAutoBreakTier,
   type PeriodicBreakRenderItem,
 } from './periodic-breaks';
+
+export {
+  HTF_CANDLE_TIMEFRAMES,
+  attachHtfCountdowns,
+  buildHtfCandleGroups,
+  buildMergedHtfCandles,
+  formatHtfTimeframeLabel,
+  getHtfBucketInfo,
+  parseCustomHtfTimeframes,
+  resampleCandlesToHtf,
+  resolveEffectiveHtfTimeframes,
+  serializeCustomHtfTimeframes,
+  type HtfCandleGroup,
+  type HtfCandleTimeframe,
+  type HtfCandlesMode,
+  type HtfResampledCandle,
+} from './htf-candles';
+
+export {
+  abbreviateEconomicEventTitle,
+  buildEconomicNewsMarkers,
+  buildOfficialMacroSchedule,
+  filterEconomicNewsEvents,
+  findNextUpcomingEconomicEvent,
+  formatEconomicCountdown,
+  getEconomicCurrencyBadge,
+  mergeEconomicNewsEvents,
+  parseForexFactoryFeedItems,
+  resolveRelevantCurrenciesForSymbol,
+  type EconomicNewsCurrencyScope,
+  type EconomicNewsEvent,
+  type EconomicNewsFeedResponse,
+  type EconomicNewsImpact,
+  type EconomicNewsImpactFilter,
+  type EconomicNewsMarkerCluster,
+  type EconomicNewsSource,
+  type UpcomingEconomicEventSummary,
+} from './economic-news';
 
 export {
   computeVolumeProfile,
@@ -317,5 +330,6 @@ export {
   type NormalizedTradeTick,
   type PersistedL2DepthRecord,
 } from '../types/l2Heatmap';
+
 
 

@@ -253,7 +253,9 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     // 2. Status line (modal stays open!)
     fireEvent.click(screen.getByTestId('settings-nav-status-line'));
     expect(screen.getByTestId('settings-section-status-line')).toBeInTheDocument();
-    expect((screen.getByTestId('setting-status-bid-ask') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByTestId('setting-status-bid-ask') as HTMLInputElement).disabled).toBe(false);
+    fireEvent.click(screen.getByTestId('setting-status-bid-ask'));
+    expect(useAppStore.getState().chartSettings.statusShowBidAsk).toBe(true);
 
     // Toggle indicator values / inputs / titles off -> legend hides cleanly
     fireEvent.click(screen.getByTestId('setting-status-ind-titles'));
@@ -303,19 +305,21 @@ describe('Complete TradingView-Style Chart Settings (All 7 Sections)', () => {
     fireEvent.click(screen.getByTestId('setting-trading-buy-sell'));
     expect(useAppStore.getState().chartSettings.tradingShowBuySellButtons).toBe(!initialBuySell);
 
-    // 6. Alerts (honest banner, no fake alert triggers)
+    // 6. Alerts (connected to live Price Alerts Engine!)
     fireEvent.click(screen.getByTestId('settings-nav-alerts'));
     expect(screen.getByTestId('settings-section-alerts')).toBeInTheDocument();
-    expect(screen.getByTestId('alerts-engine-banner')).toHaveTextContent(/not connected/i);
+    expect(screen.getByTestId('alerts-engine-banner')).toHaveTextContent(/price alerts engine active/i);
     fireEvent.click(screen.getByTestId('setting-alerts-markers'));
     expect(useAppStore.getState().chartSettings.alertsShowMarkers).toBe(true);
 
-    // 7. Events (honest unavailable state banner)
+    // 7. Events (connected to live Economic Calendar!)
     fireEvent.click(screen.getByTestId('settings-nav-events'));
     expect(screen.getByTestId('settings-section-events')).toBeInTheDocument();
-    expect(screen.getByTestId('events-provider-banner')).toHaveTextContent(/not connected/i);
+    expect(screen.getByTestId('events-provider-banner')).toHaveTextContent(/economic calendar connected/i);
     fireEvent.click(screen.getByTestId('setting-events-economic'));
     expect(useAppStore.getState().chartSettings.eventsShowEconomic).toBe(true);
+    fireEvent.click(screen.getByTestId('setting-events-labels'));
+    expect(useAppStore.getState().chartSettings.eventsLabelsVisible).toBe(true);
 
     // Click OK -> modal closes and settings remain applied
     fireEvent.click(screen.getByTestId('setting-done-btn'));

@@ -11,8 +11,10 @@
 
 import type { ChartDrawingObject } from '../chart-engine/drawing-tools';
 import type {
+  ChartSettings,
   ChartType,
   IndicatorConfig,
+  IndicatorTemplate,
   PriceAlertItem,
   Timeframe,
   UserWatchlistCollection,
@@ -49,6 +51,170 @@ export interface CloudWorkspacePreferences {
   updatedAtMs: number;
 }
 
+export interface CloudSyncedIndicatorTemplatesSnapshot {
+  templates: IndicatorTemplate[];
+  deletedIds?: Record<string, number>;
+  updatedAtMs: number;
+}
+
+export interface CloudSyncedChartOverlaysSnapshot {
+  overlays: Partial<ChartSettings>;
+  updatedAtMs: number;
+}
+
+export const SYNCABLE_CHART_OVERLAY_KEYS: ReadonlyArray<keyof ChartSettings> = [
+  'showPeriodSeparators',
+  'periodSeparatorAutoMode',
+  'periodSeparatorAlignment',
+  'periodSeparatorOpacity',
+  'showMonthVertical',
+  'showMonthHorizontal',
+  'showWeekVertical',
+  'showWeekHorizontal',
+  'showDayVertical',
+  'showDayHorizontal',
+  'showYearVertical',
+  'showYearHorizontal',
+  'showDayOpen',
+  'showWeekOpen',
+  'showMonthOpen',
+  'showPrevDayHighLow',
+  'showPrevWeekHighLow',
+  'showPrevMonthHighLow',
+  'showPrevYearHighLow',
+  'showDayBreak',
+  'showWeekBreak',
+  'showMonthBreak',
+  'showYearBreak',
+  'daySeparatorColor',
+  'weekSeparatorColor',
+  'monthSeparatorColor',
+  'yearSeparatorColor',
+  'daySeparatorWidth',
+  'weekSeparatorWidth',
+  'monthSeparatorWidth',
+  'daySeparatorStyle',
+  'weekSeparatorStyle',
+  'monthSeparatorStyle',
+  'dayBreakColor',
+  'weekBreakColor',
+  'monthBreakColor',
+  'dayBreakWidth',
+  'weekBreakWidth',
+  'monthBreakWidth',
+  'dayBreakStyle',
+  'weekBreakStyle',
+  'monthBreakStyle',
+  'showHtfCandles',
+  'htfCandlesHidden',
+  'htfCandlesMode',
+  'htfCandlesCustomTimeframes',
+  'htfCandlesCount',
+  'htfCandlesShowTimer',
+  'htfCandlesShowLevelsOnHover',
+  'htfCandlesShowOpenLine',
+  'htfCandlesOpacity',
+  'htfCandlesRightOffset',
+  'eventsShowEconomic',
+  'economicNewsHidden',
+  'economicNewsImpactFilter',
+  'economicNewsCurrencyScope',
+  'economicNewsShowVerticalLines',
+  'economicNewsShowCountdown',
+  'economicNewsShowPast',
+  'eventsMarkersVisible',
+  'eventsLabelsVisible',
+  'eventsColor',
+  'showTradingSessions',
+];
+
+export function extractSyncableChartOverlays(
+  settings: Partial<ChartSettings> | null | undefined,
+): Partial<ChartSettings> {
+  if (!settings || typeof settings !== 'object') return {};
+  const out: Record<string, unknown> = {};
+  const src = settings as Record<string, unknown>;
+  for (const key of SYNCABLE_CHART_OVERLAY_KEYS) {
+    if (src[key] !== undefined) {
+      out[key] = src[key];
+    }
+  }
+  return out as Partial<ChartSettings>;
+}
+
+export function hasChartOverlaySettingsDelta(
+  prev: Partial<ChartSettings> | null | undefined,
+  next: Partial<ChartSettings> | null | undefined,
+): boolean {
+  if (!prev || !next) return false;
+  const a = prev as Record<string, unknown>;
+  const b = next as Record<string, unknown>;
+  for (const key of SYNCABLE_CHART_OVERLAY_KEYS) {
+    if (a[key] !== b[key]) return true;
+  }
+  return false;
+}
+
+function parseTemplateTimestampMs(tpl: Partial<IndicatorTemplate> | null | undefined): number {
+  if (!tpl) return 1;
+  const updated = typeof tpl.updatedAt === 'string' ? Date.parse(tpl.updatedAt) : NaN;
+  if (Number.isFinite(updated) && updated > 0) return updated;
+  const created = typeof tpl.createdAt === 'string' ? Date.parse(tpl.createdAt) : NaN;
+  if (Number.isFinite(created) && created > 0) return created;
+  return 1;
+}
+
+export function mergeIndicatorTemplatesLww(
+  localTemplates: readonly IndicatorTemplate[],
+  remoteTemplates: readonly IndicatorTemplate[],
+  localDeleted: Record<string, number> = {},
+  remoteDeleted: Record<string, number> = {},
+  nowMs = Date.now(),
+): { templates: IndicatorTemplate[]; deletedIds: Record<string, number> } {
+  const cutoff = nowMs - 90 * 86_400_000;
+  const mergedDeleted: Record<string, number> = {};
+  for (const [id, ts] of [...Object.entries(localDeleted), ...Object.entries(remoteDeleted)]) {
+    if (!id || typeof ts !== 'number' || !Number.isFinite(ts) || ts < cutoff) continue;
+    mergedDeleted[id] = Math.max(mergedDeleted[id] ?? 0, ts);
+  }
+
+  const byId = new Map<string, { item: IndicatorTemplate; ts: number }>();
+  for (const tpl of localTemplates) {
+    if (!tpl?.id || !tpl.name) continue;
+    const ts = parseTemplateTimestampMs(tpl);
+    const delTs = mergedDeleted[tpl.id] ?? 0;
+    if (delTs > ts) continue;
+    if (delTs > 0 && ts >= delTs) delete mergedDeleted[tpl.id];
+    const cur = byId.get(tpl.id);
+    if (!cur || ts >= cur.ts) {
+      byId.set(tpl.id, { item: tpl, ts });
+    }
+  }
+  for (const tpl of remoteTemplates) {
+    if (!tpl?.id || !tpl.name) continue;
+    const ts = parseTemplateTimestampMs(tpl);
+    const delTs = mergedDeleted[tpl.id] ?? 0;
+    if (delTs > ts) continue;
+    if (delTs > 0 && ts >= delTs) delete mergedDeleted[tpl.id];
+    const cur = byId.get(tpl.id);
+    // Remote wins on tie for deterministic convergence across devices
+    if (!cur || ts >= cur.ts) {
+      byId.set(tpl.id, { item: tpl, ts });
+    }
+  }
+
+  const templates = Array.from(byId.values())
+    .sort((a, b) => {
+      const favDiff = Number(Boolean(b.item.favorite)) - Number(Boolean(a.item.favorite));
+      if (favDiff !== 0) return favDiff;
+      return b.ts - a.ts;
+    })
+    .slice(0, 30)
+    .map((entry) => entry.item);
+
+  return { templates, deletedIds: mergedDeleted };
+}
+
 export interface CloudSyncLocalSnapshot {
   drawings: ChartDrawingObject[];
   indicators: IndicatorConfig[];
@@ -56,6 +222,8 @@ export interface CloudSyncLocalSnapshot {
   watchlists: UserWatchlistCollection[];
   preferences: CloudWorkspacePreferences;
   paperAccounts?: CloudSyncedPaperAccountsSnapshot;
+  indicatorTemplates?: CloudSyncedIndicatorTemplatesSnapshot;
+  chartOverlays?: CloudSyncedChartOverlaysSnapshot;
 }
 
 export interface CloudSyncPushChunkCheckpoint {
@@ -847,6 +1015,47 @@ export function buildSyncEntitiesFromSnapshot(
     });
   }
 
+  const indTemplatesUpdatedAt = Number(snapshot.indicatorTemplates?.updatedAtMs ?? 0);
+  if (
+    snapshot.indicatorTemplates &&
+    Number.isFinite(indTemplatesUpdatedAt) &&
+    indTemplatesUpdatedAt > 1
+  ) {
+    entities.push({
+      entityType: 'preference',
+      entityKey: 'indicator_templates_v1',
+      payload: {
+        templates: Array.isArray(snapshot.indicatorTemplates.templates)
+          ? snapshot.indicatorTemplates.templates.slice(0, 30)
+          : [],
+        deletedIds: snapshot.indicatorTemplates.deletedIds ?? {},
+        updatedAtMs: indTemplatesUpdatedAt,
+      },
+      deleted: false,
+      updatedAtMs: indTemplatesUpdatedAt,
+      deviceId,
+    });
+  }
+
+  const overlaysUpdatedAt = Number(snapshot.chartOverlays?.updatedAtMs ?? 0);
+  if (
+    snapshot.chartOverlays &&
+    Number.isFinite(overlaysUpdatedAt) &&
+    overlaysUpdatedAt > 1
+  ) {
+    entities.push({
+      entityType: 'preference',
+      entityKey: 'chart_overlays_v1',
+      payload: {
+        overlays: extractSyncableChartOverlays(snapshot.chartOverlays.overlays),
+        updatedAtMs: overlaysUpdatedAt,
+      },
+      deleted: false,
+      updatedAtMs: overlaysUpdatedAt,
+      deviceId,
+    });
+  }
+
   // Include tombstones for recently deleted items, skipping any tombstone superseded by a live item
   const supersededLiveKeys = new Set<string>();
   for (const [compoundKey, deletedAtMs] of Object.entries(tombstones)) {
@@ -913,6 +1122,19 @@ export function mergeRemoteEntitiesIntoSnapshot(
 
   let preferences = { ...local.preferences };
   let paperAccounts = local.paperAccounts ? { ...local.paperAccounts } : undefined;
+  let indicatorTemplates = local.indicatorTemplates
+    ? {
+        templates: [...local.indicatorTemplates.templates],
+        deletedIds: { ...(local.indicatorTemplates.deletedIds ?? {}) },
+        updatedAtMs: local.indicatorTemplates.updatedAtMs,
+      }
+    : undefined;
+  let chartOverlays = local.chartOverlays
+    ? {
+        overlays: { ...local.chartOverlays.overlays },
+        updatedAtMs: local.chartOverlays.updatedAtMs,
+      }
+    : undefined;
 
   for (const rec of remoteEntities) {
     const compoundKey = `${rec.entityType}::${rec.entityKey}`;
@@ -1021,6 +1243,41 @@ export function mergeRemoteEntitiesIntoSnapshot(
           };
         }
       }
+    } else if (rec.entityType === 'preference' && rec.entityKey === 'indicator_templates_v1') {
+      const remoteObj = rec.payload as Partial<CloudSyncedIndicatorTemplatesSnapshot> | null;
+      const remoteList = Array.isArray(remoteObj?.templates)
+        ? (remoteObj.templates as IndicatorTemplate[])
+        : [];
+      const remoteDel =
+        remoteObj?.deletedIds && typeof remoteObj.deletedIds === 'object'
+          ? (remoteObj.deletedIds as Record<string, number>)
+          : {};
+      const mergedTpls = mergeIndicatorTemplatesLww(
+        indicatorTemplates?.templates ?? [],
+        remoteList,
+        indicatorTemplates?.deletedIds ?? {},
+        remoteDel,
+      );
+      indicatorTemplates = {
+        templates: mergedTpls.templates,
+        deletedIds: mergedTpls.deletedIds,
+        updatedAtMs: Math.max(indicatorTemplates?.updatedAtMs ?? 0, rec.updatedAtMs),
+      };
+    } else if (rec.entityType === 'preference' && rec.entityKey === 'chart_overlays_v1') {
+      const localOverlayTs = Number(chartOverlays?.updatedAtMs ?? 0);
+      if (rec.updatedAtMs >= localOverlayTs) {
+        const remoteObj = rec.payload as Partial<CloudSyncedChartOverlaysSnapshot> | null;
+        const remoteOverlays = extractSyncableChartOverlays(remoteObj?.overlays);
+        if (Object.keys(remoteOverlays).length > 0) {
+          chartOverlays = {
+            overlays: {
+              ...(chartOverlays?.overlays ?? {}),
+              ...remoteOverlays,
+            },
+            updatedAtMs: rec.updatedAtMs,
+          };
+        }
+      }
     }
   }
 
@@ -1031,6 +1288,8 @@ export function mergeRemoteEntitiesIntoSnapshot(
     watchlists: Array.from(watchlistMap.values()).map((v) => v.item),
     preferences,
     ...(paperAccounts ? { paperAccounts } : {}),
+    ...(indicatorTemplates ? { indicatorTemplates } : {}),
+    ...(chartOverlays ? { chartOverlays } : {}),
   };
 }
 

@@ -336,7 +336,6 @@ const AppContent: React.FC = () => {
   const authState = useAppStore((s) => s.authState);
   const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
   const appTheme = useAppStore((s) => s.appTheme);
-  const uiStyle = useAppStore((s) => s.uiStyle);
   const isZenMode = useAppStore((s) => s.isZenMode);
   const setZenMode = useAppStore((s) => s.setZenMode);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
@@ -564,6 +563,8 @@ const AppContent: React.FC = () => {
         useAppStore.getState().openOptionChainTab(und, prov);
       } else if (params.get('view') === 'scanner') {
         useAppStore.getState().setActiveWorkspace('scanner');
+      } else if (params.get('view') === 'journal') {
+        useAppStore.getState().setActiveWorkspace('journal');
       }
     } catch {
       // Ignore query param parsing errors
@@ -966,7 +967,10 @@ const AppContent: React.FC = () => {
       if (state.chartSettings !== prev.chartSettings) {
         void backendClient.saveChartSettings(state.chartSettings);
       }
-      if (state.chartTemplates !== prev.chartTemplates) {
+      if (
+        state.chartTemplates !== prev.chartTemplates ||
+        state.indicatorTemplates !== prev.indicatorTemplates
+      ) {
         void backendClient.saveChartTemplates(state.chartTemplates);
       }
       if (state.workspaceLayout !== prev.workspaceLayout) {
@@ -1011,7 +1015,6 @@ const AppContent: React.FC = () => {
       }
       const changed =
         state.appTheme !== prev.appTheme ||
-        state.uiStyle !== prev.uiStyle ||
         state.watchlists !== prev.watchlists ||
         state.activeWatchlistId !== prev.activeWatchlistId ||
         state.watchlistViewPrefs !== prev.watchlistViewPrefs ||
@@ -1041,12 +1044,12 @@ const AppContent: React.FC = () => {
         state.volumeProfileSettings !== prev.volumeProfileSettings ||
         state.frvpSettings !== prev.frvpSettings ||
         state.svpSettings !== prev.svpSettings ||
+        state.pvpSettings !== prev.pvpSettings ||
         state.avpSettings !== prev.avpSettings ||
+        state.volumeBubbleSettings !== prev.volumeBubbleSettings ||
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
         state.vdpSettings !== prev.vdpSettings ||
-        state.chartSettings.showLargeOrderBubbles !== prev.chartSettings.showLargeOrderBubbles ||
-        state.chartSettings.largeOrderBubblesHidden !== prev.chartSettings.largeOrderBubblesHidden ||
         state.chartTabs !== prev.chartTabs ||
         state.activeTabId !== prev.activeTabId ||
         state.multiChartLayout !== prev.multiChartLayout ||
@@ -1116,12 +1119,12 @@ const AppContent: React.FC = () => {
         state.volumeProfileSettings !== prev.volumeProfileSettings ||
         state.frvpSettings !== prev.frvpSettings ||
         state.svpSettings !== prev.svpSettings ||
+        state.pvpSettings !== prev.pvpSettings ||
         state.avpSettings !== prev.avpSettings ||
+        state.volumeBubbleSettings !== prev.volumeBubbleSettings ||
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
         state.vdpSettings !== prev.vdpSettings ||
-        state.chartSettings.showLargeOrderBubbles !== prev.chartSettings.showLargeOrderBubbles ||
-        state.chartSettings.largeOrderBubblesHidden !== prev.chartSettings.largeOrderBubblesHidden ||
         state.isPaperBottomPanelOpen !== prev.isPaperBottomPanelOpen ||
         state.bottomTradingMode !== prev.bottomTradingMode ||
         state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||
@@ -1454,7 +1457,21 @@ const AppContent: React.FC = () => {
   return (
     <Suspense
       fallback={(
-        <div role="status" aria-live="polite" style={{ width: '100%', height: '100%', display: 'grid', placeItems: 'center' }}>
+        <div
+          role="status"
+          aria-live="polite"
+          style={{
+            width: '100%',
+            height: '100%',
+            display: 'grid',
+            placeItems: 'center',
+            backgroundColor: '#040508',
+            color: '#94A3B8',
+            fontFamily: "var(--font-ui)",
+            fontSize: 13,
+            fontWeight: 500,
+          }}
+        >
           Loading workspace…
         </div>
       )}
@@ -1463,7 +1480,7 @@ const AppContent: React.FC = () => {
         className={`app-shell ${isZenMode ? 'zen-mode' : ''}`}
         data-testid="insiderview-app-shell"
         data-theme={appTheme}
-        data-ui-style={uiStyle}
+        data-ui-style="aura"
       >
         <TitleBar />
         {!isOnline && (
@@ -1477,9 +1494,13 @@ const AppContent: React.FC = () => {
               justifyContent: 'center',
               gap: 8,
               padding: '5px 12px',
-              backgroundColor: 'rgba(239, 68, 68, 0.16)',
-              borderBottom: '1px solid rgba(239, 68, 68, 0.42)',
-              color: '#FCA5A5',
+              backgroundColor:
+                appTheme === 'light' ? '#FEE2E2' : 'rgba(239, 68, 68, 0.16)',
+              borderBottom:
+                appTheme === 'light'
+                  ? '1px solid #EF4444'
+                  : '1px solid rgba(239, 68, 68, 0.42)',
+              color: appTheme === 'light' ? '#B91C1C' : '#FCA5A5',
               fontSize: 12,
               fontWeight: 600,
               flexShrink: 0,
@@ -1494,7 +1515,7 @@ const AppContent: React.FC = () => {
         <PanelErrorBoundary panelName="Top Toolbar" variant="strip">
           <TopToolbar />
         </PanelErrorBoundary>
-        {activeWorkspace === 'journal' ? (
+        {activeWorkspace === 'journal' || activeTab?.tabType === 'journal' ? (
           <div
             className="workspace-body workspace-body-journal"
             data-testid="journal-workspace-shell"
@@ -1511,7 +1532,7 @@ const AppContent: React.FC = () => {
           >
             <PanelErrorBoundary
               panelName="Trading Journal"
-              resetKey={activeWorkspace}
+              resetKey={activeTabId}
               onDismiss={() => useAppStore.getState().setActiveWorkspace('chart')}
             >
               <Suspense
@@ -1525,7 +1546,7 @@ const AppContent: React.FC = () => {
               </Suspense>
             </PanelErrorBoundary>
             <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
-              <BottomTradingPanel />
+              <BottomTradingPanel dockInStatusBar />
             </PanelErrorBoundary>
           </div>
         ) : activeWorkspace === 'scanner' || activeTab?.tabType === 'scanner' ? (
@@ -1559,7 +1580,7 @@ const AppContent: React.FC = () => {
               </Suspense>
             </PanelErrorBoundary>
             <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
-              <BottomTradingPanel />
+              <BottomTradingPanel dockInStatusBar />
             </PanelErrorBoundary>
           </div>
         ) : activeWorkspace === 'options' || activeTab?.tabType === 'option-chain' ? (
@@ -1592,7 +1613,7 @@ const AppContent: React.FC = () => {
               </Suspense>
             </PanelErrorBoundary>
             <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
-              <BottomTradingPanel />
+              <BottomTradingPanel dockInStatusBar />
             </PanelErrorBoundary>
           </div>
         ) : (
@@ -1611,7 +1632,7 @@ const AppContent: React.FC = () => {
                 </Suspense>
               </PanelErrorBoundary>
               <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
-                <BottomTradingPanel />
+                <BottomTradingPanel dockInStatusBar />
               </PanelErrorBoundary>
             </div>
             {isPythonStudioOpen && (

@@ -13,6 +13,10 @@
  */
 
 import {
+  parseForexFactoryFeedItems,
+  type EconomicNewsEvent,
+} from '../chart-engine/economic-news';
+import {
   DEFAULT_CLOUD_SYNC_URL,
   sharedCloudSyncClient,
   type CloudSyncUser,
@@ -2443,6 +2447,49 @@ export function createWebBridge(): InsiderviewBridge {
           items: [],
           dataProvenance: 'UNAVAILABLE',
           statusReason: 'Unable to reach Corporate Events Edge service right now.',
+          updatedAtMs: Date.now(),
+        };
+      },
+
+      economicNews: async () => {
+        const collected: EconomicNewsEvent[] = [];
+        const seen = new Set<string>();
+        const isLocalDev =
+          typeof window !== 'undefined' &&
+          (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+
+        if (isLocalDev) {
+          for (const path of [
+            '/__economic_news_proxy/ff_calendar_thisweek.json',
+            '/__economic_news_proxy/ff_calendar_nextweek.json',
+          ]) {
+            const raw = await fetchJsonWithTimeout<unknown>(path, 4500);
+            for (const ev of parseForexFactoryFeedItems(raw)) {
+              if (!seen.has(ev.id)) {
+                seen.add(ev.id);
+                collected.push(ev);
+              }
+            }
+          }
+        } else {
+          const workerBase = getWorkerUrl().replace(/\/+$/, '');
+          const parsed = await fetchJsonWithTimeout<{
+            items?: EconomicNewsEvent[];
+          }>(`${workerBase}/api/scanner/economic-news`, 4500);
+          if (parsed && Array.isArray(parsed.items)) {
+            for (const ev of parsed.items) {
+              if (ev && !seen.has(ev.id)) {
+                seen.add(ev.id);
+                collected.push(ev);
+              }
+            }
+          }
+        }
+
+        collected.sort((a, b) => a.timeMs - b.timeMs);
+        return {
+          items: collected,
+          source: collected.length > 0 ? 'LIVE_FEED' : 'UNAVAILABLE',
           updatedAtMs: Date.now(),
         };
       },

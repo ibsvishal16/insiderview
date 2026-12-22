@@ -3,11 +3,10 @@ import { render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GlobalErrorBoundary } from '../App';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
-import { VolumeBubblesOverlay } from '../components/chart/VolumeBubblesOverlay';
 import { SmartStrikePicker } from '../components/scanner/SmartStrikePicker';
 import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
-import type { CanonicalCandle, FootprintCandle, Instrument } from '../types/market';
+import type { Instrument } from '../types/market';
 
 const BTC_SPOT: Instrument = {
   id: 'BINANCE:SPOT:BTCUSDT',
@@ -38,94 +37,6 @@ describe('Undefined.toFixed() Crash Hardening Suite', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
-  });
-
-  it('VolumeBubblesOverlay survives footprint levels with undefined totalVolume and malformed trades without crashing', () => {
-    const nowMs = Date.now();
-    const candles: CanonicalCandle[] = Array.from({ length: 30 }, (_, idx) => ({
-      instrumentId: BTC_SPOT.id,
-      symbol: 'BTCUSDT',
-      timeframe: '1h',
-      openTimeMs: nowMs - (30 - idx) * 3_600_000,
-      open: 68000,
-      high: 68500,
-      low: 67800,
-      close: 68200,
-      volume: idx === 15 ? 5000 : 100,
-      isComplete: true,
-      source: 'test',
-      ingestedAt: new Date(nowMs).toISOString(),
-    }));
-
-    const fpMap = new Map<number, FootprintCandle>();
-    fpMap.set(candles[10].openTimeMs, {
-      candleOpenMs: candles[10].openTimeMs,
-      levels: [
-        {
-          priceLevel: 68100,
-          bidVolume: 0,
-          askVolume: 0,
-          unclassifiedVolume: 0,
-          delta: 0,
-          totalVolume: undefined as unknown as number,
-          tradeCount: 1,
-        },
-      ],
-    } as unknown as FootprintCandle);
-
-    vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue({
-      instrumentId: BTC_SPOT.id,
-      symbol: 'BTCUSDT',
-      provider: 'BINANCE',
-      productType: 'SPOT',
-      available: true,
-      reason: null,
-      count: 1,
-      trades: [
-        {
-          tradeId: 'bad-trade',
-          instrumentId: BTC_SPOT.id,
-          symbol: 'BTCUSDT',
-          price: undefined,
-          quantity: undefined,
-          timestampMs: nowMs,
-          aggressorSide: 'BUY',
-        } as unknown as any,
-      ],
-    });
-    vi.spyOn(backendClient, 'fetchLargeOrders').mockResolvedValue({
-      count: 0,
-      events: [],
-    });
-
-    useAppStore.setState({
-      chartSettings: {
-        ...useAppStore.getState().chartSettings,
-        showLargeOrderBubbles: true,
-      },
-    });
-
-    const controllerRef = {
-      current: {
-        timeToCoordinate: (sec: number) => ((sec % 1000) / 1000) * 600 + 50,
-        priceToCoordinate: (p: number) => 200 - (p - 68000) * 0.1,
-      } as any,
-    };
-
-    const { container } = render(
-      <VolumeBubblesOverlay
-        controllerRef={controllerRef}
-        plotBounds={{ left: 0, top: 0, width: 800, height: 400 }}
-        candles={candles}
-        footprintCandlesMapRef={{ current: fpMap }}
-        instrument={BTC_SPOT}
-        selectedSymbol="BTCUSDT"
-        timeframe="1h"
-        svgTick={1}
-      />,
-    );
-
-    expect(container.querySelector('[data-testid="volume-bubbles-overlay"]')).toBeInTheDocument();
   });
 
   it('OhlcHeader gracefully renders fallback dashes when crosshairData has undefined numeric fields', () => {

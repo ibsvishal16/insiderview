@@ -57,6 +57,7 @@ function extractStylePayload(d: ChartDrawingObject): Partial<DrawingStyleSetting
     arrowEnd: d.arrowEnd,
     showPriceLabel: d.showPriceLabel,
     showStats: d.showStats,
+    alwaysShowStats: d.alwaysShowStats,
     accountSize: d.accountSize,
     riskValue: d.riskValue,
     feesPct: d.feesPct,
@@ -192,6 +193,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
   const arrowEnd = drawing.arrowEnd ?? defaults.arrowEnd;
   const showPriceLabel = drawing.showPriceLabel ?? defaults.showPriceLabel;
   const showStats = drawing.showStats ?? defaults.showStats;
+  const alwaysShowStats = Boolean(drawing.alwaysShowStats ?? defaults.alwaysShowStats);
   const accountSize = drawing.accountSize ?? defaults.accountSize;
   const riskValue = drawing.riskValue ?? defaults.riskValue;
   const feesPct = drawing.feesPct ?? defaults.feesPct;
@@ -661,6 +663,20 @@ export const DrawingToolSettingsModal: React.FC = () => {
                             {Math.round(infoOpacity * 100)}%
                           </span>
                         </div>
+                      </div>
+                      <div className="tv-setting-row" style={{ marginTop: 6 }}>
+                        <label className="tv-setting-check-label">
+                          <input
+                            type="checkbox"
+                            data-testid="drawing-pos-always-show-stats"
+                            checked={alwaysShowStats}
+                            disabled={!showStats}
+                            onChange={(e) => patch({ alwaysShowStats: e.target.checked })}
+                          />
+                          <span style={{ opacity: showStats ? 1 : 0.45 }}>
+                            Always show stats (otherwise hover / select only)
+                          </span>
+                        </label>
                       </div>
                     </>
                   ) : (

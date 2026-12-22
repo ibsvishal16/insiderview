@@ -1,8 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
-import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
-import { PaperTradingPanel } from '../components/layout/PaperTradingPanel';
 import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
 import { ChartBuySellWidget } from '../components/chart/ChartBuySellWidget';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
@@ -331,98 +329,6 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       expect(state.paperTradeHistory.length).toBe(1);
       expect(state.paperTradeHistory[0].reason).toBe('TAKE_PROFIT');
       expect(state.paperTradeHistory[0].realizedPnl).toBeCloseTo(4875, 2); // +$5,000 gross - ($60 + $65 fees)
-    });
-  });
-
-  describe('PaperTradingPanel Component', () => {
-    it('renders account balance cards and navigation tabs', () => {
-      render(<PaperTradingPanel />);
-      expect(screen.getByTestId('paper-trading-panel')).toBeInTheDocument();
-      expect(screen.getByTestId('paper-equity-val')).toHaveTextContent('$100,000.00');
-      expect(screen.getByTestId('paper-unrealized-pnl')).toHaveTextContent('$0.00');
-
-      expect(screen.getByTestId('paper-tab-trade')).toBeInTheDocument();
-      expect(screen.getByTestId('paper-tab-positions')).toBeInTheDocument();
-      expect(screen.getByTestId('paper-tab-orders')).toBeInTheDocument();
-      expect(screen.getByTestId('paper-tab-history')).toBeInTheDocument();
-    });
-
-    it('submits a new Market Buy order from the order form', () => {
-      render(<PaperTradingPanel />);
-
-      const qtyInput = screen.getByTestId('paper-qty-input');
-      act(() => {
-        fireEvent.change(qtyInput, { target: { value: '0.2' } });
-      });
-
-      const submitBtn = screen.getByTestId('paper-submit-order-btn');
-      act(() => {
-        fireEvent.click(submitBtn);
-      });
-
-      expect(useAppStore.getState().paperPositions.length).toBe(1);
-      expect(useAppStore.getState().paperPositions[0].qty).toBe(0.2);
-    });
-
-    it('closes an open position from the positions tab', () => {
-      act(() => {
-        useAppStore.getState().placePaperOrder({ side: 'BUY', type: 'MARKET', qty: 0.5 });
-      });
-
-      render(<PaperTradingPanel />);
-
-      // Switch to positions tab
-      const posTab = screen.getByTestId('paper-tab-positions');
-      act(() => {
-        fireEvent.click(posTab);
-      });
-
-      const posId = useAppStore.getState().paperPositions[0].id;
-      const closeBtn = screen.getByTestId(`paper-close-pos-${posId}`);
-
-      act(() => {
-        fireEvent.click(closeBtn);
-      });
-
-      expect(useAppStore.getState().paperPositions.length).toBe(0);
-    });
-
-    it('cancels a working limit order from the orders tab', () => {
-      act(() => {
-        useAppStore.getState().placePaperOrder({ side: 'BUY', type: 'LIMIT', price: 54000, qty: 0.1 });
-      });
-
-      render(<PaperTradingPanel />);
-
-      const ordTab = screen.getByTestId('paper-tab-orders');
-      act(() => {
-        fireEvent.click(ordTab);
-      });
-
-      const ordId = useAppStore.getState().paperOrders[0].id;
-      const cancelBtn = screen.getByTestId(`paper-cancel-order-${ordId}`);
-
-      act(() => {
-        fireEvent.click(cancelBtn);
-      });
-
-      expect(useAppStore.getState().paperOrders[0].status).toBe('CANCELLED');
-    });
-
-    it('confirms and resets the paper account', () => {
-      render(<PaperTradingPanel />);
-
-      const resetBtn = screen.getByTestId('paper-reset-btn');
-      act(() => {
-        fireEvent.click(resetBtn);
-      });
-
-      const confirmBtn = screen.getByTestId('paper-confirm-reset-btn');
-      act(() => {
-        fireEvent.click(confirmBtn);
-      });
-
-      expect(useAppStore.getState().paperAccount.balance).toBe(100000);
     });
   });
 
@@ -1300,17 +1206,9 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
       expect(screen.getByText(/25,400/)).toBeInTheDocument();
       expect(screen.getByText('PE')).toBeInTheDocument();
       unmount();
-
-      // Verify sidebar PaperTradingPanel also displays Strike, CE/PE, Expiry and Date & Time
-      render(<PaperTradingPanel />);
-      act(() => {
-        fireEvent.click(screen.getByTestId('paper-tab-positions'));
-      });
-      expect(screen.getByText(/25,700 CE/)).toBeInTheDocument();
-      expect(screen.getByText(/Exp: 01 Dec 2026/)).toBeInTheDocument();
     });
 
-    it('opens option strike chart when clicking strike price in BottomTradingPanel or PaperTradingPanel', async () => {
+    it('opens option strike chart when clicking strike price in BottomTradingPanel', async () => {
       const refNowMs = Date.parse('2026-11-27T07:54:04Z');
       const frontExpMs = parseOptionExpiryTimestampMs('01-Dec-2026', {
         isIndian: true,
@@ -1434,19 +1332,6 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
         expect(screen.getByTestId(`chart-position-badge-${openedPos.id}`)).toHaveTextContent('+₹1663.82');
         expect(screen.getByTestId(`chart-pos-entry-marker-${openedPos.id}`)).toBeInTheDocument();
         overlayRender.unmount();
-
-        const openSpy = vi.spyOn(backendClient, 'openOptionStrikeChart');
-        render(<PaperTradingPanel />);
-        fireEvent.click(screen.getByTestId('paper-tab-positions'));
-        fireEvent.click(screen.getByTestId('paper-panel-strike-chart-btn'));
-        expect(openSpy).toHaveBeenCalledWith(
-          expect.objectContaining({
-            symbol: 'NIFTY 25650 PE',
-            currency: 'INR',
-            referenceLtp: 187.75,
-          }),
-        );
-        openSpy.mockRestore();
       } finally {
         (window as any).insiderview = prevBridge;
       }
@@ -1899,7 +1784,7 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
         expect(modOrd?.stopLoss).toBe(1260);
         expect(canOrd?.status).toBe('CANCELLED');
 
-        // 5. Render UI: Closed Market order error banner + AMO badge & queued banner in BottomTradingPanel & PaperTradingPanel
+        // 5. Render UI: Closed Market order error banner + AMO badge & queued banner in BottomTradingPanel
         const { unmount } = render(<BottomTradingPanel />);
         fireEvent.click(screen.getByTestId('bottom-panel-tab-trade'));
         fireEvent.click(screen.getByTestId('bottom-form-type-market'));
@@ -1908,16 +1793,6 @@ describe('Paper Trading System (Simulated Execution & UI)', () => {
         fireEvent.click(screen.getByTestId('bottom-panel-tab-orders'));
         expect(screen.getByTestId(`bottom-order-amo-badge-${amoBuyId}`)).toHaveTextContent('AMO');
         unmount();
-
-        const sidePanel = render(<PaperTradingPanel />);
-        fireEvent.click(screen.getByTestId('paper-tab-trade'));
-        fireEvent.click(screen.getByTestId('paper-type-limit'));
-        fireEvent.change(screen.getByTestId('paper-qty-input'), { target: { value: '5' } });
-        fireEvent.change(screen.getByTestId('paper-price-input'), { target: { value: '1290' } });
-        fireEvent.click(screen.getByTestId('paper-submit-order-btn'));
-        expect(screen.getByTestId('paper-panel-order-notice')).toHaveTextContent('AMO queued');
-        expect(screen.getByTestId(`paper-order-amo-badge-${amoBuyId}`)).toHaveTextContent('AMO');
-        sidePanel.unmount();
 
         // 6. Resting SL (1270) / TP (1350) & AMO Limit (1295) MUST NOT fill on closed-market ticks
         act(() => {

@@ -9,6 +9,8 @@ import {
   getMarketPeriodKeys,
   getOrBuildPeriodBoundaryIndex,
   getUtcPeriodKeys,
+  resolveAutoBreakTier,
+  resolveEffectivePeriodMarketMode,
   resolvePeriodMarketMode,
   sanitizeChartSettings,
 } from '../chart-engine';
@@ -1054,6 +1056,210 @@ describe('Period Separators Engine & Settings', () => {
       expect(idx3).not.toBe(idx1);
       expect(idx3?.weekBoundaries.length).toBe(2);
       expect(idx3?.latestKeys.weekKey).toBe(getMarketPeriodKeys(nextMonMs, 'CRYPTO_UTC').weekKey);
+    });
+  });
+
+  describe('All-in-One Period Matrix: Year (YO), Prev H/L, Auto (TV), Alignment & Presets', () => {
+    const makeCandle = (
+      openTimeMs: number,
+      open: number,
+      high = open + 50,
+      low = open - 50,
+    ): CanonicalCandle => ({
+      symbol: 'BTCUSDT',
+      timeframe: '1D',
+      openTimeMs,
+      open,
+      high,
+      low,
+      close: open + 10,
+      volume: 100,
+      isComplete: true,
+      source: 'TEST',
+      ingestedAt: new Date(openTimeMs).toISOString(),
+    });
+
+    it('resolves TradingView Auto Break tier cleanly per timeframe', () => {
+      expect(resolveAutoBreakTier('1m')).toBe('day');
+      expect(resolveAutoBreakTier('5m')).toBe('day');
+      expect(resolveAutoBreakTier('15m')).toBe('day');
+      expect(resolveAutoBreakTier('30m')).toBe('week');
+      expect(resolveAutoBreakTier('1h')).toBe('week');
+      expect(resolveAutoBreakTier('4h')).toBe('week');
+      expect(resolveAutoBreakTier('1D')).toBe('month');
+      expect(resolveAutoBreakTier('1W')).toBe('year');
+      expect(resolveAutoBreakTier('1M')).toBe('year');
+    });
+
+    it('resolves period alignment overrides (auto / utc / ny / ist) and sanitizes new period settings', () => {
+      expect(resolveEffectivePeriodMarketMode('utc', { symbol: 'XAUUSD', provider: 'EXNESS_API' })).toBe('CRYPTO_UTC');
+      expect(resolveEffectivePeriodMarketMode('ny', { symbol: 'BTCUSDT', provider: 'BINANCE' })).toBe('FOREX_NY');
+      expect(resolveEffectivePeriodMarketMode('ist', { symbol: 'BTCUSDT', provider: 'BINANCE' })).toBe('INDIA_IST');
+      expect(resolveEffectivePeriodMarketMode('auto', { symbol: 'XAUUSD', provider: 'EXNESS_API' })).toBe('FOREX_NY');
+
+      const sanitized = sanitizeChartSettings({
+        showYearVertical: true,
+        showYearHorizontal: true,
+        showPrevDayHighLow: true,
+        showPrevWeekHighLow: true,
+        showYearBreak: true,
+        periodSeparatorAutoMode: true,
+        periodSeparatorOpacity: 0.02, // clamped to 0.15
+        periodSeparatorAlignment: 'ny',
+        yearSeparatorColor: '#ffaa00',
+      });
+      expect(sanitized.showYearVertical).toBe(true);
+      expect(sanitized.showYearHorizontal).toBe(true);
+      expect(sanitized.showPrevDayHighLow).toBe(true);
+      expect(sanitized.showPrevWeekHighLow).toBe(true);
+      expect(sanitized.showYearBreak).toBe(true);
+      expect(sanitized.periodSeparatorAutoMode).toBe(true);
+      expect(sanitized.periodSeparatorOpacity).toBe(0.15);
+      expect(sanitized.periodSeparatorAlignment).toBe('ny');
+      expect(sanitized.yearSeparatorColor).toBe('#FFAA00');
+    });
+
+    it('renders Year Open (YO) + Previous Period High/Low (PDH/PDL, PYH/PYL) and Year Breaks across year boundary', () => {
+      // Dec 28, 2025 -> Jan 5, 2026 (9 daily candles crossing year, month, week, day)
+      const baseMs = Date.UTC(2025, 11, 28, 0, 0, 0);
+      const dailyCandles: CanonicalCandle[] = [];
+      for (let i = 0; i < 9; i++) {
+        const t = baseMs + i * 86_400_000;
+        const o = 90000 + i * 200;
+        dailyCandles.push(makeCandle(t, o, o + 350, o - 250));
+      }
+
+      const anchors = extractPeriodAnchorOpens(dailyCandles, 'CRYPTO_UTC');
+      // Jan 1, 2026 is index 4 (Dec 28 + 4 days)
+      expect(anchors.yearOpen).toBe(90000 + 4 * 200);
+      // Prev day is index 7 (Jan 4), high = 91400 + 350 = 91750, low = 91400 - 250 = 91150
+      expect(anchors.prevDayHigh).toBe(91750);
+      expect(anchors.prevDayLow).toBe(91150);
+      // Prev year (2025) max high is index 3 (Dec 31): 90600 + 350 = 90950, min low is index 0 (Dec 28): 90000 - 250 = 89750
+      expect(anchors.prevYearHigh).toBe(90950);
+      expect(anchors.prevYearLow).toBe(89750);
+
+      const res = buildPeriodSeparators({
+        candles: dailyCandles,
+        timeframe: '1D',
+        plotWidth: 1000,
+        plotHeight: 600,
+        pricePrecision: 2,
+        anchorOpens: anchors,
+        showYearVertical: true,
+        showYearHorizontal: true,
+        showPrevDayHighLow: true,
+        showPrevYearHighLow: true,
+        showMonthVertical: false,
+        showMonthHorizontal: false,
+        showWeekVertical: false,
+        showWeekHorizontal: false,
+        showDayVertical: false,
+        showDayHorizontal: false,
+        timeToCoordinate: () => 400,
+        priceToCoordinate: () => 250,
+      });
+
+      expect(res.verticalSeparators.map((v) => v.kind)).toEqual(['year']);
+      const kinds = res.openLevels.map((l) => l.kind);
+      expect(kinds).toContain('YO');
+      expect(kinds).toContain('PYH');
+      expect(kinds).toContain('PYL');
+      expect(kinds).toContain('PDH');
+      expect(kinds).toContain('PDL');
+      expect(res.openLevels.find((l) => l.kind === 'PDH')?.price).toBe(91750);
+      expect(res.openLevels.find((l) => l.kind === 'PDL')?.price).toBe(91150);
+
+      // Auto (TV) mode on 1W timeframe activates Year Break automatically
+      const autoYearBreaks = buildPeriodicBreaks({
+        candles: dailyCandles,
+        plotWidth: 1000,
+        plotHeight: 600,
+        timeframe: '1W',
+        autoMode: true,
+        showDayBreak: false,
+        dayBreakColor: '#F23645',
+        dayBreakWidth: 1,
+        dayBreakStyle: 'dashed',
+        showWeekBreak: false,
+        weekBreakColor: '#089981',
+        weekBreakWidth: 1,
+        weekBreakStyle: 'dashed',
+        showMonthBreak: false,
+        monthBreakColor: '#2962FF',
+        monthBreakWidth: 1,
+        monthBreakStyle: 'dashed',
+        timeToCoordinate: () => 400,
+      });
+      expect(autoYearBreaks.length).toBe(1);
+      expect(autoYearBreaks[0].kind).toBe('year');
+    });
+
+    it('RightMarketDock All-in-One Matrix presets, H/L buttons, Year row, style, opacity & alignment update store cleanly', () => {
+      useAppStore.setState({
+        activeTimeframe: '15m',
+        chartSettings: { ...DEFAULT_CHART_SETTINGS },
+      });
+
+      render(<RightMarketDock />);
+      fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
+      fireEvent.click(screen.getByTestId('layers-section-periods'));
+
+      // 1-click Intraday preset
+      act(() => {
+        fireEvent.click(screen.getByTestId('layer-period-preset-intraday'));
+      });
+      let s = useAppStore.getState().chartSettings;
+      expect(s.showPeriodSeparators).toBe(true);
+      expect(s.showDayBreak).toBe(true);
+      expect(s.showDayHorizontal).toBe(true);
+      expect(s.showPrevDayHighLow).toBe(true);
+      expect(s.showWeekHorizontal).toBe(true);
+      expect(s.showMonthHorizontal).toBe(false);
+
+      // 1-click Swing preset
+      act(() => {
+        fireEvent.click(screen.getByTestId('layer-period-preset-swing'));
+      });
+      s = useAppStore.getState().chartSettings;
+      expect(s.showWeekBreak).toBe(true);
+      expect(s.showMonthBreak).toBe(true);
+      expect(s.showPrevWeekHighLow).toBe(true);
+      expect(s.showYearHorizontal).toBe(true);
+
+      // Toggle Auto (TV)
+      act(() => {
+        fireEvent.click(screen.getByTestId('layer-period-preset-auto'));
+      });
+      s = useAppStore.getState().chartSettings;
+      expect(s.periodSeparatorAutoMode).toBe(true);
+      expect(s.showWeekBreak).toBe(false);
+      expect(s.showMonthBreak).toBe(false);
+
+      // Toggle Year H/L + Year Break + Rollover NY + Opacity 60% + Dashed style
+      act(() => {
+        fireEvent.click(screen.getByTestId('layer-btn-hl-year'));
+        fireEvent.click(screen.getByTestId('layer-btn-year-break'));
+        fireEvent.click(screen.getByTestId('layer-period-align-ny'));
+        fireEvent.click(screen.getByTestId('layer-period-style-dashed'));
+        fireEvent.change(screen.getByTestId('layer-period-opacity-slider'), { target: { value: '60' } });
+      });
+      s = useAppStore.getState().chartSettings;
+      expect(s.showPrevYearHighLow).toBe(true);
+      expect(s.showYearBreak).toBe(true);
+      expect(s.periodSeparatorAlignment).toBe('ny');
+      expect(s.daySeparatorStyle).toBe('dashed');
+      expect(s.periodSeparatorOpacity).toBe(0.6);
+
+      // 1-click All Off
+      act(() => {
+        fireEvent.click(screen.getByTestId('layer-period-preset-off'));
+      });
+      s = useAppStore.getState().chartSettings;
+      expect(s.showPeriodSeparators).toBe(false);
+      expect(s.periodSeparatorAutoMode).toBe(false);
+      expect(s.showYearBreak).toBe(false);
+      expect(s.showPrevYearHighLow).toBe(false);
     });
   });
 });

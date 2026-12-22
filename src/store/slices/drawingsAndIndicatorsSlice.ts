@@ -442,6 +442,12 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
           selectedVolumeProfileId: null,
         };
       }
+      if (id === 'pvp') {
+        return {
+          pvpSettings: { ...prev.pvpSettings, enabled: false },
+          selectedVolumeProfileId: null,
+        };
+      }
       if (id === 'avp') {
         return {
           avpSettings: { ...prev.avpSettings, enabled: false },
@@ -579,13 +585,13 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         depthHeatmapEnabled: false,
         volumeProfileSettings: { ...prev.volumeProfileSettings, enabled: false },
         svpSettings: { ...prev.svpSettings, enabled: false },
+        pvpSettings: { ...prev.pvpSettings, enabled: false },
+        volumeBubbleSettings: { ...prev.volumeBubbleSettings, enabled: false },
         vdpSettings: { ...prev.vdpSettings, enabled: false },
         isMarketProfileActive: false,
         marketProfileSettings: { ...prev.marketProfileSettings, enabled: false },
         chartSettings: {
           ...prev.chartSettings,
-          showLargeOrderBubbles: false,
-          largeOrderBubblesHidden: false,
           showOiLevels: false,
           showGexLevels: false,
           showVolume: false,

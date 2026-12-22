@@ -249,7 +249,7 @@ export function triggerMobileHaptic(style: HapticStyle = 'light', enabled = true
 
 export function syncMobileStatusBarTheme(theme: 'dark' | 'light' | 'midnight'): void {
   if (typeof document === 'undefined') return;
-  const bgColor = theme === 'light' ? '#FFFFFF' : theme === 'midnight' ? '#05070B' : '#0B0F19';
+  const bgColor = theme === 'light' ? '#FFFFFF' : theme === 'midnight' ? '#05070C' : '#0F131C';
   try {
     let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
     if (!meta) {

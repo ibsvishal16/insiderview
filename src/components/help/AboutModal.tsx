@@ -190,7 +190,7 @@ export const AboutModal: React.FC = () => {
             ? '0 18px 48px rgba(15, 23, 42, 0.22)'
             : '0 22px 56px rgba(0, 0, 0, 0.65)',
           overflow: 'hidden',
-          fontFamily: "'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, sans-serif",
+          fontFamily: 'var(--font-ui)',
         }}
       >
         {/* Native-style Window Title Bar */}

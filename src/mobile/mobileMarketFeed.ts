@@ -502,7 +502,11 @@ export async function fetchMobileOhlcCandles(
   // 2. Direct Browser Fallback for Binance Spot & Futures (works without any Worker running!)
   if (entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES') {
     const iv = BINANCE_TF_MAP[timeframe] ?? '1h';
-    const effLimit = timeframe === '12M' ? Math.min(1_000, Math.max(limit * 12, 240)) : limit;
+    // Binance REST /klines strictly rejects limit > 1000 with HTTP 400
+    const effLimit =
+      timeframe === '12M'
+        ? Math.min(1_000, Math.max(limit * 12, 240))
+        : Math.max(10, Math.min(1_000, Math.floor(limit)));
     const endQ = safeEndTimeMs ? `&endTime=${safeEndTimeMs}` : '';
     const url =
       entry.provider === 'BINANCE_FUTURES'
@@ -931,6 +935,7 @@ export function subscribeMobileLiveCandle(
   const symUpper = entry.symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
   const isCryptoCfd = entry.provider === 'EXNESS_API' && CRYPTO_247_SYMBOLS.has(symUpper);
   const isForex = entry.provider === 'EXNESS_API' && !isCryptoCfd;
+  const isDukascopyTickCommodity = isForex && (symUpper === 'USOIL' || symUpper === 'UKOIL');
   const isNse = entry.provider === 'FYERS' || entry.provider === 'NSE';
 
   let appIsActive = typeof document === 'undefined' ? true : !document.hidden;
@@ -1445,7 +1450,10 @@ export function subscribeMobileLiveCandle(
       }
     };
     void pollOnce();
-    pollTimer = window.setInterval(() => void pollOnce(), isNse ? 2_500 : 750);
+    pollTimer = window.setInterval(
+      () => void pollOnce(),
+      isDukascopyTickCommodity ? 3_000 : isNse ? 2_500 : 750,
+    );
   };
 
   const startWorkerSseOrPoller = () => {
@@ -1471,7 +1479,7 @@ export function subscribeMobileLiveCandle(
       entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')
         ? `&pair=${encodeURIComponent(entry.providerPair)}`
         : '';
-    const intervalMs = isNse ? 1500 : 400;
+    const intervalMs = isDukascopyTickCommodity ? 2_500 : isNse ? 1500 : 400;
     const sseUrl = `${cleanWorker}/api/market/stream?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&intervalMs=${intervalMs}`;
 
     try {

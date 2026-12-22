@@ -372,11 +372,11 @@ export async function captureActiveChartDataUrl(params: {
   });
   if (!composite) return null;
 
-  // Composite additional overlay canvases (Volume Bubbles, Footprint, Volume Profile) on top of base chart
+  // Composite additional overlay canvases (Footprint, Volume Profile) on top of base chart
   if (containerEl) {
     const compCtx = composite.getContext('2d');
     if (compCtx && typeof compCtx.drawImage === 'function') {
-      const overlayCanvases = containerEl.querySelectorAll('canvas[data-testid="volume-bubbles-overlay"], canvas[data-testid="footprint-canvas"], canvas[data-testid="volume-profile-canvas"]');
+      const overlayCanvases = containerEl.querySelectorAll('canvas[data-testid="footprint-canvas"], canvas[data-testid="volume-profile-canvas"]');
       overlayCanvases.forEach((el) => {
         if (el instanceof HTMLCanvasElement && el.width > 0 && el.height > 0 && el !== composite) {
           try {

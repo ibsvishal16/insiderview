@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Activity,
   BarChart2,
   Check,
   ChevronDown,
-  Clock,
+  CloudUpload,
   Columns,
+  FolderOpen,
   GitCompareArrows,
   Grid2X2,
+  LayoutTemplate,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -17,10 +20,15 @@ import {
   Square,
   Star,
   Table,
+  Trash2,
   Undo2,
   Redo2,
   X,
 } from 'lucide-react';
+import {
+  IndicatorTemplatesModal,
+  summarizeIndicatorTemplate,
+} from '../chart/IndicatorTemplatesModal';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import type { ChartType, Instrument, Timeframe } from '../../types/market';
@@ -63,148 +71,145 @@ const DEFAULT_TIMEFRAME_GROUPS: readonly TimeframeGroupDef[] = [
   },
 ];
 
-const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, size = 16 }) => {
+const ChartTypeIcon: React.FC<{ type: ChartType; size?: number }> = ({ type, size = 26 }) => {
   const common = {
     width: size,
     height: size,
-    viewBox: '0 0 24 24',
+    viewBox: '0 0 28 28',
     fill: 'none',
     stroke: 'currentColor',
-    strokeWidth: 1.5,
+    strokeWidth: 1.25,
     strokeLinecap: 'round' as const,
     strokeLinejoin: 'round' as const,
   };
   if (type === 'candlestick') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="3.5" x2="7.5" y2="6.5" />
-        <rect x="5" y="6.5" width="5" height="9.5" rx="0.5" />
-        <line x1="7.5" y1="16" x2="7.5" y2="20.5" />
-        <line x1="16.5" y1="5.5" x2="16.5" y2="9" />
-        <rect x="14" y="9" width="5" height="7" rx="0.5" />
-        <line x1="16.5" y1="16" x2="16.5" y2="19.5" />
+        {/* TradingView exact 2-candle silhouette: tall left candle + shorter right candle */}
+        <line x1="10" y1="3.5" x2="10" y2="8" />
+        <rect x="7.75" y="8" width="4.5" height="12" rx="0.5" />
+        <line x1="10" y1="20" x2="10" y2="24.5" />
+        <line x1="18" y1="5.5" x2="18" y2="10.5" />
+        <rect x="15.75" y="10.5" width="4.5" height="7" rx="0.5" />
+        <line x1="18" y1="17.5" x2="18" y2="22.5" />
       </svg>
     );
   }
   if (type === 'hollow-candles') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="3.5" x2="7.5" y2="6.5" />
-        <rect x="5" y="6.5" width="5" height="9.5" rx="0.5" fill="currentColor" fillOpacity="0.24" />
-        <line x1="5.5" y1="9.5" x2="9.5" y2="9.5" strokeWidth={1.1} />
-        <line x1="5.5" y1="13" x2="9.5" y2="13" strokeWidth={1.1} />
-        <line x1="7.5" y1="16" x2="7.5" y2="20.5" />
-        <line x1="16.5" y1="5.5" x2="16.5" y2="9" />
-        <rect x="14" y="9" width="5" height="7" rx="0.5" />
-        <line x1="16.5" y1="16" x2="16.5" y2="19.5" />
+        <line x1="10" y1="3.5" x2="10" y2="8" />
+        <rect x="7.75" y="8" width="4.5" height="12" rx="0.5" fill="currentColor" fillOpacity="0.88" />
+        <line x1="10" y1="20" x2="10" y2="24.5" />
+        <line x1="18" y1="5.5" x2="18" y2="10.5" />
+        <rect x="15.75" y="10.5" width="4.5" height="7" rx="0.5" />
+        <line x1="18" y1="17.5" x2="18" y2="22.5" />
       </svg>
     );
   }
   if (type === 'volume-candles') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="3.5" x2="7.5" y2="6.5" />
-        <rect x="4" y="6.5" width="7" height="10" rx="0.5" />
-        <line x1="7.5" y1="16.5" x2="7.5" y2="20.5" />
-        <line x1="17" y1="5.5" x2="17" y2="8.5" />
-        <rect x="15" y="8.5" width="4" height="7.5" rx="0.5" />
-        <line x1="17" y1="16" x2="17" y2="19.5" />
+        <line x1="9.5" y1="3.5" x2="9.5" y2="7.5" />
+        <rect x="6.25" y="7.5" width="6.5" height="12.5" rx="0.5" />
+        <line x1="9.5" y1="20" x2="9.5" y2="24.5" />
+        <line x1="19" y1="5.5" x2="19" y2="10.5" />
+        <rect x="17" y="10.5" width="4" height="7" rx="0.5" />
+        <line x1="19" y1="17.5" x2="19" y2="22.5" />
       </svg>
     );
   }
   if (type === 'line') {
     return (
       <svg {...common}>
-        <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
+        <polyline points="3.5,19.5 10,11.5 15.5,16 24.5,7" />
       </svg>
     );
   }
   if (type === 'footprint') {
     return (
       <svg {...common}>
-        <line x1="6.5" y1="4" x2="6.5" y2="7" />
-        <rect x="4.5" y="7" width="4" height="10" rx="0.4" />
-        <line x1="6.5" y1="17" x2="6.5" y2="20" />
-        <line x1="11.5" y1="7.5" x2="18.5" y2="7.5" />
-        <line x1="11.5" y1="12" x2="20" y2="12" />
-        <line x1="11.5" y1="16.5" x2="16.5" y2="16.5" />
+        <line x1="9" y1="5" x2="9" y2="8.5" />
+        <rect x="7" y="8.5" width="4" height="11" rx="0.5" />
+        <line x1="9" y1="19.5" x2="9" y2="23" />
+        <line x1="14" y1="9" x2="21" y2="9" />
+        <line x1="14" y1="14" x2="22.5" y2="14" />
+        <line x1="14" y1="19" x2="19.5" y2="19" />
       </svg>
     );
   }
   if (type === 'heikin-ashi') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="8.5" x2="7.5" y2="11" />
-        <rect x="5" y="11" width="5" height="7.5" rx="0.5" />
-        <line x1="7.5" y1="18.5" x2="7.5" y2="20.5" />
-        <line x1="16.5" y1="3.5" x2="16.5" y2="6.5" />
-        <rect x="14" y="6.5" width="5" height="8" rx="0.5" />
-        <line x1="16.5" y1="14.5" x2="16.5" y2="17" />
+        <line x1="10" y1="10" x2="10" y2="13" />
+        <rect x="7.75" y="13" width="4.5" height="8" rx="0.5" />
+        <line x1="10" y1="21" x2="10" y2="23.5" />
+        <line x1="18" y1="4.5" x2="18" y2="8" />
+        <rect x="15.75" y="8" width="4.5" height="9" rx="0.5" />
+        <line x1="18" y1="17" x2="18" y2="20" />
       </svg>
     );
   }
   if (type === 'renko') {
     return (
       <svg {...common}>
-        <rect x="4" y="15.5" width="3.8" height="3.8" rx="0.3" />
-        <rect x="7.8" y="11.7" width="3.8" height="3.8" rx="0.3" />
-        <rect x="11.6" y="7.9" width="3.8" height="3.8" rx="0.3" />
-        <rect x="15.4" y="4.1" width="3.8" height="3.8" rx="0.3" />
+        <rect x="5" y="18" width="4.5" height="4.5" rx="0.4" />
+        <rect x="9.5" y="13.5" width="4.5" height="4.5" rx="0.4" />
+        <rect x="14" y="9" width="4.5" height="4.5" rx="0.4" />
+        <rect x="18.5" y="4.5" width="4.5" height="4.5" rx="0.4" />
       </svg>
     );
   }
   if (type === 'line-break') {
     return (
       <svg {...common}>
-        <rect x="4.5" y="4" width="4" height="7" rx="0.4" />
-        <rect x="10" y="9" width="4" height="10.5" rx="0.4" />
-        <rect x="15.5" y="5.5" width="4" height="9" rx="0.4" />
+        <rect x="5.5" y="5.5" width="4.5" height="7.5" rx="0.4" />
+        <rect x="11.75" y="10.5" width="4.5" height="12" rx="0.4" />
+        <rect x="18" y="7" width="4.5" height="10" rx="0.4" />
       </svg>
     );
   }
   if (type === 'range-bars') {
     return (
       <svg {...common}>
-        <line x1="7.5" y1="4.5" x2="7.5" y2="19.5" />
-        <line x1="4.5" y1="4.5" x2="7.5" y2="4.5" />
-        <line x1="7.5" y1="19.5" x2="10.5" y2="19.5" />
-        <line x1="16.5" y1="7" x2="16.5" y2="17" />
-        <line x1="13.5" y1="7" x2="16.5" y2="7" />
-        <line x1="16.5" y1="17" x2="19" y2="17" />
+        <line x1="9.5" y1="5.5" x2="9.5" y2="22.5" />
+        <line x1="6" y1="5.5" x2="9.5" y2="5.5" />
+        <line x1="9.5" y1="22.5" x2="13" y2="22.5" />
+        <line x1="18.5" y1="8.5" x2="18.5" y2="19.5" />
+        <line x1="15" y1="8.5" x2="18.5" y2="8.5" />
+        <line x1="18.5" y1="19.5" x2="22" y2="19.5" />
       </svg>
     );
   }
   if (type === 'tick-bars') {
     return (
       <svg {...common}>
-        <line x1="5" y1="17" x2="5" y2="9" />
-        <circle cx="5" cy="7" r="1.3" fill="currentColor" stroke="none" />
-        <line x1="12" y1="19" x2="12" y2="7" />
-        <circle cx="12" cy="5" r="1.3" fill="currentColor" stroke="none" />
-        <line x1="19" y1="16" x2="19" y2="10" />
-        <circle cx="19" cy="8" r="1.3" fill="currentColor" stroke="none" />
+        <line x1="6.5" y1="20" x2="6.5" y2="11" />
+        <circle cx="6.5" cy="8.5" r="1.4" fill="currentColor" stroke="none" />
+        <line x1="14" y1="22" x2="14" y2="9" />
+        <circle cx="14" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
+        <line x1="21.5" y1="19" x2="21.5" y2="12" />
+        <circle cx="21.5" cy="9.5" r="1.4" fill="currentColor" stroke="none" />
       </svg>
     );
   }
   if (type === 'point-and-figure') {
     return (
       <svg {...common}>
-        {/* X column */}
-        <line x1="5" y1="5.5" x2="8.5" y2="9" />
-        <line x1="8.5" y1="5.5" x2="5" y2="9" />
-        <line x1="5" y1="10.5" x2="8.5" y2="14" />
-        <line x1="8.5" y1="10.5" x2="5" y2="14" />
-        <line x1="5" y1="15.5" x2="8.5" y2="19" />
-        <line x1="8.5" y1="15.5" x2="5" y2="19" />
-        {/* O column */}
-        <circle cx="15.8" cy="12.2" r="2.1" />
-        <circle cx="15.8" cy="17.2" r="2.1" />
+        <line x1="6.5" y1="6.5" x2="10.5" y2="10.5" />
+        <line x1="10.5" y1="6.5" x2="6.5" y2="10.5" />
+        <line x1="6.5" y1="12" x2="10.5" y2="16" />
+        <line x1="10.5" y1="12" x2="6.5" y2="16" />
+        <line x1="6.5" y1="17.5" x2="10.5" y2="21.5" />
+        <line x1="10.5" y1="17.5" x2="6.5" y2="21.5" />
+        <circle cx="18.5" cy="14" r="2.3" />
+        <circle cx="18.5" cy="19.5" r="2.3" />
       </svg>
     );
   }
   return (
     <svg {...common}>
-      <polyline points="3.5,16.5 8.5,10 13.5,13.5 20.5,6" />
+      <polyline points="4.5,19.5 10.5,11.5 15.5,15.5 23.5,7.5" />
     </svg>
   );
 };
@@ -214,7 +219,7 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string; 
   { id: 'hollow-candles', label: 'Hollow candles', short: 'Hollow', group: 'candles' },
   { id: 'volume-candles', label: 'Volume Candles', short: 'Vol Candles', group: 'candles' },
   { id: 'line', label: 'Line', short: 'Line', group: 'line' },
-  { id: 'footprint', label: 'Footprint', short: 'Footprint', group: 'orderflow' },
+  { id: 'footprint', label: 'Volume footprint', short: 'Footprint', group: 'orderflow' },
   { id: 'heikin-ashi', label: 'Heikin Ashi', short: 'HA', group: 'price' },
   { id: 'renko', label: 'Renko', short: 'Renko', group: 'price' },
   { id: 'line-break', label: 'Line break', short: 'Line break', group: 'price' },
@@ -222,13 +227,14 @@ const CHART_TYPES: ReadonlyArray<{ id: ChartType; label: string; short: string; 
   { id: 'point-and-figure', label: 'Point & Figure', short: 'PnF', group: 'price' },
 ];
 
-type OpenMenu = null | 'chartType' | 'timeframe' | 'layout';
+type OpenMenu = null | 'chartType' | 'timeframe' | 'layout' | 'templates';
 
 export const TopToolbar: React.FC = () => {
   const headerRef = useRef<HTMLElement | null>(null);
   const symbolSearchInputRef = useRef<HTMLInputElement | null>(null);
   const resultsListRef = useRef<HTMLDivElement | null>(null);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [templateModalMode, setTemplateModalMode] = useState<'save' | 'manage' | null>(null);
   const [symbolQuery, setSymbolQuery] = useState('');
   const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
   const [pickerInstId, setPickerInstId] = useState<string | null>(null);
@@ -280,6 +286,11 @@ export const TopToolbar: React.FC = () => {
   const exitReplay = useAppStore((s) => s.exitReplay);
   const isIndicatorsModalOpen = useAppStore((s) => s.isIndicatorsModalOpen);
   const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
+  const indicatorTemplates = useAppStore((s) => s.indicatorTemplates);
+  const activeIndicatorTemplateId = useAppStore((s) => s.activeIndicatorTemplateId);
+  const applyIndicatorTemplate = useAppStore((s) => s.applyIndicatorTemplate);
+  const toggleFavoriteIndicatorTemplate = useAppStore((s) => s.toggleFavoriteIndicatorTemplate);
+  const deleteIndicatorTemplate = useAppStore((s) => s.deleteIndicatorTemplate);
   const isCompareModalOpen = useAppStore((s) => s.isCompareModalOpen);
   const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
   const isCompareActive = useAppStore((s) => s.compareOverlayConfig.enabled);
@@ -588,9 +599,16 @@ export const TopToolbar: React.FC = () => {
             setActiveWorkspace('chart');
             const state = useAppStore.getState();
             const currentTab = state.chartTabs.find((t) => t.id === state.activeTabId);
-            if (currentTab?.tabType === 'option-chain' || currentTab?.tabType === 'scanner') {
+            if (
+              currentTab?.tabType === 'option-chain' ||
+              currentTab?.tabType === 'scanner' ||
+              currentTab?.tabType === 'journal'
+            ) {
               const firstChartTab = state.chartTabs.find(
-                (t) => t.tabType !== 'option-chain' && t.tabType !== 'scanner',
+                (t) =>
+                  t.tabType !== 'option-chain' &&
+                  t.tabType !== 'scanner' &&
+                  t.tabType !== 'journal',
               );
               if (firstChartTab) {
                 state.setActiveChartTab(firstChartTab.id);
@@ -1025,149 +1043,97 @@ export const TopToolbar: React.FC = () => {
         <span className="provider-type">{providerInfo.product}</span>
       </div>
 
-      {/* D. Chart Type Dropdown + Favorites Quick-Access */}
-      <div className="header-dropdown-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-        <button
-          type="button"
-          className={`tf-btn dropdown-trigger icon-only-trigger ${openMenu === 'chartType' ? 'active' : ''}`}
-          data-testid="chart-type-dropdown-btn"
-          onClick={() => {
-            closeHeaderSearch();
-            setOpenMenu((m) => (m === 'chartType' ? null : 'chartType'));
-          }}
-          title={`Select Chart Type (${currentChartMeta.label})`}
-          aria-label={`Select Chart Type: ${currentChartMeta.label}`}
-        >
-          <ChartTypeIcon type={activeChartType} size={20} />
-          <ChevronDown size={14} />
-        </button>
-
-        <div className="quick-access-strip" role="group" aria-label="Favorite Chart Types">
-          {CHART_TYPES.filter((ct) => favoriteChartTypes.includes(ct.id)).map((ct) => (
-            <button
-              key={ct.id}
-              type="button"
-              data-testid={`chart-type-btn-${ct.id}`}
-              data-favorite="true"
-              className={`tf-btn quick icon-only ${activeChartType === ct.id ? 'active' : ''}`}
-              title={`${ct.label} (Favorite)`}
-              aria-label={ct.label}
-              onClick={() => setActiveChartType(ct.id)}
-            >
-              <ChartTypeIcon type={ct.id} size={19} />
-            </button>
-          ))}
-        </div>
-
-        {openMenu === 'chartType' && (
-          <div className="header-popover menu-popover chart-type-popover" data-testid="chart-type-menu">
-            {CHART_TYPES.map((ct, idx) => {
-              const prevGroup = idx > 0 ? CHART_TYPES[idx - 1].group : ct.group;
-              const isNewGroup = idx > 0 && ct.group !== prevGroup;
-              const isFav = favoriteChartTypes.includes(ct.id);
-              const isSelected = activeChartType === ct.id;
-              return (
-                <React.Fragment key={ct.id}>
-                  {isNewGroup && <div className="chart-type-divider" />}
-                  <div className={`menu-option-row ${isSelected ? 'active' : ''}`}>
-                    <button
-                      type="button"
-                      className="menu-option-main"
-                      data-testid={`chart-type-menu-option-${ct.id}`}
-                      onClick={() => {
-                        setActiveChartType(ct.id);
-                        setOpenMenu(null);
-                      }}
-                    >
-                      <ChartTypeIcon type={ct.id} size={18} />
-                      <span>{ct.label}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={`menu-star-btn ${isFav ? 'fav' : ''}`}
-                      data-testid={`chart-type-star-${ct.id}`}
-                      title={isFav ? 'Remove favorite' : 'Add favorite'}
-                      onClick={() => toggleFavoriteChartType(ct.id)}
-                    >
-                      <Star
-                        size={14}
-                        fill={isFav ? '#F59E0B' : 'none'}
-                        color={isFav ? '#F59E0B' : 'currentColor'}
-                      />
-                    </button>
-                  </div>
-                </React.Fragment>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      <div className="toolbar-divider" />
-
-      {/* E. Timeframe Grouped Dropdown + Quick-Access Favorites Slider */}
+      {/* D. Timeframe Favorites Strip + Right-End TradingView Dropdown Arrow (Zero duplicate active TF) */}
       <div className="header-dropdown-wrap header-timeframe-wrap">
-        <button
-          type="button"
-          className={`tf-btn dropdown-trigger tf-trigger-btn ${openMenu === 'timeframe' ? 'active' : ''}`}
-          data-testid="timeframe-dropdown-btn"
-          onClick={() => {
-            closeHeaderSearch();
-            setOpenMenu((m) => (m === 'timeframe' ? null : 'timeframe'));
-          }}
-          title="Grouped Timeframes & Custom Intervals"
-        >
-          <Clock size={16} />
-          <span>{activeTimeframe}</span>
-          <ChevronDown size={14} />
-        </button>
+        {(() => {
+          const customSet = new Set(customTimeframes);
+          const combined = sortTimeframesAscending(
+            Array.from(new Set<string>([...favoriteTimeframes, ...customTimeframes])),
+          );
+          const hasPinnedTfs = combined.length > 0;
+          const activeInCombined = combined.includes(activeTimeframe);
 
-        <div className="tf-slider-wrapper">
-          <div
-            className="quick-access-strip tf-quick-access-strip"
-            data-testid="favorite-timeframes-strip"
-            role="group"
-            aria-label="Favorite Timeframes"
-            onWheel={(e) => {
-              const strip = e.currentTarget;
-              const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
-              if (delta !== 0) {
-                strip.scrollLeft += delta;
-              }
-            }}
-          >
-            {(() => {
-              const customSet = new Set(customTimeframes);
-              const combined = sortTimeframesAscending(
-                Array.from(new Set<string>([...favoriteTimeframes, ...customTimeframes])),
-              );
-              return combined.map((tf) => {
-                const isCustom = customSet.has(tf) && !favoriteTimeframes.includes(tf as Timeframe);
-                return (
-                  <button
-                    key={tf}
-                    type="button"
-                    className={`tf-btn quick tf-fav-btn ${isCustom ? 'custom ' : ''}${activeTimeframe === tf ? 'active' : ''}`}
-                    data-favorite={isCustom ? undefined : 'true'}
-                    data-testid={isCustom ? `quick-custom-tf-${tf}` : undefined}
-                    title={isCustom ? `${tf} (Custom — Right-click to remove)` : `${tf} (Right-click to unpin)`}
-                    onClick={() => setActiveTimeframe(tf as Timeframe)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      if (isCustom) {
-                        removeCustomTimeframe(tf);
-                      } else {
-                        toggleFavoriteTimeframe(tf as Timeframe);
+          return (
+            <>
+              {hasPinnedTfs && (
+                <div className="tf-slider-wrapper">
+                  <div
+                    className="quick-access-strip tf-quick-access-strip"
+                    data-testid="favorite-timeframes-strip"
+                    role="group"
+                    aria-label="Favorite Timeframes"
+                    onWheel={(e) => {
+                      const strip = e.currentTarget;
+                      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+                      if (delta !== 0) {
+                        strip.scrollLeft += delta;
                       }
                     }}
                   >
-                    {tf}
-                  </button>
-                );
-              });
-            })()}
-          </div>
-        </div>
+                    {combined.map((tf) => {
+                      const isCustom = customSet.has(tf) && !favoriteTimeframes.includes(tf as Timeframe);
+                      return (
+                        <button
+                          key={tf}
+                          type="button"
+                          className={`tf-btn quick tf-fav-btn ${isCustom ? 'custom ' : ''}${activeTimeframe === tf ? 'active' : ''}`}
+                          data-favorite={isCustom ? undefined : 'true'}
+                          data-testid={isCustom ? `quick-custom-tf-${tf}` : undefined}
+                          title={isCustom ? `${tf} (Custom — Right-click to remove)` : `${tf} (Right-click to unpin)`}
+                          onClick={() => setActiveTimeframe(tf as Timeframe)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            if (isCustom) {
+                              removeCustomTimeframe(tf);
+                            } else {
+                              toggleFavoriteTimeframe(tf as Timeframe);
+                            }
+                          }}
+                        >
+                          {tf}
+                        </button>
+                      );
+                    })}
+                    {!activeInCombined && (
+                      <button
+                        type="button"
+                        className="tf-btn quick tf-fav-btn active"
+                        title={`Active timeframe: ${activeTimeframe}`}
+                        onClick={() => {
+                          closeHeaderSearch();
+                          setOpenMenu((m) => (m === 'timeframe' ? null : 'timeframe'));
+                        }}
+                      >
+                        {activeTimeframe}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <button
+                type="button"
+                className={`tf-btn dropdown-trigger ${
+                  hasPinnedTfs ? 'tv-chart-type-arrow-btn tv-tf-arrow-btn' : 'tf-trigger-btn'
+                } ${openMenu === 'timeframe' ? 'active open' : ''}`}
+                data-testid="timeframe-dropdown-btn"
+                onClick={() => {
+                  closeHeaderSearch();
+                  setOpenMenu((m) => (m === 'timeframe' ? null : 'timeframe'));
+                }}
+                title={`Select Timeframe (${activeTimeframe})`}
+                aria-label={`Select Timeframe: ${activeTimeframe}`}
+              >
+                {!hasPinnedTfs && <span>{activeTimeframe}</span>}
+                <ChevronDown
+                  size={13}
+                  strokeWidth={1.7}
+                  className={`tv-chart-type-chevron ${openMenu === 'timeframe' ? 'open' : ''}`}
+                />
+              </button>
+            </>
+          );
+        })()}
 
         {openMenu === 'timeframe' && (
           <div className="header-popover timeframe-popover" data-testid="timeframe-menu">
@@ -1277,6 +1243,112 @@ export const TopToolbar: React.FC = () => {
         )}
       </div>
 
+      <div className="toolbar-divider" />
+
+      {/* E. Chart Type Favorites Strip + Right-End TradingView Dropdown Arrow (Exact Image 1 & 2 Layout) */}
+      <div className="header-dropdown-wrap tv-chart-type-wrap" style={{ display: 'inline-flex', alignItems: 'center', gap: 1 }}>
+        {favoriteChartTypes.length > 0 && (
+          <div className="quick-access-strip tv-chart-type-strip" role="group" aria-label="Favorite Chart Types">
+            {CHART_TYPES.filter((ct) => favoriteChartTypes.includes(ct.id)).map((ct) => (
+              <button
+                key={ct.id}
+                type="button"
+                data-testid={`chart-type-btn-${ct.id}`}
+                data-favorite="true"
+                className={`tf-btn quick icon-only tv-chart-type-btn ${activeChartType === ct.id ? 'active' : ''}`}
+                title={`${ct.label} (Favorite)`}
+                aria-label={ct.label}
+                onClick={() => setActiveChartType(ct.id)}
+              >
+                <ChartTypeIcon type={ct.id} size={26} />
+              </button>
+            ))}
+            {!favoriteChartTypes.includes(activeChartType) && (
+              <button
+                type="button"
+                className="tf-btn quick icon-only tv-chart-type-btn active"
+                title={currentChartMeta.label}
+                aria-label={currentChartMeta.label}
+                onClick={() => {
+                  closeHeaderSearch();
+                  setOpenMenu((m) => (m === 'chartType' ? null : 'chartType'));
+                }}
+              >
+                <ChartTypeIcon type={activeChartType} size={26} />
+              </button>
+            )}
+          </div>
+        )}
+
+        <button
+          type="button"
+          className={`tf-btn dropdown-trigger icon-only-trigger ${
+            favoriteChartTypes.length > 0 ? 'tv-chart-type-arrow-btn' : 'tv-chart-type-trigger'
+          } ${openMenu === 'chartType' ? 'active open' : ''}`}
+          data-testid="chart-type-dropdown-btn"
+          onClick={() => {
+            closeHeaderSearch();
+            setOpenMenu((m) => (m === 'chartType' ? null : 'chartType'));
+          }}
+          title={`Select Chart Type (${currentChartMeta.label})`}
+          aria-label={`Select Chart Type: ${currentChartMeta.label}`}
+        >
+          {favoriteChartTypes.length > 0 ? (
+            <ChevronDown
+              size={13}
+              strokeWidth={1.7}
+              className={`tv-chart-type-chevron ${openMenu === 'chartType' ? 'open' : ''}`}
+            />
+          ) : (
+            <ChartTypeIcon type={activeChartType} size={26} />
+          )}
+        </button>
+
+        {openMenu === 'chartType' && (
+          <div className="header-popover menu-popover chart-type-popover" data-testid="chart-type-menu">
+            {CHART_TYPES.map((ct, idx) => {
+              const prevGroup = idx > 0 ? CHART_TYPES[idx - 1].group : ct.group;
+              const isNewGroup = idx > 0 && ct.group !== prevGroup;
+              const isFav = favoriteChartTypes.includes(ct.id);
+              const isSelected = activeChartType === ct.id;
+              return (
+                <React.Fragment key={ct.id}>
+                  {isNewGroup && <div className="chart-type-divider" />}
+                  <div className={`menu-option-row ${isSelected ? 'active' : ''}`}>
+                    <button
+                      type="button"
+                      className="menu-option-main"
+                      data-testid={`chart-type-menu-option-${ct.id}`}
+                      onClick={() => {
+                        setActiveChartType(ct.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <ChartTypeIcon type={ct.id} size={22} />
+                      <span>{ct.label}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`menu-star-btn tv-chart-type-star ${isFav ? 'fav' : ''}`}
+                      data-testid={`chart-type-star-${ct.id}`}
+                      title={isFav ? 'Remove favorite' : 'Add favorite'}
+                      onClick={() => toggleFavoriteChartType(ct.id)}
+                    >
+                      <Star
+                        size={15}
+                        strokeWidth={1.6}
+                        fill={isFav ? 'currentColor' : 'none'}
+                        color="currentColor"
+                      />
+                    </button>
+                  </div>
+                </React.Fragment>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
       <div className="toolbar-separator" />
 
       {/* 1-Click ETH / RTH Session Filter Toggle */}
@@ -1297,9 +1369,9 @@ export const TopToolbar: React.FC = () => {
         aria-label="Toggle RTH/ETH Session Hours"
         aria-pressed={sessionFilterMode === 'RTH'}
         style={{
-          fontSize: '11px',
-          fontWeight: 700,
-          letterSpacing: '0.3px',
+          fontSize: '13px',
+          fontWeight: 600,
+          letterSpacing: '0.2px',
           padding: '0 7px',
           color:
             sessionFilterMode === 'RTH'
@@ -1352,8 +1424,8 @@ export const TopToolbar: React.FC = () => {
             (isCompareModalOpen || isCompareActive) && isLightTheme ? '#38BDF8' : undefined,
         }}
       >
-        <GitCompareArrows size={14} />
-        <span style={{ fontSize: '12px', fontWeight: 600 }}>Compare</span>
+        <GitCompareArrows size={15} />
+        <span style={{ fontSize: '14px', fontWeight: 500 }}>Compare</span>
       </button>
 
       {/* Indicators Button */}
@@ -1377,37 +1449,262 @@ export const TopToolbar: React.FC = () => {
         }}
       >
         <SlidersHorizontal size={15} />
-        <span className="toolbar-indicators-label" style={{ fontSize: '12px', fontWeight: 600 }}>
+        <span className="toolbar-indicators-label" style={{ fontSize: '14px', fontWeight: 500 }}>
           Indicators
         </span>
       </button>
 
+      {/* Separate Templates Section Button & Dropdown */}
+      <div className="dropdown-anchor" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`tf-btn toolbar-templates-btn ${openMenu === 'templates' || templateModalMode !== null ? 'active' : ''}`}
+          data-testid="header-templates-btn"
+          aria-expanded={openMenu === 'templates'}
+          onClick={() => {
+            closeHeaderSearch();
+            setOpenMenu((prev) => (prev === 'templates' ? null : 'templates'));
+          }}
+          title="Indicator & Overlay Templates"
+          aria-label="Indicator Templates"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: '5px',
+            color:
+              openMenu === 'templates' || templateModalMode !== null
+                ? 'var(--accent-primary)'
+                : undefined,
+            background:
+              openMenu === 'templates' || templateModalMode !== null
+                ? 'var(--accent-primary-muted)'
+                : undefined,
+          }}
+        >
+          <LayoutTemplate size={15} />
+          <span className="toolbar-templates-label" style={{ fontSize: '14px', fontWeight: 500 }}>
+            Templates
+          </span>
+          <ChevronDown size={12} style={{ opacity: 0.7 }} />
+        </button>
+
+        {openMenu === 'templates' && (() => {
+          const sortedSaved = [...indicatorTemplates].sort((a, b) => {
+            if (Boolean(a.favorite) !== Boolean(b.favorite)) return a.favorite ? -1 : 1;
+            return b.updatedAt.localeCompare(a.updatedAt);
+          });
+          const mutedCol = isLightTheme ? '#475569' : '#868993';
+          const primaryCol = isLightTheme ? '#0F172A' : '#E2E8F0';
+          const dividerCol = isLightTheme ? '#CBD5E1' : 'rgba(255, 255, 255, 0.08)';
+          return (
+            <div
+              className="menu-popover"
+              data-testid="templates-dropdown-popover"
+              style={{
+                position: 'absolute',
+                top: 'calc(100% + 6px)',
+                left: 0,
+                width: '264px',
+                maxHeight: '400px',
+                overflowY: 'auto',
+                padding: '6px',
+                zIndex: 1050,
+                borderRadius: '8px',
+                color: primaryCol,
+              }}
+            >
+              <button
+                type="button"
+                className="menu-option-row"
+                data-testid="template-menu-save-btn"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setTemplateModalMode('save');
+                }}
+                style={{
+                  width: '100%',
+                  justifyContent: 'flex-start',
+                  gap: '10px',
+                  padding: '8px 10px',
+                  cursor: 'pointer',
+                  fontSize: '13.5px',
+                  color: primaryCol,
+                }}
+              >
+                <CloudUpload size={16} strokeWidth={1.65} />
+                <span style={{ fontWeight: 500 }}>Save indicator template...</span>
+              </button>
+
+              <button
+                type="button"
+                className="menu-option-row"
+                data-testid="template-menu-manage-btn"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setTemplateModalMode('manage');
+                }}
+                style={{
+                  width: '100%',
+                  justifyContent: 'flex-start',
+                  gap: '10px',
+                  padding: '8px 10px',
+                  cursor: 'pointer',
+                  fontSize: '13.5px',
+                  color: primaryCol,
+                }}
+              >
+                <FolderOpen size={16} strokeWidth={1.65} />
+                <span style={{ fontWeight: 500 }}>
+                  Open template...
+                  {indicatorTemplates.length > 0 ? ` (${indicatorTemplates.length})` : ''}
+                </span>
+              </button>
+
+              {sortedSaved.length > 0 && (
+                <>
+                  <div style={{ height: 1, backgroundColor: dividerCol, margin: '6px 4px' }} />
+                  <div className="popover-section-title" style={{ padding: '2px 8px 4px' }}>
+                    My Templates
+                  </div>
+                  {sortedSaved.slice(0, 10).map((tpl) => {
+                    const isActive = activeIndicatorTemplateId === tpl.id;
+                    const tags = summarizeIndicatorTemplate(tpl);
+                    return (
+                      <div
+                        key={tpl.id}
+                        className={`menu-option-row ${isActive ? 'active' : ''}`}
+                        data-testid={`template-menu-row-${tpl.id}`}
+                        style={{
+                          width: '100%',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '6px',
+                          padding: '6px 8px',
+                          cursor: 'pointer',
+                          color: isActive ? (isLightTheme ? '#1D4ED8' : '#60A5FA') : primaryCol,
+                        }}
+                        onClick={() => {
+                          applyIndicatorTemplate(tpl.id);
+                          void backendClient.saveChartSettings();
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '7px', minWidth: 0, flex: 1 }}>
+                          <span style={{ width: 13, display: 'inline-flex', justifyContent: 'center', flexShrink: 0 }}>
+                            {isActive ? <Check size={13} color={isLightTheme ? '#1D4ED8' : '#2962FF'} /> : null}
+                          </span>
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div
+                              style={{
+                                fontSize: '12.5px',
+                                fontWeight: isActive ? 600 : 500,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {tpl.name}
+                            </div>
+                            {tags.length > 0 && (
+                              <div
+                                style={{
+                                  fontSize: '10px',
+                                  color: mutedCol,
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                {tags.slice(0, 4).join(' · ')}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            title={tpl.favorite ? 'Unpin favorite' : 'Pin favorite'}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleFavoriteIndicatorTemplate(tpl.id);
+                            }}
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              padding: '3px',
+                              cursor: 'pointer',
+                              color: tpl.favorite ? '#D97706' : mutedCol,
+                              display: 'flex',
+                            }}
+                          >
+                            <Star size={12} fill={tpl.favorite ? '#F59E0B' : 'none'} />
+                          </button>
+                          <button
+                            type="button"
+                            title="Delete template"
+                            data-testid={`template-menu-delete-${tpl.id}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              deleteIndicatorTemplate(tpl.id);
+                            }}
+                            style={{
+                              background: 'transparent',
+                              border: 'none',
+                              padding: '3px',
+                              cursor: 'pointer',
+                              color: mutedCol,
+                              display: 'flex',
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+            </div>
+          );
+        })()}
+      </div>
+
       <div className="toolbar-spacer" aria-hidden="true" style={{ flex: '1 1 0', minWidth: 0 }} />
 
       <div className="toolbar-right-group" data-testid="toolbar-right-group">
-        {/* Undo / Redo */}
+        {/* Undo / Redo (Crisp icons matching TradingView toolbar across all themes) */}
         <button
           type="button"
-          className={`tf-btn ${!canUndo ? 'disabled' : ''}`}
+          className={`tf-btn tv-history-btn ${!canUndo ? 'disabled' : ''}`}
           data-testid="toolbar-undo-button"
           onClick={() => undoDrawings()}
           disabled={!canUndo}
           title="Undo (Ctrl+Z)"
-          style={{ opacity: canUndo ? 1 : 0.45, cursor: canUndo ? 'pointer' : 'default' }}
+          style={{
+            opacity: canUndo ? 1 : 0.78,
+            color: isLightTheme ? '#0F0F0F' : 'var(--text-primary)',
+            cursor: canUndo ? 'pointer' : 'default',
+          }}
         >
-          <Undo2 size={16} />
+          <Undo2 size={18} strokeWidth={1.65} />
         </button>
 
         <button
           type="button"
-          className={`tf-btn ${!canRedo ? 'disabled' : ''}`}
+          className={`tf-btn tv-history-btn ${!canRedo ? 'disabled' : ''}`}
           data-testid="toolbar-redo-button"
           onClick={() => redoDrawings()}
           disabled={!canRedo}
           title="Redo (Ctrl+Y / Ctrl+Shift+Z)"
-          style={{ opacity: canRedo ? 1 : 0.45, cursor: canRedo ? 'pointer' : 'default' }}
+          style={{
+            opacity: canRedo ? 1 : 0.78,
+            color: isLightTheme ? '#0F0F0F' : 'var(--text-primary)',
+            cursor: canRedo ? 'pointer' : 'default',
+          }}
         >
-          <Redo2 size={16} />
+          <Redo2 size={18} strokeWidth={1.65} />
         </button>
 
         <div className="toolbar-separator" />
@@ -1434,7 +1731,7 @@ export const TopToolbar: React.FC = () => {
           }}
         >
           <RotateCcw size={15} />
-          <span className="toolbar-replay-label" style={{ fontSize: '12px', fontWeight: 600 }}>Replay</span>
+          <span className="toolbar-replay-label" style={{ fontSize: '14px', fontWeight: 500 }}>Replay</span>
         </button>
 
         <div className="toolbar-separator" />
@@ -1561,6 +1858,24 @@ export const TopToolbar: React.FC = () => {
 
       {/* Right-corner User Profile Menu (includes Chart Settings & Screenshot actions) */}
       <UserProfileMenu />
+
+      {templateModalMode !== null &&
+        (typeof document !== 'undefined' && document.body
+          ? createPortal(
+              <IndicatorTemplatesModal
+                mode={templateModalMode}
+                onClose={() => setTemplateModalMode(null)}
+                onSwitchMode={setTemplateModalMode}
+              />,
+              document.body,
+            )
+          : (
+              <IndicatorTemplatesModal
+                mode={templateModalMode}
+                onClose={() => setTemplateModalMode(null)}
+                onSwitchMode={setTemplateModalMode}
+              />
+            ))}
     </nav>
   );
 };

@@ -717,6 +717,24 @@ describe('Final Pre-Build Polish Pass — Holiday Calendar, Drawings & Price Sca
       expect(ticks.every((t) => t.label.endsWith('%'))).toBe(true);
     });
 
+    it('preserves Volume overlay scaleMargins { top: 0.8, bottom: 0 } so volume bars stay cleanly in the bottom 20%', () => {
+      const volScale = new PriceScaleModel(
+        'volume',
+        { visible: false, autoScale: true, scaleMargins: { top: 0.8, bottom: 0 } },
+        () => {},
+      );
+      volScale.applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } });
+      expect(volScale.options().scaleMargins).toEqual({ top: 0.8, bottom: 0 });
+
+      volScale.setPaneHeight(500);
+      volScale.updateAutoRange(0, 1000);
+      const yZero = volScale.priceToCoordinate(0)!;
+      const yPeak = volScale.priceToCoordinate(1000)!;
+      expect(Math.abs(yZero - 500)).toBeLessThan(0.5);
+      // Peak volume bar must sit at 80% down (20% height = 100px), never 55% height (275px)
+      expect(Math.abs(yPeak - 400)).toBeLessThan(0.5);
+    });
+
     it('aligns candlestick projection, drawings, and paper order overlays identically in LOG mode', () => {
       const container = document.createElement('div');
       Object.defineProperty(container, 'clientWidth', { value: 900, configurable: true });

@@ -8,7 +8,7 @@ import { ChevronsRight } from 'lucide-react';
 import { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../../chart-engine/chart-settings';
 import type { ChartDrawingObject, DrawingToolTemplate } from '../../chart-engine/drawing-tools';
-import { sanitizeDrawingTemplates } from '../../store/sanitizers';
+import { sanitizeDrawingTemplates, sanitizeIndicatorTemplates } from '../../store/sanitizers';
 import { formatMobileCandleCountdown, loadSavedMobileCustomTimeframes } from '../mobileTimeframeAlign';
 import {
   AVPToolIcon,
@@ -37,6 +37,7 @@ import type {
   ChartSettings,
   ChartType,
   IndicatorConfig,
+  IndicatorTemplate,
   IndicatorTypeId,
   PriceAlertItem,
   Timeframe,
@@ -188,9 +189,9 @@ export const MOBILE_VP_INDICATORS: ReadonlyArray<{
 }> = [
   { id: 'vrvp', name: 'Visible Range Volume Profile (VRVP)', subtitle: 'Synced to visible bars · POC + VAH/VAL', color: '#F59E0B', toggleKey: 'vrvp' },
   { id: 'svp', name: 'Session Volume Profile (SVP)', subtitle: 'Per-day trading session profile · POC + VA', color: '#38BDF8', toggleKey: 'svp' },
+  { id: 'pvp', name: 'Periodic Volume Profile (PVP)', subtitle: 'Weekly multi-session periodic profile · POC + VA', color: '#A855F7', toggleKey: 'pvp' },
   { id: 'vdp', name: 'Visible Range Delta Profile (VDP)', subtitle: 'Net Buy/Sell Delta histogram · Δ-POC', color: '#10B981', toggleKey: 'vdp' },
   { id: 'tpo', name: 'Market Profile (TPO Profile)', subtitle: 'Session TPO distribution · POC + 70% VA', color: '#14B8A6', toggleKey: 'tpo' },
-  { id: 'volume_bubbles', name: 'Volume Bubbles (Big Trades)', subtitle: 'Institutional prints · Split Buy/Sell Ring · 30d Archive', color: '#22C55E', toggleKey: 'volumeBubbles' },
   { id: 'footprint', name: 'Footprint (Bid × Ask Ladder)', subtitle: 'Auto-LOD Bid×Ask cells, POC & Bar Delta · 30d Archive', color: '#F97316', toggleKey: 'footprint' },
   { id: 'frvp', name: 'Fixed Range Volume Profile (FRVP)', subtitle: 'Tap 2 points on chart to draw range profile', color: '#60A5FA', drawingTool: 'frvp' },
   { id: 'avp', name: 'Anchored Volume Profile (AVP)', subtitle: 'Tap any bar to anchor profile forward', color: '#34D399', drawingTool: 'avp' },
@@ -251,6 +252,10 @@ export interface LocalMobileWorkspace {
   drawings: ChartDrawingObject[];
   drawingTemplates?: DrawingToolTemplate[];
   indicators: IndicatorConfig[];
+  indicatorTemplates?: IndicatorTemplate[];
+  indicatorTemplatesUpdatedAtMs?: number;
+  indicatorTemplateDeletedIds?: Record<string, number>;
+  chartOverlaysUpdatedAtMs?: number;
   alerts: PriceAlertItem[];
   paperEquity: number;
   paperWallets: Record<PaperAccountId, PaperAccountWallet>;
@@ -327,6 +332,10 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     quickTradeCollapsed: false,
     hapticsEnabled: true,
     chartSettings: { ...DEFAULT_CHART_SETTINGS },
+    indicatorTemplates: [],
+    indicatorTemplatesUpdatedAtMs: 0,
+    indicatorTemplateDeletedIds: {},
+    chartOverlaysUpdatedAtMs: 0,
   };
   try {
     const raw = localStorage.getItem(LOCAL_MOBILE_STATE_KEY);
@@ -336,11 +345,10 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     const vpConfig: MobileVolumeProfileConfig = {
       vrvp: savedVp ? Boolean(savedVp.vrvp) : Boolean(parsed.showMobileVolumeProfile),
       svp: Boolean(savedVp?.svp),
-      pvp: false,
+      pvp: Boolean(savedVp?.pvp),
       vdp: Boolean(savedVp?.vdp),
       developingLevels: false,
       tpo: Boolean(savedVp?.tpo),
-      volumeBubbles: Boolean(savedVp?.volumeBubbles),
       footprint: Boolean(savedVp?.footprint),
     };
     const cleanedIndicators = Array.isArray(parsed.indicators)
@@ -423,6 +431,21 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       quickTradeCollapsed: Boolean(parsed.quickTradeCollapsed),
       hapticsEnabled: parsed.hapticsEnabled !== false,
       chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
+      indicatorTemplates: sanitizeIndicatorTemplates(parsed.indicatorTemplates),
+      indicatorTemplatesUpdatedAtMs:
+        typeof parsed.indicatorTemplatesUpdatedAtMs === 'number' &&
+        Number.isFinite(parsed.indicatorTemplatesUpdatedAtMs)
+          ? parsed.indicatorTemplatesUpdatedAtMs
+          : 0,
+      indicatorTemplateDeletedIds:
+        parsed.indicatorTemplateDeletedIds && typeof parsed.indicatorTemplateDeletedIds === 'object'
+          ? (parsed.indicatorTemplateDeletedIds as Record<string, number>)
+          : {},
+      chartOverlaysUpdatedAtMs:
+        typeof parsed.chartOverlaysUpdatedAtMs === 'number' &&
+        Number.isFinite(parsed.chartOverlaysUpdatedAtMs)
+          ? parsed.chartOverlaysUpdatedAtMs
+          : 0,
     };
   } catch {
     return fallback;

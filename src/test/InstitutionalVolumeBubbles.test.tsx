@@ -1,0 +1,493 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
+import {
+  buildViewportScreenBubbles,
+  computeInstitutionalVolumeBubbles,
+  resolveBubbleDataTier,
+  resolveEffectiveBubbleMode,
+} from '../chart-engine/institutional-volume-bubbles';
+import { InstitutionalVolumeBubbleOverlay } from '../components/chart/InstitutionalVolumeBubbleOverlay';
+import { VolumeBubbleSettingsModal } from '../components/chart/VolumeBubbleSettingsModal';
+import { IndicatorsModal } from '../components/chart/IndicatorsModal';
+import { RightMarketDock } from '../components/layout/RightMarketDock';
+import { useAppStore } from '../store/useAppStore';
+import {
+  DEFAULT_VOLUME_BUBBLE_SETTINGS,
+  type CanonicalCandle,
+  type Instrument,
+} from '../types/market';
+
+const CRYPTO_INST: Instrument = {
+  id: 'BINANCE:BTCUSDT',
+  symbol: 'BTCUSDT',
+  displayName: 'Bitcoin / Tether US',
+  assetCategory: 'CRYPTO',
+  baseCurrency: 'BTC',
+  quoteCurrency: 'USDT',
+  dataProvider: 'BINANCE',
+  pipSize: 0.01,
+  pricePrecision: 2,
+  isActive: true,
+  feedStatus: 'ONLINE_ACTIVE',
+};
+
+const FOREX_INST: Instrument = {
+  id: 'EXNESS:XAUUSD',
+  symbol: 'XAUUSD',
+  displayName: 'Gold Spot / US Dollar',
+  assetCategory: 'FOREX',
+  baseCurrency: 'XAU',
+  quoteCurrency: 'USD',
+  dataProvider: 'EXNESS',
+  pipSize: 0.01,
+  pricePrecision: 2,
+  isActive: true,
+  feedStatus: 'ONLINE_ACTIVE',
+};
+
+function buildSyntheticCandles(count = 140, stepMs = 3_600_000): CanonicalCandle[] {
+  const startMs = Date.UTC(2026, 10, 1, 0, 0, 0);
+  const out: CanonicalCandle[] = [];
+  let price = 60000;
+  for (let i = 0; i < count; i++) {
+    const open = price;
+    const close = price + (i % 2 === 0 ? 45 : -35);
+    const high = Math.max(open, close) + 30;
+    const low = Math.min(open, close) - 30;
+    const vol = 100 + (i % 7) * 8;
+    out.push({
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      openTimeMs: startMs + i * stepMs,
+      open,
+      high,
+      low,
+      close,
+      volume: vol,
+      buyVolume: vol * 0.52,
+      sellVolume: vol * 0.48,
+      isComplete: true,
+      source: 'TEST',
+      ingestedAt: new Date(startMs + i * stepMs).toISOString(),
+    });
+    price = close;
+  }
+  return out;
+}
+
+describe('Institutional Volume Bubbles Engine (10/10 Day & Swing)', () => {
+  beforeEach(() => {
+    act(() => {
+      useAppStore.setState({
+        instruments: [CRYPTO_INST, FOREX_INST],
+        selectedInstrumentId: CRYPTO_INST.id,
+        selectedSymbol: CRYPTO_INST.symbol,
+        activeTimeframe: '1h',
+        candles: buildSyntheticCandles(140),
+        volumeBubbleSettings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS, enabled: false },
+        isVolumeBubbleSettingsModalOpen: false,
+        isIndicatorsModalOpen: false,
+      });
+    });
+  });
+
+  it('resolves Auto mode by timeframe and enforces 2-tier Data-Truth (Crypto vs Forex OTC)', () => {
+    expect(resolveEffectiveBubbleMode('auto', '15s')).toBe('scalp');
+    expect(resolveEffectiveBubbleMode('auto', '3m')).toBe('day');
+    expect(resolveEffectiveBubbleMode('auto', '5m')).toBe('day');
+    expect(resolveEffectiveBubbleMode('auto', '15m')).toBe('swing');
+    expect(resolveEffectiveBubbleMode('auto', '4h')).toBe('swing');
+    expect(resolveEffectiveBubbleMode('day', '4h')).toBe('day');
+
+    const candles = buildSyntheticCandles(60);
+    expect(resolveBubbleDataTier(CRYPTO_INST, candles, false)).toBe('REAL_ORDERFLOW');
+    expect(resolveBubbleDataTier(FOREX_INST, candles, false)).toBe('OHLC_EFFORT');
+
+    // Forex OTC must never fabricate aggressor buy/sell delta ratios
+    candles[45].volume = 950;
+    candles[45].high = candles[45].open + 120;
+    candles[45].close = candles[45].open + 10;
+    const fxRes = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '1h',
+      settings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS, enabled: true, mode: 'swing', percentileCutoff: 95 },
+      instrument: FOREX_INST,
+    });
+    expect(fxRes.dataTier).toBe('OHLC_EFFORT');
+    expect(fxRes.bubbles.length).toBeGreaterThanOrEqual(1);
+    expect(fxRes.bubbles.every((b) => b.deltaRatio === 0 && b.conviction === 'effort')).toBe(true);
+  });
+
+  it('detects Live Absorption, Confirmed Trapped Buyers, Footprint ATR Bin Cluster, and Smart ATR Ray Invalidation', () => {
+    const candles = buildSyntheticCandles(150);
+
+    // Bar 90: Mega aggressive buy climax, BUT next 2 bars close sharply below -> Confirmed Trapped Buyers + Ray Broken
+    const b90 = candles[90];
+    b90.volume = 2200;
+    b90.buyVolume = 1950;
+    b90.sellVolume = 250;
+    b90.high = b90.open + 90;
+    b90.close = b90.open + 10; // weak close -> absorption
+    candles[91].close = b90.open - 120;
+    candles[91].low = b90.open - 150;
+    candles[92].close = b90.open - 220;
+    candles[92].low = b90.open - 240;
+
+    // Bar 135: Mega aggressive buy support that holds on a wick touch at bar 139 and remains UNTESTED/ACTIVE!
+    const b135 = candles[135];
+    b135.volume = 2600;
+    b135.buyVolume = 2350;
+    b135.sellVolume = 250;
+    b135.open = 61000;
+    b135.low = 60980;
+    b135.high = 61220;
+    b135.close = 61200;
+    for (let k = 136; k < 150; k++) {
+      candles[k].open = 61350;
+      candles[k].high = 61480;
+      candles[k].low = k === 139 ? 61130 : 61280; // bar 139 wick-tests anchor and holds!
+      candles[k].close = 61420;
+    }
+
+    const fpLevels = [
+      {
+        openTimeMs: b135.openTimeMs,
+        levels: [
+          { priceLevel: 61020, bidVolume: 30, askVolume: 40 },
+          { priceLevel: 61140, bidVolume: 120, askVolume: 1850 },
+          { priceLevel: 61145, bidVolume: 80, askVolume: 480 },
+        ],
+      },
+    ];
+
+    const res = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '1h',
+      settings: {
+        ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+        enabled: true,
+        mode: 'swing',
+        percentileCutoff: 97,
+        minRelativeVolume: 2.0,
+        showInstitutionalRays: true,
+        contextKeyLevelDimming: true,
+      },
+      instrument: CRYPTO_INST,
+      footprintLevelsByOpenMs: fpLevels,
+      keyLevels: [{ price: 61142, label: 'POC' }],
+    });
+
+    const trapped = res.bubbles.find((b) => b.barIndex === 90);
+    expect(trapped).toBeDefined();
+    expect(trapped?.outcome).toBe('trapped_buyers');
+    expect(trapped?.rayBroken).toBe(true);
+
+    const activeRayBubble = res.bubbles.find((b) => b.barIndex === 135);
+    expect(activeRayBubble).toBeDefined();
+    expect(activeRayBubble?.anchorPrice).toBeGreaterThan(61135);
+    expect(activeRayBubble?.anchorPrice).toBeLessThan(61150);
+    expect(activeRayBubble?.nearKeyLevel).toBe('POC');
+    expect(activeRayBubble?.hasRay).toBe(true);
+    expect(activeRayBubble?.rayBroken).toBe(false);
+    expect(activeRayBubble?.defenseTouchTimeSecs.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('enforces Strict Top-N viewport cap and Dominant-Anchor collision lock (zero floating)', () => {
+    const candles = buildSyntheticCandles(120);
+    // Inject two huge neighboring bubbles right next to each other
+    candles[80].volume = 3000;
+    candles[80].buyVolume = 2700;
+    candles[80].sellVolume = 300;
+    candles[81].volume = 1800;
+    candles[81].buyVolume = 1500;
+    candles[81].sellVolume = 300;
+    candles[81].open = candles[80].open;
+    candles[81].close = candles[80].close;
+    candles[81].high = candles[80].high;
+    candles[81].low = candles[80].low;
+
+    const settings = {
+      ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+      enabled: true,
+      mode: 'day' as const,
+      percentileCutoff: 95,
+      minRelativeVolume: 1.5,
+      maxVisibleBubbles: 10,
+      collisionMergeRatio: 0.5,
+    };
+
+    const engineRes = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '5m',
+      settings,
+      instrument: CRYPTO_INST,
+    });
+
+    const b80 = engineRes.bubbles.find((b) => b.barIndex === 80)!;
+    const b81 = engineRes.bubbles.find((b) => b.barIndex === 81)!;
+    expect(b80).toBeDefined();
+    expect(b81).toBeDefined();
+
+    // Map bar 80 -> x=400 and bar 81 -> x=403 (heavy overlap on zoom-out)
+    const screen = buildViewportScreenBubbles(
+      engineRes.bubbles,
+      engineRes.resolvedMode,
+      engineRes.dataTier,
+      settings,
+      800,
+      500,
+      (tSec) => (tSec === b80.timeSec ? 400 : tSec === b81.timeSec ? 403 : 100 + (tSec % 500)),
+      () => 250,
+    );
+
+    expect(screen.length).toBeLessThanOrEqual(10);
+    const mergedDom = screen.find((s) => s.record.barIndex === 80);
+    expect(mergedDom).toBeDefined();
+    // Dominant-Anchor Lock: X and Y MUST remain 100% locked to dominant bar 80 (400, 250), NOT averaged!
+    expect(mergedDom?.x).toBe(400);
+    expect(mergedDom?.y).toBe(250);
+    expect(mergedDom?.clusterCount).toBeGreaterThanOrEqual(2);
+    expect(mergedDom?.totalVolume).toBeGreaterThanOrEqual(4800);
+  });
+
+  it('wires IndicatorsModal, RightMarketDock Layers, VolumeBubbleSettingsModal, and Canvas Overlay end-to-end', () => {
+    act(() => {
+      useAppStore.setState({ isIndicatorsModalOpen: true });
+    });
+
+    render(
+      <>
+        <IndicatorsModal />
+        <RightMarketDock />
+        <VolumeBubbleSettingsModal />
+      </>,
+    );
+
+    // Toggle ON via IndicatorsModal -> Indicators tab
+    fireEvent.click(screen.getByTestId('indicators-pill-indicators'));
+    const row = screen.getByTestId('script-row-institutional_volume_bubbles');
+    expect(row).toHaveTextContent('Big Trade Bubbles');
+    fireEvent.click(row);
+    expect(useAppStore.getState().volumeBubbleSettings.enabled).toBe(true);
+
+    // Open Settings Modal directly from RightMarketDock Chart Overlays section
+    fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
+    expect(screen.getByTestId('layer-toggle-volume-bubbles')).toHaveTextContent('Big Trade Bubbles');
+    fireEvent.click(screen.getByTestId('layer-volume-bubbles-settings-btn'));
+
+    expect(screen.getByTestId('volume-bubble-settings-modal')).toBeInTheDocument();
+
+    // Switch preset to Swing and apply
+    fireEvent.click(screen.getByTestId('vb-mode-swing'));
+    fireEvent.click(screen.getByTestId('vb-ok-btn'));
+    expect(useAppStore.getState().volumeBubbleSettings.mode).toBe('swing');
+    expect(useAppStore.getState().volumeBubbleSettings.maxVisibleBubbles).toBe(22);
+
+    // Reset defaults must keep enabled: true
+    act(() => {
+      useAppStore.getState().setVolumeBubbleSettingsModalOpen(true);
+    });
+    fireEvent.click(screen.getByTestId('vb-reset-defaults-btn'));
+    fireEvent.click(screen.getByTestId('vb-ok-btn'));
+    expect(useAppStore.getState().volumeBubbleSettings.enabled).toBe(true);
+    expect(useAppStore.getState().volumeBubbleSettings.mode).toBe('auto');
+
+    // Render Canvas Overlay directly & verify hover Buyer vs Seller breakdown
+    const testCandles = buildSyntheticCandles(120);
+    testCandles[95].volume = 3500;
+    testCandles[95].buyVolume = 2450; // 70% Buyers
+    testCandles[95].sellVolume = 1050; // 30% Sellers
+    const b95Sec = Math.floor(testCandles[95].openTimeMs / 1000);
+    const mockCtrl = {
+      priceToCoordinate: () => 220,
+      timeToCoordinate: (t: number) => (t === b95Sec ? 300 : 120),
+      getBarSpacing: () => 8,
+      subscribeVisibleRangeChange: () => () => {},
+    } as any;
+    const { container } = render(
+      <div style={{ position: 'relative', width: 800, height: 500 }}>
+        <InstitutionalVolumeBubbleOverlay
+          controllerRef={{ current: mockCtrl }}
+          plotBounds={{ left: 0, top: 0, width: 800, height: 500 }}
+          candles={testCandles}
+          instrument={CRYPTO_INST}
+          settings={{ ...useAppStore.getState().volumeBubbleSettings, enabled: true }}
+          appTheme="dark"
+          timeframe="1h"
+        />
+      </div>,
+    );
+    const overlay = screen.getByTestId('institutional-volume-bubble-overlay');
+    expect(overlay).toHaveAttribute('data-bubble-mode', 'swing');
+    expect(overlay).toHaveAttribute('data-bubble-tier', 'REAL_ORDERFLOW');
+
+    // Hover over bar 95 bubble at (300, 220) -> Buyers 70% / 30% Sellers breakdown appears
+    const parentWrapper = container.firstElementChild as HTMLElement;
+    fireEvent.mouseMove(parentWrapper, { clientX: 300, clientY: 220 });
+    expect(screen.getByTestId('vb-tooltip-buyer-seller-bar')).toHaveTextContent('Buyers 70%');
+    expect(screen.getByTestId('vb-tooltip-buyer-seller-bar')).toHaveTextContent('30% Sellers');
+    expect(screen.getByTestId('vb-tooltip-buy-vol')).toBeInTheDocument();
+    expect(screen.getByTestId('vb-tooltip-sell-vol')).toBeInTheDocument();
+    expect(screen.getByTestId('vb-tooltip-net-delta')).toHaveTextContent('+40%');
+
+    // Clear all indicators cleanly disables Volume Bubbles
+    act(() => {
+      useAppStore.getState().clearAllIndicators();
+    });
+    expect(useAppStore.getState().volumeBubbleSettings.enabled).toBe(false);
+  });
+
+  it('immediately reflects Percentile Cutoff slider changes even when Engine Mode is Auto', () => {
+    const candles = buildSyntheticCandles(200);
+    // Give varied volume distribution across 200 bars
+    for (let i = 0; i < candles.length; i++) {
+      const vol = 100 + ((i * 37) % 100) * 15;
+      candles[i].volume = vol;
+      candles[i].buyVolume = vol * 0.65;
+      candles[i].sellVolume = vol * 0.35;
+    }
+
+    const lowPctRes = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '1h',
+      settings: {
+        ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+        enabled: true,
+        mode: 'auto',
+        percentileCutoff: 85,
+        minRelativeVolume: 1.0,
+      },
+      instrument: CRYPTO_INST,
+    });
+    const highPctRes = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '1h',
+      settings: {
+        ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+        enabled: true,
+        mode: 'auto',
+        percentileCutoff: 99,
+        minRelativeVolume: 1.0,
+      },
+      instrument: CRYPTO_INST,
+    });
+
+    expect(lowPctRes.bubbles.length).toBeGreaterThan(highPctRes.bubbles.length);
+    expect(highPctRes.bubbles.length).toBeGreaterThan(0);
+  });
+
+  it('keeps Forex OTC strictly in OHLC_EFFORT even with synthetic footprint data and prevents broken rays from starving active rays', () => {
+    const candles = buildSyntheticCandles(400);
+    expect(resolveBubbleDataTier(FOREX_INST, candles, true)).toBe('OHLC_EFFORT');
+
+    // Create 15 huge historical bars (rank 1..15 out of 400 = top 3.75%) that all break immediately
+    for (let k = 0; k < 15; k++) {
+      const idx = 40 + k * 14;
+      candles[idx].volume = 5000 + k * 200;
+      candles[idx].buyVolume = candles[idx].volume * 0.9;
+      candles[idx].sellVolume = candles[idx].volume * 0.1;
+      candles[idx + 1].close = candles[idx].low - 400;
+      candles[idx + 1].low = candles[idx].low - 450;
+    }
+
+    // Create 1 recent huge support bar at index 390 (rank 16 out of 400 = 96th pct > P95) that stays untouched
+    candles[390].open = 62000;
+    candles[390].low = 61980;
+    candles[390].high = 62150;
+    candles[390].close = 62120;
+    candles[390].volume = 4200;
+    candles[390].buyVolume = 3800;
+    candles[390].sellVolume = 400;
+    for (let j = 391; j < 400; j++) {
+      candles[j].open = 62300;
+      candles[j].low = 62250;
+      candles[j].high = 62400;
+      candles[j].close = 62350;
+    }
+
+    const res = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '1h',
+      settings: {
+        ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+        enabled: true,
+        mode: 'swing',
+        percentileCutoff: 95,
+        minRelativeVolume: 2.0,
+        showInstitutionalRays: true,
+      },
+      instrument: CRYPTO_INST,
+    });
+
+    const recentActive = res.bubbles.find((b) => b.barIndex === 390);
+    expect(recentActive).toBeDefined();
+    expect(recentActive?.hasRay).toBe(true);
+    expect(recentActive?.rayBroken).toBe(false);
+  });
+
+  it('supports live preview with Cancel rollback, right-edge tooltip flip, and fast 5,000-bar throughput', () => {
+    // 1. Live preview + Cancel rollback
+    act(() => {
+      useAppStore.setState({
+        volumeBubbleSettings: {
+          ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+          enabled: true,
+          percentileCutoff: 95,
+        },
+        isVolumeBubbleSettingsModalOpen: true,
+      });
+    });
+
+    render(<VolumeBubbleSettingsModal />);
+    fireEvent.change(screen.getByTestId('vb-input-percentile'), { target: { value: '99' } });
+    // Live preview updates store immediately before Ok
+    expect(useAppStore.getState().volumeBubbleSettings.percentileCutoff).toBe(99);
+    // Cancel rolls back cleanly to 95
+    fireEvent.click(screen.getByTestId('vb-cancel-btn'));
+    expect(useAppStore.getState().volumeBubbleSettings.percentileCutoff).toBe(95);
+
+    // 2. Right-edge tooltip smart left-flip
+    const edgeCandles = buildSyntheticCandles(120);
+    edgeCandles[100].volume = 4000;
+    edgeCandles[100].buyVolume = 3200;
+    edgeCandles[100].sellVolume = 800;
+    const b100Sec = Math.floor(edgeCandles[100].openTimeMs / 1000);
+    const mockCtrl = {
+      priceToCoordinate: () => 220,
+      timeToCoordinate: (t: number) => (t === b100Sec ? 760 : 120),
+      getBarSpacing: () => 8,
+      subscribeVisibleRangeChange: () => () => {},
+    } as any;
+    const { container } = render(
+      <div style={{ position: 'relative', width: 800, height: 500 }}>
+        <InstitutionalVolumeBubbleOverlay
+          controllerRef={{ current: mockCtrl }}
+          plotBounds={{ left: 0, top: 0, width: 800, height: 500 }}
+          candles={edgeCandles}
+          instrument={CRYPTO_INST}
+          settings={{ ...DEFAULT_VOLUME_BUBBLE_SETTINGS, enabled: true }}
+          appTheme="dark"
+          timeframe="1h"
+        />
+      </div>,
+    );
+    const parentWrapper = container.firstElementChild as HTMLElement;
+    fireEvent.mouseMove(parentWrapper, { clientX: 760, clientY: 220 });
+    const tooltip = screen.getByTestId('volume-bubble-hover-tooltip');
+    // Flipped to the left of x=760 (left < 540 instead of sitting on top of x=760)
+    expect(parseFloat(tooltip.style.left)).toBeLessThan(540);
+
+    // 3. Performance benchmark: 5,000 bars with incremental O(N) sliding window
+    const largeCandles = buildSyntheticCandles(5000, 300_000);
+    const t0 = performance.now();
+    const perfRes = computeInstitutionalVolumeBubbles({
+      candles: largeCandles,
+      timeframe: '5m',
+      settings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS, enabled: true, mode: 'day' },
+      instrument: CRYPTO_INST,
+    });
+    const elapsedMs = performance.now() - t0;
+    expect(perfRes.totalBarsScanned).toBe(5000);
+    expect(elapsedMs).toBeLessThan(250);
+  });
+});

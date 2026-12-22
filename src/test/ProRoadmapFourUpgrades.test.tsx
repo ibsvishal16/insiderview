@@ -10,7 +10,6 @@ import {
   MobileOrderflowOverlay,
   buildMobileFootprintBar,
 } from '../mobile/MobileOrderflowOverlay';
-import { getCanvasRenderedBubbles } from '../components/chart/bubble-layout';
 import { useAppStore } from '../store/useAppStore';
 import {
   fetchCloudFootprintArchive,
@@ -353,7 +352,7 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
     expect(screen.getByTestId('py-pro-metrics-bar').textContent).toContain('Calmar');
   });
 
-  it('3. Mobile Orderflow Parity renders HiDPI Volume Bubbles (with Cloud Whales) and Auto-LOD Footprint (Ladder & Compact) while skipping Forex OTC', async () => {
+  it('3. Mobile Orderflow Parity renders Auto-LOD Footprint (Ladder & Compact) aligned to plotAreaBounds while skipping Forex OTC', async () => {
     const candles = makeTrendCandles(30, 95000, 300_000);
     const lastCandle = candles[candles.length - 1];
 
@@ -396,21 +395,8 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
     expect(exactFp!.isEstimated).toBe(false);
     expect(exactFp!.pocPrice).toBe(lastCandle.close);
 
-    // Zoomed-in Mobile chart (barSpacing = 44px -> detailed Bid×Ask ladder + Volume Bubbles)
+    // Zoomed-in Mobile chart (barSpacing = 44px -> detailed Bid×Ask ladder)
     const zoomedInCtrl = createMockMobileController(candles, 44);
-    const cloudWhales = [
-      {
-        eventId: 'wh_mobile_1',
-        instrumentId: 'BINANCE_SPOT:BTCUSDT',
-        symbol: 'BTCUSDT',
-        provider: 'BINANCE_SPOT',
-        timestampMs: lastCandle.openTimeMs + 10_000,
-        price: lastCandle.close,
-        qty: 18.5,
-        notionalValue: 18.5 * lastCandle.close,
-        side: 'BUY' as const,
-      },
-    ];
 
     const { rerender } = render(
       <MobileOrderflowOverlay
@@ -420,48 +406,26 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
         symbol="BTCUSDT"
         provider="BINANCE_SPOT"
         timeframe="5m"
-        showVolumeBubbles={true}
         showFootprint={true}
-        initialCloudWhales={cloudWhales}
         initialCloudFootprint={[exactFpBar]}
       />,
     );
 
     const fpCanvas = screen.getByTestId('mobile-footprint-canvas') as HTMLCanvasElement;
-    const bubCanvas = screen.getByTestId('mobile-volume-bubbles-canvas') as HTMLCanvasElement;
     await waitFor(() => {
       expect(fpCanvas.dataset.footprintLod).toBe('ladder');
       expect(Number(fpCanvas.dataset.footprintBars)).toBeGreaterThan(0);
-      expect(getCanvasRenderedBubbles(bubCanvas).length).toBeGreaterThan(0);
     });
-    // Regression check: canvases must lock 1:1 to plotAreaBounds (never stretched width:100% over right price scale)
+    // Regression check: canvas must lock 1:1 to plotAreaBounds (never stretched width:100% over right price scale)
     const expectedBounds = zoomedInCtrl.getPlotAreaBounds();
-    expect(bubCanvas.dataset.plotAligned).toBe('true');
     expect(fpCanvas.dataset.plotAligned).toBe('true');
-    expect(bubCanvas.style.left).toBe(`${Math.round(expectedBounds.left)}px`);
-    expect(bubCanvas.style.top).toBe(`${Math.round(expectedBounds.top)}px`);
-    expect(bubCanvas.style.width).toBe(`${Math.round(expectedBounds.width)}px`);
-    expect(bubCanvas.style.height).toBe(`${Math.round(expectedBounds.height)}px`);
+    expect(fpCanvas.style.left).toBe(`${Math.round(expectedBounds.left)}px`);
+    expect(fpCanvas.style.top).toBe(`${Math.round(expectedBounds.top)}px`);
     expect(fpCanvas.style.width).toBe(`${Math.round(expectedBounds.width)}px`);
     expect(fpCanvas.style.height).toBe(`${Math.round(expectedBounds.height)}px`);
-
-    const renderedBubbles = getCanvasRenderedBubbles(bubCanvas);
-    for (const b of renderedBubbles) {
-      expect(Number.isFinite(b.x)).toBe(true);
-      expect(Number.isFinite(b.y)).toBe(true);
-      expect(Number.isFinite(b.radius)).toBe(true);
-      // Radius >= 9 ensures mobile volume bubbles always display readable labels (never blank circles)
-      expect(b.radius).toBeGreaterThanOrEqual(9);
-    }
-    // Whale bubble X must align directly onto its containing candle's timeToCoordinate(openTimeSec)
-    const expectedLastCandleX = zoomedInCtrl.timeToCoordinate(Math.floor(lastCandle.openTimeMs / 1000));
-    const whaleBubble = renderedBubbles.find((b) => Math.abs(b.qty - 18.5) < 0.01);
-    expect(whaleBubble).toBeDefined();
-    expect(expectedLastCandleX).not.toBeNull();
-    expect(Math.abs((whaleBubble?.x ?? 0) - (expectedLastCandleX ?? 0))).toBeLessThanOrEqual(1);
     expect(screen.getByTestId('mobile-orderflow-badge').textContent).toContain('Footprint (EXACT)');
 
-    // Left Price Scale offset check: bounds.left > 0 must shift both overlay canvases cleanly
+    // Left Price Scale offset check: bounds.left > 0 must shift overlay canvas cleanly
     const leftScaleCtrl = {
       ...zoomedInCtrl,
       getPlotAreaBounds: () => ({ left: 54, top: 6, width: 310, height: 540 }),
@@ -474,19 +438,15 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
         symbol="BTCUSDT"
         provider="BINANCE_SPOT"
         timeframe="5m"
-        showVolumeBubbles={true}
         showFootprint={true}
-        initialCloudWhales={cloudWhales}
         initialCloudFootprint={[exactFpBar]}
       />,
     );
     await waitFor(() => {
-      expect(bubCanvas.style.left).toBe('54px');
-      expect(bubCanvas.style.top).toBe('6px');
-      expect(bubCanvas.style.width).toBe('310px');
-      expect(bubCanvas.style.height).toBe('540px');
       expect(fpCanvas.style.left).toBe('54px');
+      expect(fpCanvas.style.top).toBe('6px');
       expect(fpCanvas.style.width).toBe('310px');
+      expect(fpCanvas.style.height).toBe('540px');
     });
 
     // Zoomed-out Mobile chart (barSpacing = 12px -> compact POC + Delta micro-bars LOD)
@@ -499,9 +459,7 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
         symbol="BTCUSDT"
         provider="BINANCE_SPOT"
         timeframe="5m"
-        showVolumeBubbles={true}
         showFootprint={true}
-        initialCloudWhales={cloudWhales}
         initialCloudFootprint={[exactFpBar]}
       />,
     );
@@ -509,7 +467,7 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
       expect(fpCanvas.dataset.footprintLod).toBe('compact');
     });
 
-    // Forex OTC cleanly disables Orderflow overlay & shows N/A badge
+    // Forex OTC cleanly skips Mobile Footprint
     rerender(
       <MobileOrderflowOverlay
         controller={zoomedInCtrl}
@@ -518,13 +476,12 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
         symbol="EURUSD"
         provider="EXNESS"
         timeframe="5m"
-        showVolumeBubbles={true}
         showFootprint={true}
       />,
     );
     await waitFor(() => {
-      expect(screen.getByTestId('mobile-orderflow-badge').textContent).toContain('Forex OTC');
-      expect(getCanvasRenderedBubbles(bubCanvas).length).toBe(0);
+      expect(screen.getByTestId('mobile-orderflow-badge').textContent).toContain('Footprint N/A (Forex OTC)');
+      expect(fpCanvas.dataset.footprintLod).toBe('off');
     });
   });
 

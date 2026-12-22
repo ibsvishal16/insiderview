@@ -512,7 +512,7 @@ export const FoBanMwplPanel: React.FC<FoBanMwplPanelProps> = React.memo(({
                           }}
                         >
                           <div>{row.symbol}</div>
-                          <div style={{ fontSize: 10, fontWeight: 400, color: colors.subText }}>
+                          <div style={{ fontSize: 10, fontWeight: 500, color: colors.subText }}>
                             {row.scripName}
                           </div>
                         </td>

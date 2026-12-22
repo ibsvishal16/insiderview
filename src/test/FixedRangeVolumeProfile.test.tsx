@@ -2,13 +2,11 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { FRVPSettingsModal } from '../components/chart/FRVPSettingsModal';
 import { CandlestickChartWorkspace } from '../components/chart/CandlestickChartWorkspace';
-import { FixedRangeVolumeProfileOverlay } from '../components/chart/FixedRangeVolumeProfileOverlay';
 import { VolumeProfileCanvasOverlay } from '../components/chart/VolumeProfileCanvasOverlay';
 import { LeftDrawingBar } from '../components/layout/LeftDrawingBar';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
 import { useAppStore } from '../store/useAppStore';
 import {
-  DEFAULT_FRVP_SETTINGS,
   DEFAULT_VOLUME_PROFILE_SETTINGS,
   type CanonicalCandle,
   type Instrument,
@@ -62,29 +60,6 @@ describe('Fixed Range Volume Profile (FRVP) & Settings Modal', () => {
   beforeEach(() => {
     useAppStore.getState().clearAuthSessionAndResetWorkspace();
     useAppStore.getState().closeFRVPSettingsModal();
-  });
-
-  it('opens FRVP Settings Modal on double-click on FixedRangeVolumeProfileOverlay', () => {
-    render(
-      <>
-        <FixedRangeVolumeProfileOverlay
-          controllerRef={controllerRef}
-          plotBounds={plotBounds}
-          candles={sampleCandles}
-          instrument={instrument}
-          settings={{ ...DEFAULT_FRVP_SETTINGS, enabled: true }}
-          appTheme="dark"
-        />
-        <FRVPSettingsModal />
-      </>,
-    );
-
-    expect(screen.getByTestId('frvp-overlay')).toBeInTheDocument();
-    expect(screen.queryByTestId('frvp-settings-modal')).not.toBeInTheDocument();
-
-    // Double click on overlay opens modal
-    fireEvent.doubleClick(screen.getByTestId('frvp-overlay'));
-    expect(screen.getByTestId('frvp-settings-modal')).toBeInTheDocument();
   });
 
   it('opens FRVP Settings Modal on double-click on VolumeProfileCanvasOverlay (VRVP)', () => {

@@ -377,7 +377,7 @@ describe('Phase 3.3 — UI Layout Revision (Resizable & Collapsible Watchlist + 
     expect(globalsCss).not.toMatch(/\.wl-last-pill\s*\{[^}]*color:\s*#e5e7eb/i);
   });
 
-  it('keeps LeftDrawingBar icon-only without injected text labels in Aura Bento & Bento Matrix OS', () => {
+  it('keeps LeftDrawingBar icon-only without injected text labels in Aura Bento', () => {
     const auraCss = readFileSync(resolve(__dirname, '../styles/aura.css'), 'utf8');
     expect(auraCss).not.toContain('.left-toolbar .tool-icon-btn::after');
     expect(auraCss).toContain('.app-shell .left-toolbar .tool-icon-btn > svg');

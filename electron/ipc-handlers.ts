@@ -1330,6 +1330,118 @@ export function registerIpcHandlers(
     },
   );
 
+  let economicNewsCache: {
+    items: Array<{
+      id: string;
+      title: string;
+      shortTitle: string;
+      currency: string;
+      impact: 'high' | 'medium' | 'low';
+      timeMs: number;
+      forecast?: string;
+      previous?: string;
+      actual?: string;
+      source: 'LIVE_FEED';
+    }>;
+    source: 'LIVE_FEED' | 'UNAVAILABLE';
+    updatedAtMs: number;
+  } | null = null;
+
+  handleSecure(
+    'scanner:economic-news',
+    async (_event, params?: { refresh?: boolean }) => {
+      const now = Date.now();
+      if (
+        !params?.refresh &&
+        economicNewsCache &&
+        now - economicNewsCache.updatedAtMs < 15 * 60_000
+      ) {
+        return economicNewsCache;
+      }
+
+      const urls = [
+        'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
+        'https://nfs.faireconomy.media/ff_calendar_nextweek.json',
+      ];
+      const collected: Array<{
+        id: string;
+        title: string;
+        shortTitle: string;
+        currency: string;
+        impact: 'high' | 'medium' | 'low';
+        timeMs: number;
+        forecast?: string;
+        previous?: string;
+        actual?: string;
+        source: 'LIVE_FEED';
+      }> = [];
+      const seen = new Set<string>();
+
+      for (const url of urls) {
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 5500);
+          const res = await fetch(url, {
+            signal: ctrl.signal,
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'InsiderviewDesktop/0.2',
+            },
+          });
+          clearTimeout(timer);
+          if (!res.ok) continue;
+          const json = (await res.json()) as unknown;
+          if (!Array.isArray(json)) continue;
+          for (const raw of json) {
+            const row = raw as Record<string, unknown> | null;
+            if (!row || typeof row !== 'object') continue;
+            const title = typeof row.title === 'string' ? row.title.trim() : '';
+            const currency = typeof row.country === 'string' ? row.country.trim().toUpperCase() : '';
+            const dateStr = typeof row.date === 'string' ? row.date.trim() : '';
+            const rawImpact = typeof row.impact === 'string' ? row.impact.trim().toLowerCase() : '';
+            if (!title || !currency || !dateStr) continue;
+            const impact: 'high' | 'medium' | 'low' | null =
+              rawImpact === 'high'
+                ? 'high'
+                : rawImpact === 'medium'
+                  ? 'medium'
+                  : rawImpact === 'low'
+                    ? 'low'
+                    : null;
+            if (!impact) continue;
+            const timeMs = Date.parse(dateStr);
+            if (!Number.isFinite(timeMs)) continue;
+            const id = `ff-${currency}-${timeMs}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`;
+            if (seen.has(id)) continue;
+            seen.add(id);
+            collected.push({
+              id,
+              title,
+              shortTitle: title.length <= 16 ? title : `${title.slice(0, 15).trim()}…`,
+              currency,
+              impact,
+              timeMs,
+              forecast: typeof row.forecast === 'string' && row.forecast.trim() ? row.forecast.trim() : undefined,
+              previous: typeof row.previous === 'string' && row.previous.trim() ? row.previous.trim() : undefined,
+              actual: typeof row.actual === 'string' && row.actual.trim() ? row.actual.trim() : undefined,
+              source: 'LIVE_FEED',
+            });
+          }
+        } catch {
+          // Non-fatal: fallback schedule remains active in renderer
+        }
+      }
+
+      collected.sort((a, b) => a.timeMs - b.timeMs);
+      economicNewsCache = {
+        items: collected,
+        source: collected.length > 0 ? 'LIVE_FEED' : 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+      };
+      return economicNewsCache;
+    },
+  );
+
   handleSecure(
     'scanner:orderflow',
     async (
@@ -1809,6 +1921,10 @@ export function registerIpcHandlers(
       query.set('view', 'option-chain');
       if (params.optionChainUnderlying) query.set('underlying', params.optionChainUnderlying);
       if (params.optionChainProvider) query.set('provider', params.optionChainProvider);
+    } else if (params?.tabType === 'scanner') {
+      query.set('view', 'scanner');
+    } else if (params?.tabType === 'journal') {
+      query.set('view', 'journal');
     }
     query.set('popout', '1');
 

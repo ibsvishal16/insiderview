@@ -25,7 +25,7 @@ import type {
   FootprintCandle,
   Instrument,
 } from '../../types/market';
-import { getPeriodDurationMinutes, getTimeframeDurationMinutes } from './MultiSessionVolumeProfileOverlay';
+import { getPeriodDurationMinutes, getTimeframeDurationMinutes } from '../../utils/periodicVolumeProfile';
 import {
   alignForexMultiHourBucketOpenMs,
   computeReplayCutoffTimestampMs,

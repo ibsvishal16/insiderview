@@ -39,6 +39,7 @@ import {
   DEFAULT_WORKSPACE_LAYOUT,
   persistUiSessionSnapshot,
   sanitizeChartTemplates,
+  sanitizeIndicatorTemplates,
   sanitizeDrawingTemplates,
   sanitizeDrawingToolDefaults,
   sanitizeUserDrawings,
@@ -1070,7 +1071,6 @@ export class BackendCommunicationClient {
     const s = useAppStore.getState();
     return {
       theme: s.appTheme,
-      uiStyle: s.uiStyle,
       watchlists: s.watchlists,
       activeWatchlistId: s.activeWatchlistId,
       watchlistViewPrefs: s.watchlistViewPrefs,
@@ -1100,7 +1100,9 @@ export class BackendCommunicationClient {
       volumeProfileSettings: s.volumeProfileSettings,
       frvpSettings: s.frvpSettings,
       svpSettings: s.svpSettings,
+      pvpSettings: s.pvpSettings,
       avpSettings: s.avpSettings,
+      volumeBubbleSettings: s.volumeBubbleSettings,
       adpSettings: s.adpSettings,
       frdpSettings: s.frdpSettings,
       vdpSettings: s.vdpSettings,
@@ -1120,6 +1122,7 @@ export class BackendCommunicationClient {
       savedLogicalRanges: s.savedLogicalRanges,
       activeWorkspace: s.activeWorkspace,
       scannerPreferences: s.scannerPreferences,
+      indicatorTemplates: sanitizeIndicatorTemplates(s.indicatorTemplates),
     };
   }
 
@@ -1158,8 +1161,10 @@ export class BackendCommunicationClient {
       'chart_templates',
       'chart',
       () => {
-        const list = sanitizeChartTemplates(templates ?? useAppStore.getState().chartTemplates);
-        return { templates: list } as unknown as Record<string, unknown>;
+        const latest = useAppStore.getState();
+        const list = sanitizeChartTemplates(templates ?? latest.chartTemplates);
+        const indicatorTemplates = sanitizeIndicatorTemplates(latest.indicatorTemplates);
+        return { templates: list, indicatorTemplates } as unknown as Record<string, unknown>;
       },
       options,
     );
@@ -2668,6 +2673,55 @@ export class BackendCommunicationClient {
       statusReason: 'Unable to reach NSE Event Calendar service right now.',
       updatedAtMs: Date.now(),
     };
+  }
+
+  private economicNewsCache: import('../chart-engine/economic-news').EconomicNewsFeedResponse | null = null;
+  private economicNewsInflight: Promise<import('../chart-engine/economic-news').EconomicNewsFeedResponse> | null = null;
+
+  public async fetchEconomicNews(params?: {
+    refresh?: boolean;
+  }): Promise<import('../chart-engine/economic-news').EconomicNewsFeedResponse> {
+    const refresh = Boolean(params?.refresh);
+    if (
+      !refresh &&
+      this.economicNewsCache &&
+      Date.now() - this.economicNewsCache.updatedAtMs < 10 * 60_000
+    ) {
+      return this.economicNewsCache;
+    }
+    if (!refresh && this.economicNewsInflight) {
+      return this.economicNewsInflight;
+    }
+
+    const req = (async (): Promise<import('../chart-engine/economic-news').EconomicNewsFeedResponse> => {
+      try {
+        if (window.insiderview?.scanner?.economicNews) {
+          const res = await window.insiderview.scanner.economicNews({ refresh });
+          if (res && Array.isArray(res.items)) {
+            this.economicNewsCache = res;
+            return res;
+          }
+        }
+      } catch {
+        // Non-fatal: renderer falls back to official published macro schedule
+      }
+      const fallback: import('../chart-engine/economic-news').EconomicNewsFeedResponse = {
+        items: [],
+        source: 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+      };
+      this.economicNewsCache = fallback;
+      return fallback;
+    })();
+
+    this.economicNewsInflight = req;
+    try {
+      return await req;
+    } finally {
+      if (this.economicNewsInflight === req) {
+        this.economicNewsInflight = null;
+      }
+    }
   }
 
   public async fetchOrderflowScanner(params?: {
