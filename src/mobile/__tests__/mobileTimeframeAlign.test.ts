@@ -7,11 +7,18 @@ import {
   getMobileCandleCloseTimeMs,
   isMobileLiveTickPlausible,
   isMobileMarketOpen,
+  resampleMobileCandles,
   resolveMobileMarketAlignKind,
   sanitizeAndAlignMobileCandles,
 } from '../mobileTimeframeAlign';
 import { fetchCloudCandles } from '../../../cloudflare/worker/src/marketProxy';
-import { loadCachedWebCandles, saveCachedWebCandles } from '../webHistoryCache';
+import {
+  hasUnexpectedCandleTimeGap,
+  loadCachedWebCandles,
+  mergeAndDedupeCandles,
+  saveCachedWebCandles,
+  trimToLatestContiguousSegment,
+} from '../webHistoryCache';
 
 const EURNZD_ENTRY = {
   id: 'EXNESS:FOREX:EURNZD',
@@ -286,5 +293,56 @@ describe('Mobile Market-Aware Timeframe Alignment & Spike Sanitization', () => {
     expect(isMobileMarketOpen(NSE_ENTRY, satWeekend)).toBe(false);
     expect(isMobileMarketOpen(EURNZD_ENTRY, satWeekend)).toBe(false);
     expect(isMobileMarketOpen(XRP_ENTRY, satWeekend)).toBe(true);
+  });
+
+  it('preserves all 23h and custom multi-hour/day/week/month candles on Binance & CoinDCX without trimming to 1 candle', () => {
+    const startMs = Date.UTC(2026, 10, 1, 0, 0, 0);
+    const make1h = (entry: { id: string; symbol: string; provider: string }, count: number): CanonicalCandle[] =>
+      Array.from({ length: count }, (_, i) => ({
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        provider: entry.provider,
+        timeframe: '1h',
+        openTimeMs: startMs + i * 3_600_000,
+        open: 88_000 + i * 2,
+        high: 88_050 + i * 2,
+        low: 87_950 + i * 2,
+        close: 88_010 + i * 2,
+        volume: 120,
+        isComplete: true,
+        source: 'cloudflare_edge',
+        ingestedAt: new Date(startMs + i * 3_600_000).toISOString(),
+      }));
+
+    for (const entry of [
+      { id: 'BINANCE_SPOT:BTCUSDT', symbol: 'BTCUSDT', provider: 'BINANCE_SPOT' },
+      { id: 'BINANCE_FUTURES:BTCUSDT', symbol: 'BTCUSDT', provider: 'BINANCE_FUTURES' },
+      COINDCX_ENTRY,
+      { id: 'COINDCX_FUTURES:BTCUSDT', symbol: 'BTCUSDT', provider: 'COINDCX_FUTURES' },
+    ]) {
+      const hourly = make1h(entry, 1_000);
+      const resampled23h = resampleMobileCandles(hourly, '23h' as Timeframe, entry, startMs + 1_005 * 3_600_000);
+      expect(resampled23h.length).toBeGreaterThanOrEqual(40);
+
+      // Previously webHistoryCache defaulted unknown TFs like '23h' to 1h -> trimmed 44 candles down to 1!
+      const contiguous = trimToLatestContiguousSegment(resampled23h, '23h', entry.id);
+      expect(contiguous.length).toBe(resampled23h.length);
+
+      const { merged } = mergeAndDedupeCandles([], resampled23h, 8_000, {
+        timeframe: '23h' as Timeframe,
+        instrumentId: entry.id,
+      });
+      expect(merged.length).toBe(resampled23h.length);
+
+      // Still detects a genuine multi-bar hole (> 2.5 * 23h = 57.5h)
+      expect(hasUnexpectedCandleTimeGap(startMs, startMs + 23 * 3_600_000, '23h', entry.id)).toBe(false);
+      expect(hasUnexpectedCandleTimeGap(startMs, startMs + 70 * 3_600_000, '23h', entry.id)).toBe(true);
+    }
+
+    // Verify other custom multi-unit intervals (3h, 2D, 2W, 3M) never false-trigger gap truncation
+    expect(hasUnexpectedCandleTimeGap(startMs, startMs + 3 * 3_600_000, '3h', 'BINANCE_SPOT:BTCUSDT')).toBe(false);
+    expect(hasUnexpectedCandleTimeGap(startMs, startMs + 2 * 86_400_000, '2D', 'COINDCX_FUTURES:BTCUSDT')).toBe(false);
+    expect(hasUnexpectedCandleTimeGap(startMs, startMs + 14 * 86_400_000, '2W', 'BINANCE_SPOT:BTCUSDT')).toBe(false);
+    expect(hasUnexpectedCandleTimeGap(startMs, startMs + 92 * 86_400_000, '3M', 'BINANCE_SPOT:BTCUSDT')).toBe(false);
   });
 });

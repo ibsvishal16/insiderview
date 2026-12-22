@@ -683,4 +683,110 @@ describe('Tier 1 Mobile & Edge Worker Security Hardening', () => {
     });
     sharedCloudSyncClient.logout({ skipRemoteRevoke: true });
   });
+
+  it('unlocks vaultReady immediately without blocking cold start on slow network JWT refresh or device integrity scan', async () => {
+    const lsMap = new Map<string, string>();
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => lsMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          lsMap.set(k, String(v));
+        },
+        removeItem: (k: string) => {
+          lsMap.delete(k);
+        },
+        clear: () => lsMap.clear(),
+        key: (i: number) => Array.from(lsMap.keys())[i] ?? null,
+        get length() {
+          return lsMap.size;
+        },
+      },
+    });
+
+    const expiredPayload = btoa(JSON.stringify({ sub: 'u_fastboot', exp: Math.floor(Date.now() / 1000) - 600 }));
+    const expiredJwt = `eyJhbGciOiJIUzI1NiJ9.${expiredPayload}.sig`;
+    const refreshTok = 'rt_fastboot_valid_refresh_token_1234567890';
+
+    const mockCandles = Array.from({ length: 12 }, (_, i) => ({
+      openTimeMs: 1730000000000 + i * 900_000,
+      open: 100 + i,
+      high: 102 + i,
+      low: 99 + i,
+      close: 101 + i,
+      volume: 20,
+      isComplete: true,
+    }));
+
+    // Simulate a slow 5-second `/api/auth/refresh` response that previously stalled cold start!
+    let resolveSlowRefresh: ((res: Response) => void) | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation((input: string) => {
+        if (String(input).includes('/api/auth/refresh')) {
+          return new Promise<Response>((resolve) => {
+            resolveSlowRefresh = resolve;
+          });
+        }
+        if (String(input).includes('/api/market/candles')) {
+          return Promise.resolve(new Response(JSON.stringify({ ok: true, candles: mockCandles }), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ ok: true, candles: [], quotes: {} }), { status: 200 }));
+      }),
+    );
+
+    // Simulate a slow native device integrity scan that never resolves during cold boot
+    let resolveSlowIntegrity: ((val: unknown) => void) | null = null;
+    (window as unknown as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      getPlatform: () => 'android',
+      Plugins: {
+        InsiderviewNative: {
+          setSecureSecret: vi.fn().mockResolvedValue({ ok: true }),
+          getSecureSecret: vi.fn().mockImplementation(async ({ key }: { key: string }) => ({
+            ok: true,
+            value: key === 'cloud_access_token' ? expiredJwt : key === 'cloud_refresh_token' ? refreshTok : null,
+          })),
+          deleteSecureSecret: vi.fn().mockResolvedValue({ ok: true }),
+          getBiometricStatus: vi.fn().mockResolvedValue({
+            available: false,
+            enrolled: false,
+            deviceCredentialAvailable: false,
+            biometryType: 'none',
+            reason: 'none',
+          }),
+          getDeviceIntegrityStatus: vi.fn().mockImplementation(
+            () =>
+              new Promise((resolve) => {
+                resolveSlowIntegrity = resolve;
+              }),
+          ),
+          setScreenPrivacy: vi.fn().mockResolvedValue({ ok: true }),
+        },
+      },
+    };
+
+    Object.defineProperty(window, 'innerWidth', { value: 390, writable: true, configurable: true });
+    sharedCloudSyncClient.adoptSession(
+      expiredJwt,
+      { id: 'u_fastboot', email: 'fastboot@insiderview.in', displayName: 'Fast Boot' },
+      refreshTok,
+    );
+
+    const { unmount } = render(<MobileApp />);
+    // Chart MUST mount immediately while `/api/auth/refresh` and `getDeviceIntegrityStatus` are still pending!
+    await waitFor(
+      () => {
+        const host = screen.getByTestId('mobile-chart-host');
+        expect(host).toBeTruthy();
+      },
+      { timeout: 1_500 },
+    );
+    expect(screen.queryByTestId('mobile-vault-hydrating')).toBeNull();
+    expect(resolveSlowRefresh).not.toBeNull();
+    expect(resolveSlowIntegrity).not.toBeNull();
+
+    unmount();
+    sharedCloudSyncClient.logout({ skipRemoteRevoke: true });
+  });
 });

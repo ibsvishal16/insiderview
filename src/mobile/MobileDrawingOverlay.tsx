@@ -828,7 +828,6 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   const svgW = svgRef.current?.clientWidth || svgRectRef.current?.width || bounds.left + bounds.width + 66;
   const svgH = svgRef.current?.clientHeight || svgRectRef.current?.height || bounds.top + bounds.height + 26;
   const rightAxisX = bounds.left + bounds.width;
-  const rightAxisW = Math.max(44, svgW - rightAxisX - 2);
   const bottomAxisY = bounds.top + bounds.height;
 
   const toSvgPoint = (timeSec: number, price: number): { x: number; y: number } | null => {
@@ -878,10 +877,9 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
   const renderRightPriceAxisBadge = (y: number, price: number, color: string, keyId: string) => {
     if (y < bounds.top - 2 || y > bottomAxisY + 2) return null;
     const labelText = price.toFixed(pricePrecision);
-    const availW = Math.max(40, svgW - rightAxisX - 2);
-    const desiredW = Math.max(rightAxisW, labelText.length * 6.2 + 10);
-    const pillW = Math.min(availW, desiredW);
-    const fontSize = labelText.length * 6.2 + 8 > availW ? 9 : 10.5;
+    const availW = Math.max(40, svgW - rightAxisX - 1);
+    const pillW = availW;
+    const fontSize = labelText.length * 6.0 + 6 > availW ? 9 : 10.5;
     const clampedY = Math.max(bounds.top + 10, Math.min(bottomAxisY - 10, y));
     return (
       <g key={`axis-price-${keyId}`} style={{ pointerEvents: 'none' }}>
@@ -890,13 +888,13 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
           y={clampedY - 10}
           width={pillW}
           height={20}
-          rx={3}
+          rx={2}
           fill={color}
         />
         <text
-          x={rightAxisX + 1 + pillW / 2}
+          x={rightAxisX + 1 + pillW - 3}
           y={clampedY + 3.5}
-          textAnchor="middle"
+          textAnchor="end"
           fill="#FFFFFF"
           fontSize={fontSize}
           fontWeight={700}

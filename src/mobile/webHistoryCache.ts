@@ -7,6 +7,8 @@
  */
 
 import type { CanonicalCandle, Timeframe } from '../types/market';
+import { parseTimeframeInput } from '../utils/timeframe';
+import { timeframeToMobileMs } from './mobileTimeframeAlign';
 
 const DB_NAME = 'insiderview_web_ohlc_v1';
 const DB_VERSION = 1;
@@ -105,26 +107,7 @@ export function makeSeriesCacheKey(instrumentId: string, timeframe: Timeframe): 
 const IST_OFFSET_MS = 19_800_000;
 
 function webCacheTfToMs(tf: Timeframe | string): number {
-  switch (String(tf || '').trim()) {
-    case '1m': return 60_000;
-    case '3m': return 180_000;
-    case '5m': return 300_000;
-    case '15m': return 900_000;
-    case '30m': return 1_800_000;
-    case '1h': return 3_600_000;
-    case '2h': return 7_200_000;
-    case '4h': return 14_400_000;
-    case '6h': return 21_600_000;
-    case '8h': return 28_800_000;
-    case '12h': return 43_200_000;
-    case '1D':
-    case '1d': return 86_400_000;
-    case '1W':
-    case '1w': return 604_800_000;
-    case '1M': return 2_592_000_000;
-    case '12M': return 31_536_000_000;
-    default: return 3_600_000;
-  }
+  return timeframeToMobileMs(tf);
 }
 
 function classifyCacheMarketKind(instrumentId: string): 'CRYPTO' | 'FOREX' | 'NSE' {
@@ -173,16 +156,15 @@ export function hasUnexpectedCandleTimeGap(
   }
   const diffMs = nextOpenMs - prevOpenMs;
   const tf = String(timeframe || '1h').trim();
+  const parsed = parseTimeframeInput(tf);
   const tfMs = webCacheTfToMs(tf);
 
-  if (tf === '12M') {
-    return diffMs > 400 * 86_400_000;
+  if (parsed?.unit === 'M') {
+    const maxMonthDays = parsed.count >= 12 ? parsed.count * 34 : Math.max(45, parsed.count * 35);
+    return diffMs > maxMonthDays * 86_400_000;
   }
-  if (tf === '1M') {
-    return diffMs > 45 * 86_400_000;
-  }
-  if (tf === '1W' || tf === '1w') {
-    return diffMs > 18 * 86_400_000;
+  if (parsed?.unit === 'W') {
+    return diffMs > (parsed.count * 7 + 11) * 86_400_000;
   }
 
   const kind = classifyCacheMarketKind(instrumentId);
@@ -194,8 +176,8 @@ export function hasUnexpectedCandleTimeGap(
   }
 
   if (kind === 'NSE') {
-    if (tf === '1D' || tf === '1d') {
-      return diffMs > 10 * 86_400_000;
+    if (parsed?.unit === 'D') {
+      return diffMs > (parsed.count + 9) * 86_400_000;
     }
     const prevIstDay = Math.floor((prevOpenMs + IST_OFFSET_MS) / 86_400_000);
     const nextIstDay = Math.floor((nextOpenMs + IST_OFFSET_MS) / 86_400_000);
@@ -203,14 +185,14 @@ export function hasUnexpectedCandleTimeGap(
       return diffMs > Math.max(tfMs * 3, 20 * 60_000);
     }
     // Overnight / weekend / long holiday closure (up to 7 calendar days)
-    return diffMs > 8 * 86_400_000;
+    return diffMs > Math.max(8 * 86_400_000, tfMs * 2.5);
   }
 
   // FOREX / METALS / ENERGY
-  if (tf === '1D' || tf === '1d') {
-    return diffMs > 6 * 86_400_000;
+  if (parsed?.unit === 'D') {
+    return diffMs > (parsed.count + 5) * 86_400_000;
   }
-  // Normal intra-week trading (including 1-2h daily Gold/Oil maintenance breaks)
+  // Normal intra-week trading (including 1-2h daily Gold/Oil maintenance breaks & multi-hour custom TFs)
   if (diffMs <= Math.max(tfMs * 3, 4 * 3_600_000)) {
     return false;
   }
@@ -218,8 +200,8 @@ export function hasUnexpectedCandleTimeGap(
   const prevDow = new Date(prevOpenMs).getUTCDay();
   const nextDow = new Date(nextOpenMs).getUTCDay();
   const isWeekendCross =
-    (prevDow === 5 && (nextDow === 0 || nextDow === 1) && diffMs <= 80 * 3_600_000) ||
-    diffMs <= 34 * 3_600_000; // Single-day holiday break (e.g. Christmas Dec 24 -> Dec 26)
+    (prevDow === 5 && (nextDow === 0 || nextDow === 1) && diffMs <= Math.max(80 * 3_600_000, tfMs + 66 * 3_600_000)) ||
+    diffMs <= Math.max(34 * 3_600_000, tfMs + 28 * 3_600_000); // Single-day holiday break (e.g. Christmas Dec 24 -> Dec 26)
   return !isWeekendCross;
 }
 

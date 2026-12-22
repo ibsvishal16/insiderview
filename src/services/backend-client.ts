@@ -1308,11 +1308,11 @@ export class BackendCommunicationClient {
       localRes = await window.insiderview.footprint.get(params);
       if (localRes && Array.isArray(localRes.candles) && localRes.candles.length > 0) {
         mirrorFootprintToCloudArchive(localRes.candles);
-        return localRes;
       }
     }
 
-    // Transparent 30-day Cloud Tick Archive fallback for first-time chart opens, Web, or Mobile
+    // Always union-merge 30-day Cloud Tick Archive with local DuckDB captures so every
+    // Desktop PC, Web tab, and Mobile APK renders identical historical Footprint clusters.
     const cloudArchive = await fetchCloudFootprintArchive({
       instrumentId: fallbackId,
       timeframe: params.timeframe,
@@ -1320,10 +1320,57 @@ export class BackendCommunicationClient {
       endTimeMs: params.endTimeMs,
       limit: params.limit,
     });
-    if (cloudArchive.candles.length > 0) {
-      const firstBar = cloudArchive.candles[0];
-      const lastBar = cloudArchive.candles[cloudArchive.candles.length - 1];
-      const totalClusters = cloudArchive.candles.reduce((acc, c) => acc + c.levels.length, 0);
+
+    const localCandles = Array.isArray(localRes?.candles) ? localRes.candles : [];
+    const cloudCandles = Array.isArray(cloudArchive.candles) ? cloudArchive.candles : [];
+
+    if (localCandles.length > 0 && cloudCandles.length > 0) {
+      const byOpenMs = new Map<number, (typeof localCandles)[number]>();
+      for (const bar of cloudCandles) {
+        byOpenMs.set(bar.candleOpenMs, bar);
+      }
+      for (const bar of localCandles) {
+        const existing = byOpenMs.get(bar.candleOpenMs);
+        if (
+          !existing ||
+          (!bar.isEstimated &&
+            (existing.isEstimated || (bar.tradeCount || 0) >= (existing.tradeCount || 0)))
+        ) {
+          byOpenMs.set(bar.candleOpenMs, bar);
+        }
+      }
+      const sorted = Array.from(byOpenMs.values()).sort((a, b) => a.candleOpenMs - b.candleOpenMs);
+      const maxBars = typeof params.limit === 'number' && params.limit > 0 ? params.limit : sorted.length;
+      const merged = sorted.length > maxBars ? sorted.slice(-maxBars) : sorted;
+      const firstBar = merged[0];
+      const lastBar = merged[merged.length - 1];
+      const totalClusters = merged.reduce((acc, c) => acc + c.levels.length, 0);
+      return {
+        ...localRes!,
+        count: merged.length,
+        candles: merged,
+        hasData: merged.length > 0,
+        historicalFootprintAvailable: merged.length > 0,
+        provenance: 'LOCAL+CLOUD_ARCHIVE_30D',
+        availability: {
+          ...localRes!.availability,
+          hasCapturedFootprint: merged.length > 0,
+          capturedCandleCount: merged.length,
+          capturedClusterCount: totalClusters,
+          earliestCandleMs: firstBar?.candleOpenMs ?? localRes!.availability.earliestCandleMs,
+          latestCandleMs: lastBar?.candleOpenMs ?? localRes!.availability.latestCandleMs,
+        },
+      };
+    }
+
+    if (localCandles.length > 0 && localRes) {
+      return localRes;
+    }
+
+    if (cloudCandles.length > 0) {
+      const firstBar = cloudCandles[0];
+      const lastBar = cloudCandles[cloudCandles.length - 1];
+      const totalClusters = cloudCandles.reduce((acc, c) => acc + c.levels.length, 0);
       return {
         instrumentId: fallbackId,
         symbol: params.symbol.toUpperCase(),
@@ -1331,8 +1378,8 @@ export class BackendCommunicationClient {
         productType: firstBar.productType || localRes?.productType || 'SPOT',
         timeframe: params.timeframe,
         tickSize: cloudArchive.tickSize,
-        count: cloudArchive.candles.length,
-        candles: cloudArchive.candles,
+        count: cloudCandles.length,
+        candles: cloudCandles,
         hasData: true,
         historicalFootprintAvailable: true,
         aggressorMethod: firstBar.aggressorClassification || 'EXCHANGE_MAKER_FLAG',
@@ -1342,7 +1389,7 @@ export class BackendCommunicationClient {
           instrumentId: fallbackId,
           timeframe: params.timeframe,
           hasCapturedFootprint: true,
-          capturedCandleCount: cloudArchive.candles.length,
+          capturedCandleCount: cloudCandles.length,
           capturedClusterCount: totalClusters,
           earliestCandleMs: firstBar.candleOpenMs,
           latestCandleMs: lastBar.candleOpenMs,
@@ -1669,8 +1716,9 @@ export class BackendCommunicationClient {
       }
     }
 
-    // Transparent 30-day Cloud Tick Archive fallback/merge when local DuckDB is cold (< 3 prints)
-    if (localEvents.length < 3 && filter?.instrumentId) {
+    // Always union-merge 30-day Cloud Tick Archive with local DuckDB whales so every
+    // Desktop PC, Web tab, and Mobile APK renders identical historical Whale Prints.
+    if (filter?.instrumentId) {
       const cloudEvents = await fetchCloudWhaleArchive({
         instrumentId: filter.instrumentId,
         startTimeMs: filter.startTimeMs,
@@ -1680,10 +1728,30 @@ export class BackendCommunicationClient {
         limit: filter.limit ?? 200,
       });
       if (cloudEvents.length > 0) {
-        const merged = new Map<string, (typeof localEvents)[number]>();
-        for (const ev of cloudEvents) merged.set(ev.eventId, ev);
-        for (const ev of localEvents) merged.set(ev.eventId, ev);
-        const combined = Array.from(merged.values())
+        const mergedById = new Map<string, (typeof localEvents)[number]>();
+        const mergedByFingerprint = new Map<string, string>();
+        const makeFingerprint = (ev: (typeof localEvents)[number]): string => {
+          const secBucket = Math.floor(ev.timestampMs / 2_000);
+          const priceSlot = Math.round(ev.price * 100) / 100;
+          const qtySlot = Math.round(ev.qty * 100) / 100;
+          return `${ev.side}|${secBucket}|${priceSlot}|${qtySlot}`;
+        };
+
+        for (const ev of cloudEvents) {
+          mergedById.set(ev.eventId, ev);
+          mergedByFingerprint.set(makeFingerprint(ev), ev.eventId);
+        }
+        for (const ev of localEvents) {
+          const fp = makeFingerprint(ev);
+          const existingId = mergedByFingerprint.get(fp);
+          if (existingId && existingId !== ev.eventId) {
+            mergedById.delete(existingId);
+          }
+          mergedById.set(ev.eventId, ev);
+          mergedByFingerprint.set(fp, ev.eventId);
+        }
+
+        const combined = Array.from(mergedById.values())
           .sort((a, b) => b.timestampMs - a.timestampMs)
           .slice(0, filter.limit ?? 200);
         return {

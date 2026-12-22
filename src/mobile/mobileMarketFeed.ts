@@ -448,7 +448,10 @@ export async function fetchMobileOhlcCandles(
       if (entry.providerPair && (entry.provider === 'COINDCX_SPOT' || entry.provider === 'COINDCX_FUTURES')) {
         qs.set('pair', entry.providerPair);
       }
-      const res = await fetchWithTimeout(fetchFn, `${cleanWorker}/api/market/candles?${qs.toString()}`, 10_000, signal);
+      // Use a brisk 5.5s Worker timeout for Binance Spot/Futures (which have instant direct REST fallback)
+      const workerTimeoutMs =
+        entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES' ? 5_500 : 10_000;
+      const res = await fetchWithTimeout(fetchFn, `${cleanWorker}/api/market/candles?${qs.toString()}`, workerTimeoutMs, signal);
       if (res.ok) {
         const json = (await res.json()) as {
           ok?: boolean;

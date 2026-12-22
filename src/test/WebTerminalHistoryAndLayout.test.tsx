@@ -473,11 +473,14 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     );
     const modalEl = screen.getByTestId('mobile-drawing-settings-modal');
     expect(modalEl).toBeInTheDocument();
-    // Icon-only width/style/action buttons (no text labels)
-    expect(screen.getByTestId('mobile-drawing-width-4').textContent?.trim()).toBe('');
+    // Clicking Line selector opens thickness dropdown (1px - 4px)
+    expect(screen.queryByTestId('mobile-drawing-settings-width-dropdown')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-line-width-trigger'));
+    expect(screen.getByTestId('mobile-drawing-settings-width-dropdown')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-drawing-style-dashed').textContent?.trim()).toBe('');
     fireEvent.change(screen.getByTestId('mobile-drawing-color-input'), { target: { value: '#f59e0b' } });
     fireEvent.click(screen.getByTestId('mobile-drawing-width-4'));
+    expect(screen.queryByTestId('mobile-drawing-settings-width-dropdown')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('mobile-drawing-style-dashed'));
     expect(onSettingsUpdate).toHaveBeenCalledWith(expect.objectContaining({ color: '#f59e0b' }));
     expect(onSettingsUpdate).toHaveBeenCalledWith(expect.objectContaining({ lineWidth: 4 }));
@@ -592,6 +595,30 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     expect(screen.getByTestId('mobile-drawing-lock-btn')).toBeInTheDocument();
     expect(screen.getByTestId('mobile-drawing-delete-btn')).toBeInTheDocument();
 
+    // Tapping the Line icon opens the thickness dropdown (1px - 4px) and lets user choose thickness directly
+    expect(screen.queryByTestId('mobile-drawing-width-dropdown')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-quick-width-btn'));
+    expect(screen.getByTestId('mobile-drawing-width-dropdown')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-quick-width-opt-4'));
+    expect(screen.queryByTestId('mobile-drawing-width-dropdown')).not.toBeInTheDocument();
+    expect(screen.getByTestId('mobile-drawing-quick-width-btn').getAttribute('title')).toContain('4px');
+
+    // Tapping the Template icon opens TradingView-style Templates dropdown to save & 1-click apply
+    expect(screen.getByTestId('mobile-drawing-template-btn')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-template-btn'));
+    expect(screen.getByTestId('mobile-drawing-template-dropdown')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-tpl-save-toggle'));
+    fireEvent.change(screen.getByTestId('mobile-drawing-tpl-save-input'), { target: { value: 'knl' } });
+    fireEvent.click(screen.getByTestId('mobile-drawing-tpl-save-confirm'));
+    const savedMobileTplBtn = screen.getByRole('menuitem', { name: 'knl' });
+    expect(savedMobileTplBtn).toBeInTheDocument();
+    // Reset to default (2px), then 1-click apply "knl" to restore 4px!
+    fireEvent.click(screen.getByTestId('mobile-drawing-tpl-apply-default'));
+    expect(screen.getByTestId('mobile-drawing-quick-width-btn').getAttribute('title')).toContain('2px');
+    fireEvent.click(screen.getByTestId('mobile-drawing-template-btn'));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'knl' }));
+    expect(screen.getByTestId('mobile-drawing-quick-width-btn').getAttribute('title')).toContain('4px');
+
     // Open Horizontal Ray Alert modal via Bell icon & verify smart default Crossing Up (90400 > 90250)
     fireEvent.click(screen.getByTestId('mobile-drawing-alert-btn'));
     expect(screen.getByTestId('mobile-drawing-alert-modal')).toBeInTheDocument();
@@ -610,11 +637,11 @@ describe('Web Terminal Historical Pagination, IndexedDB Cache & Responsive Deskt
     fireEvent(chartHost, new MouseEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 80, clientY: 80 }));
     expect(screen.queryByTestId('mobile-selected-drawing-bar')).not.toBeInTheDocument();
 
-    // Verify candle countdown badge removes seconds & stays strictly inside right price axis border
+    // Verify Desktop-style live candle countdown badge includes live seconds & pins flush to right corner
     const countdownBadge = screen.queryByTestId('mobile-candle-countdown');
     if (countdownBadge) {
-      expect(countdownBadge.textContent || '').not.toMatch(/:\d{2}/);
-      expect(countdownBadge.style.left).toMatch(/^\d+px$/);
+      expect(countdownBadge.textContent || '').toMatch(/\d{2}:\d{2}/);
+      expect(countdownBadge.style.right).toBe('0px');
     }
 
     // Verify jump-to-current-price arrow is hidden when at latest candle

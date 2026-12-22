@@ -390,4 +390,45 @@ describe('Price Scale Wheel Vertical Zoom & Price/Time Separation', () => {
     expect(rangeAfter.minPrice).toBeCloseTo(64000, 0);
     expect(rangeAfter.maxPrice).toBeCloseTo(68000, 0);
   });
+
+  it('never gets stuck on mouse price-scale drag after resetPriceScale without panning the chart first', () => {
+    const bounds = controller.getPlotAreaBounds();
+    const priceScaleX = bounds.left + bounds.width + 20;
+
+    // 1st drag on right price scale (disables autoScale internally)
+    container.dispatchEvent(
+      new MouseEvent('mousedown', { clientX: priceScaleX, clientY: 260, button: 0, buttons: 1, bubbles: true, cancelable: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mousemove', { clientX: priceScaleX, clientY: 160, button: 0, buttons: 1, bubbles: true }),
+    );
+    window.dispatchEvent(new MouseEvent('mouseup', { clientX: priceScaleX, clientY: 160, button: 0, buttons: 0, bubbles: true }));
+    expect(controller.isPriceLocked()).toBe(true);
+
+    // Re-enable autoScale (e.g. double-click price axis, reset, or timeframe switch)
+    controller.resetPriceScale();
+    expect(controller.isPriceLocked()).toBe(false);
+    const beforeSecondDrag = controller.getVisiblePriceRange()!;
+    const spanBefore = beforeSecondDrag.maxPrice - beforeSecondDrag.minPrice;
+
+    // 2nd drag on right price scale immediately WITHOUT moving/panning the chart first!
+    container.dispatchEvent(
+      new MouseEvent('mousedown', { clientX: priceScaleX, clientY: 260, button: 0, buttons: 1, bubbles: true, cancelable: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mousemove', { clientX: priceScaleX, clientY: 360, button: 0, buttons: 1, bubbles: true }),
+    );
+    window.dispatchEvent(new MouseEvent('mouseup', { clientX: priceScaleX, clientY: 360, button: 0, buttons: 0, bubbles: true }));
+
+    const afterSecondDrag = controller.getVisiblePriceRange()!;
+    const spanAfter = afterSecondDrag.maxPrice - afterSecondDrag.minPrice;
+    expect(controller.isPriceLocked()).toBe(true);
+    expect(spanAfter).toBeGreaterThan(spanBefore * 1.25);
+
+    // Unrelated chart setting updates must preserve the manual vertical zoom instead of snapping back to autoScale
+    controller.applySettings({ showGrid: false });
+    expect(controller.isPriceLocked()).toBe(true);
+    const afterSettings = controller.getVisiblePriceRange()!;
+    expect(afterSettings.maxPrice - afterSettings.minPrice).toBeCloseTo(spanAfter, 2);
+  });
 });

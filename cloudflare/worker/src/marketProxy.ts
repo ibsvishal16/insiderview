@@ -969,7 +969,7 @@ async function fetchCoinDcxFuturesCandles(
   const plan = COINDCX_FUTURES_TF_MAP[tf] ?? COINDCX_FUTURES_TF_MAP['1h'];
   const pair = toCoinDcxPair(symbol, explicitPair);
   const endMs = endTimeMs && Number.isFinite(endTimeMs) ? Math.floor(endTimeMs) : Date.now();
-  const rawBars = plan.aggregateMs ? Math.min(1_000, Math.ceil(limit * (plan.aggregateMs / plan.tfMs))) : Math.min(800, limit);
+  const rawBars = plan.aggregateMs ? Math.min(1_000, Math.ceil(limit * (plan.aggregateMs / plan.tfMs))) : Math.min(1_000, limit);
   const fromSec = Math.max(0, Math.floor((endMs - plan.tfMs * Math.max(rawBars, 20)) / 1000));
   const toSec = Math.floor(endMs / 1000);
   const url = `https://public.coindcx.com/market_data/candlesticks?pair=${encodeURIComponent(pair)}&from=${fromSec}&to=${toSec}&resolution=${encodeURIComponent(plan.res)}&pcode=f`;
@@ -1415,9 +1415,12 @@ export async function fetchCloudCandles(
     let lastErr: Error | null = null;
     for (const url of urls) {
       try {
-        const res = await fetchWithTimeout(fetchFn, url, {
-          headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' },
-        });
+        const res = await fetchWithTimeout(
+          fetchFn,
+          url,
+          { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0' } },
+          { timeoutMs: 4_000 },
+        );
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const rows = (await res.json()) as unknown[][];
         if (!Array.isArray(rows)) continue;

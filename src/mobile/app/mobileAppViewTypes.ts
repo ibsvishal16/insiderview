@@ -1,6 +1,6 @@
 import React from 'react';
 import { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
-import type { ChartDrawingObject, DrawingToolId } from '../../chart-engine/drawing-tools';
+import type { ChartDrawingObject, DrawingToolId, DrawingToolTemplate } from '../../chart-engine/drawing-tools';
 import type { CloudSyncState } from '../../services/cloudSyncClient';
 import type { TimeframeUnit } from '../../utils/timeframe';
 import type {
@@ -193,6 +193,10 @@ export interface MobileAppViewContext {
   handleSignOut: () => void;
   handleUpdateDrawing: (updated: ChartDrawingObject) => void;
   handleDeleteDrawing: (id: string) => void;
+  drawingTemplates: DrawingToolTemplate[];
+  handleSaveDrawingTemplate: (drawing: ChartDrawingObject, name: string) => void;
+  handleDeleteDrawingTemplate: (templateId: string) => void;
+  handleApplyDefaultDrawingTemplate: (drawing: ChartDrawingObject) => void;
   handleClearSymbolDrawings: () => void;
   handleClearAllDrawings: () => void;
   startDrawingBarDrag: (clientX: number, clientY: number, pointerId: number | null) => void;

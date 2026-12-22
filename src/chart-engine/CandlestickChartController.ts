@@ -409,6 +409,7 @@ export interface CandlestickChartControllerOptions {
   appTheme?: AppThemeId;
   pricePrecision?: number;
   pipSize?: number;
+  compactPriceScale?: boolean;
   settings?: Partial<ChartSettings>;
   onCrosshairMove?: (legend: CrosshairLegendData | null) => void;
   onRenkoAtrBoxLocked?: (
@@ -500,6 +501,7 @@ export class CandlestickChartController {
   private isPrimarySeriesVisible = true;
   private pricePrecision = 2;
   private pipSize = 0.01;
+  private compactPriceScale = false;
 
   private validCandles: CanonicalCandle[] = [];
   private timeSalesTrades: TimeSalesTradeRecord[] = [];
@@ -616,6 +618,10 @@ export class CandlestickChartController {
     this.handlePointerUp(event);
   };
 
+  private readonly boundWindowBlurHandler = (): void => {
+    this.clearActivePointerAndDragState();
+  };
+
   private readonly boundTouchStartHandler = (event: TouchEvent): void => {
     this.handleTouchStart(event);
   };
@@ -641,6 +647,7 @@ export class CandlestickChartController {
     this.appTheme = options.appTheme ?? 'dark';
     this.pricePrecision = options.pricePrecision ?? 2;
     this.pipSize = options.pipSize && options.pipSize > 0 ? options.pipSize : 0.01;
+    this.compactPriceScale = Boolean(options.compactPriceScale);
     this.currentSettings = sanitizeChartSettings(options.settings, DEFAULT_CHART_SETTINGS);
 
     const width = Math.max(options.container.clientWidth || 800, 200);
@@ -741,7 +748,9 @@ export class CandlestickChartController {
         tickMarkDensity: 2.2,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: 68,
+        minimumWidth: this.compactPriceScale ? 54 : 68,
+        labelAlign: this.compactPriceScale ? 'edge' : 'inner',
+        compactPadding: this.compactPriceScale,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
@@ -759,7 +768,9 @@ export class CandlestickChartController {
         tickMarkDensity: 2.2,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: 68,
+        minimumWidth: this.compactPriceScale ? 54 : 68,
+        labelAlign: this.compactPriceScale ? 'edge' : 'inner',
+        compactPadding: this.compactPriceScale,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
@@ -873,6 +884,7 @@ export class CandlestickChartController {
     if (typeof window !== 'undefined') {
       window.addEventListener('mousemove', this.boundMouseMoveHandler, { passive: true });
       window.addEventListener('mouseup', this.boundMouseUpHandler, { passive: true });
+      window.addEventListener('blur', this.boundWindowBlurHandler);
       window.addEventListener('touchmove', this.boundTouchMoveHandler, { passive: false });
       window.addEventListener('touchend', this.boundTouchEndHandler, { passive: true });
       window.addEventListener('touchcancel', this.boundTouchEndHandler, { passive: true });
@@ -4277,11 +4289,11 @@ export class CandlestickChartController {
 
     const isOverRightPriceScale =
       bounds.width > 0 &&
-      relX >= bounds.left + bounds.width;
+      relX >= bounds.left + bounds.width - 4;
 
     const isOverLeftPriceScale =
       bounds.left > 0 &&
-      relX < bounds.left;
+      relX <= bounds.left + 4;
 
     const isOverPriceScale = isOverRightPriceScale || isOverLeftPriceScale;
 
@@ -4293,6 +4305,8 @@ export class CandlestickChartController {
         if (!pr || !(pr.maxPrice > pr.minPrice)) {
           return;
         }
+        this.cachedDragSpanBounds = this.getCandlePriceSpanBounds();
+        this.priceAxisAutoScaleDisabledOnDrag = false;
         this.isPriceAxisDragging = true;
         this.priceAxisDragTargetPane = 0;
         this.priceAxisDragStartY = event.clientY;
@@ -4314,6 +4328,7 @@ export class CandlestickChartController {
           } catch {
             paneH = 150;
           }
+          this.priceAxisAutoScaleDisabledOnDrag = false;
           this.isPriceAxisDragging = true;
           this.priceAxisDragTargetPane = targetPane;
           this.priceAxisDragStartY = event.clientY;
@@ -4444,7 +4459,9 @@ export class CandlestickChartController {
       }
 
       const series = this.getActivePrimarySeries();
-      if (!this.priceAxisAutoScaleDisabledOnDrag) {
+      const rightAuto = this.chart?.priceScale('right').options().autoScale !== false;
+      const seriesAuto = series ? series.priceScale().options().autoScale !== false : false;
+      if (!this.priceAxisAutoScaleDisabledOnDrag || rightAuto || seriesAuto) {
         if (series) {
           series.priceScale().applyOptions({ autoScale: false });
         }
@@ -4459,6 +4476,13 @@ export class CandlestickChartController {
         this.chart?.priceScale('right').setVisibleRange({ from: newMin, to: newMax });
       } catch {
         // In case right scale is not attached
+      }
+      try {
+        if (this.chart?.priceScale('left').options().visible) {
+          this.chart.priceScale('left').setVisibleRange({ from: newMin, to: newMax });
+        }
+      } catch {
+        // In case left scale is not attached
       }
     } else {
       // Dragging vertical scale of an oscillator pane (e.g. Pane 1 CVD):
@@ -4658,6 +4682,7 @@ export class CandlestickChartController {
         this.chart.priceScale('right').applyOptions({ autoScale: true });
         this.chart.priceScale('left').applyOptions({ autoScale: true });
         this.isResetPriceLocked = false;
+        this.priceAxisAutoScaleDisabledOnDrag = false;
       } else {
         this.manualOscillatorPriceRanges.delete(targetPane);
         try {
@@ -4910,9 +4935,7 @@ export class CandlestickChartController {
   private handlePointerMove(event: MouseEvent): void {
     if (this.isPriceAxisDragging && this.priceAxisDragStartRange) {
       if ((event.buttons & 1) === 0) {
-        this.isPriceAxisDragging = false;
-        this.priceAxisDragStartRange = null;
-        this.priceAxisDragTargetPane = 0;
+        this.clearActivePointerAndDragState();
         return;
       }
 
@@ -4989,7 +5012,7 @@ export class CandlestickChartController {
     this.applyVerticalPanOffset(event.clientY - this.panStartY);
   }
 
-  private handlePointerUp(_event: MouseEvent): void {
+  private clearActivePointerAndDragState(): void {
     this.panCandidate = false;
     this.panTargetPane = 0;
     this.isVerticalPanning = false;
@@ -4997,6 +5020,12 @@ export class CandlestickChartController {
     this.isPriceAxisDragging = false;
     this.priceAxisDragStartRange = null;
     this.priceAxisDragTargetPane = 0;
+    this.priceAxisAutoScaleDisabledOnDrag = false;
+    this.cachedDragSpanBounds = null;
+  }
+
+  private handlePointerUp(_event: MouseEvent): void {
+    this.clearActivePointerAndDragState();
   }
 
   /**
@@ -5219,30 +5248,41 @@ export class CandlestickChartController {
       return;
     }
 
-    const { minBound, maxBound, baseSpan } = this.getCandlePriceSpanBounds();
-    const minSpan = Math.max(1e-9, (this.pipSize || 0.0001) * 2);
-    // Allow scaling out up to 50x baseSpan so large structures can be viewed comfortably
-    const maxSpan = Math.max(minSpan, Math.min(maxBound - minBound, baseSpan * 50.0));
+    let newMin = 0;
+    let newMax = 0;
+    if (this.isLogScaleActive() && pr.minPrice > 0 && pr.maxPrice > 0) {
+      const logMin = Math.log10(pr.minPrice);
+      const logMax = Math.log10(pr.maxPrice);
+      const logCenter = (logMin + logMax) * 0.5;
+      const logSpan = Math.max(1e-6, Math.min(12, (logMax - logMin) / factor));
+      newMin = Math.pow(10, Math.max(-12, logCenter - logSpan * 0.5));
+      newMax = Math.pow(10, Math.min(12, logCenter + logSpan * 0.5));
+    } else {
+      const { minBound, maxBound, baseSpan } = this.getCandlePriceSpanBounds();
+      const minSpan = Math.max(1e-9, (this.pipSize || 0.0001) * 2);
+      // Allow scaling out up to 50x baseSpan so large structures can be viewed comfortably
+      const maxSpan = Math.max(minSpan, Math.min(maxBound - minBound, baseSpan * 50.0));
 
-    // TradingView scaleAroundCenter: factor scales currentSpan around visible range center
-    // factor > 1 zooms in (shrinks span), factor < 1 zooms out (expands span)
-    const targetSpan = Math.max(minSpan, Math.min(maxSpan, currentSpan / factor));
-    
-    const centerPrice = (pr.minPrice + pr.maxPrice) * 0.5;
+      // TradingView scaleAroundCenter: factor scales currentSpan around visible range center
+      // factor > 1 zooms in (shrinks span), factor < 1 zooms out (expands span)
+      const targetSpan = Math.max(minSpan, Math.min(maxSpan, currentSpan / factor));
 
-    let newMin = centerPrice - targetSpan * 0.5;
-    let newMax = centerPrice + targetSpan * 0.5;
+      const centerPrice = (pr.minPrice + pr.maxPrice) * 0.5;
 
-    // If bottom hits minBound (e.g. 0 for crypto), push remaining expansion upwards into newMax
-    if (newMin < minBound) {
-      const underflow = minBound - newMin;
-      newMin = minBound;
-      newMax = Math.min(maxBound, newMax + underflow);
-    }
-    if (newMax > maxBound) {
-      const overflow = newMax - maxBound;
-      newMax = maxBound;
-      newMin = Math.max(minBound, newMin - overflow);
+      newMin = centerPrice - targetSpan * 0.5;
+      newMax = centerPrice + targetSpan * 0.5;
+
+      // If bottom hits minBound (e.g. 0 for crypto), push remaining expansion upwards into newMax
+      if (newMin < minBound) {
+        const underflow = minBound - newMin;
+        newMin = minBound;
+        newMax = Math.min(maxBound, newMax + underflow);
+      }
+      if (newMax > maxBound) {
+        const overflow = newMax - maxBound;
+        newMax = maxBound;
+        newMin = Math.max(minBound, newMin - overflow);
+      }
     }
 
     if (!Number.isFinite(newMin) || !Number.isFinite(newMax) || newMax <= newMin) {
@@ -5258,12 +5298,20 @@ export class CandlestickChartController {
     this.chart.priceScale('right').applyOptions({ autoScale: false });
     this.chart.priceScale('left').applyOptions({ autoScale: false });
     this.isResetPriceLocked = true;
+    this.priceAxisAutoScaleDisabledOnDrag = false;
 
     series.priceScale().setVisibleRange({ from: newMin, to: newMax });
     try {
       this.chart.priceScale('right').setVisibleRange({ from: newMin, to: newMax });
     } catch {
       // In case right scale is not attached
+    }
+    try {
+      if (this.chart.priceScale('left').options().visible) {
+        this.chart.priceScale('left').setVisibleRange({ from: newMin, to: newMax });
+      }
+    } catch {
+      // In case left scale is not attached
     }
 
     this.notifyVisibleRangeListeners();
@@ -5284,6 +5332,7 @@ export class CandlestickChartController {
 
     if (targetPane === undefined || targetPane === 0) {
       this.isResetPriceLocked = false;
+      this.priceAxisAutoScaleDisabledOnDrag = false;
       const series = this.getActivePrimarySeries();
       if (series) {
         series.priceScale().applyOptions({ autoScale: true });
@@ -6456,6 +6505,13 @@ export class CandlestickChartController {
     });
   }
 
+  public setCompactPriceScale(compact: boolean): void {
+    const next = Boolean(compact);
+    if (this.compactPriceScale === next) return;
+    this.compactPriceScale = next;
+    this.applySettings(this.currentSettings);
+  }
+
   public applySettings(settings: Partial<ChartSettings>): void {
     if (this.isDisposed || !this.chart) {
       return;
@@ -6487,6 +6543,17 @@ export class CandlestickChartController {
     const showRightScale =
       this.currentSettings.rightPriceScaleVisible && (pos === 'right' || pos === 'both');
     const showLeftScale = pos === 'left' || pos === 'both';
+    const explicitAutoScaleChanged =
+      Object.prototype.hasOwnProperty.call(settings, 'autoScale') &&
+      prevSettings.autoScale !== this.currentSettings.autoScale;
+    if (explicitAutoScaleChanged && this.currentSettings.autoScale) {
+      this.isResetPriceLocked = false;
+      this.priceAxisAutoScaleDisabledOnDrag = false;
+    }
+    const effectiveAutoScale =
+      this.isResetPriceLocked && !explicitAutoScaleChanged
+        ? false
+        : this.currentSettings.autoScale;
 
     this.chart.applyOptions({
       layout: {
@@ -6536,13 +6603,15 @@ export class CandlestickChartController {
         visible: showLeftScale,
         borderVisible: this.currentSettings.scaleLineVisible,
         borderColor: effectiveScaleLineColor,
-        autoScale: this.currentSettings.autoScale,
+        autoScale: effectiveAutoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
         tickMarkDensity: 2.2,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: 68,
+        minimumWidth: this.compactPriceScale ? 54 : 68,
+        labelAlign: this.compactPriceScale ? 'edge' : 'inner',
+        compactPadding: this.compactPriceScale,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
@@ -6554,13 +6623,15 @@ export class CandlestickChartController {
         visible: showRightScale,
         borderVisible: this.currentSettings.scaleLineVisible,
         borderColor: effectiveScaleLineColor,
-        autoScale: this.currentSettings.autoScale,
+        autoScale: effectiveAutoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
         tickMarkDensity: 2.2,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: 68,
+        minimumWidth: this.compactPriceScale ? 54 : 68,
+        labelAlign: this.compactPriceScale ? 'edge' : 'inner',
+        compactPadding: this.compactPriceScale,
         scaleMargins: {
           top: this.currentSettings.scaleMarginTop,
           bottom: this.isVolumeActive()
@@ -6950,6 +7021,7 @@ export class CandlestickChartController {
     if (typeof window !== 'undefined') {
       window.removeEventListener('mousemove', this.boundMouseMoveHandler);
       window.removeEventListener('mouseup', this.boundMouseUpHandler);
+      window.removeEventListener('blur', this.boundWindowBlurHandler);
       window.removeEventListener('touchmove', this.boundTouchMoveHandler);
       window.removeEventListener('touchend', this.boundTouchEndHandler);
       window.removeEventListener('touchcancel', this.boundTouchEndHandler);

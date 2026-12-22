@@ -5,7 +5,9 @@ import {
   Eye,
   EyeOff,
   GripVertical,
+  LayoutGrid,
   Lock,
+  Save,
   Send,
   Settings,
   Trash2,
@@ -14,6 +16,7 @@ import {
 } from 'lucide-react';
 import {
   DRAWING_TOOLS_META,
+  extractDrawingStylePayload,
   getDefaultDrawingStyleForTool,
   type ChartDrawingObject,
   type DrawingLineStyle,
@@ -67,24 +70,48 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [styleOpen, setStyleOpen] = useState(false);
+  const [templateOpen, setTemplateOpen] = useState(false);
+  const [saveTplMode, setSaveTplMode] = useState(false);
+  const [newTplName, setNewTplName] = useState('');
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
   const barRef = useRef<HTMLDivElement | null>(null);
   const styleWrapRef = useRef<HTMLDivElement | null>(null);
+  const templateWrapRef = useRef<HTMLDivElement | null>(null);
+  const tplInputRef = useRef<HTMLInputElement | null>(null);
+
+  const drawingTemplates = useAppStore((s) => s.drawingTemplates);
+  const saveDrawingTemplate = useAppStore((s) => s.saveDrawingTemplate);
+  const deleteDrawingTemplate = useAppStore((s) => s.deleteDrawingTemplate);
+  const toolTemplates = drawingTemplates.filter((t) => t.tool === drawing.tool);
 
   useEffect(() => {
     setStyleOpen(false);
+    setTemplateOpen(false);
+    setSaveTplMode(false);
+    setNewTplName('');
   }, [drawing.id]);
 
   useEffect(() => {
-    if (!styleOpen) return;
+    if (!styleOpen && !templateOpen) return;
     const onDocDown = (e: MouseEvent) => {
-      if (styleWrapRef.current && !styleWrapRef.current.contains(e.target as Node)) {
+      const node = e.target as Node;
+      if (styleOpen && styleWrapRef.current && !styleWrapRef.current.contains(node)) {
         setStyleOpen(false);
+      }
+      if (templateOpen && templateWrapRef.current && !templateWrapRef.current.contains(node)) {
+        setTemplateOpen(false);
+        setSaveTplMode(false);
       }
     };
     document.addEventListener('mousedown', onDocDown);
     return () => document.removeEventListener('mousedown', onDocDown);
-  }, [styleOpen]);
+  }, [styleOpen, templateOpen]);
+
+  useEffect(() => {
+    if (saveTplMode) {
+      tplInputRef.current?.focus();
+    }
+  }, [saveTplMode]);
 
   useEffect(() => {
     if (!isDragging) return;
@@ -244,6 +271,136 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
       >
         <GripVertical size={13} />
       </button>
+
+      {/* TradingView-style Quick Drawing Templates Dropdown */}
+      <div className="dqt-template-wrap" ref={templateWrapRef}>
+        <button
+          type="button"
+          className={`dqt-btn ${templateOpen ? 'active' : ''}`}
+          data-testid="dqt-template-btn"
+          title="Drawing templates"
+          aria-label="Drawing templates"
+          aria-haspopup="menu"
+          aria-expanded={templateOpen}
+          onClick={() => {
+            setStyleOpen(false);
+            setTemplateOpen((v) => !v);
+            setSaveTplMode(false);
+          }}
+        >
+          <LayoutGrid size={14} />
+        </button>
+
+        {templateOpen && (
+          <div className="dqt-template-popover" data-testid="dqt-template-popover" role="menu">
+            {saveTplMode ? (
+              <div className="dqt-template-save-row">
+                <input
+                  ref={tplInputRef}
+                  type="text"
+                  className="tv-setting-input dqt-template-input"
+                  data-testid="dqt-tpl-save-input"
+                  placeholder="Template name..."
+                  value={newTplName}
+                  onChange={(e) => setNewTplName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && newTplName.trim()) {
+                      e.preventDefault();
+                      saveDrawingTemplate(drawing.tool, newTplName.trim(), extractDrawingStylePayload(drawing));
+                      setNewTplName('');
+                      setSaveTplMode(false);
+                    } else if (e.key === 'Escape') {
+                      setSaveTplMode(false);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="dqt-template-save-btn"
+                  data-testid="dqt-tpl-save-confirm"
+                  title="Save template"
+                  aria-label="Save template"
+                  disabled={!newTplName.trim()}
+                  onClick={() => {
+                    if (!newTplName.trim()) return;
+                    saveDrawingTemplate(drawing.tool, newTplName.trim(), extractDrawingStylePayload(drawing));
+                    setNewTplName('');
+                    setSaveTplMode(false);
+                  }}
+                >
+                  <Save size={12} />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="dqt-template-action"
+                data-testid="dqt-tpl-save-toggle"
+                role="menuitem"
+                onClick={() => setSaveTplMode(true)}
+              >
+                Save drawing template as...
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="dqt-template-action"
+              data-testid="dqt-tpl-apply-default"
+              role="menuitem"
+              onClick={() => {
+                onUpdate({ ...getDefaultDrawingStyleForTool(drawing.tool) });
+                setTemplateOpen(false);
+                setSaveTplMode(false);
+              }}
+            >
+              Apply default drawing template
+            </button>
+
+            {toolTemplates.length > 0 && (
+              <>
+                <div className="dqt-template-divider" />
+                <div className="dqt-template-list">
+                  {toolTemplates.map((tpl) => (
+                    <div key={tpl.id} className="dqt-template-row" data-testid={`dqt-tpl-row-${tpl.id}`}>
+                      <button
+                        type="button"
+                        className="dqt-template-apply"
+                        data-testid={`dqt-tpl-apply-${tpl.id}`}
+                        role="menuitem"
+                        onClick={() => {
+                          onUpdate({ ...tpl.settings });
+                          setTemplateOpen(false);
+                          setSaveTplMode(false);
+                        }}
+                      >
+                        <span
+                          className="dqt-template-dot"
+                          style={{ backgroundColor: tpl.settings.color || drawing.color || '#2962FF' }}
+                        />
+                        <span className="dqt-template-name">{tpl.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="dqt-template-delete"
+                        data-testid={`dqt-tpl-delete-${tpl.id}`}
+                        title={`Delete ${tpl.name}`}
+                        aria-label={`Delete template ${tpl.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteDrawingTemplate(tpl.id);
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+      </div>
 
       <span
         className="dqt-tool-badge"

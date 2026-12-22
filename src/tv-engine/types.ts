@@ -215,6 +215,8 @@ export interface PriceScaleOptions {
   ticksVisible?: boolean;
   minimumWidth?: number;
   tickMarkDensity?: number;
+  labelAlign?: 'inner' | 'edge';
+  compactPadding?: boolean;
   scaleMargins?: { top: number; bottom: number };
 }
 

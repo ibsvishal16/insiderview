@@ -601,3 +601,65 @@ export function snapPriceToNearestOhlc(
 ): number {
   return snapPointToNearestOhlc(rawPrice, timeSec, candles, toleranceRatio).price;
 }
+
+/**
+ * Extracts portable drawing style properties for saving / applying named drawing templates
+ * across Desktop, Web, and Mobile without copying chart coordinates or object IDs.
+ */
+export function extractDrawingStylePayload(d: ChartDrawingObject): Partial<DrawingStyleSettings> {
+  return {
+    color: d.color,
+    opacity: d.opacity,
+    lineWidth: d.lineWidth,
+    lineStyle: d.lineStyle,
+    fillColor: d.fillColor,
+    fillOpacity: d.fillOpacity,
+    showFill: d.showFill,
+    textBgColor: d.textBgColor,
+    textBgOpacity: d.textBgOpacity,
+    showTextBg: d.showTextBg,
+    extendLeft: d.extendLeft,
+    extendRight: d.extendRight,
+    extendAll: d.extendAll,
+    extendTop: d.extendTop,
+    extendBottom: d.extendBottom,
+    showMiddleLine: d.showMiddleLine,
+    arrowStart: d.arrowStart,
+    arrowEnd: d.arrowEnd,
+    showPriceLabel: d.showPriceLabel,
+    showStats: d.showStats,
+    accountSize: d.accountSize,
+    riskValue: d.riskValue,
+    feesPct: d.feesPct,
+    compress: d.compress,
+    targetFillColor: d.targetFillColor,
+    targetFillOpacity: d.targetFillOpacity,
+    stopFillColor: d.stopFillColor,
+    stopFillOpacity: d.stopFillOpacity,
+    infoOpacity: d.infoOpacity,
+    avwapSource: d.avwapSource,
+    avwapBand1Enabled: d.avwapBand1Enabled,
+    avwapBand2Enabled: d.avwapBand2Enabled,
+    avwapBand3Enabled: d.avwapBand3Enabled,
+    fibLevels: d.fibLevels ? d.fibLevels.map((lvl) => ({ ...lvl })) : undefined,
+    fibShowLevels: d.fibShowLevels,
+    fibShowPrice: d.fibShowPrice,
+    fibShowPercent: d.fibShowPercent,
+    fibTextPosition: d.fibTextPosition,
+    fibReverse: d.fibReverse,
+    fibUnicolor: d.fibUnicolor,
+    fibUnicolorColor: d.fibUnicolorColor,
+    text: d.text,
+    showText: d.showText,
+    showInterval: d.showInterval,
+    textColor: d.textColor,
+    fontSize: d.fontSize,
+    fontFamily: d.fontFamily,
+    fontBold: d.fontBold,
+    fontItalic: d.fontItalic,
+    fontUnderline: d.fontUnderline,
+    textAlignV: d.textAlignV,
+    textAlignH: d.textAlignH,
+    visibility: d.visibility ? sanitizeDrawingVisibility(d.visibility) : undefined,
+  };
+}

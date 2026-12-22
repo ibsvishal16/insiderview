@@ -560,14 +560,33 @@ export class InsiderviewChart implements IChartApi {
 
       // Measure dynamic axis width so large prices (e.g. BTC 98500.00) never clip
       const fontSize = this.opts.layout?.fontSize ?? 11;
+      const fontFamily = this.opts.layout?.fontFamily ?? "'Inter', 'Segoe UI', sans-serif";
       for (const side of ['right', 'left'] as const) {
         const sc = pane.getOrCreatePriceScale(side);
         if (!sc.options().visible) continue;
         const vr = sc.getVisibleRange();
         if (vr) {
           const sample = sc.formatPrice(vr.to);
-          const estW = Math.ceil(sample.length * (fontSize * 0.64) + 18);
-          sc.setMeasuredWidth(Math.max(sc.options().minimumWidth ?? 68, estW));
+          const scOpts = sc.options();
+          if (scOpts.compactPadding) {
+            const sampleFrom = sc.formatPrice(vr.from);
+            const widest = sample.length >= sampleFrom.length ? sample : sampleFrom;
+            let textW = widest.length * (fontSize * 0.58);
+            if (this.mainCtx && typeof this.mainCtx.measureText === 'function') {
+              this.mainCtx.save();
+              this.mainCtx.font = `${fontSize}px ${fontFamily}`;
+              const measured = this.mainCtx.measureText(widest).width;
+              this.mainCtx.restore();
+              if (Number.isFinite(measured) && measured > 0) {
+                textW = measured;
+              }
+            }
+            const estW = Math.ceil(textW + 8);
+            sc.setMeasuredWidth(Math.max(scOpts.minimumWidth ?? 52, estW));
+          } else {
+            const estW = Math.ceil(sample.length * (fontSize * 0.64) + 18);
+            sc.setMeasuredWidth(Math.max(scOpts.minimumWidth ?? 68, estW));
+          }
         }
       }
     }

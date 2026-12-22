@@ -6,6 +6,9 @@ import {
   MobileWatchlistScreen,
   type MobilePalette,
 } from '../MobileScreens';
+import { MobileDrawingSettingsModal } from '../MobileSettingsModals';
+import { MobileCandleCountdownBadge } from '../app/mobileAppConstants';
+import { PriceScaleModel } from '../../tv-engine/price-scale';
 import { MobileOptionStrikeSheet } from '../MobileOptionStrikeSheet';
 import { MobileBrokerConnectModal } from '../MobileBrokerConnectModal';
 import type { MobileSymbolEntry } from '../mobileMarketFeed';
@@ -386,5 +389,110 @@ describe('Mobile UI Polish Audit — Swipe Physics, Sparklines & Theme Contrast'
     expect(quotes['BINANCE_SPOT:BNBUSDT']?.high).toBe(618);
     expect(quotes['BINANCE_FUTURES:BTCUSDT']?.price).toBe(44120.5);
     expect(quotes['BINANCE_FUTURES:BTCUSDT']?.changePct).toBe(-2.39);
+  });
+
+  it('supports compact corner-aligned mobile PriceScaleModel without widening Desktop defaults', () => {
+    const mobileScale = new PriceScaleModel(
+      'right',
+      { visible: true, minimumWidth: 54, labelAlign: 'edge', compactPadding: true },
+      () => {},
+    );
+    expect(mobileScale.options().labelAlign).toBe('edge');
+    expect(mobileScale.options().compactPadding).toBe(true);
+    expect(mobileScale.width()).toBe(54);
+    mobileScale.setMeasuredWidth(48);
+    expect(mobileScale.width()).toBe(54);
+
+    const desktopScale = new PriceScaleModel('right', { visible: true }, () => {});
+    expect(desktopScale.options().labelAlign).toBe('inner');
+    expect(desktopScale.options().compactPadding).toBe(false);
+    expect(desktopScale.width()).toBe(68);
+  });
+
+  it('renders MobileCandleCountdownBadge with Desktop-style live seconds pinned flush to right corner', () => {
+    const fakeCtrl = {
+      getPlotAreaBounds: () => ({ left: 0, top: 0, width: 336, height: 420 }),
+      priceToCoordinate: () => 210,
+      subscribeAfterPaint: () => () => {},
+      subscribeVisibleRangeChange: () => () => {},
+    } as unknown as import('../../chart-engine/CandlestickChartController').CandlestickChartController;
+
+    const hostEl = document.createElement('div');
+    Object.defineProperty(hostEl, 'clientWidth', { value: 390, configurable: true });
+    Object.defineProperty(hostEl, 'clientHeight', { value: 446, configurable: true });
+    const hostRef = { current: hostEl };
+    const nowAligned = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+
+    render(
+      <MobileCandleCountdownBadge
+        controller={fakeCtrl}
+        timeframe="1h"
+        symbol={TEST_SYMBOLS[0]}
+        latestBar={{
+          instrumentId: TEST_SYMBOLS[0].id,
+          symbol: TEST_SYMBOLS[0].symbol,
+          provider: TEST_SYMBOLS[0].provider,
+          productType: 'SPOT',
+          timeframe: '1h',
+          openTimeMs: nowAligned,
+          open: 45200,
+          high: 45500,
+          low: 45100,
+          close: 45416.9,
+          volume: 100,
+          isComplete: false,
+          source: 'binance',
+          ingestedAt: new Date().toISOString(),
+        }}
+        liveQuotePrice={45416.9}
+        chartType="candlestick"
+        isOnline={true}
+        chartHostRef={hostRef}
+        green="#089981"
+        red="#F23645"
+        scaleTextSize={11}
+        priceScalePosition="right"
+      />,
+    );
+
+    const badge = screen.getByTestId('mobile-candle-countdown');
+    expect(badge.textContent || '').toMatch(/^\d{2}:\d{2}:\d{2}$/);
+    expect(badge.style.right).toBe('0px');
+    expect(badge.style.textAlign).toBe('right');
+    expect(badge.style.backgroundColor).toBe('rgb(8, 153, 129)');
+  });
+
+  it('opens a line thickness dropdown in MobileDrawingSettingsModal when tapping the line control', () => {
+    const onUpdate = vi.fn();
+    render(
+      <MobileDrawingSettingsModal
+        open={true}
+        drawing={{
+          id: 'drw-thick-test',
+          instrumentId: TEST_SYMBOLS[0].id,
+          tool: 'trendline',
+          points: [
+            { timeSec: 1700000000, price: 45000 },
+            { timeSec: 1700003600, price: 46000 },
+          ],
+          color: '#38BDF8',
+          lineWidth: 2,
+          lineStyle: 'solid',
+          createdAtMs: 1700000000000,
+          updatedAtMs: 1700000000000,
+        }}
+        palette={DARK_PALETTE}
+        onUpdate={onUpdate}
+        onDelete={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId('mobile-drawing-settings-width-dropdown')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-line-width-trigger'));
+    expect(screen.getByTestId('mobile-drawing-settings-width-dropdown')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('mobile-drawing-width-3'));
+    expect(onUpdate).toHaveBeenCalledWith(expect.objectContaining({ lineWidth: 3 }));
+    expect(screen.queryByTestId('mobile-drawing-settings-width-dropdown')).not.toBeInTheDocument();
   });
 });

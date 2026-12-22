@@ -4,6 +4,7 @@ import {
   ArrowRightToLine,
   Bell,
   Check,
+  ChevronDown,
   Droplets,
   GripHorizontal,
   Lock,
@@ -106,6 +107,7 @@ export const MobileDrawingSettingsModal: React.FC<{
   const lastColorEmitRef = useRef<number>(0);
   const sheetRef = useRef<HTMLDivElement | null>(null);
   const [dragOffset, setDragOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [widthDropdownOpen, setWidthDropdownOpen] = useState(false);
   const dragStateRef = useRef<{
     active: boolean;
     startX: number;
@@ -122,6 +124,7 @@ export const MobileDrawingSettingsModal: React.FC<{
     }
     if (open) {
       setDragOffset({ x: 0, y: 0 });
+      setWidthDropdownOpen(false);
       dragStateRef.current.active = false;
     }
   }, [open, drawing?.id]);
@@ -391,34 +394,142 @@ export const MobileDrawingSettingsModal: React.FC<{
           })}
         </div>
 
-        {/* Icon-Only Line Width (1px - 4px) */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
-          {([1, 2, 3, 4] as const).map((w) => {
-            const active = lineWidth === w;
-            return (
-              <button
-                key={w}
-                type="button"
-                data-testid={`mobile-drawing-width-${w}`}
-                aria-label={`Line Width ${w}px`}
-                title={`${w}px`}
-                onClick={() => patch({ lineWidth: w })}
+        {/* Clickable Line Thickness Selector with Dropdown (1px - 4px) */}
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button"
+            data-testid="mobile-drawing-line-width-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={widthDropdownOpen}
+            aria-label={`Line Thickness ${lineWidth}px`}
+            title={`Line Thickness (${lineWidth}px)`}
+            onClick={() => setWidthDropdownOpen((v) => !v)}
+            style={{
+              width: '100%',
+              height: 38,
+              padding: '0 12px',
+              borderRadius: 9,
+              border: `1px solid ${widthDropdownOpen ? P.accent : P.borderStrong}`,
+              backgroundColor: widthDropdownOpen ? P.accentSoft : P.inputBg,
+              color: widthDropdownOpen ? P.accentText : P.textStrong,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              cursor: 'pointer',
+            }}
+          >
+            <div style={{ flex: 1, display: 'flex', alignItems: 'center' }}>
+              <svg width="100%" height="8" viewBox="0 0 180 8" preserveAspectRatio="none" aria-hidden="true">
+                <line
+                  x1="0"
+                  y1="4"
+                  x2="180"
+                  y2="4"
+                  stroke={color}
+                  strokeWidth={lineWidth}
+                  strokeDasharray={
+                    lineStyle === 'dashed' ? '8 5' : lineStyle === 'dotted' ? '2 4' : undefined
+                  }
+                />
+              </svg>
+            </div>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              <span
                 style={{
-                  height: 34,
-                  borderRadius: 8,
-                  border: `1px solid ${active ? P.accent : P.borderStrong}`,
-                  backgroundColor: active ? P.accentSoft : P.inputBg,
-                  color: active ? P.accentText : P.textStrong,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  cursor: 'pointer',
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  fontVariantNumeric: 'tabular-nums',
+                  color: P.textStrong,
                 }}
               >
-                <span style={{ width: 26, height: w, backgroundColor: 'currentColor', borderRadius: 2 }} />
-              </button>
-            );
-          })}
+                {lineWidth}px
+              </span>
+              <ChevronDown
+                size={15}
+                color={P.muted}
+                style={{
+                  transform: widthDropdownOpen ? 'rotate(180deg)' : 'none',
+                  transition: 'transform 140ms ease',
+                }}
+              />
+            </div>
+          </button>
+
+          {widthDropdownOpen && (
+            <div
+              role="listbox"
+              aria-label="Choose line thickness"
+              data-testid="mobile-drawing-settings-width-dropdown"
+              style={{
+                marginTop: 6,
+                padding: 5,
+                borderRadius: 10,
+                backgroundColor: P.surfaceAlt,
+                border: `1px solid ${P.borderStrong}`,
+                boxShadow: '0 10px 24px rgba(0, 0, 0, 0.36)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              }}
+            >
+              {([1, 2, 3, 4] as const).map((w) => {
+                const active = lineWidth === w;
+                return (
+                  <button
+                    key={w}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    data-testid={`mobile-drawing-width-${w}`}
+                    aria-label={`Line Width ${w}px`}
+                    title={`${w}px`}
+                    onClick={() => {
+                      patch({ lineWidth: w });
+                      setWidthDropdownOpen(false);
+                    }}
+                    style={{
+                      width: '100%',
+                      height: 34,
+                      padding: '0 10px',
+                      borderRadius: 8,
+                      border: `1px solid ${active ? P.accent : 'transparent'}`,
+                      backgroundColor: active ? P.accentSoft : P.inputBg,
+                      color: active ? P.accentText : P.textStrong,
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 10,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span
+                      style={{
+                        flex: 1,
+                        height: w,
+                        backgroundColor: color,
+                        borderRadius: 2,
+                      }}
+                    />
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        fontVariantNumeric: 'tabular-nums',
+                        minWidth: 28,
+                        textAlign: 'right',
+                      }}
+                    >
+                      {w}px
+                    </span>
+                    <span style={{ width: 14, display: 'inline-flex', justifyContent: 'center' }}>
+                      {active ? <Check size={13} /> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Icon-Only Line Style (Solid / Dashed / Dotted) */}

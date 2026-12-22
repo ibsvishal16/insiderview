@@ -63,6 +63,7 @@ export {
   cloneDefaultFibLevels,
   computeStrokeDashArray,
   createDefaultDrawingVisibility,
+  extractDrawingStylePayload,
   getDefaultDrawingStyleForTool,
   isDrawingVisibleOnTimeframe,
   resolveDrawingFontStack,

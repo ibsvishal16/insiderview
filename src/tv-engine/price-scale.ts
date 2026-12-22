@@ -52,6 +52,8 @@ export class PriceScaleModel implements IPriceScaleApi {
       | 'ticksVisible'
       | 'minimumWidth'
       | 'tickMarkDensity'
+      | 'labelAlign'
+      | 'compactPadding'
     >
   > & {
     textColor?: string;
@@ -83,12 +85,15 @@ export class PriceScaleModel implements IPriceScaleApi {
       ticksVisible: initial.ticksVisible ?? false,
       minimumWidth: initial.minimumWidth ?? 68,
       tickMarkDensity: initial.tickMarkDensity ?? 2.2,
+      labelAlign: initial.labelAlign ?? 'inner',
+      compactPadding: initial.compactPadding ?? false,
       scaleMargins: {
         top: initial.scaleMargins?.top ?? 0.1,
         bottom: initial.scaleMargins?.bottom ?? 0.08,
       },
     };
-    this.measuredWidth = this.opts.visible ? Math.max(56, this.opts.minimumWidth) : 0;
+    const minFloor = this.opts.compactPadding ? 44 : 56;
+    this.measuredWidth = this.opts.visible ? Math.max(minFloor, this.opts.minimumWidth) : 0;
   }
 
   public applyOptions(options: Partial<PriceScaleOptions>): void {
@@ -113,11 +118,19 @@ export class PriceScaleModel implements IPriceScaleApi {
     if (typeof options.textColor === 'string') this.opts.textColor = options.textColor;
     if (typeof options.entireTextOnly === 'boolean') this.opts.entireTextOnly = options.entireTextOnly;
     if (typeof options.ticksVisible === 'boolean') this.opts.ticksVisible = options.ticksVisible;
+    const prevMinW = this.opts.minimumWidth;
+    const prevCompact = this.opts.compactPadding;
     if (typeof options.minimumWidth === 'number' && Number.isFinite(options.minimumWidth)) {
       this.opts.minimumWidth = Math.max(0, options.minimumWidth);
     }
     if (typeof options.tickMarkDensity === 'number' && Number.isFinite(options.tickMarkDensity)) {
       this.opts.tickMarkDensity = Math.max(0.5, options.tickMarkDensity);
+    }
+    if (options.labelAlign === 'edge' || options.labelAlign === 'inner') {
+      this.opts.labelAlign = options.labelAlign;
+    }
+    if (typeof options.compactPadding === 'boolean') {
+      this.opts.compactPadding = options.compactPadding;
     }
     if (options.scaleMargins) {
       const top = Number.isFinite(options.scaleMargins.top)
@@ -128,7 +141,14 @@ export class PriceScaleModel implements IPriceScaleApi {
         : this.opts.scaleMargins.bottom;
       this.opts.scaleMargins = { top, bottom };
     }
-    this.measuredWidth = this.opts.visible ? Math.max(this.measuredWidth, this.opts.minimumWidth, 56) : 0;
+    const minFloor = this.opts.compactPadding ? 44 : 56;
+    const layoutWidthShrank =
+      this.opts.compactPadding !== prevCompact || this.opts.minimumWidth < prevMinW;
+    this.measuredWidth = this.opts.visible
+      ? layoutWidthShrank
+        ? Math.max(this.opts.minimumWidth, minFloor)
+        : Math.max(this.measuredWidth, this.opts.minimumWidth, minFloor)
+      : 0;
     this.onChange();
   }
 
@@ -140,7 +160,8 @@ export class PriceScaleModel implements IPriceScaleApi {
   }
 
   public width(): number {
-    return this.opts.visible ? Math.max(this.measuredWidth, this.opts.minimumWidth, 56) : 0;
+    const minFloor = this.opts.compactPadding ? 44 : 56;
+    return this.opts.visible ? Math.max(this.measuredWidth, this.opts.minimumWidth, minFloor) : 0;
   }
 
   public setMeasuredWidth(w: number): void {
@@ -148,7 +169,8 @@ export class PriceScaleModel implements IPriceScaleApi {
       this.measuredWidth = 0;
       return;
     }
-    this.measuredWidth = Math.max(this.opts.minimumWidth, Math.ceil(w));
+    const minFloor = this.opts.compactPadding ? 44 : 56;
+    this.measuredWidth = Math.max(this.opts.minimumWidth, minFloor, Math.ceil(w));
   }
 
   public setPaneHeight(height: number): void {

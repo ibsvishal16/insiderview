@@ -750,21 +750,12 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
     aggregatedLive = aggregatedLive.filter((b) => b.side === sideFilter);
   }
   if (minQty === 0 && minNotional === 0 && candles.length >= 2) {
-    if (aggregatedLive.length > 3) {
-      const qtys = aggregatedLive.map((b) => b.qty);
-      const mean = qtys.reduce((a, b) => a + b, 0) / qtys.length;
-      const variance = qtys.reduce((a, b) => a + (b - mean) ** 2, 0) / qtys.length;
-      const std = Math.sqrt(variance);
-      const autoLiveThr = Math.max(mean + 1.8 * std, 0.1);
-      aggregatedLive = aggregatedLive
-        .filter((b) => b.qty >= autoLiveThr && b.qty * b.price >= autoLiveNotionalFloor)
-        .sort((a, b) => b.qty * b.price - a.qty * a.price)
-        .slice(0, 12);
-    } else {
-      aggregatedLive = aggregatedLive.filter(
-        (b) => b.qty >= 0.05 && b.qty * b.price >= autoLiveNotionalFloor,
-      );
-    }
+    // Deterministic candle-derived adaptive floor (independent of how long this PC tab
+    // has been open or how many retail dust fills arrived during the current session).
+    aggregatedLive = aggregatedLive
+      .filter((b) => b.qty >= 0.05 && b.qty * b.price >= autoLiveNotionalFloor)
+      .sort((a, b) => b.qty * b.price - a.qty * a.price)
+      .slice(0, 12);
   }
 
   // 2. 30-Day Persisted Institutional Whales + Real-Time Whale Alerts
@@ -820,11 +811,31 @@ export function computeVolumeBubbles(input: VolumeBubbleEngineInput): VolumeBubb
     });
   }
 
+  // Deduplicate cross-device whale prints captured with different local UUIDs within 2s & 5bps
+  const dedupedWhaleRaw: typeof persistedWhaleRaw = [];
+  for (let i = 0; i < persistedWhaleRaw.length; i += 1) {
+    const candidate = persistedWhaleRaw[i];
+    let isDup = false;
+    for (let j = 0; j < dedupedWhaleRaw.length; j += 1) {
+      const existing = dedupedWhaleRaw[j];
+      if (
+        existing.side === candidate.side &&
+        Math.abs(existing.timestampMs - candidate.timestampMs) <= 2_000 &&
+        Math.abs(existing.price - candidate.price) <= Math.max(existing.price * 0.0005, 1e-6) &&
+        Math.abs(existing.qty - candidate.qty) <= Math.max(existing.qty * 0.02, 1e-6)
+      ) {
+        isDup = true;
+        break;
+      }
+    }
+    if (!isDup) dedupedWhaleRaw.push(candidate);
+  }
+
   const maxWhaleCap = minQty > 0 || minNotional > 0 ? 180 : 90;
   const persistedWhaleBubbles =
-    persistedWhaleRaw.length > maxWhaleCap
-      ? persistedWhaleRaw.sort((a, b) => b.notional - a.notional).slice(0, maxWhaleCap)
-      : persistedWhaleRaw;
+    dedupedWhaleRaw.length > maxWhaleCap
+      ? dedupedWhaleRaw.sort((a, b) => b.notional - a.notional).slice(0, maxWhaleCap)
+      : dedupedWhaleRaw;
 
   // Deduplicate real-time whales that already appear in aggregatedLive (accounting for effectiveAggMs bucket span)
   const dedupWindowMs = Math.max(2_500, effectiveAggMs + 2_500);

@@ -7,7 +7,8 @@ import React, {
 import { ChevronsRight } from 'lucide-react';
 import { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../../chart-engine/chart-settings';
-import type { ChartDrawingObject } from '../../chart-engine/drawing-tools';
+import type { ChartDrawingObject, DrawingToolTemplate } from '../../chart-engine/drawing-tools';
+import { sanitizeDrawingTemplates } from '../../store/sanitizers';
 import { formatMobileCandleCountdown, loadSavedMobileCustomTimeframes } from '../mobileTimeframeAlign';
 import {
   AVPToolIcon,
@@ -248,6 +249,7 @@ export interface LocalMobileWorkspace {
   chartType: ChartType;
   theme: WebTheme;
   drawings: ChartDrawingObject[];
+  drawingTemplates?: DrawingToolTemplate[];
   indicators: IndicatorConfig[];
   alerts: PriceAlertItem[];
   paperEquity: number;
@@ -297,6 +299,7 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     chartType: 'candlestick',
     theme: 'dark',
     drawings: [],
+    drawingTemplates: [],
     indicators: [
       {
         id: 'ind_ema_20',
@@ -394,6 +397,7 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       chartType: parsed.chartType || fallback.chartType,
       theme: parsed.theme === 'light' || parsed.theme === 'midnight' ? parsed.theme : 'dark',
       drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],
+      drawingTemplates: sanitizeDrawingTemplates(parsed.drawingTemplates),
       indicators: cleanedIndicators,
       alerts: normalizedAlerts,
       paperEquity: mergedWallets[activePaperAccountId].balance,
@@ -477,117 +481,163 @@ export const MobileCandleCountdownBadge: React.FC<{
   chartHostRef: React.RefObject<HTMLDivElement | null>;
   green: string;
   red: string;
-}> = memo(({ controller, timeframe, symbol, latestBar, liveQuotePrice, chartType, isOnline, chartHostRef, green, red }) => {
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const badgeRef = useRef<HTMLDivElement | null>(null);
-  const latestCloseRef = useRef<number | null>(liveQuotePrice ?? latestBar?.close ?? null);
-  latestCloseRef.current = liveQuotePrice ?? latestBar?.close ?? null;
+  scaleTextSize?: number;
+  priceScalePosition?: string;
+}> = memo(
+  ({
+    controller,
+    timeframe,
+    symbol,
+    latestBar,
+    liveQuotePrice,
+    chartType,
+    isOnline,
+    chartHostRef,
+    green,
+    red,
+    scaleTextSize = 11,
+    priceScalePosition = 'right',
+  }) => {
+    const [nowMs, setNowMs] = useState<number>(() => Date.now());
+    const badgeRef = useRef<HTMLDivElement | null>(null);
+    const latestCloseRef = useRef<number | null>(liveQuotePrice ?? latestBar?.close ?? null);
+    latestCloseRef.current = liveQuotePrice ?? latestBar?.close ?? null;
+    const scaleTextSizeRef = useRef<number>(scaleTextSize);
+    scaleTextSizeRef.current = scaleTextSize;
+    const priceScalePositionRef = useRef<string>(priceScalePosition);
+    priceScalePositionRef.current = priceScalePosition;
 
-  useEffect(() => {
-    if (!isOnline) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => {
-      if (!document.hidden) setNowMs(Date.now());
-    }, 5_000);
-    return () => window.clearInterval(id);
-  }, [isOnline]);
-
-  // Same-frame DOM position sync so countdown pill stays pixel-locked to the right-axis price pill during zoom/pan
-  useEffect(() => {
-    if (!controller) return;
-    const syncDom = () => {
-      const el = badgeRef.current;
-      const closePx = latestCloseRef.current;
-      if (!el || closePx === null || !Number.isFinite(closePx)) return;
-      const bounds = controller.getPlotAreaBounds();
-      const py = controller.priceToCoordinate(closePx);
-      const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
-      const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
-      const plotH = bounds.height || hostH;
-      if (py === null || !Number.isFinite(py) || py < -4 || py > plotH - 6) {
-        el.style.visibility = 'hidden';
-        return;
+    useEffect(() => {
+      if (!isOnline) return;
+      const syncNow = () => {
+        if (typeof document === 'undefined' || !document.hidden) {
+          setNowMs(Date.now());
+        }
+      };
+      syncNow();
+      const id = window.setInterval(syncNow, 1_000);
+      const onVisibility = () => {
+        if (!document.hidden) setNowMs(Date.now());
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibility);
       }
-      const rightAxisX = bounds.left + bounds.width;
-      const rightAxisW = Math.max(42, hostW - rightAxisX);
-      const nextTop = Math.min(
-        Math.max(4, bounds.top + plotH - 18),
-        Math.max(4, Math.round(bounds.top + py + 10)),
-      );
-      el.style.visibility = 'visible';
-      el.style.top = `${nextTop}px`;
-      el.style.left = `${rightAxisX + 1}px`;
-      el.style.width = `${Math.max(40, rightAxisW - 2)}px`;
-    };
-    syncDom();
-    const unsubAfterPaint =
-      typeof controller.subscribeAfterPaint === 'function'
-        ? controller.subscribeAfterPaint(syncDom)
-        : () => {};
-    const unsubRange = controller.subscribeVisibleRangeChange(syncDom);
-    return () => {
-      unsubAfterPaint();
-      unsubRange();
-    };
-  }, [controller, chartHostRef]);
+      return () => {
+        window.clearInterval(id);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibility);
+        }
+      };
+    }, [isOnline, timeframe, symbol.id]);
 
-  if (!isOnline || !latestBar || chartType === 'renko') return null;
-  const countdownText = formatMobileCandleCountdown(timeframe, latestBar.openTimeMs, symbol, nowMs, {
-    includeSeconds: false,
-  });
-  if (!countdownText) return null;
-  const bounds = controller?.getPlotAreaBounds() ?? { left: 0, top: 0, width: 300, height: 320 };
-  const liveClosePx = liveQuotePrice ?? latestBar.close;
-  const priceY = controller ? controller.priceToCoordinate(liveClosePx) : null;
-  const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 62;
-  const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
-  const plotH = bounds.height || hostH;
-  if (priceY === null || !Number.isFinite(priceY)) {
-    return null;
-  }
-  const isInitiallyVisible = priceY >= -4 && priceY <= plotH - 6;
-  const rightAxisX = bounds.left + bounds.width;
-  const rightAxisW = Math.max(42, hostW - rightAxisX);
-  const topPx = Math.min(
-    Math.max(4, bounds.top + plotH - 18),
-    Math.max(4, Math.round(bounds.top + priceY + 10)),
-  );
-  const badgeBg = latestBar.close >= latestBar.open ? green : red;
-  return (
-    <div
-      ref={badgeRef}
-      data-testid="mobile-candle-countdown"
-      title={`Candle closes in ${countdownText} (${timeframe})`}
-      style={{
-        position: 'absolute',
-        top: `${topPx}px`,
-        visibility: isInitiallyVisible ? 'visible' : 'hidden',
-        left: `${rightAxisX + 1}px`,
-        width: `${Math.max(40, rightAxisW - 2)}px`,
-        boxSizing: 'border-box',
-        zIndex: 14,
-        pointerEvents: 'none',
-        backgroundColor: badgeBg,
-        color: '#FFFFFF',
-        fontSize: 9.5,
-        fontWeight: 700,
-        lineHeight: '16px',
-        padding: '0 2px',
-        borderRadius: '0 0 4px 4px',
-        borderTop: '1px solid rgba(255,255,255,0.28)',
-        textAlign: 'center',
-        whiteSpace: 'nowrap',
-        overflow: 'hidden',
-        textOverflow: 'clip',
-        fontVariantNumeric: 'tabular-nums',
-        letterSpacing: '0.01em',
-        boxShadow: '0 2px 5px rgba(0,0,0,0.28)',
-      }}
-    >
-      {countdownText}
-    </div>
-  );
-});
+    // Zero-lag same-frame DOM positioning identical to Desktop CandleCloseCountdownBadge:
+    // locks flush under the canvas price pill at the screen corner during zoom, pan & scaling.
+    useEffect(() => {
+      if (!controller) return;
+      const syncDom = () => {
+        const el = badgeRef.current;
+        const closePx = latestCloseRef.current;
+        if (!el || closePx === null || !Number.isFinite(closePx)) return;
+        const bounds = controller.getPlotAreaBounds();
+        const py = controller.priceToCoordinate(closePx);
+        const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 54;
+        const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
+        const plotH = bounds.height || hostH;
+        if (py === null || !Number.isFinite(py) || py < 0 || py > plotH + 8) {
+          el.style.visibility = 'hidden';
+          return;
+        }
+        const pillH = Math.max(18, scaleTextSizeRef.current + 7);
+        const halfPill = pillH * 0.5;
+        const clampedCenterY = Math.max(halfPill, Math.min(plotH - halfPill, py));
+        const nextTop = Math.min(
+          Math.max(4, bounds.top + plotH - 19),
+          Math.max(4, Math.round(bounds.top + clampedCenterY + halfPill)),
+        );
+        el.style.visibility = 'visible';
+        el.style.top = `${nextTop}px`;
+        if (priceScalePositionRef.current === 'left') {
+          const leftAxisW = Math.max(48, bounds.left || 54);
+          el.style.minWidth = `${Math.max(46, leftAxisW - 1)}px`;
+        } else {
+          const rightAxisX = bounds.left + bounds.width;
+          const rightAxisW = Math.max(48, hostW - rightAxisX);
+          el.style.minWidth = `${Math.max(46, rightAxisW - 1)}px`;
+        }
+      };
+      syncDom();
+      const unsubAfterPaint =
+        typeof controller.subscribeAfterPaint === 'function'
+          ? controller.subscribeAfterPaint(syncDom)
+          : () => {};
+      const unsubRange = controller.subscribeVisibleRangeChange(syncDom);
+      return () => {
+        unsubAfterPaint();
+        unsubRange();
+      };
+    }, [controller, chartHostRef]);
+
+    if (!isOnline || !latestBar || chartType === 'renko' || priceScalePosition === 'none') return null;
+    const countdownText = formatMobileCandleCountdown(timeframe, latestBar.openTimeMs, symbol, nowMs);
+    if (!countdownText) return null;
+    const bounds = controller?.getPlotAreaBounds() ?? { left: 0, top: 0, width: 300, height: 320 };
+    const liveClosePx = liveQuotePrice ?? latestBar.close;
+    const priceY = controller ? controller.priceToCoordinate(liveClosePx) : null;
+    const hostW = chartHostRef.current?.clientWidth || bounds.left + bounds.width + 54;
+    const hostH = chartHostRef.current?.clientHeight || bounds.height || 320;
+    const plotH = bounds.height || hostH;
+    if (priceY === null || !Number.isFinite(priceY)) {
+      return null;
+    }
+    const isInitiallyVisible = priceY >= 0 && priceY <= plotH + 8;
+    const isLeftOnly = priceScalePosition === 'left';
+    const rightAxisX = bounds.left + bounds.width;
+    const rightAxisW = Math.max(48, hostW - rightAxisX);
+    const leftAxisW = Math.max(48, bounds.left || 54);
+    const pillH = Math.max(18, scaleTextSize + 7);
+    const halfPill = pillH * 0.5;
+    const clampedCenterY = Math.max(halfPill, Math.min(plotH - halfPill, priceY));
+    const topPx = Math.min(
+      Math.max(4, bounds.top + plotH - 19),
+      Math.max(4, Math.round(bounds.top + clampedCenterY + halfPill)),
+    );
+    const badgeBg = liveClosePx >= latestBar.open ? green : red;
+    return (
+      <div
+        ref={badgeRef}
+        data-testid="mobile-candle-countdown"
+        title={`Candle closes in ${countdownText} (${timeframe})`}
+        style={{
+          position: 'absolute',
+          top: `${topPx}px`,
+          visibility: isInitiallyVisible ? 'visible' : 'hidden',
+          ...(isLeftOnly ? { left: '0px' } : { right: '0px' }),
+          minWidth: `${Math.max(46, (isLeftOnly ? leftAxisW : rightAxisW) - 1)}px`,
+          width: 'max-content',
+          boxSizing: 'border-box',
+          zIndex: 14,
+          pointerEvents: 'none',
+          backgroundColor: badgeBg,
+          color: '#FFFFFF',
+          fontSize: `${Math.max(10.5, Math.min(12, scaleTextSize))}px`,
+          fontWeight: 700,
+          lineHeight: '18px',
+          minHeight: '18px',
+          padding: '0 3px',
+          borderRadius: isLeftOnly ? '0 0 3px 0' : '0 0 0 3px',
+          borderTop: '1px solid rgba(255, 255, 255, 0.24)',
+          textAlign: isLeftOnly ? 'left' : 'right',
+          whiteSpace: 'nowrap',
+          fontVariantNumeric: 'tabular-nums',
+          letterSpacing: '0.01em',
+          boxShadow: '0 2px 6px rgba(0, 0, 0, 0.28)',
+        }}
+      >
+        {countdownText}
+      </div>
+    );
+  },
+);
 
 export const MobileScrollToLatestButton: React.FC<{
   controller: CandlestickChartController | null;

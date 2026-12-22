@@ -9,6 +9,7 @@ import React, {
   useState,
 } from 'react';
 import { backendClient } from '../../services/backend-client';
+import { mirrorWhalesToCloudArchive } from '../../services/cloudTickArchiveClient';
 import {
   computeReplayCutoffTimestampMs,
   getNominalTimeframeDurationSec,
@@ -384,9 +385,11 @@ export const VolumeBubblesOverlay = React.memo(
       return Math.max(0, candles[candles.length - 1].openTimeMs - candles[0].openTimeMs);
     }, [candles]);
     const loaded1mKeyRef = useRef<string>('');
+    const base1mRetryCountRef = useRef<number>(0);
     const loaded30dKeyRef = useRef<string>('');
     useEffect(() => {
       loaded1mKeyRef.current = '';
+      base1mRetryCountRef.current = 0;
       loaded30dKeyRef.current = '';
     }, [targetInstrumentId, targetSymbol, instrument?.dataProvider, lookbackDays]);
 
@@ -401,11 +404,13 @@ export const VolumeBubblesOverlay = React.memo(
       }
 
       let cancelled = false;
+      let retryTimer: ReturnType<typeof setTimeout> | null = null;
       const reqInstId = targetInstrumentId;
       const reqSymbol = targetSymbol;
 
       const loadBase1m = async () => {
-        let anySuccess = false;
+        let gotBase1m = false;
+        let gotBase1mFp = false;
         try {
           if (typeof backendClient.fetchCandles === 'function') {
             const resp = await backendClient.fetchCandles({
@@ -413,6 +418,7 @@ export const VolumeBubblesOverlay = React.memo(
               symbol: reqSymbol,
               timeframe: '1m',
               limit: 500,
+              autoBackfill: true,
               ...(replayCutoffMs !== null ? { endTimeMs: replayCutoffMs } : {}),
             });
             if (
@@ -422,7 +428,7 @@ export const VolumeBubblesOverlay = React.memo(
               resp.candles.length > 0
             ) {
               setBase1mState({ owner: reqInstId, items: resp.candles });
-              anySuccess = true;
+              gotBase1m = resp.candles.length >= 20;
             }
           }
         } catch {
@@ -451,13 +457,26 @@ export const VolumeBubblesOverlay = React.memo(
                 nextMap.set(c.candleOpenMs, c);
               }
               setBase1mFpState({ owner: reqInstId, map: nextMap });
-              anySuccess = true;
+              gotBase1mFp = true;
             }
           }
         } catch {
           // Optional historical 1m footprint fetch
         }
-        if (!cancelled && anySuccess && activeTargetRef.current === reqInstId) {
+        if (cancelled || activeTargetRef.current !== reqInstId) return;
+
+        if (gotBase1m) {
+          loaded1mKeyRef.current = fetchKey;
+          base1mRetryCountRef.current = 0;
+        } else if (base1mRetryCountRef.current < 2) {
+          // Retry briefly when background sync (e.g. Forex catch-up) delayed initial 1m backfill
+          base1mRetryCountRef.current += 1;
+          retryTimer = setTimeout(() => {
+            if (!cancelled && activeTargetRef.current === reqInstId && loaded1mKeyRef.current !== fetchKey) {
+              void loadBase1m();
+            }
+          }, 5_000);
+        } else if (gotBase1mFp) {
           loaded1mKeyRef.current = fetchKey;
         }
       };
@@ -465,6 +484,10 @@ export const VolumeBubblesOverlay = React.memo(
       void loadBase1m();
       return () => {
         cancelled = true;
+        if (retryTimer !== null) {
+          clearTimeout(retryTimer);
+          retryTimer = null;
+        }
       };
     }, [enabled, hasRealCandles, timeframe, targetInstrumentId, targetSymbol, instrument?.dataProvider, providerFamily, replayCutoffMs, connectionState]);
 
@@ -572,6 +595,19 @@ export const VolumeBubblesOverlay = React.memo(
           }
           if (pendingWhales.length > 0) {
             const wBatch = pendingWhales.splice(0, pendingWhales.length);
+            mirrorWhalesToCloudArchive(
+              wBatch.map((w) => ({
+                eventId: w.key.replace(/^whale:/, ''),
+                instrumentId: reqInstId,
+                symbol: targetSymbol,
+                provider: providerFamily,
+                timestampMs: w.timestampMs,
+                price: w.price,
+                qty: w.qty,
+                notionalValue: w.notionalValue,
+                side: w.side,
+              })),
+            );
             setPersistedState((prev) => {
               const baseItems = prev.owner === reqInstId ? prev.items : [];
               const existingKeys = new Set(baseItems.map((p) => p.key));

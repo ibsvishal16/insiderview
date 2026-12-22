@@ -261,6 +261,7 @@ function drawAxisPill(
   font: string,
   dpr: number,
   alignRight = false,
+  edgePad = 6,
 ): void {
   const h = Math.round(height * dpr);
   const w = Math.round(width * dpr);
@@ -274,7 +275,8 @@ function drawAxisPill(
   ctx.font = font;
   ctx.textBaseline = 'middle';
   ctx.textAlign = alignRight ? 'right' : 'left';
-  const textX = alignRight ? px + w - Math.round(6 * dpr) : px + Math.round(6 * dpr);
+  const padPx = Math.round(edgePad * dpr);
+  const textX = alignRight ? px + w - padPx : px + padPx;
   ctx.fillText(text, textX, py + h / 2 + 0.5 * dpr);
   ctx.restore();
 }
@@ -775,6 +777,8 @@ function renderPriceAxisColumn(params: {
     drawFrameAndTicks = true,
   } = params;
   const sOpts = scale.options();
+  const isEdgeAligned = sOpts.labelAlign === 'edge';
+  const edgePad = isEdgeAligned ? 3 : 6;
 
   ctx.save();
   ctx.beginPath();
@@ -798,8 +802,11 @@ function renderPriceAxisColumn(params: {
     ctx.font = font;
     ctx.fillStyle = textColor;
     ctx.textBaseline = 'middle';
-    ctx.textAlign = side === 'right' ? 'left' : 'right';
-    const textX = side === 'right' ? Math.round((x + 6) * dpr) : Math.round((x + width - 6) * dpr);
+    const alignRightTicks = isEdgeAligned ? side === 'right' : side === 'left';
+    ctx.textAlign = alignRightTicks ? 'right' : 'left';
+    const textX = alignRightTicks
+      ? Math.round((x + width - edgePad) * dpr)
+      : Math.round((x + edgePad) * dpr);
 
     for (const t of ticks) {
       const ty = Math.round((top + t.y) * dpr);
@@ -811,6 +818,9 @@ function renderPriceAxisColumn(params: {
   const pillH = Math.max(18, fontSize + 7);
   const placedPills: Array<{ y: number; pill: { y: number; text: string; title?: string; bg: string; fg: string; priority: number } }> = [];
   const sortedPills = [...pills].sort((a, b) => a.priority - b.priority);
+  const pillAlignRight = isEdgeAligned ? side === 'right' : side === 'left';
+  const pillX = isEdgeAligned ? (side === 'right' ? x + 1 : x) : x + 1;
+  const pillW = isEdgeAligned ? Math.max(10, width - 1) : width - 2;
   for (const pill of sortedPills) {
     let targetY = Math.max(top + pillH * 0.5, Math.min(top + height - pillH * 0.5, pill.y));
     for (const placed of placedPills) {
@@ -820,7 +830,7 @@ function renderPriceAxisColumn(params: {
     }
     if (targetY < top + pillH * 0.4 || targetY > top + height - pillH * 0.4) continue;
     placedPills.push({ y: targetY, pill });
-    drawAxisPill(ctx, x + 1, targetY, width - 2, pillH, pill.bg, pill.text, pill.fg, font, dpr, side === 'left');
+    drawAxisPill(ctx, pillX, targetY, pillW, pillH, pill.bg, pill.text, pill.fg, font, dpr, pillAlignRight, edgePad);
   }
 
   ctx.restore();
@@ -1682,18 +1692,20 @@ export function renderTopLayer(params: {
         const rScale = activePane.getOrCreatePriceScale('right');
         const pVal = rScale.coordinateToPrice(crosshair.y);
         if (pVal !== null) {
+          const isEdge = rScale.options().labelAlign === 'edge';
           drawAxisPill(
             ctx,
             plotLeft + plotWidth + 1,
             cyAbs,
-            rightAxisWidth - 2,
+            isEdge ? Math.max(10, rightAxisWidth - 1) : rightAxisWidth - 2,
             pillH,
             bg,
             rScale.formatPrice(pVal),
             fg,
             axisFont,
             dpr,
-            false,
+            isEdge,
+            isEdge ? 3 : 6,
           );
         }
       }
@@ -1701,18 +1713,20 @@ export function renderTopLayer(params: {
         const lScale = activePane.getOrCreatePriceScale('left');
         const pVal = lScale.coordinateToPrice(crosshair.y);
         if (pVal !== null) {
+          const isEdge = lScale.options().labelAlign === 'edge';
           drawAxisPill(
             ctx,
-            1,
+            isEdge ? 0 : 1,
             cyAbs,
-            leftAxisWidth - 2,
+            isEdge ? Math.max(10, leftAxisWidth - 1) : leftAxisWidth - 2,
             pillH,
             bg,
             lScale.formatPrice(pVal),
             fg,
             axisFont,
             dpr,
-            true,
+            !isEdge,
+            isEdge ? 3 : 6,
           );
         }
       }

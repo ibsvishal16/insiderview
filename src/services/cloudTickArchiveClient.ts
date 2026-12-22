@@ -57,6 +57,42 @@ export interface CloudFootprintArchiveBar {
 
 type FetchFn = typeof fetch;
 
+const CLOUD_ARCHIVE_FETCH_TIMEOUT_MS = 3_500;
+const CLOUD_ARCHIVE_CACHE_TTL_MS = 20_000;
+const whaleFetchCache = new Map<string, { atMs: number; events: CloudWhaleArchiveEvent[] }>();
+const footprintFetchCache = new Map<
+  string,
+  { atMs: number; result: { tickSize: number; candles: FootprintCandle[] } }
+>();
+
+function createTimeoutAbortSignal(
+  parentSignal?: AbortSignal,
+  timeoutMs = CLOUD_ARCHIVE_FETCH_TIMEOUT_MS,
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  if (typeof AbortController === 'undefined') {
+    return { signal: parentSignal, cleanup: () => {} };
+  }
+  const ac = new AbortController();
+  const onParentAbort = () => ac.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      ac.abort();
+      return { signal: ac.signal, cleanup: () => {} };
+    }
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  return {
+    signal: ac.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
 function isTestRuntime(): boolean {
   try {
     if (typeof process !== 'undefined' && (process.env?.VITEST || process.env?.NODE_ENV === 'test')) {
@@ -111,16 +147,33 @@ export async function fetchCloudWhaleArchive(params: {
     qs.set('limit', String(Math.min(400, Math.floor(params.limit))));
   }
 
+  const useCache = !params.fetchFn && !params.signal;
+  const cacheKey = `${resolveCloudArchiveBaseUrl(params.serverUrl)}|${instrumentId}|${params.side ?? 'ALL'}|${params.minNotionalValue ?? 0}|${Math.floor((params.startTimeMs ?? 0) / 60_000)}|${Math.floor((params.endTimeMs ?? 0) / 60_000)}|${params.limit ?? 200}`;
+  if (useCache) {
+    const cached = whaleFetchCache.get(cacheKey);
+    if (cached && Date.now() - cached.atMs < CLOUD_ARCHIVE_CACHE_TTL_MS) {
+      return cached.events;
+    }
+  }
+
+  const { signal, cleanup } = createTimeoutAbortSignal(params.signal);
   try {
     const res = await fn(`${resolveCloudArchiveBaseUrl(params.serverUrl)}/api/archive/whales?${qs.toString()}`, {
       method: 'GET',
-      signal: params.signal,
+      signal,
     });
     if (!res.ok) return [];
     const data = (await res.json()) as { ok?: boolean; events?: CloudWhaleArchiveEvent[] };
-    return Array.isArray(data?.events) ? data.events : [];
+    const events = Array.isArray(data?.events) ? data.events : [];
+    if (useCache) {
+      if (whaleFetchCache.size > 64) whaleFetchCache.clear();
+      whaleFetchCache.set(cacheKey, { atMs: Date.now(), events });
+    }
+    return events;
   } catch {
     return [];
+  } finally {
+    cleanup();
   }
 }
 
@@ -197,10 +250,20 @@ export async function fetchCloudFootprintArchive(params: {
     qs.set('limit', String(Math.min(500, Math.floor(params.limit))));
   }
 
+  const useCache = !params.fetchFn && !params.signal;
+  const cacheKey = `${resolveCloudArchiveBaseUrl(params.serverUrl)}|${instrumentId}|${params.timeframe || '1m'}|${Math.floor((params.startTimeMs ?? 0) / 60_000)}|${Math.floor((params.endTimeMs ?? 0) / 60_000)}|${params.limit ?? 260}`;
+  if (useCache) {
+    const cached = footprintFetchCache.get(cacheKey);
+    if (cached && Date.now() - cached.atMs < CLOUD_ARCHIVE_CACHE_TTL_MS) {
+      return cached.result;
+    }
+  }
+
+  const { signal, cleanup } = createTimeoutAbortSignal(params.signal);
   try {
     const res = await fn(`${resolveCloudArchiveBaseUrl(params.serverUrl)}/api/archive/footprint?${qs.toString()}`, {
       method: 'GET',
-      signal: params.signal,
+      signal,
     });
     if (!res.ok) return { tickSize: 0.01, candles: [] };
     const data = (await res.json()) as {
@@ -245,12 +308,19 @@ export async function fetchCloudFootprintArchive(params: {
         unclassifiedTradeCount: 0,
       })),
     }));
-    return {
+    const result = {
       tickSize: Number.isFinite(Number(data?.tickSize)) && Number(data?.tickSize) > 0 ? Number(data?.tickSize) : 0.01,
       candles: mapped,
     };
+    if (useCache) {
+      if (footprintFetchCache.size > 64) footprintFetchCache.clear();
+      footprintFetchCache.set(cacheKey, { atMs: Date.now(), result });
+    }
+    return result;
   } catch {
     return { tickSize: 0.01, candles: [] };
+  } finally {
+    cleanup();
   }
 }
 
@@ -329,7 +399,7 @@ export async function pushCloudFootprintArchive(
 // Lightweight rate-limited fire-and-forget mirroring so local Desktop tick-exact captures keep
 // the shared 30-day cloud archive warm without ever blocking chart renders or flooding D1.
 const lastPushByKey = new Map<string, number>();
-const MIRROR_COOLDOWN_MS = 120_000;
+const MIRROR_COOLDOWN_MS = 45_000;
 
 export function mirrorWhalesToCloudArchive(events: readonly CloudWhaleArchiveEvent[]): void {
   if (isTestRuntime() || events.length === 0) return;

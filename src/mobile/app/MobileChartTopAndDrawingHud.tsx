@@ -1,16 +1,19 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bell,
+  Check,
   ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
   GripVertical,
+  LayoutGrid,
   Lock,
   Minus,
   Pencil,
   Plus,
+  Save,
   Settings,
   Trash2,
   Unlock,
@@ -68,6 +71,10 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
     showToast,
     handleUpdateDrawing,
     handleDeleteDrawing,
+    drawingTemplates,
+    handleSaveDrawingTemplate,
+    handleDeleteDrawingTemplate,
+    handleApplyDefaultDrawingTemplate,
     startDrawingBarDrag,
     applyDrawingBarDragMove,
     handleDeleteIndicator,
@@ -84,6 +91,30 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
     selectedDrawing,
     selectedDrawingAlert,
   } = ctx;
+  const [widthDropdownOpen, setWidthDropdownOpen] = useState(false);
+  const [templateDropdownOpen, setTemplateDropdownOpen] = useState(false);
+  const [saveTplMode, setSaveTplMode] = useState(false);
+  const [newTplName, setNewTplName] = useState('');
+  const tplInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setWidthDropdownOpen(false);
+    setTemplateDropdownOpen(false);
+    setSaveTplMode(false);
+    setNewTplName('');
+  }, [selectedDrawing?.id]);
+
+  useEffect(() => {
+    if (saveTplMode) {
+      tplInputRef.current?.focus();
+    }
+  }, [saveTplMode]);
+
+  const openWidthDropdownBelow = Boolean(drawingBarPos && drawingBarPos.y < 165);
+  const selectedToolTemplates = selectedDrawing
+    ? drawingTemplates.filter((t) => t.tool === selectedDrawing.tool)
+    : [];
+
   return (
     <>
             {/* Clean Chart Top-Left: FIXED Quick Buy/Sell + Symbol Lot Size + MT5 Order Line Bar + Active Indicator Chips */}
@@ -843,6 +874,9 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
                   title="Drag to move toolbar"
                   onPointerDown={(e) => {
                     e.stopPropagation();
+                    setWidthDropdownOpen(false);
+                    setTemplateDropdownOpen(false);
+                    setSaveTplMode(false);
                     startDrawingBarDrag(e.clientX, e.clientY, e.pointerId);
                     try {
                       e.currentTarget.setPointerCapture(e.pointerId);
@@ -902,12 +936,270 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
                   <GripVertical size={14} aria-hidden="true" />
                 </div>
 
+                {/* TradingView-style Quick Drawing Templates Dropdown */}
+                <div style={{ position: 'relative', display: 'inline-flex' }}>
+                  <button
+                    type="button"
+                    data-testid="mobile-drawing-template-btn"
+                    aria-haspopup="menu"
+                    aria-expanded={templateDropdownOpen}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setWidthDropdownOpen(false);
+                      setTemplateDropdownOpen((v) => !v);
+                      setSaveTplMode(false);
+                    }}
+                    aria-label="Drawing Templates"
+                    title="Drawing Templates"
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: 32,
+                      height: 32,
+                      borderRadius: 8,
+                      border: `1px solid ${templateDropdownOpen ? P.accent : P.borderStrong}`,
+                      backgroundColor: templateDropdownOpen ? P.accentSoft : P.surfaceAlt,
+                      color: templateDropdownOpen ? P.accentText : P.textStrong,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <LayoutGrid size={14} />
+                  </button>
+
+                  {templateDropdownOpen && (
+                    <div
+                      role="menu"
+                      aria-label="Drawing Templates"
+                      data-testid="mobile-drawing-template-dropdown"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      style={{
+                        position: 'absolute',
+                        left: 0,
+                        ...(openWidthDropdownBelow ? { top: 'calc(100% + 8px)' } : { bottom: 'calc(100% + 8px)' }),
+                        zIndex: 42,
+                        minWidth: 214,
+                        maxWidth: 256,
+                        padding: '6px 0',
+                        borderRadius: 10,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.borderStrong}`,
+                        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.54)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                      }}
+                    >
+                      {saveTplMode ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '4px 9px' }}>
+                          <input
+                            ref={tplInputRef}
+                            type="text"
+                            data-testid="mobile-drawing-tpl-save-input"
+                            placeholder="Template name..."
+                            value={newTplName}
+                            onChange={(e) => setNewTplName(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && newTplName.trim()) {
+                                e.preventDefault();
+                                handleSaveDrawingTemplate(selectedDrawing, newTplName.trim());
+                                setNewTplName('');
+                                setSaveTplMode(false);
+                              } else if (e.key === 'Escape') {
+                                setSaveTplMode(false);
+                              }
+                            }}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              height: 30,
+                              padding: '0 8px',
+                              borderRadius: 7,
+                              border: `1px solid ${P.borderStrong}`,
+                              backgroundColor: P.inputBg,
+                              color: P.textStrong,
+                              fontSize: 12,
+                              outline: 'none',
+                            }}
+                          />
+                          <button
+                            type="button"
+                            data-testid="mobile-drawing-tpl-save-confirm"
+                            aria-label="Save Template"
+                            disabled={!newTplName.trim()}
+                            onClick={() => {
+                              if (!newTplName.trim()) return;
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              handleSaveDrawingTemplate(selectedDrawing, newTplName.trim());
+                              setNewTplName('');
+                              setSaveTplMode(false);
+                            }}
+                            style={{
+                              width: 30,
+                              height: 30,
+                              borderRadius: 7,
+                              border: 'none',
+                              backgroundColor: P.accent,
+                              color: '#FFFFFF',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: newTplName.trim() ? 'pointer' : 'not-allowed',
+                              opacity: newTplName.trim() ? 1 : 0.45,
+                              flexShrink: 0,
+                            }}
+                          >
+                            <Save size={13} />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="mobile-drawing-tpl-save-toggle"
+                          onClick={() => {
+                            triggerMobileHaptic('light', hapticsEnabled);
+                            setSaveTplMode(true);
+                          }}
+                          style={{
+                            width: '100%',
+                            textAlign: 'left',
+                            padding: '8px 12px',
+                            border: 'none',
+                            background: 'transparent',
+                            color: P.textStrong,
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
+                          Save drawing template as...
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="mobile-drawing-tpl-apply-default"
+                        onClick={() => {
+                          triggerMobileHaptic('light', hapticsEnabled);
+                          handleApplyDefaultDrawingTemplate(selectedDrawing);
+                          setTemplateDropdownOpen(false);
+                          setSaveTplMode(false);
+                        }}
+                        style={{
+                          width: '100%',
+                          textAlign: 'left',
+                          padding: '8px 12px',
+                          border: 'none',
+                          background: 'transparent',
+                          color: P.text,
+                          fontSize: 12,
+                          fontWeight: 500,
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        Apply default drawing template
+                      </button>
+
+                      {selectedToolTemplates.length > 0 && (
+                        <>
+                          <div style={{ height: 1, backgroundColor: P.border, margin: '4px 0' }} />
+                          <div style={{ maxHeight: 168, overflowY: 'auto', display: 'flex', flexDirection: 'column' }}>
+                            {selectedToolTemplates.map((tpl) => (
+                              <div
+                                key={tpl.id}
+                                data-testid={`mobile-drawing-tpl-row-${tpl.id}`}
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  paddingRight: 6,
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  data-testid={`mobile-drawing-tpl-apply-${tpl.id}`}
+                                  onClick={() => {
+                                    triggerMobileHaptic('light', hapticsEnabled);
+                                    handleUpdateDrawing({ ...selectedDrawing, ...tpl.settings });
+                                    setTemplateDropdownOpen(false);
+                                    setSaveTplMode(false);
+                                  }}
+                                  style={{
+                                    flex: 1,
+                                    minWidth: 0,
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 8,
+                                    padding: '8px 12px',
+                                    border: 'none',
+                                    background: 'transparent',
+                                    color: P.textStrong,
+                                    fontSize: 12,
+                                    fontWeight: 600,
+                                    textAlign: 'left',
+                                    cursor: 'pointer',
+                                  }}
+                                >
+                                  <span
+                                    style={{
+                                      width: 8,
+                                      height: 8,
+                                      borderRadius: 999,
+                                      backgroundColor: tpl.settings.color || selectedDrawing.color || '#38BDF8',
+                                      flexShrink: 0,
+                                    }}
+                                  />
+                                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {tpl.name}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`mobile-drawing-tpl-delete-${tpl.id}`}
+                                  aria-label={`Delete template ${tpl.name}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    triggerMobileHaptic('light', hapticsEnabled);
+                                    handleDeleteDrawingTemplate(tpl.id);
+                                  }}
+                                  style={{
+                                    width: 26,
+                                    height: 26,
+                                    borderRadius: 6,
+                                    border: 'none',
+                                    background: 'transparent',
+                                    color: P.muted,
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer',
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  <Trash2 size={12} />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 {/* Color Swatch Icon */}
                 <button
                   type="button"
                   data-testid="mobile-drawing-quick-color-btn"
                   onClick={() => {
                     triggerMobileHaptic('light', hapticsEnabled);
+                    setWidthDropdownOpen(false);
+                    setTemplateDropdownOpen(false);
                     setDrawingSettingsOpen(true);
                   }}
                   aria-label="Drawing Color"
@@ -935,40 +1227,124 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
                   />
                 </button>
 
-                {/* Line Width Quick Cycle Icon (1px -> 2px -> 3px -> 4px) */}
-                <button
-                  type="button"
-                  data-testid="mobile-drawing-quick-width-btn"
-                  onClick={() => {
-                    triggerMobileHaptic('light', hapticsEnabled);
-                    const curW = selectedDrawing.lineWidth || 2;
-                    const nextW = ((curW % 4) + 1) as 1 | 2 | 3 | 4;
-                    handleUpdateDrawing({ ...selectedDrawing, lineWidth: nextW });
-                  }}
-                  aria-label="Line Width"
-                  title={`Line Width (${selectedDrawing.lineWidth || 2}px)`}
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    width: 32,
-                    height: 32,
-                    borderRadius: 8,
-                    border: `1px solid ${P.borderStrong}`,
-                    backgroundColor: P.surfaceAlt,
-                    color: P.textStrong,
-                    cursor: 'pointer',
-                  }}
-                >
-                  <span
-                    style={{
-                      width: 16,
-                      height: Math.max(1, Math.min(4, selectedDrawing.lineWidth || 2)),
-                      borderRadius: 2,
-                      backgroundColor: 'currentColor',
+                {/* Line Thickness Dropdown Trigger (1px / 2px / 3px / 4px) */}
+                <div style={{ position: 'relative', display: 'inline-flex' }}>
+                  <button
+                    type="button"
+                    data-testid="mobile-drawing-quick-width-btn"
+                    aria-haspopup="listbox"
+                    aria-expanded={widthDropdownOpen}
+                    onClick={() => {
+                      triggerMobileHaptic('light', hapticsEnabled);
+                      setTemplateDropdownOpen(false);
+                      setSaveTplMode(false);
+                      setWidthDropdownOpen((v) => !v);
                     }}
-                  />
-                </button>
+                    aria-label="Line Width"
+                    title={`Line Thickness (${selectedDrawing.lineWidth || 2}px)`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      width: 32,
+                      height: 32,
+                      borderRadius: 8,
+                      border: `1px solid ${widthDropdownOpen ? P.accent : P.borderStrong}`,
+                      backgroundColor: widthDropdownOpen ? P.accentSoft : P.surfaceAlt,
+                      color: widthDropdownOpen ? P.accentText : P.textStrong,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <span
+                      style={{
+                        width: 16,
+                        height: Math.max(1, Math.min(4, selectedDrawing.lineWidth || 2)),
+                        borderRadius: 2,
+                        backgroundColor: 'currentColor',
+                      }}
+                    />
+                  </button>
+
+                  {widthDropdownOpen && (
+                    <div
+                      role="listbox"
+                      aria-label="Choose line thickness"
+                      data-testid="mobile-drawing-width-dropdown"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onTouchStart={(e) => e.stopPropagation()}
+                      style={{
+                        position: 'absolute',
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        ...(openWidthDropdownBelow ? { top: 'calc(100% + 8px)' } : { bottom: 'calc(100% + 8px)' }),
+                        zIndex: 40,
+                        minWidth: 122,
+                        padding: 5,
+                        borderRadius: 10,
+                        backgroundColor: P.surface,
+                        border: `1px solid ${P.borderStrong}`,
+                        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.52)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4,
+                      }}
+                    >
+                      {([1, 2, 3, 4] as const).map((w) => {
+                        const active = (selectedDrawing.lineWidth || 2) === w;
+                        return (
+                          <button
+                            key={w}
+                            type="button"
+                            role="option"
+                            aria-selected={active}
+                            data-testid={`mobile-drawing-quick-width-opt-${w}`}
+                            aria-label={`Line Thickness ${w}px`}
+                            onClick={() => {
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              handleUpdateDrawing({ ...selectedDrawing, lineWidth: w });
+                              setWidthDropdownOpen(false);
+                            }}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              height: 32,
+                              padding: '0 9px',
+                              borderRadius: 7,
+                              border: `1px solid ${active ? P.accent : 'transparent'}`,
+                              backgroundColor: active ? P.accentSoft : P.inputBg,
+                              color: active ? P.accentText : P.textStrong,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <span
+                              style={{
+                                width: 38,
+                                height: w,
+                                borderRadius: 2,
+                                backgroundColor: selectedDrawing.color || 'currentColor',
+                                flexShrink: 0,
+                              }}
+                            />
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 700,
+                                fontVariantNumeric: 'tabular-nums',
+                              }}
+                            >
+                              {w}px
+                            </span>
+                            <span style={{ width: 13, display: 'inline-flex', justifyContent: 'center' }}>
+                              {active ? <Check size={12} /> : null}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
 
                 {/* Line Style Quick Cycle Icon (Solid -> Dashed -> Dotted) */}
                 <button
@@ -976,6 +1352,7 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
                   data-testid="mobile-drawing-quick-style-btn"
                   onClick={() => {
                     triggerMobileHaptic('light', hapticsEnabled);
+                    setWidthDropdownOpen(false);
                     const curS = selectedDrawing.lineStyle || 'solid';
                     const nextS = curS === 'solid' ? 'dashed' : curS === 'dashed' ? 'dotted' : 'solid';
                     handleUpdateDrawing({ ...selectedDrawing, lineStyle: nextS });
@@ -1020,6 +1397,8 @@ export const MobileChartTopAndDrawingHud: React.FC<{ ctx: MobileAppViewContext }
                   data-testid="mobile-drawing-settings-btn"
                   onClick={() => {
                     triggerMobileHaptic('light', hapticsEnabled);
+                    setWidthDropdownOpen(false);
+                    setTemplateDropdownOpen(false);
                     setDrawingSettingsOpen(true);
                   }}
                   aria-label="Drawing Settings"

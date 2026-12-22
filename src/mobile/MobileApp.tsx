@@ -11,7 +11,13 @@ import React, {
 import { Fingerprint, ShieldCheck, X } from 'lucide-react';
 import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
-import type { ChartDrawingObject } from '../chart-engine/drawing-tools';
+import {
+  extractDrawingStylePayload,
+  getDefaultDrawingStyleForTool,
+  type ChartDrawingObject,
+  type DrawingToolTemplate,
+} from '../chart-engine/drawing-tools';
+import { sanitizeDrawingStyleSettings } from '../store/sanitizers';
 import {
   DEFAULT_CLOUD_SYNC_URL,
   isSameInstrumentId,
@@ -253,6 +259,9 @@ export const MobileApp: React.FC = () => {
   const [chartType, setChartType] = useState<ChartType>(initial.chartType);
   const [appTheme, setAppTheme] = useState<WebTheme>(initial.theme);
   const [drawings, setDrawings] = useState<ChartDrawingObject[]>(initial.drawings);
+  const [drawingTemplates, setDrawingTemplates] = useState<DrawingToolTemplate[]>(
+    () => initial.drawingTemplates ?? [],
+  );
   const [drawingsHidden, setDrawingsHidden] = useState(false);
   const [indicators, setIndicators] = useState<IndicatorConfig[]>(initial.indicators);
   const [alerts, setAlerts] = useState<PriceAlertItem[]>(initial.alerts);
@@ -692,7 +701,7 @@ export const MobileApp: React.FC = () => {
         if (diag.isNative && canSelfUpdate) {
           updateTimer = setTimeout(() => {
             runBackgroundUpdateCheck(diag.versionName, true);
-          }, 700);
+          }, 3_500);
         }
       })
       .catch(() => {});
@@ -895,27 +904,31 @@ export const MobileApp: React.FC = () => {
   const handleUnlockAppRef = useRef(handleUnlockAppWithBiometrics);
   handleUnlockAppRef.current = handleUnlockAppWithBiometrics;
 
-  // Hydrate encrypted auth tokens from Android Keystore on native boot + enforce cold-start Biometric Lock
+  // Fast Non-Blocking Cold-Start Boot:
+  //  - Hydrate encrypted auth tokens from Android Keystore (~40-80ms) and only await Biometric status
+  //    upfront when Biometric App Lock is enabled so the chart renders immediately (<150ms).
+  //  - Never block first paint on network JWT refresh (`/api/auth/refresh`) or `/proc/self/maps`
+  //    device integrity scans — run both immediately in parallel in the background!
   useEffect(() => {
     let active = true;
     void (async () => {
-      if (isNativeSecureVaultAvailable()) {
-        await sharedCloudSyncClient.hydrateFromNativeSecureVault();
-        const st = sharedCloudSyncClient.getState();
-        if (st.refreshToken && (!st.token || isMobileJwtExpired(st.token))) {
-          await sharedCloudSyncClient.refreshSession();
-        }
-      }
-      const [bio, integrity] = await Promise.all([
-        getNativeBiometricStatus(),
-        getNativeDeviceIntegrityStatus(),
+      const needColdStartBioCheck = Boolean(biometricAppLockRef.current);
+      const [, upfrontBio] = await Promise.all([
+        isNativeSecureVaultAvailable()
+          ? sharedCloudSyncClient.hydrateFromNativeSecureVault()
+          : Promise.resolve(false),
+        needColdStartBioCheck ? getNativeBiometricStatus() : Promise.resolve(null),
       ]);
       if (!active) return;
-      setBiometricStatus(bio);
-      setDeviceIntegrity(integrity);
+
+      if (upfrontBio) {
+        setBiometricStatus(upfrontBio);
+      }
       const latestSt = sharedCloudSyncClient.getState();
       const hasActiveSession = Boolean(latestSt.user && (latestSt.token || latestSt.refreshToken));
-      const shouldLockColdStart = Boolean(biometricAppLockRef.current && bio.available && hasActiveSession);
+      const shouldLockColdStart = Boolean(
+        needColdStartBioCheck && upfrontBio?.available && hasActiveSession,
+      );
       if (shouldLockColdStart) {
         setAppBiometricLocked(true);
       }
@@ -928,6 +941,21 @@ export const MobileApp: React.FC = () => {
           }
         }, 120);
       }
+
+      // Non-blocking background refresh of expired short-lived JWT (revoked sessions still cleanly sign out)
+      if (latestSt.refreshToken && (!latestSt.token || isMobileJwtExpired(latestSt.token))) {
+        void sharedCloudSyncClient.refreshSession().catch(() => {});
+      }
+
+      // Non-blocking background biometric & anti-tamper integrity probe (never stalls cold-start splash!)
+      void Promise.all([
+        needColdStartBioCheck ? Promise.resolve(null) : getNativeBiometricStatus(),
+        getNativeDeviceIntegrityStatus(),
+      ]).then(([bgBio, integrity]) => {
+        if (!active) return;
+        if (bgBio) setBiometricStatus(bgBio);
+        setDeviceIntegrity(integrity);
+      });
     })();
     return () => {
       active = false;
@@ -1152,7 +1180,16 @@ export const MobileApp: React.FC = () => {
   );
 
   useEffect(() => {
+    // When cached catalog is already loaded from localStorage, defer the full 600-symbol
+    // background catalog refresh so the initial chart OHLC paint wins 100% of startup CPU/network.
+    if (mobileCatalogRef.current.length > MOBILE_DEFAULT_SYMBOLS.length) {
+      const timer = window.setTimeout(() => {
+        void loadFullMobileCatalog(false);
+      }, 2_500);
+      return () => window.clearTimeout(timer);
+    }
     void loadFullMobileCatalog(false);
+    return undefined;
   }, [loadFullMobileCatalog]);
 
   const activeSymbol: MobileSymbolEntry = useMemo(() => {
@@ -1435,6 +1472,7 @@ export const MobileApp: React.FC = () => {
       chartType,
       theme: appTheme,
       drawings,
+      drawingTemplates,
       indicators,
       alerts,
       paperEquity,
@@ -1460,6 +1498,7 @@ export const MobileApp: React.FC = () => {
       chartType,
       appTheme,
       drawings,
+      drawingTemplates,
       indicators,
       alerts,
       paperEquity,
@@ -1815,7 +1854,16 @@ export const MobileApp: React.FC = () => {
         quotesInFlightRef.current = false;
       }
     };
-    void run();
+    let initialQuoteTimer: number | null = null;
+    if (isWatchlistVisible) {
+      void run();
+    } else {
+      // Landing on Chart tab: let main chart OHLC fetch & first canvas paint finish before bulk 60-symbol quotes
+      initialQuoteTimer = window.setTimeout(() => {
+        initialQuoteTimer = null;
+        if (!cancelled && !document.hidden && mobileAppIsActiveRef.current) void run();
+      }, 900);
+    }
     const pollMs = isWatchlistVisible ? 5_000 : 25_000;
     const timer = window.setInterval(() => {
       if (!document.hidden && mobileAppIsActiveRef.current) void run();
@@ -1830,6 +1878,7 @@ export const MobileApp: React.FC = () => {
     });
     return () => {
       cancelled = true;
+      if (initialQuoteTimer !== null) window.clearTimeout(initialQuoteTimer);
       window.clearInterval(timer);
       stopAppState();
     };
@@ -1925,6 +1974,7 @@ export const MobileApp: React.FC = () => {
       appTheme,
       pricePrecision: sym.pricePrecision,
       pipSize: sym.pipSize,
+      compactPriceScale: !isDesktopWebRef.current,
       settings: chartSettings,
       onCrosshairMove: (l) => {
         if (isDesktopWebRef.current) setLegend(l);
@@ -2004,6 +2054,10 @@ export const MobileApp: React.FC = () => {
   useEffect(() => {
     controllerRef.current?.applySettings(chartSettings);
   }, [chartSettings]);
+
+  useEffect(() => {
+    controllerRef.current?.setCompactPriceScale(!isDesktopWeb);
+  }, [isDesktopWeb]);
 
   useEffect(() => {
     if (!selectedDrawingId) {
@@ -2795,6 +2849,47 @@ export const MobileApp: React.FC = () => {
       setSelectedDrawingId(null);
       setDrawingAlertModalOpen(false);
     }
+  };
+
+  const handleSaveDrawingTemplate = (drawing: ChartDrawingObject, rawName: string) => {
+    const cleanName = rawName.trim().slice(0, 48);
+    if (!cleanName) return;
+    const sanitized = sanitizeDrawingStyleSettings(extractDrawingStylePayload(drawing), drawing.tool);
+    setDrawingTemplates((prev) => {
+      const existing = prev.find(
+        (t) => t.tool === drawing.tool && t.name.toLowerCase() === cleanName.toLowerCase(),
+      );
+      if (existing) {
+        return prev.map((t) =>
+          t.id === existing.id
+            ? { ...t, name: cleanName, settings: sanitized, updatedAtMs: Date.now() }
+            : t,
+        );
+      }
+      return [
+        {
+          id: `drwtpl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          tool: drawing.tool,
+          name: cleanName,
+          settings: sanitized,
+          updatedAtMs: Date.now(),
+        },
+        ...prev,
+      ].slice(0, 80);
+    });
+    showToast(`Saved template "${cleanName}"`, 2_200);
+  };
+
+  const handleDeleteDrawingTemplate = (templateId: string) => {
+    setDrawingTemplates((prev) => prev.filter((t) => t.id !== templateId));
+  };
+
+  const handleApplyDefaultDrawingTemplate = (drawing: ChartDrawingObject) => {
+    handleUpdateDrawing({
+      ...drawing,
+      ...getDefaultDrawingStyleForTool(drawing.tool),
+    });
+    showToast('Applied default drawing template', 2_000);
   };
 
   const handleClearSymbolDrawings = () => {
@@ -5799,6 +5894,10 @@ export const MobileApp: React.FC = () => {
     handleSignOut,
     handleUpdateDrawing,
     handleDeleteDrawing,
+    drawingTemplates,
+    handleSaveDrawingTemplate,
+    handleDeleteDrawingTemplate,
+    handleApplyDefaultDrawingTemplate,
     handleClearSymbolDrawings,
     handleClearAllDrawings,
     startDrawingBarDrag,
@@ -6474,7 +6573,7 @@ export const MobileApp: React.FC = () => {
               style={{ width: '100%', height: '100%', touchAction: 'none', contain: 'strict' }}
             />
 
-            {/* Isolated Live Candle Closure Countdown Timer Badge (no seconds, pinned strictly inside Right Price Scale border, paused offline) */}
+            {/* Isolated Desktop-Parity Live Candle Closure Countdown Timer Badge (live seconds, pixel-locked to right-corner price pill, paused offline) */}
             <MobileCandleCountdownBadge
               controller={chartController}
               timeframe={timeframe}
@@ -6484,8 +6583,10 @@ export const MobileApp: React.FC = () => {
               chartType={chartType}
               isOnline={isOnline}
               chartHostRef={chartHostRef}
-              green={P.green}
-              red={P.red}
+              green={chartSettings.bullishColor || P.green}
+              red={chartSettings.bearishColor || P.red}
+              scaleTextSize={chartSettings.scaleTextSize}
+              priceScalePosition={chartSettings.priceScalePosition}
             />
 
             {/* Floating Bottom Arrow to Jump Back to Current Price when Scrolled Far into History */}

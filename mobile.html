@@ -13,6 +13,9 @@
     <meta name="theme-color" content="#0B0F19" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link rel="preconnect" href="https://insiderview-cloud-sync.insiderview-app.workers.dev" crossorigin />
+    <link rel="dns-prefetch" href="https://data-api.binance.vision" />
+    <link rel="dns-prefetch" href="https://fstream.binance.com" />
     <link rel="manifest" href="./manifest.webmanifest" />
     <title>Insiderview · Pro Web & Mobile Terminal</title>
     <style>
@@ -33,10 +36,42 @@
       * {
         box-sizing: border-box;
       }
+      @keyframes ivBootPulse {
+        0%, 100% { opacity: 0.72; transform: scale(0.98); }
+        50% { opacity: 1; transform: scale(1.02); }
+      }
+      .iv-boot-splash {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        background: #0b0f19;
+      }
+      .iv-boot-logo {
+        width: 44px;
+        height: 44px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #2563eb 0%, #38bdf8 100%);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        animation: ivBootPulse 1.4s ease-in-out infinite;
+      }
     </style>
   </head>
   <body>
-    <div id="mobile-root"></div>
+    <div id="mobile-root">
+      <div class="iv-boot-splash" aria-label="Loading Insiderview">
+        <div class="iv-boot-logo">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/mobile/main.tsx"></script>
   </body>
 </html>

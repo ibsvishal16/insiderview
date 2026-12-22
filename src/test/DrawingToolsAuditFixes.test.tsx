@@ -206,4 +206,65 @@ describe('Drawing Tools & Toolbars Audit Fixes', () => {
 
     unmount();
   });
+
+  it('DrawingQuickToolbar shows TradingView-style Templates dropdown to save, 1-click apply, reset default, and delete', () => {
+    useAppStore.setState({ drawingTemplates: [] });
+    const onUpdate = vi.fn();
+    const hrayDrawing: ChartDrawingObject = {
+      id: 'hray-tpl-1',
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
+      tool: 'hray',
+      ...getDefaultDrawingStyleForTool('hray'),
+      color: '#F59E0B',
+      lineWidth: 4,
+      lineStyle: 'dashed',
+      points: [{ timeSec: 1700000000, price: 65184.89 }],
+      createdAtMs: Date.now(),
+    };
+
+    const { unmount } = render(
+      <DrawingQuickToolbar
+        drawing={hrayDrawing}
+        globalLocked={false}
+        onUpdate={onUpdate}
+        onOpenSettings={vi.fn()}
+        onDelete={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Open template dropdown from floating toolbar
+    fireEvent.click(screen.getByTestId('dqt-template-btn'));
+    expect(screen.getByTestId('dqt-template-popover')).toBeInTheDocument();
+
+    // Save current drawing style as "knl"
+    fireEvent.click(screen.getByTestId('dqt-tpl-save-toggle'));
+    fireEvent.change(screen.getByTestId('dqt-tpl-save-input'), { target: { value: 'knl' } });
+    fireEvent.click(screen.getByTestId('dqt-tpl-save-confirm'));
+
+    const saved = useAppStore.getState().drawingTemplates.find((t) => t.name === 'knl');
+    expect(saved).toBeDefined();
+    expect(screen.getByTestId(`dqt-tpl-apply-${saved!.id}`)).toHaveTextContent('knl');
+
+    // 1-click apply saved template directly onto chart drawing
+    fireEvent.click(screen.getByTestId(`dqt-tpl-apply-${saved!.id}`));
+    expect(onUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ color: '#F59E0B', lineWidth: 4, lineStyle: 'dashed' }),
+    );
+    expect(screen.queryByTestId('dqt-template-popover')).not.toBeInTheDocument();
+
+    // Reopen -> Apply default drawing template
+    fireEvent.click(screen.getByTestId('dqt-template-btn'));
+    fireEvent.click(screen.getByTestId('dqt-tpl-apply-default'));
+    expect(onUpdate).toHaveBeenCalledWith(
+      expect.objectContaining({ lineWidth: getDefaultDrawingStyleForTool('hray').lineWidth }),
+    );
+
+    // Reopen -> Delete saved template
+    fireEvent.click(screen.getByTestId('dqt-template-btn'));
+    fireEvent.click(screen.getByTestId(`dqt-tpl-delete-${saved!.id}`));
+    expect(useAppStore.getState().drawingTemplates.find((t) => t.id === saved!.id)).toBeUndefined();
+
+    unmount();
+  });
 });
