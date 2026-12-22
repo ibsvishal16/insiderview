@@ -12,7 +12,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
-import { getForexNyRolloverUtcHour, isForexNySeries } from '../feeds/forex-session-utils';
+import {
+  alignForexMultiHourBucketOpenMs,
+  getForexNyRolloverUtcHour,
+  isForexNySeries,
+} from '../feeds/forex-session-utils';
 import type {
   CandleQueryFilter,
   DepthSnapshotQueryFilter,
@@ -126,6 +130,28 @@ function resolveResampleSessionConfig(
   if (isExnessForex) {
     const shiftSql = buildForexNyShiftCaseSql('open_time_ms');
     const bucketShiftSql = buildForexNyShiftCaseSql('bucket_open_ms');
+    const isForexDailyResetMultiHour =
+      bucketMs > 3_600_000 &&
+      bucketMs < 86_400_000 &&
+      bucketMs % 3_600_000 === 0 &&
+      86_400_000 % bucketMs !== 0;
+
+    if (isForexDailyResetMultiHour) {
+      // Non-24h-dividing Forex multi-hour intervals (e.g. 23h, 5h, 7h) reset at NY 17:00 rollover
+      // (22:00 UTC EST / 21:00 UTC EDT) producing the main bar + remainder bar each NY session day.
+      const nyDayStartSql = `((((open_time_ms + (${shiftSql})) // 86400000) * 86400000) - (${shiftSql}))`;
+      const bucketExprSql = `((${nyDayStartSql}) + (((open_time_ms - (${nyDayStartSql})) // ${bucketMs}) * ${bucketMs}))`;
+      const alignStartMs = (tsMs: number): number => alignForexMultiHourBucketOpenMs(tsMs, bucketMs);
+      const buildIsCompleteSql = (): string => {
+        const nextDayShiftSql = buildForexNyShiftCaseSql('bucket_open_ms + 86400000');
+        const nextNyRolloverSql = `((((bucket_open_ms + (${bucketShiftSql})) // 86400000) + 1) * 86400000 - (${nextDayShiftSql}))`;
+        const bucketCloseSql = `LEAST(bucket_open_ms + ${bucketMs}, ${nextNyRolloverSql})`;
+        const bucketExpectedBarsSql = `GREATEST(1, ((${bucketCloseSql} - bucket_open_ms) // ${sourceStepMs}))`;
+        return `(BOOL_AND(is_complete) AND ${bucketCloseSql} <= ${nowMs} AND MIN(open_time_ms) <= bucket_open_ms AND MAX(open_time_ms) >= (${bucketCloseSql} - ${sourceStepMs}) AND COUNT(*) >= ${bucketExpectedBarsSql})`;
+      };
+      return { bucketExprSql, alignStartMs, buildIsCompleteSql, boundaryPadMs: 3_600_000 };
+    }
+
     const bucketExprSql =
       bucketMs >= 86_400_000
         ? `(((open_time_ms + (${shiftSql})) // 86400000) * 86400000)`
@@ -1232,12 +1258,13 @@ export class DuckDbMarketStore {
 
   /**
    * Vectorized DuckDB resampling from locally stored `1h` bars for multi-hour timeframes
-   * (`2h`, `4h`, `6h`, `8h`, `12h`) so a 2-year `1h` archive serves all higher intraday timeframes in <5ms.
+   * (`2h`..`23h`, e.g. `2h`, `4h`, `6h`, `8h`, `12h`, `23h`) so a 2-year `1h` archive serves
+   * all higher intraday timeframes in <5ms with exact NY-rollover / UTC daily-reset alignment.
    */
   public async resampleCandlesFrom1h(filter: CandleQueryFilter & { tzOffsetMs?: number }): Promise<StoredCandle[]> {
     const tf = filter.timeframe.trim();
     const bucketMs = TIMEFRAME_BUCKET_MS[tf] ?? getTimeframeDurationMs(tf);
-    if (!bucketMs || bucketMs <= 3_600_000 || bucketMs > 43_200_000 || bucketMs % 3_600_000 !== 0) {
+    if (!bucketMs || bucketMs <= 3_600_000 || bucketMs >= 86_400_000 || bucketMs % 3_600_000 !== 0) {
       return [];
     }
 

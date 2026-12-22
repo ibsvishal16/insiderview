@@ -1331,4 +1331,162 @@ describe('Forex Multi-Timeframe Alignment, Weekend Closure & No-Sunday Daily Can
       vi.useRealTimers();
     }
   });
+
+  it('bypasses SWR fast-path when local EURJPY 1h cache is 25h stale, prevents pollCache 3-bar collision on gap-heal, and keeps 23h remainder + live forming bars intact', async () => {
+    vi.useFakeTimers({
+      now: Date.UTC(2026, 11, 22, 8, 55, 36), // Tue 22 Dec 2026 14:25:36 IST
+      shouldAdvanceTime: true,
+    });
+    try {
+      const mon08Utc = Date.UTC(2026, 11, 21, 8, 0, 0); // Mon 21 Dec 13:30 IST (25h stale!)
+      const tue08Utc = Date.UTC(2026, 11, 22, 8, 0, 0); // Tue 22 Dec 13:30 IST (live forming hour!)
+
+      const full1hRows: Array<[number, number, number, number, number, number]> = [];
+      for (let i = 0; i <= 34; i += 1) {
+        const ts = Date.UTC(2026, 11, 20, 22, 0, 0) + i * 3_600_000;
+        const isLive = ts === tue08Utc;
+        full1hRows.push([ts, 172.85, 173.12, 172.526, isLive ? 172.901 : 172.906, 2500]);
+      }
+
+      let duka1hCalls = 0;
+      const adapter = new ExnessRestAdapter({
+        minPollIntervalMs: 180_000,
+        fetchFn: (async (input: RequestInfo | URL) => {
+          const url = new URL(typeof input === 'string' ? input : input.toString());
+          const iv = url.searchParams.get('interval');
+          const reqLimit = Number(url.searchParams.get('limit') || '350');
+          if (iv === '1HOUR') {
+            duka1hCalls += 1;
+            return new Response(JSON.stringify(full1hRows.slice(-reqLimit)), { status: 200 });
+          }
+          if (iv === '1MIN') {
+            return new Response(
+              JSON.stringify([[Date.UTC(2026, 11, 22, 8, 55, 0), 172.906, 172.92, 172.89, 172.901, 45]]),
+              { status: 200 },
+            );
+          }
+          return new Response('[]', { status: 404 });
+        }) as never,
+      });
+
+      // 1. Verify pollCache depth guard: a 3-bar poll must NOT satisfy a subsequent 28-bar gap-heal fetch!
+      const poll3 = await adapter.fetchCandles({
+        instrumentId: 'EXNESS:FOREX:EURJPY',
+        symbol: 'EURJPY',
+        timeframe: '1h',
+        limit: 3,
+      });
+      expect(poll3).toHaveLength(3);
+      const callsAfterPoll3 = duka1hCalls;
+      const bridge28 = await adapter.fetchCandles({
+        instrumentId: 'EXNESS:FOREX:EURJPY',
+        symbol: 'EURJPY',
+        timeframe: '1h',
+        limit: 28,
+      });
+      expect(bridge28).toHaveLength(28);
+      expect(duka1hCalls).toBeGreaterThan(callsAfterPoll3);
+
+      // 2. Seed local storage with 120 EURJPY 1h bars stopping 25 hours ago (Mon 21 Dec 13:30 IST)
+      const stale1h: StoredCandle[] = [];
+      for (let i = 119; i >= 0; i -= 1) {
+        const ts = mon08Utc - i * 3_600_000;
+        stale1h.push(mkCandle(ts, [172.962, 172.966, 172.622, 172.646], '1h', 11163.79, 'EURJPY'));
+      }
+      const storeData: Record<string, StoredCandle[]> = { '1h': stale1h };
+      const fakeStorage = {
+        isStarted: () => true,
+        hotCache: {
+          getRecentCandles: () => null,
+          getQuote: () => null,
+          setQuote: () => {},
+          upsertQuote: () => {},
+          clearSeries: () => true,
+          removeCandleOpenTimes: () => 0,
+        },
+        purgeMisalignedSeriesCandles: async () => 0,
+        getCandles: async (f: { timeframe: string; limit?: number; startTimeMs?: number }) => {
+          let rows = storeData[f.timeframe] ?? [];
+          if (f.startTimeMs) rows = rows.filter((r) => r.openTimeMs >= f.startTimeMs!);
+          return { candles: f.limit ? rows.slice(-f.limit) : rows, source: 'duckdb' as const };
+        },
+        ingestCandles: (bars: StoredCandle[]) => {
+          if (bars.length === 0) return;
+          const tf = bars[0].timeframe;
+          const map = new Map<number, StoredCandle>((storeData[tf] ?? []).map((b) => [b.openTimeMs, b]));
+          for (const b of bars) map.set(b.openTimeMs, b);
+          storeData[tf] = Array.from(map.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+        },
+      } as unknown as StorageEngine;
+
+      const manager = new MarketFeedManager({
+        storage: fakeStorage,
+        adapters: [adapter],
+      });
+
+      const res1h = await manager.getCandles({
+        instrumentId: 'EXNESS:FOREX:EURJPY',
+        symbol: 'EURJPY',
+        timeframe: '1h',
+        limit: 100,
+        staleWhileRevalidate: true,
+      });
+
+      // Must NOT use SWR_CACHE for a 25-hour-stale 1h series! Must return live Tue 22 Dec candles immediately.
+      expect(res1h.perf?.path).toBe('COLD_NETWORK');
+      const tail1h = res1h.candles[res1h.candles.length - 1];
+      expect(tail1h.openTimeMs).toBe(tue08Utc);
+      expect(tail1h.close).toBe(172.901);
+
+      // 3. Verify 23h reconcileForexLocalSlice keeps completed 1h remainder bar AND never overwrites
+      // a live forming 23h bar with stale local 1h bars!
+      const monNyOpen = Date.UTC(2026, 11, 20, 22, 0, 0); // Sun 20 Dec 22:00 UTC (23h bar)
+      const tueRemainder = Date.UTC(2026, 11, 21, 21, 0, 0); // Mon 21 Dec 21:00 UTC (1h remainder bar!)
+      const tueNyOpen = Date.UTC(2026, 11, 21, 22, 0, 0); // Mon 21 Dec 22:00 UTC (active 23h bar)
+      // Put 24 full hours of Mon + ONLY 3 stale hours of Tue into local 1h
+      const partial1h: StoredCandle[] = [];
+      for (let h = 0; h < 27; h += 1) {
+        partial1h.push(mkCandle(monNyOpen + h * 3_600_000, [172.80, 172.95, 172.70, 172.75], '1h', 1000, 'EURJPY'));
+      }
+      storeData['1h'] = partial1h;
+      const live23hSeed: StoredCandle[] = [
+        mkCandle(monNyOpen, [172.50, 173.30, 172.37, 172.97], '23h', 50000, 'EURJPY'),
+        { ...mkCandle(tueNyOpen, [172.906, 173.120, 172.526, 172.901], '23h', 81649.58, 'EURJPY'), isComplete: false },
+      ];
+      storeData['23h'] = live23hSeed;
+
+      const reconciled23h = await (
+        manager as unknown as {
+          reconcileForexLocalSlice: (p: {
+            candles: StoredCandle[];
+            instrumentId: string;
+            symbol: string;
+            timeframe: string;
+            tfMs: number;
+            limit: number;
+            nowForHeal: number;
+          }) => Promise<StoredCandle[]>;
+        }
+      ).reconcileForexLocalSlice({
+        candles: live23hSeed,
+        instrumentId: 'EXNESS:FOREX:EURJPY',
+        symbol: 'EURJPY',
+        timeframe: '23h',
+        tfMs: 23 * 3_600_000,
+        limit: 50,
+        nowForHeal: Date.UTC(2026, 11, 22, 8, 55, 36),
+      });
+
+      // Completed 1h remainder bar MUST be derived & preserved (not dropped by expectedHours=23!)
+      expect(reconciled23h.some((c) => c.openTimeMs === tueRemainder && c.isComplete)).toBe(true);
+      // Live forming 23h bar MUST keep its fresher close 172.901 & range instead of regressing to stale 1h close 172.75!
+      const live23hOut = reconciled23h.find((c) => c.openTimeMs === tueNyOpen);
+      expect(live23hOut).toBeDefined();
+      expect(live23hOut!.close).toBe(172.901);
+      expect(live23hOut!.high).toBe(173.12);
+      expect(live23hOut!.low).toBe(172.526);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

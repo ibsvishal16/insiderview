@@ -1647,10 +1647,9 @@ export class MarketFeedManager {
         }
 
         if (deduped1h.size > 0) {
-          const expectedHoursPerBucket = Math.max(1, Math.round(tfMs / 3_600_000));
           const buckets = new Map<
             number,
-            { candle: StoredCandle; hourCount: number; minHourMs: number; closeMs: number }
+            { candle: StoredCandle; hourCount: number; minHourMs: number; maxHourMs: number; closeMs: number }
           >();
           for (const h of Array.from(deduped1h.values()).sort((a, b) => a.openTimeMs - b.openTimeMs)) {
             const bucketOpen = alignForexMultiHourBucketOpenMs(h.openTimeMs, tfMs);
@@ -1668,6 +1667,7 @@ export class MarketFeedManager {
                 },
                 hourCount: 1,
                 minHourMs: h.openTimeMs,
+                maxHourMs: h.openTimeMs,
                 closeMs: bucketCloseMs,
               });
             } else {
@@ -1691,16 +1691,30 @@ export class MarketFeedManager {
               if (h.openTimeMs < existing.minHourMs) {
                 existing.minHourMs = h.openTimeMs;
               }
+              if (h.openTimeMs > existing.maxHourMs) {
+                existing.maxHourMs = h.openTimeMs;
+              }
+            }
+          }
+          const maxHourByBucketOpen = new Map<number, number>();
+          const eligibleDerived: StoredCandle[] = [];
+          for (const b of buckets.values()) {
+            // Respect NY-rollover remainder buckets (e.g. 23h -> 23h main bar + 1h remainder bar)
+            // instead of applying a flat 23-hour threshold that dropped every completed 1h remainder bar!
+            const bucketExpectedHours = Math.max(
+              1,
+              Math.round((b.closeMs - b.candle.openTimeMs) / 3_600_000),
+            );
+            if (
+              b.hourCount >= bucketExpectedHours ||
+              (b.closeMs > nowForHeal && b.minHourMs === b.candle.openTimeMs)
+            ) {
+              eligibleDerived.push(b.candle);
+              maxHourByBucketOpen.set(b.candle.openTimeMs, b.maxHourMs);
             }
           }
           const completeDerived = sanitizeForexSeriesCandles(
-            Array.from(buckets.values())
-              .filter(
-                (b) =>
-                  b.hourCount >= expectedHoursPerBucket ||
-                  (b.closeMs > nowForHeal && b.minHourMs === b.candle.openTimeMs),
-              )
-              .map((b) => b.candle),
+            eligibleDerived,
             timeframe,
             tfMs,
             symbol,
@@ -1720,10 +1734,11 @@ export class MarketFeedManager {
             for (const d of completeDerived) {
               const dClose = getForexMultiHourBucketCloseMs(d.openTimeMs, tfMs);
               for (const [existingKey, existingBar] of mergedMap.entries()) {
+                const existingClose = getForexMultiHourBucketCloseMs(existingBar.openTimeMs, tfMs);
                 if (
                   existingKey !== d.openTimeMs &&
                   existingBar.openTimeMs < dClose &&
-                  existingBar.openTimeMs + tfMs > d.openTimeMs
+                  existingClose > d.openTimeMs
                 ) {
                   mergedMap.delete(existingKey);
                   purgedOverlapTimes.push(existingKey);
@@ -1731,17 +1746,41 @@ export class MarketFeedManager {
                 }
               }
               const prev = mergedMap.get(d.openTimeMs);
+              // Never overwrite a live forming multi-hour candle with a stale local 1h aggregate
+              // whose latest hourly bar lags behind the current active hour!
+              const derivedMaxHourMs = maxHourByBucketOpen.get(d.openTimeMs) ?? 0;
+              const isStaleFormingDerived =
+                !d.isComplete &&
+                prev !== undefined &&
+                derivedMaxHourMs < currentHourOpenMs - 3_600_000;
+              const nextBar: StoredCandle = isStaleFormingDerived
+                ? {
+                    ...prev,
+                    high: Math.max(prev.high, d.high),
+                    low: Math.min(prev.low, d.low),
+                    volume: Math.max(prev.volume, d.volume),
+                  }
+                : !d.isComplete && prev !== undefined && (prev.updatedAtMs || 0) > (d.updatedAtMs || 0)
+                  ? {
+                      ...d,
+                      high: Math.max(prev.high, d.high),
+                      low: Math.min(prev.low, d.low),
+                      close: prev.close,
+                      volume: Math.max(prev.volume, d.volume),
+                      updatedAtMs: prev.updatedAtMs,
+                    }
+                  : d;
               if (
                 !prev ||
-                prev.open !== d.open ||
-                prev.high !== d.high ||
-                prev.low !== d.low ||
-                prev.close !== d.close ||
-                prev.isComplete !== d.isComplete
+                prev.open !== nextBar.open ||
+                prev.high !== nextBar.high ||
+                prev.low !== nextBar.low ||
+                prev.close !== nextBar.close ||
+                prev.isComplete !== nextBar.isComplete
               ) {
-                toPersist.push(d);
+                toPersist.push(nextBar);
               }
-              mergedMap.set(d.openTimeMs, d);
+              mergedMap.set(nextBar.openTimeMs, nextBar);
               applied = true;
             }
             if (purgedOverlapTimes.length > 0) {
@@ -2457,12 +2496,26 @@ export class MarketFeedManager {
         });
       };
 
+      // SWR fast-path is only safe for WARM, continuous, on-grid caches (<= ~3 bars behind);
+      // never flash a 24h-stale or gapped cache immediately and risk silent background 429 stalls!
+      const swrMaxStaleLagMs =
+        tfMs > 0
+          ? Math.min(Math.max(tfMs * 3, 10 * 60_000), 3 * 86_400_000)
+          : 10 * 60_000;
+      const localTailLagMs =
+        latestLocalMs > 0 ? Math.max(0, effectiveNowMs - latestLocalMs) : Infinity;
+      const isWarmForSwr =
+        !initialClean.hadOffGrid &&
+        !weekdayGap.hasGap &&
+        localTailLagMs <= swrMaxStaleLagMs;
+
       const canUseSwrFastPath =
         isUnbounded &&
         !isOlderPagination &&
         !params.forceRefresh &&
         params.staleWhileRevalidate !== false &&
         !isInsufficient &&
+        isWarmForSwr &&
         local.candles.length > 0;
 
       if (canUseSwrFastPath) {
@@ -3454,6 +3507,7 @@ export class MarketFeedManager {
                           symbol: entry.symbol,
                           timeframe: entry.timeframe,
                           limit: bridgeBars,
+                          forceRefresh: true,
                         });
                   if (healed.length > candles.length) {
                     candles = healed;

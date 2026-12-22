@@ -553,6 +553,9 @@ export class ForexBootstrapSyncService {
       const cp = this.state.symbols[targetSym];
       this.currentSymbol = targetSym;
 
+      const startedHourlyFromFresh = !cp.hourlyDone && cp.hourlyCursorMs === null;
+      const startedBidAskFromFresh = !cp.bidAskDone && cp.bidAskCursorMs === null;
+
       let stalledOnSymbol = false;
       if (!cp.hourlyDone) {
         this.stage = 'hourly_2y';
@@ -585,7 +588,32 @@ export class ForexBootstrapSyncService {
 
       this.deferredUntilMs.delete(targetSym);
       if (cp.dailyDone && cp.hourlyDone && cp.bidAskDone && !cp.lastDeltaSyncedAtMs) {
-        cp.lastDeltaSyncedAtMs = this.state.anchorNowMs;
+        const completedNowMs = Date.now();
+        const anchorLagMs = completedNowMs - this.state.anchorNowMs;
+        if (anchorLagMs >= this.minDeltaGapMs) {
+          // If bootstrap spanned multiple sessions/days, catch up any series whose head started
+          // back at yesterday's anchorNowMs immediately instead of leaving 24h+ stale gaps until Stage 4!
+          let catchUpOk = true;
+          if (anchorLagMs >= 12 * 3_600_000) {
+            const ok1d = await this.syncOhlcDeltaRange(targetSym, '1D', cp, this.state.anchorNowMs, completedNowMs);
+            if (!ok1d) catchUpOk = false;
+            if (this.stopped || this.state.paused) return;
+          }
+          if (!startedHourlyFromFresh && anchorLagMs >= 3_600_000) {
+            const ok1h = await this.syncOhlcDeltaRange(targetSym, '1h', cp, this.state.anchorNowMs, completedNowMs);
+            if (!ok1h) catchUpOk = false;
+            if (this.stopped || this.state.paused) return;
+          }
+          if (!startedBidAskFromFresh) {
+            const bidAskSinceMs = Math.max(this.state.anchorNowMs, completedNowMs - this.bidAskLookbackMs);
+            const ok1m = await this.syncBidAskDeltaRange(targetSym, cp, bidAskSinceMs, completedNowMs);
+            if (!ok1m) catchUpOk = false;
+            if (this.stopped || this.state.paused) return;
+          }
+          cp.lastDeltaSyncedAtMs = catchUpOk ? completedNowMs : this.state.anchorNowMs;
+        } else {
+          cp.lastDeltaSyncedAtMs = Math.max(this.state.anchorNowMs, completedNowMs);
+        }
         this.persistState(true);
       }
     }
@@ -800,10 +828,13 @@ export class ForexBootstrapSyncService {
     cp: ForexSymbolCheckpoint,
     targetStartMs: number,
   ): Promise<boolean> {
+    // Always start fresh series from current wall-clock time (never yesterday's stale anchorNowMs!)
+    // so multi-day bootstrap syncs never populate DuckDB with 24h+ stale tails.
+    const freshAnchorMs = Math.max(this.state.anchorNowMs, Date.now());
     let cursorEndMs =
       timeframe === '1D'
-        ? (cp.dailyCursorMs ?? this.state.anchorNowMs)
-        : (cp.hourlyCursorMs ?? this.state.anchorNowMs);
+        ? (cp.dailyCursorMs ?? freshAnchorMs)
+        : (cp.hourlyCursorMs ?? freshAnchorMs);
     let consecutiveErrors = 0;
     let consecutiveEmpty = 0;
     let consecutive429s = 0;
@@ -900,7 +931,8 @@ export class ForexBootstrapSyncService {
     cp: ForexSymbolCheckpoint,
     targetStartMs: number,
   ): Promise<boolean> {
-    let cursorEndMs = cp.bidAskCursorMs ?? this.state.anchorNowMs;
+    const freshAnchorMs = Math.max(this.state.anchorNowMs, Date.now());
+    let cursorEndMs = cp.bidAskCursorMs ?? freshAnchorMs;
     let consecutiveErrors = 0;
     let consecutiveEmpty = 0;
     let consecutive429s = 0;

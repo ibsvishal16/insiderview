@@ -477,4 +477,208 @@ describe('Forex Candle Series Continuity & Cache Invalidation', () => {
       }
     }
   });
+
+  it('anchors fresh Day-2 ForexBootstrapSync series to current Date.now() (not yesterday anchorNowMs), resamples Forex 23h in DuckDB with NY rollover + 1h remainder, and blocks stale peekSwrSeriesWindow cache poisoning', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'iv-forex-day2-'));
+    const storage = new StorageEngine({ baseDir: tmpDir, enableBootBackup: false, enableTickJournal: false });
+    await storage.start();
+
+    try {
+      const nowMs = Date.now();
+      const yesterdayAnchorMs = nowMs - 25 * 3_600_000;
+
+      // 1. Seed SQLite checkpoint as if bootstrap started 25 hours ago (dailyDone=true, hourly/bidAsk not yet started)
+      storage.appStore.saveSetting(
+        'forex_bootstrap_sync_v1',
+        {
+          version: 1,
+          paused: false,
+          anchorNowMs: yesterdayAnchorMs,
+          symbols: {
+            EURJPY: {
+              dailyCursorMs: yesterdayAnchorMs - 730 * 86_400_000,
+              dailyDone: true,
+              hourlyCursorMs: null,
+              hourlyDone: false,
+              bidAskCursorMs: null,
+              bidAskDone: false,
+              lastDeltaSyncedAtMs: null,
+              barsDownloaded: 500,
+              updatedAtMs: yesterdayAnchorMs,
+            },
+          },
+        },
+        'sync',
+      );
+
+      let firstHourlyEndMs = 0;
+      let firstBidAskEndMs = 0;
+      const mockAdapter = {
+        getDukascopyRateLimitRemainingMs: () => 0,
+        fetchBackgroundOhlcChunk: async (p: { symbol: string; timeframe: '1D' | '1h' | '1m'; endTimeMs: number }) => {
+          if (p.timeframe === '1h' && firstHourlyEndMs === 0) {
+            firstHourlyEndMs = p.endTimeMs;
+          }
+          return [
+            {
+              instrumentId: `EXNESS:FOREX:${p.symbol}`,
+              symbol: p.symbol,
+              provider: 'EXNESS_API',
+              productType: 'FOREX',
+              timeframe: p.timeframe,
+              openTimeMs: p.endTimeMs - 800 * 86_400_000,
+              open: 172.9,
+              high: 173.1,
+              low: 172.5,
+              close: 172.901,
+              volume: 100,
+              isComplete: true,
+              source: 'dukascopy_ecn',
+              updatedAtMs: Date.now(),
+            },
+          ];
+        },
+        fetchBackgroundBidAsk1mChunk: async (p: { symbol: string; endTimeMs: number }) => {
+          if (firstBidAskEndMs === 0) {
+            firstBidAskEndMs = p.endTimeMs;
+          }
+          return [
+            {
+              instrumentId: `EXNESS:FOREX:${p.symbol}`,
+              symbol: p.symbol,
+              provider: 'EXNESS_API',
+              productType: 'FOREX',
+              timeframe: '1m',
+              openTimeMs: p.endTimeMs - 35 * 86_400_000,
+              open: 172.9,
+              high: 172.92,
+              low: 172.88,
+              close: 172.901,
+              volume: 20,
+              buyVolume: 10,
+              sellVolume: 10,
+              isComplete: true,
+              source: 'dukascopy_ecn_bidask',
+              updatedAtMs: Date.now(),
+            },
+          ];
+        },
+      } as unknown as ExnessRestAdapter;
+
+      const sync = new ForexBootstrapSyncService({
+        storage,
+        exnessAdapter: mockAdapter,
+        symbols: ['EURJPY'],
+        chunkDelayMs: 0,
+        startupDelayMs: 0,
+      });
+      sync.start();
+      await sync.waitUntilIdle();
+      sync.stop();
+
+      // Newly started hourly & 1m series MUST anchor to current nowMs (within 60s), NOT 25h-old yesterdayAnchorMs!
+      expect(firstHourlyEndMs).toBeGreaterThanOrEqual(nowMs - 5_000);
+      expect(firstBidAskEndMs).toBeGreaterThanOrEqual(nowMs - 5_000);
+
+      // 2. Verify DuckDB SQL 1h -> 23h resampling aligns Forex NY 17:00 rollover (23h + 1h remainder bars, both complete)
+      const nyDay1 = Date.UTC(2026, 11, 20, 22, 0, 0); // Sun 20 Dec 22:00 UTC (EST)
+      const nyDay1Rem = Date.UTC(2026, 11, 21, 21, 0, 0); // Mon 21 Dec 21:00 UTC (1h remainder)
+      const nyDay2 = Date.UTC(2026, 11, 21, 22, 0, 0); // Mon 21 Dec 22:00 UTC (next NY day)
+      const nyDay2Rem = Date.UTC(2026, 11, 22, 21, 0, 0); // Tue 22 Dec 21:00 UTC (1h remainder)
+      const hourlyBars = [];
+      for (let h = 0; h < 48; h += 1) {
+        hourlyBars.push({
+          instrumentId: 'EXNESS:FOREX:EURJPY',
+          symbol: 'EURJPY',
+          provider: 'EXNESS_API',
+          productType: 'FOREX',
+          timeframe: '1h',
+          openTimeMs: nyDay1 + h * 3_600_000,
+          open: 172.5 + h * 0.01,
+          high: 172.6 + h * 0.01,
+          low: 172.4 + h * 0.01,
+          close: 172.55 + h * 0.01,
+          volume: 100,
+          buyVolume: 50,
+          sellVolume: 50,
+          tradeCount: 10,
+          isComplete: true,
+          source: 'dukascopy_ecn',
+          updatedAtMs: Date.UTC(2026, 11, 23, 0, 0, 0),
+        });
+      }
+      await storage.marketStore.upsertCandlesBatch(hourlyBars);
+      const resampled23h = await storage.marketStore.resampleCandlesFrom1h({
+        instrumentId: 'EXNESS:FOREX:EURJPY',
+        symbol: 'EURJPY',
+        timeframe: '23h',
+        startTimeMs: nyDay1,
+        endTimeMs: nyDay2Rem,
+        limit: 20,
+      });
+      expect(resampled23h.map((c) => c.openTimeMs)).toEqual([nyDay1, nyDay1Rem, nyDay2, nyDay2Rem]);
+      expect(resampled23h.map((c) => c.volume)).toEqual([2300, 100, 2300, 100]);
+
+      // 3. Verify HistoricalDataManager.peekSwrSeriesWindow rejects 25h-stale Forex series
+      // and does NOT touch lastAccessedAtMs to block loadInitialWindow revalidation!
+      const hdm = new HistoricalDataManager();
+      const staleNow = Date.UTC(2026, 11, 22, 8, 55, 0); // Tue 22 Dec 14:25 IST (market open)
+      vi.useFakeTimers({ now: staleNow });
+      try {
+        const staleBars: CanonicalCandle[] = Array.from({ length: 25 }, (_, i) =>
+          makeFxCandle(staleNow - (49 - i) * 3_600_000, '1h'),
+        ).map((c) => ({ ...c, instrumentId: 'EXNESS:FOREX:EURJPY', symbol: 'EURJPY' }));
+        const freshBars: CanonicalCandle[] = Array.from({ length: 25 }, (_, i) =>
+          makeFxCandle(staleNow - (24 - i) * 3_600_000, '1h'),
+        ).map((c) => ({ ...c, instrumentId: 'EXNESS:FOREX:EURJPY', symbol: 'EURJPY', close: 172.901 }));
+
+        const fetchSpy = vi
+          .spyOn(backendClient, 'fetchCandles')
+          .mockResolvedValueOnce({
+            instrumentId: 'EXNESS:FOREX:EURJPY',
+            symbol: 'EURJPY',
+            timeframe: '1h',
+            count: staleBars.length,
+            candles: staleBars,
+            gaps: [],
+            hasMoreBefore: false,
+          })
+          .mockResolvedValueOnce({
+            instrumentId: 'EXNESS:FOREX:EURJPY',
+            symbol: 'EURJPY',
+            timeframe: '1h',
+            count: freshBars.length,
+            candles: freshBars,
+            gaps: [],
+            hasMoreBefore: false,
+          });
+
+        await hdm.loadInitialWindow({
+          instrumentId: 'EXNESS:FOREX:EURJPY',
+          symbol: 'EURJPY',
+          timeframe: '1h',
+        });
+
+        // 25h-stale Forex window must NOT be returned by peekSwrSeriesWindow
+        expect(hdm.peekSwrSeriesWindow('EXNESS:FOREX:EURJPY', '1h')).toBeNull();
+        // Subsequent loadInitialWindow MUST call backend (not serve stale window as "recently accessed")
+        const reloaded = await hdm.loadInitialWindow({
+          instrumentId: 'EXNESS:FOREX:EURJPY',
+          symbol: 'EURJPY',
+          timeframe: '1h',
+        });
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(reloaded.candles[reloaded.candles.length - 1].close).toBe(172.901);
+      } finally {
+        vi.useRealTimers();
+      }
+    } finally {
+      await storage.stop();
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Ignore tmp cleanup lock
+      }
+    }
+  });
 });

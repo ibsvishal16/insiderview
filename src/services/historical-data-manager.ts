@@ -224,8 +224,9 @@ export class HistoricalDataManager {
 
   /**
    * Stale-While-Revalidate non-destructive read for instant timeframe switching.
-   * Returns continuous cached candles even if older than 60s so UI renders in 0ms
-   * while MarketFeedManager refreshes the tail in the background.
+   * Returns continuous warm cached candles so UI renders in 0ms while MarketFeedManager
+   * refreshes the tail in the background — without resetting `lastAccessedAtMs` (so
+   * `loadInitialWindow` always revalidates stale series) and never flashing multi-bar stale tails.
    */
   public peekSwrSeriesWindow(
     instrumentIdOrSymbol: string,
@@ -241,7 +242,19 @@ export class HistoricalDataManager {
       entry.gaps,
     );
     if (!isContinuous) return null;
-    this.touchSeries(key, entry);
+    const tfSec = getNominalTimeframeDurationSec(timeframe) ?? 60;
+    const tfMs = tfSec * 1000;
+    const nowMs = Date.now();
+    const latestCandleMs = entry.candles[entry.candles.length - 1].openTimeMs;
+    const isForex =
+      instrumentIdOrSymbol.toUpperCase().startsWith('EXNESS') ||
+      instrumentIdOrSymbol.toUpperCase().includes('FOREX');
+    const isClosedForex =
+      isForex && isForexMarketClosedAt(nowMs, latestCandleMs, instrumentIdOrSymbol);
+    const maxSwrLagMs = Math.min(Math.max(3 * tfMs, 10 * 60_000), 3 * 86_400_000);
+    if (latestCandleMs > 0 && !isClosedForex && nowMs - latestCandleMs > maxSwrLagMs) {
+      return null;
+    }
     return entry;
   }
 
@@ -653,12 +666,18 @@ export class HistoricalDataManager {
         const latestCandleMs =
           existing.candles[existing.candles.length - 1].openTimeMs;
         const isForex = identity.startsWith('EXNESS') || identity.includes('FOREX');
-        const isRecentlyAccessed = nowMs - existing.lastAccessedAtMs < 60_000;
+        const isClosedForex = isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identity);
+        const maxForexStaleLagMs = Math.min(Math.max(3 * tfMs, 10 * 60_000), 3 * 86_400_000);
+        const isSeverelyStaleForex =
+          isForex &&
+          latestCandleMs > 0 &&
+          !isClosedForex &&
+          nowMs - latestCandleMs > maxForexStaleLagMs;
+        const isRecentlyAccessed = nowMs - existing.lastAccessedAtMs < 60_000 && !isSeverelyStaleForex;
         const isFresh =
           isRecentlyAccessed ||
           (latestCandleMs > 0 &&
-            (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
-              (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identity))));
+            (latestCandleMs >= nowMs - (2 * tfMs + 60_000) || isClosedForex));
         const isContinuous = isCandleSeriesContinuous(
           existing.candles,
           params.timeframe,
@@ -823,10 +842,25 @@ export class HistoricalDataManager {
         liveCandle,
         isLoadingMore: false,
         lastError: resp.error ?? null,
-        lastAccessedAtMs: Date.now(),
+        lastAccessedAtMs: resp.error ? 0 : Date.now(),
       };
-      this.touchSeries(key, entry);
-      this.evictInactiveSeriesIfNeeded(key);
+      // If a low-priority idle prewarm received a severely stale Forex series (e.g. skipped under 429),
+      // do not pollute the active RAM seriesMap with stale candles.
+      const respTfMs = (getNominalTimeframeDurationSec(params.timeframe) ?? 60) * 1000;
+      const respIsForex = identity.startsWith('EXNESS') || identity.includes('FOREX');
+      const respTailMs = sorted.length > 0 ? sorted[sorted.length - 1].openTimeMs : 0;
+      const respNowMs = Date.now();
+      const skipStalePrewarmCache =
+        params.priority === 'low' &&
+        respIsForex &&
+        respTailMs > 0 &&
+        !isForexMarketClosedAt(respNowMs, respTailMs, identity) &&
+        respNowMs - respTailMs > Math.min(Math.max(3 * respTfMs, 10 * 60_000), 3 * 86_400_000);
+      if (!skipStalePrewarmCache) {
+        this.seriesMap.delete(key);
+        this.seriesMap.set(key, entry);
+        this.evictInactiveSeriesIfNeeded(key);
+      }
 
       return {
         candles: entry.candles,

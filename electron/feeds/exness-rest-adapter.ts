@@ -939,6 +939,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       const staleMissingTodayDaily = expectedDailyOpenMs > 0 && cachedLastOpenMs < expectedDailyOpenMs;
       const cacheFresh =
         cached &&
+        cached.candles.length >= limit &&
         !staleMissingTodayDaily &&
         ((effectivePollTtlMs > 0 && nowPollMs - cached.fetchedAtMs < effectivePollTtlMs) ||
           (isDukaRateLimited && nowPollMs - cached.fetchedAtMs < 30 * 60_000));
@@ -2347,7 +2348,12 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     }
 
     // Overlay real-time Swissquote BBO onto the live forming candle so live price has 0-second latency
-    if (isLivePoll && def.swissquotePair && finalCandles.length > 0) {
+    // on both live polls AND initial unbounded chart loads (keeps 1h / 4h / 23h / 1D closes in exact sync).
+    if (
+      (isLivePoll || (!this.hasCustomFetchFn && isUnboundedRange)) &&
+      def.swissquotePair &&
+      finalCandles.length > 0
+    ) {
       const ticked = await this.tryTickWithSwissquote(target, def, plan, req.timeframe, finalCandles);
       if (ticked && ticked.length > 0) {
         finalCandles = ticked.slice(-limit);
