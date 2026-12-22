@@ -7,7 +7,9 @@ import {
   type MobilePalette,
 } from '../MobileScreens';
 import { MobileDrawingSettingsModal } from '../MobileSettingsModals';
+import { MobileDrawingOverlay } from '../MobileDrawingOverlay';
 import { MobileCandleCountdownBadge } from '../app/mobileAppConstants';
+import { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { PriceScaleModel } from '../../tv-engine/price-scale';
 import { MobileOptionStrikeSheet } from '../MobileOptionStrikeSheet';
 import { MobileBrokerConnectModal } from '../MobileBrokerConnectModal';
@@ -494,5 +496,60 @@ describe('Mobile UI Polish Audit — Swipe Physics, Sparklines & Theme Contrast'
     fireEvent.click(screen.getByTestId('mobile-drawing-width-3'));
     expect(onUpdate).toHaveBeenCalledWith(expect.objectContaining({ lineWidth: 3 }));
     expect(screen.queryByTestId('mobile-drawing-settings-width-dropdown')).not.toBeInTheDocument();
+  });
+
+  it('includes weekday (Mon/Tue/etc.) on Mobile vertical line bottom time-axis badge', () => {
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 390, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 500, configurable: true });
+    const ctrl = new CandlestickChartController({ container: host });
+    const monSec = Math.floor(Date.UTC(2026, 11, 21, 7, 0, 0) / 1000);
+    const tueSec = Math.floor(Date.UTC(2026, 11, 22, 3, 30, 0) / 1000);
+
+    expect(ctrl.formatChartAxisTimestamp(monSec, '1h')).toBe('Mon 21 Dec 07:00');
+    expect(ctrl.formatChartAxisTimestamp(tueSec, '23h')).toBe('Tue 22 Dec 03:30');
+    expect(ctrl.formatChartAxisTimestamp(tueSec, '1D')).toBe("Tue 22 Dec '26");
+    ctrl.destroy();
+
+    const fakeCtrl = {
+      getPlotAreaBounds: () => ({ left: 0, top: 0, width: 336, height: 420 }),
+      timeToCoordinate: () => 180,
+      priceToCoordinate: () => 200,
+      pointToCoordinate: () => ({ x: 180, y: 200 }),
+      subscribeAfterPaint: () => () => {},
+      subscribeVisibleRangeChange: () => () => {},
+      formatChartAxisTimestamp: (ts: number, tf?: string) =>
+        tf === '1D' ? "Tue 22 Dec '26" : `Tue 22 Dec ${ts > 0 ? '03:30' : '00:00'}`,
+    } as unknown as CandlestickChartController;
+
+    const { container } = render(
+      <MobileDrawingOverlay
+        controller={fakeCtrl}
+        instrumentId={TEST_SYMBOLS[0].id}
+        symbol={TEST_SYMBOLS[0].symbol}
+        timeframe="23h"
+        pricePrecision={2}
+        activeTool="cursor"
+        selectedDrawingId={null}
+        drawings={[
+          {
+            id: 'vline-weekday-1',
+            instrumentId: TEST_SYMBOLS[0].id,
+            tool: 'vline',
+            points: [{ timeSec: tueSec, price: 45000 }],
+            color: '#2962FF',
+            lineWidth: 2,
+            lineStyle: 'solid',
+            createdAtMs: tueSec * 1000,
+          },
+        ]}
+        onAddDrawing={vi.fn()}
+        onUpdateDrawing={vi.fn()}
+        onSelectDrawing={vi.fn()}
+        onOpenDrawingSettings={vi.fn()}
+      />,
+    );
+
+    expect(container.textContent).toContain('Tue 22 Dec 03:30');
   });
 });

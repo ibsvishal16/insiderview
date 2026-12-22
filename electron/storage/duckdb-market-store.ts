@@ -150,6 +150,28 @@ function resolveResampleSessionConfig(
   }
 
   const offsetMs = hasCustomOffset ? Math.trunc(customTzOffsetMs!) : 0;
+  const isUtcDailyResetMultiHour =
+    offsetMs === 0 &&
+    bucketMs > 3_600_000 &&
+    bucketMs < 86_400_000 &&
+    bucketMs % 3_600_000 === 0 &&
+    86_400_000 % bucketMs !== 0;
+
+  if (isUtcDailyResetMultiHour) {
+    const bucketExprSql =
+      `(((open_time_ms // 86400000) * 86400000) + (((open_time_ms - ((open_time_ms // 86400000) * 86400000)) // ${bucketMs}) * ${bucketMs}))`;
+    const alignStartMs = (tsMs: number): number => {
+      const utcDayStartMs = Math.floor(tsMs / 86_400_000) * 86_400_000;
+      return utcDayStartMs + Math.floor((tsMs - utcDayStartMs) / bucketMs) * bucketMs;
+    };
+    const buildIsCompleteSql = (): string => {
+      const bucketCloseSql = `LEAST(bucket_open_ms + ${bucketMs}, ((bucket_open_ms // 86400000) + 1) * 86400000)`;
+      const bucketExpectedBarsSql = `GREATEST(1, ((${bucketCloseSql} - bucket_open_ms) // ${sourceStepMs}))`;
+      return `(BOOL_AND(is_complete) AND ${bucketCloseSql} <= ${nowMs} AND MIN(open_time_ms) <= bucket_open_ms AND MAX(open_time_ms) >= (${bucketCloseSql} - ${sourceStepMs}) AND COUNT(*) >= ${bucketExpectedBarsSql})`;
+    };
+    return { bucketExprSql, alignStartMs, buildIsCompleteSql, boundaryPadMs: 0 };
+  }
+
   const bucketExprSql =
     offsetMs === 0
       ? `((open_time_ms // ${bucketMs}) * ${bucketMs})`

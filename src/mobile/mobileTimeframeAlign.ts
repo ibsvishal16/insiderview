@@ -478,6 +478,10 @@ export function alignMobileCandleBucketOpenMs(
     const spanMs = weekCount * 604_800_000;
     return Math.floor((tsMs - MONDAY_EPOCH_MS) / spanMs) * spanMs + MONDAY_EPOCH_MS;
   }
+  if (isMultiHourSubDaily) {
+    const utcDayStartMs = Math.floor(tsMs / 86_400_000) * 86_400_000;
+    return utcDayStartMs + Math.floor((tsMs - utcDayStartMs) / tfMs) * tfMs;
+  }
   return Math.floor(tsMs / tfMs) * tfMs;
 }
 
@@ -544,6 +548,10 @@ export function getMobileCandleCloseTimeMs(
       return sessionCloseUtcMs;
     }
     return Math.min(bucketOpenMs + tfMs, sessionCloseUtcMs > bucketOpenMs ? sessionCloseUtcMs : bucketOpenMs + tfMs);
+  }
+  if (kind === 'CRYPTO_UTC' && isMultiHourSubDaily && 86_400_000 % tfMs !== 0) {
+    const nextUtcDayStartMs = Math.floor(bucketOpenMs / 86_400_000) * 86_400_000 + 86_400_000;
+    return Math.min(bucketOpenMs + tfMs, nextUtcDayStartMs);
   }
   return bucketOpenMs + tfMs;
 }

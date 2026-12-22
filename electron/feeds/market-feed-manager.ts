@@ -2062,9 +2062,17 @@ export class MarketFeedManager {
         return { candles: workingCandles, hadOffGrid: droppedMixedSource, purgedOpenTimes };
       }
       if (!isForexCleanupSeries && isCustomIntradayTf) {
-        // For non-Exness custom intraday timeframes (e.g. 20m, 3h), strip any legacy off-grid 1m rows
-        // saved by older versions instead of merging them with real resampled bars.
-        const onGrid = workingCandles.filter((c) => c.openTimeMs % tfMs === 0);
+        // For non-Exness custom intraday timeframes (e.g. 20m, 3h, 23h), validate against the canonical
+        // UTC bucket grid (including 00:00 UTC daily-reset multi-hour bars) and purge any stale off-grid rows.
+        const onGrid: StoredCandle[] = [];
+        for (const c of workingCandles) {
+          const expectedOpen = alignTimeframeBucketOpenMs(c.openTimeMs, params.timeframe, tfMs, 0, 'UTC');
+          if (expectedOpen === c.openTimeMs) {
+            onGrid.push(c);
+          } else {
+            purgedOpenTimes.push(c.openTimeMs);
+          }
+        }
         return {
           candles: onGrid,
           hadOffGrid: onGrid.length < workingCandles.length || droppedMixedSource,
@@ -2102,7 +2110,25 @@ export class MarketFeedManager {
         };
       }
 
-      const alignExnessOpenMs = (tsMs: number): number => Math.floor(tsMs / tfMs) * tfMs;
+      const isUtcNon24MultiHour =
+        tfMs > 3_600_000 && tfMs < 86_400_000 && tfMs % 3_600_000 === 0 && 86_400_000 % tfMs !== 0;
+      const alignExnessOpenMs = (tsMs: number): number =>
+        alignTimeframeBucketOpenMs(tsMs, params.timeframe, tfMs, 0, 'UTC');
+      if (isUtcNon24MultiHour) {
+        const onGridUtc: StoredCandle[] = [];
+        for (const c of workingCandles) {
+          if (alignExnessOpenMs(c.openTimeMs) === c.openTimeMs) {
+            onGridUtc.push(c);
+          } else {
+            purgedOpenTimes.push(c.openTimeMs);
+          }
+        }
+        return {
+          candles: onGridUtc.sort((a, b) => a.openTimeMs - b.openTimeMs),
+          hadOffGrid: droppedMixedSource || purgedOpenTimes.length > 0,
+          purgedOpenTimes,
+        };
+      }
       let hadOffGrid = droppedMixedSource;
       const orderedCandles = [...workingCandles].sort(
         (a, b) => a.openTimeMs - b.openTimeMs || (a.updatedAtMs || 0) - (b.updatedAtMs || 0),

@@ -157,6 +157,18 @@ export function alignTimeframeBucketOpenMs(
     return openUtc - Math.ceil((openUtc - openTimeMs) / step) * step;
   }
 
+  if (
+    effectiveMode === 'UTC' &&
+    bucketMs > 3_600_000 &&
+    bucketMs < 86_400_000 &&
+    bucketMs % 3_600_000 === 0
+  ) {
+    // TradingView Crypto standard: anchor sub-daily multi-hour bars (2h..23h) to 00:00 UTC daily open
+    // (identical for 24h divisors like 2h/3h/4h/6h/8h/12h; produces exact daily reset + remainder bar for 5h/7h/23h).
+    const utcDayStartMs = Math.floor(openTimeMs / 86_400_000) * 86_400_000;
+    return utcDayStartMs + Math.floor((openTimeMs - utcDayStartMs) / bucketMs) * bucketMs;
+  }
+
   return Math.floor(openTimeMs / Math.max(1, bucketMs)) * Math.max(1, bucketMs);
 }
 
@@ -182,6 +194,16 @@ export function computeTimeframeBucketCloseMs(
     bucketMs % 3_600_000 === 0
   ) {
     return getForexMultiHourBucketCloseMs(bucketOpenMs, bucketMs) - 1;
+  }
+  if (
+    (!scheduleMode || scheduleMode === 'UTC') &&
+    bucketMs > 3_600_000 &&
+    bucketMs < 86_400_000 &&
+    bucketMs % 3_600_000 === 0 &&
+    86_400_000 % bucketMs !== 0
+  ) {
+    const nextUtcDayStartMs = Math.floor(bucketOpenMs / 86_400_000) * 86_400_000 + 86_400_000;
+    return Math.min(bucketOpenMs + bucketMs, nextUtcDayStartMs) - 1;
   }
   return bucketOpenMs + bucketMs - 1;
 }

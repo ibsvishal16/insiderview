@@ -477,6 +477,19 @@ export function formatCandleCloseCountdown(
       intervalMs % 3_600_000 === 0
     ) {
       nextCloseMs = getForexMultiHourBucketCloseMs(nowMs, intervalMs);
+    } else if (
+      !isForexNy &&
+      parsed.unit === 'h' &&
+      intervalMs > 3_600_000 &&
+      intervalMs < 86_400_000 &&
+      intervalMs % 3_600_000 === 0 &&
+      86_400_000 % intervalMs !== 0
+    ) {
+      // TradingView Crypto standard: sub-daily multi-hour bars reset at 00:00 UTC daily open
+      // (e.g. 23h -> 00:00..23:00 UTC [23h] + 23:00..00:00 UTC [1h remainder])
+      const utcDayStartMs = Math.floor(nowMs / 86_400_000) * 86_400_000;
+      const bucketOpenMs = utcDayStartMs + Math.floor((nowMs - utcDayStartMs) / intervalMs) * intervalMs;
+      nextCloseMs = Math.min(bucketOpenMs + intervalMs, utcDayStartMs + 86_400_000);
     } else if (isForexNy && parsed.unit === 'D' && parsed.count === 1) {
       const currentStartMs = getForexNyTradingDayStartMs(nowMs);
       const nextMidUtcMs = Date.UTC(

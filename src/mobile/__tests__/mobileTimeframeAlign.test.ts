@@ -322,7 +322,22 @@ describe('Mobile Market-Aware Timeframe Alignment & Spike Sanitization', () => {
     ]) {
       const hourly = make1h(entry, 1_000);
       const resampled23h = resampleMobileCandles(hourly, '23h' as Timeframe, entry, startMs + 1_005 * 3_600_000);
-      expect(resampled23h.length).toBeGreaterThanOrEqual(40);
+      // 00:00 UTC daily-reset TradingView Crypto standard: each 24h day yields a 23h bar (00:00 UTC) + 1h bar (23:00 UTC)
+      expect(resampled23h.length).toBeGreaterThanOrEqual(80);
+      expect(resampled23h[0].openTimeMs).toBe(startMs);
+      expect(resampled23h[1].openTimeMs).toBe(startMs + 23 * 3_600_000);
+      expect(resampled23h[2].openTimeMs).toBe(startMs + 24 * 3_600_000);
+      expect(resampled23h[3].openTimeMs).toBe(startMs + 47 * 3_600_000);
+      expect(resampled23h[0].volume).toBe(23 * 120);
+      expect(resampled23h[1].volume).toBe(120);
+      expect(getMobileCandleCloseTimeMs(resampled23h[0].openTimeMs, '23h', entry)).toBe(startMs + 23 * 3_600_000);
+      expect(getMobileCandleCloseTimeMs(resampled23h[1].openTimeMs, '23h', entry)).toBe(startMs + 24 * 3_600_000);
+      expect(
+        formatMobileCandleCountdown('23h', resampled23h[0].openTimeMs, entry, startMs + 12 * 3_600_000),
+      ).toBe('11:00:00');
+      expect(
+        formatMobileCandleCountdown('23h', resampled23h[1].openTimeMs, entry, startMs + 23 * 3_600_000 + 15 * 60_000),
+      ).toBe('00:45:00');
 
       // Previously webHistoryCache defaulted unknown TFs like '23h' to 1h -> trimmed 44 candles down to 1!
       const contiguous = trimToLatestContiguousSegment(resampled23h, '23h', entry.id);

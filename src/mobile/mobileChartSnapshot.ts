@@ -114,17 +114,20 @@ function formatSnapshotDurationSpan(secDiff: number): string {
   return `${(abs / 86400).toFixed(1)}d`;
 }
 
+const SNAPSHOT_WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
 function formatSnapshotVLineDate(timeSec: number, timeframe: Timeframe): string {
   const d = new Date(timeSec * 1000);
   if (Number.isNaN(d.getTime())) return '';
+  const wd = SNAPSHOT_WEEKDAYS_SHORT[d.getDay()] || '';
   const day = pad2(d.getDate());
   const mon = MONTHS_SHORT[d.getMonth()] || '';
   const yr = String(d.getFullYear()).slice(-2);
   const tfStr = String(timeframe);
   if (tfStr.endsWith('D') || tfStr.endsWith('W') || tfStr.endsWith('M')) {
-    return `${day} ${mon} '${yr}`;
+    return `${wd} ${day} ${mon} '${yr}`;
   }
-  return `${day} ${mon} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return `${wd} ${day} ${mon} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
 }
 
 export function buildChartShareFileName(symbol: string, timeframe: string, nowMs = Date.now()): string {

@@ -73,19 +73,24 @@ function formatDurationSpan(secDiff: number): string {
   return `${(abs / 86400).toFixed(1)}d`;
 }
 
+const WEEKDAYS_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+
 function formatVLineAxisDate(timeSec: number, timeframe?: Timeframe): string {
   const d = new Date(timeSec * 1000);
   if (Number.isNaN(d.getTime())) return '';
+  const wd = WEEKDAYS_SHORT[d.getDay()] || '';
   const day = String(d.getDate()).padStart(2, '0');
   const mon = MONTHS_SHORT[d.getMonth()] || '';
   const yr = String(d.getFullYear()).slice(-2);
-  const isHigherTf = timeframe === '1D' || timeframe === '1W' || timeframe === '1M' || timeframe === '12M';
+  const tfStr = String(timeframe || '').trim();
+  const isHigherTf =
+    tfStr === '1D' || tfStr === '1W' || tfStr === '1M' || tfStr === '12M' || /(?:D|W|M)$/.test(tfStr);
   if (isHigherTf) {
-    return `${day} ${mon} '${yr}`;
+    return `${wd} ${day} ${mon} '${yr}`;
   }
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${day} ${mon} ${hh}:${mm}`;
+  return `${wd} ${day} ${mon} ${hh}:${mm}`;
 }
 
 export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
@@ -911,7 +916,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     const labelText =
       controller?.formatChartAxisTimestamp(timeSec, timeframe) || formatVLineAxisDate(timeSec, timeframe);
     if (!labelText) return null;
-    const pillW = Math.min(Math.max(68, labelText.length * 6.3 + 14), Math.max(72, bounds.width - 8));
+    const pillW = Math.min(Math.max(88, labelText.length * 6.3 + 14), Math.max(92, bounds.width - 8));
     const clampedX = Math.max(bounds.left + 2, Math.min(rightAxisX - pillW - 2, x - pillW / 2));
     const badgeY = Math.max(2, svgH - 22);
     return (

@@ -305,7 +305,7 @@ function resolveDukascopySourceBucketTiming(
         ? alignTimeframeBucketOpenMs(openTimeMs, '1D', 86_400_000, 0, 'FOREX_NY')
         : isForexNy && isForexMultiHourIntervalMs(sourceBucketMs)
           ? alignForexMultiHourBucketOpenMs(openTimeMs, sourceBucketMs)
-          : Math.floor(openTimeMs / sourceBucketMs) * sourceBucketMs
+          : alignTimeframeBucketOpenMs(openTimeMs, sourceTf, sourceBucketMs, 0, scheduleMode)
       : openTimeMs;
   const closeMs = computeTimeframeBucketCloseMs(bucketOpenMs, sourceTf, sourceBucketMs, scheduleMode);
   return {
@@ -1116,7 +1116,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         plan.targetBucketMs <= 86_400_000
           ? isForexNy && (plan.targetBucketMs === 86_400_000 || isForexMultiHourIntervalMs(plan.targetBucketMs))
             ? alignTimeframeBucketOpenMs(nowMs, timeframe, plan.targetBucketMs, 0, 'FOREX_NY')
-            : Math.floor(nowMs / plan.targetBucketMs) * plan.targetBucketMs
+            : alignTimeframeBucketOpenMs(nowMs, timeframe, plan.targetBucketMs, 0, 'UTC')
           : last.openTimeMs;
 
       // On Sunday evening after NY 17:00 open, roll live 1D candle onto Monday 00:00 UTC
@@ -1909,7 +1909,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const currentTargetBucketOpenMs =
       isForexNySeries && isForexMultiHourIntervalMs(plan.targetBucketMs)
         ? alignForexMultiHourBucketOpenMs(nowMs, plan.targetBucketMs)
-        : Math.floor(nowMs / plan.targetBucketMs) * plan.targetBucketMs;
+        : alignTimeframeBucketOpenMs(nowMs, req.timeframe, plan.targetBucketMs, 0, scheduleMode);
     const canParallelSubDailyStitch =
       (!req.endTimeMs || req.endTimeMs <= 0) &&
       !isForexMarketClosedAtMs(nowMs, target.symbol) &&

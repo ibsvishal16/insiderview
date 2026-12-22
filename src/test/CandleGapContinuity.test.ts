@@ -5,7 +5,12 @@ import {
   sanitizeCachedCandlesForSeries,
 } from '../mobile/webHistoryCache';
 import { normalizeMobileCandleContinuity } from '../mobile/mobileTimeframeAlign';
-import { alignTimeframeBucketOpenMs } from '../../electron/feeds/timeframe-utils';
+import {
+  alignTimeframeBucketOpenMs,
+  computeTimeframeBucketCloseMs,
+  resampleStoredCandles,
+} from '../../electron/feeds/timeframe-utils';
+import { formatCandleCloseCountdown } from '../utils/timeframe';
 import { fetchCloudCandles } from '../../cloudflare/worker/src/marketProxy';
 import type { CanonicalCandle } from '../types/market';
 
@@ -216,5 +221,74 @@ describe('Candle Gap-Up / Gap-Down Continuity & Alignment Fixes', () => {
 
     expect(bars).toHaveLength(2);
     expect(bars[bars.length - 1].openTimeMs).toBe(t0955 * 1000);
+  });
+
+  it('aligns Crypto 23h to 00:00 UTC daily reset (23h + 1h remainder) identically across Desktop, Countdown, and Worker', async () => {
+    const tf23hMs = 23 * 3_600_000;
+    const day1Start = Date.UTC(2026, 11, 21, 0, 0, 0);
+    const day1H23 = Date.UTC(2026, 11, 21, 23, 0, 0);
+    const day2Start = Date.UTC(2026, 11, 22, 0, 0, 0);
+    const day2H23 = Date.UTC(2026, 11, 22, 23, 0, 0);
+
+    // 1. Desktop timeframe-utils alignment & close boundary
+    expect(alignTimeframeBucketOpenMs(Date.UTC(2026, 11, 21, 14, 0, 0), '23h', tf23hMs, 0, 'UTC')).toBe(day1Start);
+    expect(alignTimeframeBucketOpenMs(day1H23, '23h', tf23hMs, 0, 'UTC')).toBe(day1H23);
+    expect(alignTimeframeBucketOpenMs(day2Start, '23h', tf23hMs, 0, 'UTC')).toBe(day2Start);
+    expect(computeTimeframeBucketCloseMs(day1Start, '23h', tf23hMs, 'UTC')).toBe(day1H23 - 1);
+    expect(computeTimeframeBucketCloseMs(day1H23, '23h', tf23hMs, 'UTC')).toBe(day2Start - 1);
+
+    // 48 hourly bars -> 4 alternating candles: Day1 00:00 (23h), Day1 23:00 (1h), Day2 00:00 (23h), Day2 23:00 (1h)
+    const rawHourly = Array.from({ length: 48 }, (_, i) => ({
+      instrumentId: 'BINANCE:SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      provider: 'BINANCE_SPOT',
+      productType: 'SPOT' as const,
+      timeframe: '1h',
+      openTimeMs: day1Start + i * 3_600_000,
+      open: 45000 + i,
+      high: 45010 + i,
+      low: 44990 + i,
+      close: 45005 + i,
+      volume: 10,
+      isComplete: true,
+      source: 'binance_rest',
+      updatedAtMs: day1Start + (i + 1) * 3_600_000,
+    }));
+    const desktop23h = resampleStoredCandles(rawHourly, '23h', tf23hMs, day2Start + 25 * 3_600_000, 0, 'UTC');
+    expect(desktop23h.map((c) => c.openTimeMs)).toEqual([day1Start, day1H23, day2Start, day2H23]);
+    expect(desktop23h.map((c) => c.volume)).toEqual([230, 10, 230, 10]);
+    expect(desktop23h.every((c) => c.isComplete)).toBe(true);
+
+    // 2. Desktop/Web countdown timer during 23h bar vs 1h remainder bar
+    expect(
+      formatCandleCloseCountdown('23h', day1Start, Date.UTC(2026, 11, 21, 12, 0, 0), {
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE_SPOT',
+      }),
+    ).toBe('11:00:00');
+    expect(
+      formatCandleCloseCountdown('23h', day1H23, Date.UTC(2026, 11, 21, 23, 15, 0), {
+        symbol: 'BTCUSDT',
+        provider: 'BINANCE_SPOT',
+      }),
+    ).toBe('00:45:00');
+
+    // 3. Cloudflare Worker Binance Spot 23h resampling produces the exact same 4 alternating candles
+    const mockBinanceRows = rawHourly.map((c) => [
+      c.openTimeMs,
+      String(c.open),
+      String(c.high),
+      String(c.low),
+      String(c.close),
+      String(c.volume),
+      c.openTimeMs + 3_599_999,
+    ]);
+    const mockFetch = vi.fn(async () => new Response(JSON.stringify(mockBinanceRows), { status: 200 }));
+    const workerBars = await fetchCloudCandles(
+      { provider: 'BINANCE_SPOT', symbol: 'BTCUSDT', timeframe: '23h', limit: 20, alignMode: 'mobile' },
+      mockFetch,
+    );
+    expect(workerBars.map((c) => c.openTimeMs)).toEqual([day1Start, day1H23, day2Start, day2H23]);
+    expect(workerBars.map((c) => c.volume)).toEqual([230, 10, 230, 10]);
   });
 });

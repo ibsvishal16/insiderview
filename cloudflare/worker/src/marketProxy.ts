@@ -445,6 +445,10 @@ function alignMobileBucketMs(
     const span = weekCount * 604_800_000;
     return Math.floor((tsMs - MONDAY_EPOCH_MS) / span) * span + MONDAY_EPOCH_MS;
   }
+  if (isMultiHour) {
+    const utcDayStartMs = Math.floor(tsMs / 86_400_000) * 86_400_000;
+    return utcDayStartMs + Math.floor((tsMs - utcDayStartMs) / tfMs) * tfMs;
+  }
   return Math.floor(tsMs / tfMs) * tfMs;
 }
 
@@ -462,6 +466,7 @@ function getMobileBucketCloseMs(
   const weekCount = parsed?.unit === 'W' ? parsed.count : 1;
   const isDay = parsed?.unit === 'D' || norm === '1d';
   const dayCount = parsed?.unit === 'D' ? parsed.count : 1;
+  const isMultiHour = parsed?.unit === 'h' && tfMs > 3_600_000 && tfMs < 86_400_000;
   if (isMonth) {
     const d = new Date(bucketOpenMs);
     return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + monthCount, 1);
@@ -471,12 +476,24 @@ function getMobileBucketCloseMs(
     const lastDayMid = bucketOpenMs + (dayCount - 1) * 86_400_000;
     return lastDayMid + getMobileForexNyRolloverHour(lastDayMid + 12 * 3_600_000) * 3_600_000;
   }
+  if (kind === 'FOREX_NY' && isMultiHour && 86_400_000 % tfMs !== 0) {
+    const nextDayStart = getMobileForexNyDayStartMs(bucketOpenMs + 26 * 3_600_000);
+    const nominalEnd = bucketOpenMs + tfMs;
+    if (nextDayStart > bucketOpenMs && nextDayStart < nominalEnd && nominalEnd - nextDayStart <= tfMs) {
+      return nextDayStart;
+    }
+    return nominalEnd;
+  }
   if (kind === 'NSE_IST') {
     const ist = new Date(isDay ? bucketOpenMs + (dayCount - 1) * 86_400_000 : bucketOpenMs + IST_OFFSET_MS);
     const istMid = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate());
     const closeUtc = istMid - IST_OFFSET_MS + (15 * 60 + 30) * 60_000;
     if (isDay || (tfMs >= 7 * 3_600_000 && tfMs < 86_400_000)) return closeUtc;
     return Math.min(bucketOpenMs + tfMs, closeUtc > bucketOpenMs ? closeUtc : bucketOpenMs + tfMs);
+  }
+  if (kind === 'CRYPTO_UTC' && isMultiHour && 86_400_000 % tfMs !== 0) {
+    const nextUtcDayStartMs = Math.floor(bucketOpenMs / 86_400_000) * 86_400_000 + 86_400_000;
+    return Math.min(bucketOpenMs + tfMs, nextUtcDayStartMs);
   }
   return bucketOpenMs + tfMs;
 }
@@ -507,6 +524,10 @@ function aggregateCloudCandlesAligned(
   for (const c of sorted) {
     const key = alignMobileBucketMs(c.openTimeMs, tf, kind);
     const closeMs = getMobileBucketCloseMs(key, tf, kind);
+    const bucketMinBars =
+      minBars > 1 && sourceBarMs > 0
+        ? Math.min(minBars, Math.max(1, Math.round((closeMs - key) / sourceBarMs)))
+        : minBars;
     const prev = buckets.get(key);
     if (!prev) {
       const allComplete = c.isComplete !== false;
@@ -518,7 +539,7 @@ function aggregateCloudCandlesAligned(
           low: c.low,
           close: c.close,
           volume: c.volume,
-          isComplete: closeMs <= nowMs && allComplete && (minBars <= 1 || 1 >= minBars),
+          isComplete: closeMs <= nowMs && allComplete && (bucketMinBars <= 1 || 1 >= bucketMinBars),
         },
         count: 1,
         allChildrenComplete: allComplete,
@@ -532,7 +553,7 @@ function aggregateCloudCandlesAligned(
       prev.candle.close = c.close;
       prev.candle.volume += c.volume;
       prev.candle.isComplete =
-        prev.closeMs <= nowMs && prev.allChildrenComplete && (minBars <= 1 || prev.count >= minBars);
+        prev.closeMs <= nowMs && prev.allChildrenComplete && (bucketMinBars <= 1 || prev.count >= bucketMinBars);
     }
   }
   return Array.from(buckets.values())

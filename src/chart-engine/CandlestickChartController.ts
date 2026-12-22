@@ -6968,14 +6968,17 @@ export class CandlestickChartController {
     const ms = timeSec * 1000;
     if (!Number.isFinite(ms)) return '';
     const p = getZonedDateParts(ms, this.currentSettings.timezone, this.exchangeTimezone);
+    const wd = WEEKDAYS_SHORT[p.weekday] || '';
     const dd = String(p.day).padStart(2, '0');
     const mon = MONTHS_SHORT[p.month] || '';
     const yr = String(p.year).slice(-2);
-    const isHigherTf = timeframe === '1D' || timeframe === '1W' || timeframe === '1M' || timeframe === '12M';
+    const tfStr = String(timeframe || '').trim();
+    const isHigherTf =
+      tfStr === '1D' || tfStr === '1W' || tfStr === '1M' || tfStr === '12M' || /(?:D|W|M)$/.test(tfStr);
     if (isHigherTf) {
-      return `${dd} ${mon} '${yr}`;
+      return `${wd} ${dd} ${mon} '${yr}`;
     }
-    return `${dd} ${mon} ${p.hh}:${p.mm}`;
+    return `${wd} ${dd} ${mon} ${p.hh}:${p.mm}`;
   }
 
   public clearExternalCrosshairPosition(): void {
