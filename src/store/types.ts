@@ -118,6 +118,8 @@ export interface UiSessionSnapshot {
   multiChartLayout?: MultiChartLayoutMode;
   workspaceLayout?: WorkspaceLayoutSettings;
   rightDockTab?: RightDockTab;
+  favoriteTimeframes?: Timeframe[];
+  customTimeframes?: string[];
   showFavoriteBar?: boolean;
   isCandleVisible?: boolean;
   drawModeLocked?: boolean;
@@ -186,7 +188,9 @@ export interface AppState {
   selectedExchange: ExchangeFilter;
   rightDockTab: RightDockTab;
   favoriteTimeframes: Timeframe[];
+  favoriteTimeframesUpdatedAtMs: number;
   customTimeframes: string[];
+  customTimeframesUpdatedAtMs: number;
   favoriteChartTypes: ChartType[];
   favoriteDrawingTools: string[];
   showFavoriteBar: boolean;
@@ -296,6 +300,8 @@ export interface AppState {
   dismissUpdateBanner: (version: string) => void;
   isAboutModalOpen: boolean;
   setAboutModalOpen: (open: boolean) => void;
+  isUserManualModalOpen: boolean;
+  setUserManualModalOpen: (open: boolean) => void;
   isPythonStudioOpen: boolean;
   pythonStudioInitialMode: 'indicator' | 'backtest';
   setPythonStudioOpen: (open: boolean, mode?: 'indicator' | 'backtest') => void;

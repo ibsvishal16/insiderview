@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
+  BookOpen,
   Camera,
   Check,
   ChevronDown,
@@ -53,6 +54,7 @@ export const UserProfileMenu: React.FC = () => {
   const setFyersSettingsModalOpen = useAppStore((s) => s.setFyersSettingsModalOpen);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const setAboutModalOpen = useAppStore((s) => s.setAboutModalOpen);
+  const setUserManualModalOpen = useAppStore((s) => s.setUserManualModalOpen);
   const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const isZenMode = useAppStore((s) => s.isZenMode);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
@@ -465,6 +467,20 @@ export const UserProfileMenu: React.FC = () => {
                 v{updateAvailableVersion}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            className="profile-menu-item"
+            data-testid="menu-user-manual-btn"
+            onMouseEnter={() => setActiveSub(null)}
+            onClick={() => {
+              setIsOpen(false);
+              setUserManualModalOpen(true);
+            }}
+          >
+            <BookOpen size={15} color={appTheme === 'light' ? '#2563EB' : '#60A5FA'} />
+            <span>User Manual</span>
           </button>
 
           <button

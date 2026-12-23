@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUp,
+  BookOpen,
   Bot,
   Camera,
   Check,
@@ -66,7 +67,7 @@ const DEFAULT_WELCOME_MESSAGE: ChatMessage = {
   modeUsed: 'normal',
   text:
     'Hello! I am **Insiderview Assistant**. How can I help you today?\n\n' +
-    'Aap mujhse **Insiderview Desktop** ke kisi bhi feature, live chart structure, Trading Journal review, ya Python strategy code ke baare mein Hinglish ya English mein pooch sakte hain — **100% Free (No API Key needed)**, ya **Gemini API** mode me chart vision analysis karein.',
+    'Aap mujhse **Big Trade Bubbles**, **COT Report**, **Economic Calendar**, **HTF Candles & Period Separators**, **Periodic Volume Profile**, **Templates**, **Price-Axis `+` & Sub-Bar Replay**, live chart structure, Trading Journal review, ya Python strategy code ke baare mein Hinglish ya English mein pooch sakte hain — **100% Free (No API Key needed)**, ya **Gemini API** mode me chart vision analysis karein.',
   followUps: [...WELCOME_FOLLOW_UPS],
 };
 
@@ -249,9 +250,10 @@ function inferDraftName(promptHint: string, suggestedMode: 'indicator' | 'backte
 }
 
 const SOFTWARE_GUIDE_CHIPS: Array<{ label: string; prompt: string }> = [
-  { label: 'ETH / RTH & Compare', prompt: 'ETH RTH aur Compare Symbol Overlay ka kya kaam hai?' },
-  { label: 'Volume & Delta Profile', prompt: 'Volume Profile, Delta Profile & VWAP kya hai?' },
-  { label: 'Alerts & Telegram', prompt: 'Trendline, Indicator aur Telegram alerts kaise setup kare?' },
+  { label: 'Big Trade Bubbles', prompt: 'Big Trade Bubbles kaise kaam karte hain?' },
+  { label: 'COT & Economic Calendar', prompt: 'COT Report aur Economic Calendar kaise use karein?' },
+  { label: 'HTF, PVP & Templates', prompt: 'HTF Candles, Periodic Volume Profile aur Templates guide' },
+  { label: 'Axis + & SUB Replay', prompt: 'Price-Axis + aur Sub-Bar Replay kaise use karein?' },
   { label: 'EMA Strategy Code', prompt: 'EMA crossover strategy ka backtest Python code do' },
 ];
 
@@ -262,6 +264,7 @@ export const AiAssistantModal: React.FC<{
   const isOpen = useAppStore((s) => s.isAiAssistantOpen);
   const setIsOpen = useAppStore((s) => s.setAiAssistantOpen);
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
+  const setUserManualModalOpen = useAppStore((s) => s.setUserManualModalOpen);
   const openPythonStudioWithDraft = useAppStore((s) => s.openPythonStudioWithDraft);
   const aiAssistantPanelWidth = useAppStore((s) => s.aiAssistantPanelWidth);
   const setAiAssistantPanelWidth = useAppStore((s) => s.setAiAssistantPanelWidth);
@@ -318,6 +321,28 @@ export const AiAssistantModal: React.FC<{
     const activeIndicatorNames = (st.indicators || [])
       .filter((ind) => ind.enabled)
       .map((ind) => ind.name);
+    if (st.volumeBubbleSettings?.enabled && !st.volumeBubbleSettings.hidden) {
+      activeIndicatorNames.push(`Big Trade Bubbles (${st.volumeBubbleSettings.mode})`);
+    }
+    if (st.pvpSettings?.enabled && !st.pvpSettings.hidden) {
+      activeIndicatorNames.push(
+        `Periodic VP (${st.pvpSettings.periodMultiplier || 1}x ${st.pvpSettings.period || '1W'})`,
+      );
+    }
+    if (st.chartSettings?.showHtfCandles && !st.chartSettings.htfCandlesHidden) {
+      activeIndicatorNames.push(
+        `HTF Candles (${st.chartSettings.htfCandlesMode || 'auto'}: ${st.chartSettings.htfCandlesCustomTimeframes || '4h'})`,
+      );
+    }
+    if (st.chartSettings?.showPeriodSeparators) {
+      activeIndicatorNames.push('Period Separators');
+    }
+    if (st.chartSettings?.eventsShowEconomic && !st.chartSettings.economicNewsHidden) {
+      activeIndicatorNames.push('Economic News');
+    }
+    if (st.isReplayActive) {
+      activeIndicatorNames.push(`Bar Replay (${st.replayGranularity || 'bar'})`);
+    }
     return {
       candles: freshCandles,
       activeChartType: st.activeChartType,
@@ -1080,6 +1105,28 @@ export const AiAssistantModal: React.FC<{
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+          <button
+            type="button"
+            data-testid="ai-open-user-manual-btn"
+            onClick={() => setUserManualModalOpen(true)}
+            title="Open Insiderview User Manual"
+            aria-label="Open Insiderview User Manual"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 28,
+              height: 28,
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: 'transparent',
+              color: palette.subText,
+              cursor: 'pointer',
+            }}
+          >
+            <BookOpen size={14} />
+          </button>
+
           <button
             type="button"
             data-testid="ai-open-web-btn"

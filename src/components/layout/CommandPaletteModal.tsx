@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowUpCircle,
   BarChart2,
+  BookOpen,
   Info,
   Maximize2,
   Minimize2,
@@ -51,6 +52,7 @@ export const CommandPaletteModal: React.FC = () => {
   const setAppTheme = useAppStore((s) => s.setAppTheme);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const setAboutModalOpen = useAppStore((s) => s.setAboutModalOpen);
+  const setUserManualModalOpen = useAppStore((s) => s.setUserManualModalOpen);
 
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -185,6 +187,16 @@ export const CommandPaletteModal: React.FC = () => {
         run: () => setUpdateModalOpen(true),
       },
       {
+        id: 'user-manual',
+        group: 'Command',
+        label: 'Open User Manual',
+        hint: 'Feature Guide & Shortcuts',
+        keywords:
+          'user manual help guide docs features big trade bubbles cot economic calendar htf periodic volume profile templates replay shortcuts',
+        icon: <BookOpen size={14} color="#60A5FA" />,
+        run: () => setUserManualModalOpen(true),
+      },
+      {
         id: 'about-insiderview',
         group: 'Command',
         label: 'About Insiderview',
@@ -268,6 +280,7 @@ export const CommandPaletteModal: React.FC = () => {
     setAppTheme,
     setUpdateModalOpen,
     setAboutModalOpen,
+    setUserManualModalOpen,
     setIndicatorsModalOpen,
     setSelectedInstrument,
     setSettingsModalOpen,

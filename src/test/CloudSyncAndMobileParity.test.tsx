@@ -585,4 +585,88 @@ describe('Cloud Sync Two-Way Indicator Templates & Overlays + Mobile Parity', ()
     expect(resolveRelevantCurrenciesForSymbol('UK100').has('GBP')).toBe(true);
     expect(resolveRelevantCurrenciesForSymbol('JP225').has('JPY')).toBe(true);
   });
+
+  it('syncs favoriteTimeframes (including empty []) and customTimeframes across Desktop systems & Mobile without cross-overwriting', async () => {
+    const env: WorkerEnv = {
+      DB: createInMemoryD1(),
+      JWT_SECRET: 'test-jwt-secret-key-for-timeframes-123456',
+      JWT_ISSUER: 'insiderview-cloud',
+      ALLOWED_ORIGINS: '*',
+    };
+    const workerFetch = createWorkerFetchBridge(env);
+
+    const systemA = new CloudSyncClient({
+      initialState: { serverUrl: 'https://sync.test', deviceId: 'tf_sys_a' },
+      fetchFn: workerFetch,
+    });
+    const systemB = new CloudSyncClient({
+      initialState: { serverUrl: 'https://sync.test', deviceId: 'tf_sys_b' },
+      fetchFn: workerFetch,
+    });
+    const mobile = new CloudSyncClient({
+      initialState: { serverUrl: 'https://sync.test', deviceId: 'tf_mob_1' },
+      fetchFn: workerFetch,
+    });
+
+    await systemA.register('tf@insiderview.app', 'StrongPass123!', 'Trader');
+    await systemB.login('tf@insiderview.app', 'StrongPass123!');
+    await mobile.login('tf@insiderview.app', 'StrongPass123!');
+
+    // 1. System A unstars ALL favorite timeframes (favoriteTimeframes = []) and removes custom 23h
+    useAppStore.setState({
+      favoriteTimeframes: ['15m', '23h'],
+      favoriteTimeframesUpdatedAtMs: 0,
+      customTimeframes: ['23h'],
+      customTimeframesUpdatedAtMs: 0,
+    });
+    useAppStore.getState().removeCustomTimeframe('23h');
+    useAppStore.getState().toggleFavoriteTimeframe('15m');
+    expect(useAppStore.getState().favoriteTimeframes).toEqual([]);
+    expect(useAppStore.getState().customTimeframes).toEqual([]);
+
+    const snapA = buildDesktopSyncSnapshot();
+    expect(snapA.timeframePrefs?.favoriteTimeframes).toEqual([]);
+    expect(snapA.timeframePrefs?.customTimeframes).toEqual([]);
+    await systemA.syncNow(() => snapA);
+
+    // 2. System B starts with default favorite timeframes (updatedAtMs = 0) and pulls from cloud -> cleared to []
+    useAppStore.setState({
+      favoriteTimeframes: ['1m', '15m', '1h', '4h', '1D'],
+      favoriteTimeframesUpdatedAtMs: 0,
+      customTimeframes: ['23h'],
+      customTimeframesUpdatedAtMs: 0,
+    });
+    const pullB = await systemB.syncNow(() => buildDesktopSyncSnapshot());
+    const mutatedB = applyMergedCloudSnapshotToDesktopStore(pullB.merged);
+    expect(mutatedB).toBe(true);
+    expect(useAppStore.getState().favoriteTimeframes).toEqual([]);
+    expect(useAppStore.getState().customTimeframes).toEqual([]);
+
+    // 3. Mobile adds custom timeframe '3h' (does NOT touch favoriteTimeframes)
+    const mobileTs = Date.now() + 5_000;
+    const mobileSnap: CloudSyncLocalSnapshot = {
+      drawings: [],
+      indicators: [],
+      alerts: [],
+      watchlists: [],
+      preferences: {
+        selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
+        selectedSymbol: 'BTCUSDT',
+        activeTimeframe: '15m',
+        activeChartType: 'candlestick',
+        updatedAtMs: 1,
+      },
+      timeframePrefs: {
+        customTimeframes: ['3h'],
+        customTimeframesUpdatedAtMs: mobileTs,
+      },
+    };
+    await mobile.syncNow(() => mobileSnap);
+
+    // 4. System B pulls again -> gets customTimeframes ['3h'] while favoriteTimeframes stays cleanly []!
+    const pullB2 = await systemB.syncNow(() => buildDesktopSyncSnapshot());
+    applyMergedCloudSnapshotToDesktopStore(pullB2.merged);
+    expect(useAppStore.getState().customTimeframes).toEqual(['3h']);
+    expect(useAppStore.getState().favoriteTimeframes).toEqual([]);
+  });
 });

@@ -1991,7 +1991,9 @@ export interface UserWorkspacePreferences {
   favoriteChartTypes: ChartType[];
   activeTimeframe: Timeframe;
   favoriteTimeframes: Timeframe[];
+  favoriteTimeframesUpdatedAtMs?: number;
   customTimeframes: string[];
+  customTimeframesUpdatedAtMs?: number;
   favoriteDrawingTools: string[];
   activeDrawingTool: string;
   magnetEnabled?: boolean;

@@ -204,6 +204,7 @@ export type ChartSessionAuthSlice = Pick<
   | 'setUpdaterState'
   | 'dismissUpdateBanner'
   | 'setAboutModalOpen'
+  | 'setUserManualModalOpen'
   | 'setPythonStudioOpen'
   | 'openPythonStudioWithDraft'
   | 'setCustomScriptPanelWidth'
@@ -1826,6 +1827,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   setUpdaterState: (updaterState) => set({ updaterState }),
   dismissUpdateBanner: (version) => set({ dismissedUpdateVersion: version }),
   setAboutModalOpen: (isAboutModalOpen) => set({ isAboutModalOpen }),
+  setUserManualModalOpen: (isUserManualModalOpen) => set({ isUserManualModalOpen }),
   setPythonStudioOpen: (isPythonStudioOpen, mode) =>
     set((prev) => ({
       isPythonStudioOpen,
@@ -2356,7 +2358,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         favoriteChartTypes: profile.favoriteChartTypes,
         activeTimeframe: profile.activeTimeframe,
         favoriteTimeframes: profile.favoriteTimeframes,
+        favoriteTimeframesUpdatedAtMs: profile.favoriteTimeframesUpdatedAtMs ?? 0,
         customTimeframes: profile.customTimeframes,
+        customTimeframesUpdatedAtMs: profile.customTimeframesUpdatedAtMs ?? 0,
         favoriteDrawingTools: profile.favoriteDrawingTools,
         activeDrawingTool: profile.activeDrawingTool,
         magnetEnabled: Boolean(profile.magnetEnabled),
@@ -2505,7 +2509,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         favoriteChartTypes: profile.favoriteChartTypes,
         activeTimeframe: effectiveTimeframe,
         favoriteTimeframes: profile.favoriteTimeframes,
+        favoriteTimeframesUpdatedAtMs: profile.favoriteTimeframesUpdatedAtMs ?? 0,
         customTimeframes: profile.customTimeframes,
+        customTimeframesUpdatedAtMs: profile.customTimeframesUpdatedAtMs ?? 0,
         favoriteDrawingTools: profile.favoriteDrawingTools,
         activeDrawingTool: profile.activeDrawingTool,
         magnetEnabled: Boolean(profile.magnetEnabled),
@@ -2615,7 +2621,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       favoriteChartTypes: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteChartTypes],
       activeTimeframe: DEFAULT_USER_WORKSPACE_PREFERENCES.activeTimeframe,
       favoriteTimeframes: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteTimeframes],
+      favoriteTimeframesUpdatedAtMs: 0,
       customTimeframes: [],
+      customTimeframesUpdatedAtMs: 0,
       favoriteDrawingTools: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteDrawingTools],
       activeDrawingTool: DEFAULT_USER_WORKSPACE_PREFERENCES.activeDrawingTool,
       magnetEnabled: false,
@@ -2677,6 +2685,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       isFyersSettingsModalOpen: false,
       isUpdateModalOpen: false,
       isAboutModalOpen: false,
+      isUserManualModalOpen: false,
       isPythonStudioOpen: false,
       isAiAssistantOpen: false,
       pythonStudioDraft: null,

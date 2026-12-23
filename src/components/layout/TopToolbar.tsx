@@ -389,22 +389,29 @@ export const TopToolbar: React.FC = () => {
   }, [categoryTabs, categoryFilter, setCategoryFilter]);
 
   const dynamicTimeframeGroups = useMemo(() => {
+    const defaultSet = new Set(DEFAULT_TIMEFRAME_GROUPS.flatMap((g) => g.defaultItems));
     const customSet = new Set(customTimeframes);
+    const extraTimeframes = Array.from(
+      new Set<string>([
+        ...customTimeframes,
+        ...favoriteTimeframes.filter((tf) => !defaultSet.has(tf)),
+      ]),
+    );
     return DEFAULT_TIMEFRAME_GROUPS.map((grp) => {
-      const matchingCustom = customTimeframes.filter(grp.unitMatcher);
+      const matchingExtra = extraTimeframes.filter(grp.unitMatcher);
       const allIds = sortTimeframesAscending(
-        Array.from(new Set([...grp.defaultItems, ...matchingCustom])),
+        Array.from(new Set([...grp.defaultItems, ...matchingExtra])),
       );
       return {
         group: grp.group,
         items: allIds.map((id) => ({
           id,
           label: id,
-          isCustom: customSet.has(id),
+          isCustom: customSet.has(id) || !defaultSet.has(id),
         })),
       };
     });
-  }, [customTimeframes]);
+  }, [customTimeframes, favoriteTimeframes]);
 
   const [resultsLimit, setResultsLimit] = useState(100);
   const [fyersOptionResults, setFyersOptionResults] = useState<Instrument[]>([]);
@@ -1052,7 +1059,7 @@ export const TopToolbar: React.FC = () => {
         {(() => {
           const customSet = new Set(customTimeframes);
           const combined = sortTimeframesAscending(
-            Array.from(new Set<string>([...favoriteTimeframes, ...customTimeframes])),
+            Array.from(new Set<string>(favoriteTimeframes)),
           );
           const hasPinnedTfs = combined.length > 0;
           const activeInCombined = combined.includes(activeTimeframe);
@@ -1075,23 +1082,19 @@ export const TopToolbar: React.FC = () => {
                     }}
                   >
                     {combined.map((tf) => {
-                      const isCustom = customSet.has(tf) && !favoriteTimeframes.includes(tf as Timeframe);
+                      const isCustom = customSet.has(tf);
                       return (
                         <button
                           key={tf}
                           type="button"
                           className={`tf-btn quick tf-fav-btn ${isCustom ? 'custom ' : ''}${activeTimeframe === tf ? 'active' : ''}`}
-                          data-favorite={isCustom ? undefined : 'true'}
+                          data-favorite="true"
                           data-testid={isCustom ? `quick-custom-tf-${tf}` : undefined}
-                          title={isCustom ? `${tf} (Custom — Right-click to remove)` : `${tf} (Right-click to unpin)`}
+                          title={`${tf} (Right-click to unpin)`}
                           onClick={() => setActiveTimeframe(tf as Timeframe)}
                           onContextMenu={(e) => {
                             e.preventDefault();
-                            if (isCustom) {
-                              removeCustomTimeframe(tf);
-                            } else {
-                              toggleFavoriteTimeframe(tf as Timeframe);
-                            }
+                            toggleFavoriteTimeframe(tf as Timeframe);
                           }}
                         >
                           {tf}

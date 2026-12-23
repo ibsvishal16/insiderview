@@ -32,6 +32,7 @@ import {
   sharedCloudSyncClient,
   type CloudSyncedChartOverlaysSnapshot,
   type CloudSyncedIndicatorTemplatesSnapshot,
+  type CloudSyncedTimeframePrefsSnapshot,
   type CloudSyncLocalSnapshot,
   type CloudSyncState,
 } from '../services/cloudSyncClient';
@@ -280,6 +281,9 @@ export const MobileApp: React.FC = () => {
   const [customTimeframes, setCustomTimeframes] = useState<Timeframe[]>(
     () => initial.customTimeframes ?? [],
   );
+  const customTimeframesRef = useRef<Timeframe[]>(customTimeframes);
+  customTimeframesRef.current = customTimeframes;
+  const customTimeframesUpdatedAtRef = useRef<number>(initial.customTimeframesUpdatedAtMs ?? 0);
   const [customTfInput, setCustomTfInput] = useState('');
   const [customTfUnit, setCustomTfUnit] = useState<TimeframeUnit>('m');
   const [customTfError, setCustomTfError] = useState<string | null>(null);
@@ -1555,6 +1559,7 @@ export const MobileApp: React.FC = () => {
       instrumentId: selectedInstrumentId,
       timeframe,
       customTimeframes,
+      customTimeframesUpdatedAtMs: customTimeframesUpdatedAtRef.current,
       chartType,
       theme: appTheme,
       drawings,
@@ -2500,6 +2505,14 @@ export const MobileApp: React.FC = () => {
           }
         : undefined;
 
+    const timeframePrefsPayload: CloudSyncedTimeframePrefsSnapshot | undefined =
+      customTimeframesUpdatedAtRef.current > 1
+        ? {
+            customTimeframes: [...customTimeframesRef.current],
+            customTimeframesUpdatedAtMs: customTimeframesUpdatedAtRef.current,
+          }
+        : undefined;
+
     return {
       drawings: drawingsRef.current,
       indicators: indicatorsRef.current,
@@ -2515,6 +2528,7 @@ export const MobileApp: React.FC = () => {
       paperAccounts: paperAccountsPayload,
       ...(indicatorTemplatesPayload ? { indicatorTemplates: indicatorTemplatesPayload } : {}),
       ...(chartOverlaysPayload ? { chartOverlays: chartOverlaysPayload } : {}),
+      ...(timeframePrefsPayload ? { timeframePrefs: timeframePrefsPayload } : {}),
     };
   }, []);
 
@@ -2696,6 +2710,25 @@ export const MobileApp: React.FC = () => {
           setVolumeBubbleSettings(nextBubbles);
         }
       }
+
+      const remoteTfPrefs = res.merged.timeframePrefs;
+      const remoteCustomTs = Number(remoteTfPrefs?.customTimeframesUpdatedAtMs ?? 0);
+      if (
+        remoteTfPrefs &&
+        Array.isArray(remoteTfPrefs.customTimeframes) &&
+        Number.isFinite(remoteCustomTs) &&
+        remoteCustomTs > 0 &&
+        (customTimeframesUpdatedAtRef.current === 0 ||
+          remoteCustomTs > customTimeframesUpdatedAtRef.current)
+      ) {
+        const nextCustom = sanitizeMobileCustomTimeframes(remoteTfPrefs.customTimeframes);
+        customTimeframesUpdatedAtRef.current = remoteCustomTs;
+        persistMobileCustomTimeframes(nextCustom);
+        if (JSON.stringify(customTimeframesRef.current) !== JSON.stringify(nextCustom)) {
+          appliedRemoteState = true;
+          setCustomTimeframes(nextCustom);
+        }
+      }
     } finally {
       if (remoteApplySeqRef.current === seq) {
         if (!appliedRemoteState) {
@@ -2779,6 +2812,7 @@ export const MobileApp: React.FC = () => {
     indicators,
     indicatorTemplates,
     chartOverlaysVersion,
+    customTimeframes,
     alerts,
     favorites,
     paperWallets,
@@ -2807,6 +2841,7 @@ export const MobileApp: React.FC = () => {
     indicatorTemplatesUpdatedAtRef.current = 0;
     indicatorTemplateDeletedIdsRef.current = {};
     chartOverlaysUpdatedAtRef.current = 0;
+    customTimeframesUpdatedAtRef.current = 0;
     remoteWatchlistsRef.current = [];
     lastTriggeredAlertBarRef.current.clear();
     prevQuotePricesRef.current = {};
@@ -5032,6 +5067,7 @@ export const MobileApp: React.FC = () => {
     setCustomTfError(null);
     setCustomTfInput('');
     if (!MOBILE_TIMEFRAMES.includes(canonical)) {
+      customTimeframesUpdatedAtRef.current = Date.now();
       setCustomTimeframes((prev) => {
         const next = sanitizeMobileCustomTimeframes([...prev, canonical]);
         persistMobileCustomTimeframes(next);
@@ -5046,6 +5082,7 @@ export const MobileApp: React.FC = () => {
   const handleRemoveCustomTimeframe = useCallback(
     (tfToRemove: Timeframe) => {
       triggerMobileHaptic('light', hapticsEnabled);
+      customTimeframesUpdatedAtRef.current = Date.now();
       setCustomTimeframes((prev) => {
         const next = prev.filter((item) => item !== tfToRemove);
         persistMobileCustomTimeframes(next);

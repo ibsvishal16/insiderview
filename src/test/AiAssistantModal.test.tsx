@@ -271,5 +271,69 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
 
     const rThanks = await backendClient.sendAiChat({ message: 'thanks', mode: 'normal' });
     expect(rThanks.reply).toContain("You're welcome");
+
+    // Newly added features in Free Normal Mode
+    const rBubbles = await backendClient.sendAiChat({
+      message: 'Big Trade Bubbles aur trapped ring kaise kaam karta hai?',
+      mode: 'normal',
+    });
+    expect(rBubbles.reply).toContain('Big Trade Bubbles');
+    expect(rBubbles.reply).toContain('Trapped / Absorption Ring');
+
+    const rPvp = await backendClient.sendAiChat({
+      message: 'Periodic Volume Profile pvp settings samjhao',
+      mode: 'normal',
+    });
+    expect(rPvp.reply).toContain('Periodic Volume Profile');
+    expect(rPvp.reply).toContain('Period Multiplier');
+
+    const rHtf = await backendClient.sendAiChat({
+      message: 'HTF candles overlay kaise use karein?',
+      mode: 'normal',
+    });
+    expect(rHtf.reply).toContain('Higher Timeframe');
+    expect(rHtf.reply).toContain('Single');
+
+    const rSep = await backendClient.sendAiChat({
+      message: 'Period Separators pdh pdl kaise lagaye?',
+      mode: 'normal',
+    });
+    expect(rSep.reply).toContain('Period Separators');
+    expect(rSep.reply).toContain('PDH/PDL');
+
+    const rTpl = await backendClient.sendAiChat({
+      message: 'Indicator templates kaise save karein?',
+      mode: 'normal',
+    });
+    expect(rTpl.reply).toContain('Templates');
+    expect(rTpl.reply).toContain('Cloud Sync');
+
+    const rCal = await backendClient.sendAiChat({
+      message: 'Forex Factory economic calendar aur news icons',
+      mode: 'normal',
+    });
+    expect(rCal.reply).toContain('Economic Calendar');
+    expect(rCal.reply).toContain('Actual, Forecast');
+
+    const rCot = await backendClient.sendAiChat({
+      message: 'COT report institutional bias kaise dekhein?',
+      mode: 'normal',
+    });
+    expect(rCot.reply).toContain('CFTC Commitments of Traders');
+    expect(rCot.reply).toContain('USDJPY');
+
+    const rReplay = await backendClient.sendAiChat({
+      message: 'Price-Axis + aur sub-bar replay kaise use karein?',
+      mode: 'normal',
+    });
+    expect(rReplay.reply).toContain('Price-Axis `+`');
+    expect(rReplay.reply).toContain('Sub-Bar');
+
+    const rMobile = await backendClient.sendAiChat({
+      message: 'Mobile save to gallery aur favorite timeframe cloud sync',
+      mode: 'normal',
+    });
+    expect(rMobile.reply).toContain('Save to Gallery');
+    expect(rMobile.reply).toContain('Favorite & Custom Timeframes');
   });
 });

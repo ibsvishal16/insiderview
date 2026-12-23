@@ -5,7 +5,7 @@ import { alertAudioManager } from '../../utils/alert-audio';
 import { resolveExchangeIanaTimezone, toV2TimezoneSelection } from '../../utils/timezones';
 import { isIndianOptionSymbol, isOptionSymbolLike, parseOptionContract } from '../../services/trading/OptionPricingEngine';
 import type { ScannerRuntimeStatus } from '../../types/scanner';
-import type { ChartTabItem, Instrument, PriceAlertItem } from '../../types/market';
+import type { ChartTabItem, Instrument, PriceAlertItem, Timeframe } from '../../types/market';
 import {
   checkConditionTriggered,
   dispatchAlertNotifications,
@@ -234,22 +234,51 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           ? prev.favoriteTimeframes.filter((x) => x !== tf)
           : [...prev.favoriteTimeframes, tf],
       ),
+      favoriteTimeframesUpdatedAtMs: Date.now(),
     })),
   addCustomTimeframe: (tfLabel) =>
     set((prev) => {
       const parsed = parseTimeframeInput(tfLabel);
       const canonical = parsed?.canonical ?? '';
-      if (!canonical || prev.customTimeframes.includes(canonical)) {
+      if (!canonical) {
         return prev;
       }
+      const alreadyCustom = prev.customTimeframes.includes(canonical);
+      const alreadyFav = prev.favoriteTimeframes.includes(canonical as Timeframe);
+      if (alreadyCustom && alreadyFav) {
+        return prev;
+      }
+      const now = Date.now();
       return {
-        customTimeframes: sortTimeframesAscending([...prev.customTimeframes, canonical].slice(0, 12)),
+        ...(alreadyCustom
+          ? {}
+          : {
+              customTimeframes: sortTimeframesAscending([...prev.customTimeframes, canonical].slice(0, 12)),
+              customTimeframesUpdatedAtMs: now,
+            }),
+        ...(alreadyFav
+          ? {}
+          : {
+              favoriteTimeframes: sortTimeframesAscending([...prev.favoriteTimeframes, canonical as Timeframe]),
+              favoriteTimeframesUpdatedAtMs: now,
+            }),
       };
     }),
   removeCustomTimeframe: (tfLabel) =>
-    set((prev) => ({
-      customTimeframes: prev.customTimeframes.filter((t) => t !== tfLabel),
-    })),
+    set((prev) => {
+      const nextCustom = prev.customTimeframes.filter((t) => t !== tfLabel);
+      const nextFavs = prev.favoriteTimeframes.filter((t) => t !== tfLabel);
+      const customChanged = nextCustom.length !== prev.customTimeframes.length;
+      const favChanged = nextFavs.length !== prev.favoriteTimeframes.length;
+      if (!customChanged && !favChanged) {
+        return prev;
+      }
+      const now = Date.now();
+      return {
+        ...(customChanged ? { customTimeframes: nextCustom, customTimeframesUpdatedAtMs: now } : {}),
+        ...(favChanged ? { favoriteTimeframes: nextFavs, favoriteTimeframesUpdatedAtMs: now } : {}),
+      };
+    }),
   toggleFavoriteChartType: (chartType) =>
     set((prev) => ({
       favoriteChartTypes: prev.favoriteChartTypes.includes(chartType)

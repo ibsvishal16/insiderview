@@ -253,6 +253,7 @@ export interface LocalMobileWorkspace {
   instrumentId: string;
   timeframe: Timeframe;
   customTimeframes?: Timeframe[];
+  customTimeframesUpdatedAtMs?: number;
   chartType: ChartType;
   theme: WebTheme;
   drawings: ChartDrawingObject[];
@@ -410,6 +411,11 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       instrumentId: parsed.instrumentId || fallback.instrumentId,
       timeframe: parsed.timeframe || fallback.timeframe,
       customTimeframes: loadSavedMobileCustomTimeframes(parsed.customTimeframes),
+      customTimeframesUpdatedAtMs:
+        typeof parsed.customTimeframesUpdatedAtMs === 'number' &&
+        Number.isFinite(parsed.customTimeframesUpdatedAtMs)
+          ? parsed.customTimeframesUpdatedAtMs
+          : 0,
       chartType: parsed.chartType || fallback.chartType,
       theme: parsed.theme === 'light' || parsed.theme === 'midnight' ? parsed.theme : 'dark',
       drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],

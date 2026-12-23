@@ -130,10 +130,12 @@ export function loadSavedMobileCustomTimeframes(fallbackList?: unknown): Timefra
     const store = getSafeWebStorage();
     if (!store) return fromFallback;
     const raw = store.getItem(MOBILE_CUSTOM_TF_STORAGE_KEY);
-    if (!raw) return fromFallback;
+    if (raw === null) return fromFallback;
     const parsed = JSON.parse(raw);
-    const merged = sanitizeMobileCustomTimeframes([...fromFallback, ...(Array.isArray(parsed) ? parsed : [])]);
-    return merged;
+    if (Array.isArray(parsed)) {
+      return sanitizeMobileCustomTimeframes(parsed);
+    }
+    return fromFallback;
   } catch {
     return fromFallback;
   }

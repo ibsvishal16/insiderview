@@ -41,6 +41,7 @@ const FyersSettingsModal = lazy(() => import('./components/settings/FyersSetting
 const ExnessSettingsModal = lazy(() => import('./components/settings/ExnessSettingsModal').then((module) => ({ default: module.ExnessSettingsModal })));
 const AppUpdateModal = lazy(() => import('./components/settings/AppUpdateModal').then((module) => ({ default: module.AppUpdateModal })));
 const AboutModal = lazy(() => import('./components/help/AboutModal').then((module) => ({ default: module.AboutModal })));
+const UserManualModal = lazy(() => import('./components/help/UserManualModal').then((module) => ({ default: module.UserManualModal })));
 const PythonStudioModal = lazy(() => import('./components/scripts/PythonStudioModal').then((module) => ({ default: module.PythonStudioModal })));
 const AiAssistantModal = lazy(() => import('./components/ai/AiAssistantModal').then((module) => ({ default: module.AiAssistantModal })));
 const OptionChainModal = lazy(() => import('./components/options/OptionChainModal').then((module) => ({ default: module.OptionChainModal })));
@@ -366,6 +367,7 @@ const AppContent: React.FC = () => {
   const isFyersSettingsModalOpen = useAppStore((s) => s.isFyersSettingsModalOpen);
   const isUpdateModalOpen = useAppStore((s) => s.isUpdateModalOpen);
   const isAboutModalOpen = useAppStore((s) => s.isAboutModalOpen);
+  const isUserManualModalOpen = useAppStore((s) => s.isUserManualModalOpen);
   const isPythonStudioOpen = useAppStore((s) => s.isPythonStudioOpen);
   const isAiAssistantOpen = useAppStore((s) => s.isAiAssistantOpen);
   const isCommandPaletteOpen = useAppStore((s) => s.isCommandPaletteOpen);
@@ -1112,6 +1114,8 @@ const AppContent: React.FC = () => {
         state.multiChartLayout !== prev.multiChartLayout ||
         state.workspaceLayout !== prev.workspaceLayout ||
         state.rightDockTab !== prev.rightDockTab ||
+        state.favoriteTimeframes !== prev.favoriteTimeframes ||
+        state.customTimeframes !== prev.customTimeframes ||
         state.showFavoriteBar !== prev.showFavoriteBar ||
         state.isCandleVisible !== prev.isCandleVisible ||
         state.drawModeLocked !== prev.drawModeLocked ||
@@ -1776,6 +1780,13 @@ const AppContent: React.FC = () => {
           <PanelErrorBoundary panelName="About Insiderview" variant="modal" onDismiss={() => useAppStore.getState().setAboutModalOpen(false)}>
             <Suspense fallback={null}>
               <AboutModal />
+            </Suspense>
+          </PanelErrorBoundary>
+        )}
+        {isUserManualModalOpen && (
+          <PanelErrorBoundary panelName="User Manual" variant="modal" onDismiss={() => useAppStore.getState().setUserManualModalOpen(false)}>
+            <Suspense fallback={null}>
+              <UserManualModal />
             </Suspense>
           </PanelErrorBoundary>
         )}

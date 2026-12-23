@@ -169,8 +169,14 @@ export const useAppStore = create<AppState>((set, get) => {
   watchlistViewPrefs: { ...DEFAULT_WATCHLIST_VIEW_PREFS },
   selectedExchange: DEFAULT_USER_WORKSPACE_PREFERENCES.selectedExchange,
   rightDockTab: initialUiSnapshot?.rightDockTab ?? DEFAULT_USER_WORKSPACE_PREFERENCES.rightDockTab,
-  favoriteTimeframes: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteTimeframes],
-  customTimeframes: [],
+  favoriteTimeframes: Array.isArray(initialUiSnapshot?.favoriteTimeframes)
+    ? [...initialUiSnapshot.favoriteTimeframes]
+    : [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteTimeframes],
+  favoriteTimeframesUpdatedAtMs: 0,
+  customTimeframes: Array.isArray(initialUiSnapshot?.customTimeframes)
+    ? [...initialUiSnapshot.customTimeframes]
+    : [],
+  customTimeframesUpdatedAtMs: 0,
   favoriteChartTypes: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteChartTypes],
   favoriteDrawingTools: [...DEFAULT_USER_WORKSPACE_PREFERENCES.favoriteDrawingTools],
   showFavoriteBar: initialUiSnapshot?.showFavoriteBar ?? true,
@@ -298,6 +304,7 @@ export const useAppStore = create<AppState>((set, get) => {
   updaterState: null,
   dismissedUpdateVersion: null,
   isAboutModalOpen: false,
+  isUserManualModalOpen: false,
   isPythonStudioOpen: false,
   pythonStudioInitialMode: 'indicator',
   pythonStudioDraft: null,

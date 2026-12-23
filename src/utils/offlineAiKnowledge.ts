@@ -30,11 +30,11 @@ interface KnowledgeTopic {
 }
 
 export const WELCOME_FOLLOW_UPS: readonly string[] = [
-  'What is ETH / RTH?',
-  'How does Compare Symbol Overlay work?',
-  'What are Unlinked / Blue / Green colors?',
-  'How to use R:R Position Sizer?',
-  'How to set Trendline & Telegram Alerts?',
+  'Big Trade Bubbles kaise kaam karte hain?',
+  'COT Report & Institutional Bias kaise dekhein?',
+  'Economic Calendar & News Icons guide',
+  'HTF Candles, Period Separators & Templates',
+  'Price-Axis + & Sub-Bar Replay kaise use karein?',
   'Show all features',
 ];
 
@@ -88,6 +88,237 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
     followUps: ['How to use MTF Indicators?', 'How to set Supertrend Flip alert?'],
   },
   {
+    id: 'big_trade_bubbles',
+    title: 'Big Trade Bubbles (Institutional Volume Bubbles)',
+    phrases: [
+      'big trade bubble',
+      'volume bubble',
+      'institutional bubble',
+      'trapped ring',
+      'institutional ray',
+      'buyer seller bubble',
+    ],
+    keywords: [
+      'bubble',
+      'bubbles',
+      'sweep',
+      'sweeps',
+      'trapped',
+      'absorption',
+      'percentile',
+      'p95',
+      'p99',
+      'notional',
+      'ray',
+      'rays',
+    ],
+    answer:
+      '**Big Trade Bubbles (`Chart Overlay` → Big Trade Bubbles | Desktop, Web & Mobile):**\n' +
+      '• **4 Smart Modes:** `Auto` (timeframe-aware), `Scalp` (raw high-frequency blocks), **`Day`** (`500ms–2s` directional institutional sweep merge + Rolling `P95` + Time-of-Day norm), aur **`Swing`** (dynamic `ATR` price-bin clustering + `P99` + `2×` Relative Volume).\n' +
+      '• **Buyer vs Seller Breakdown:** Har bubble **Split Fill / Delta Pie** dikhata hai (`Buy %` vs `Sell %` — solid Green/Red agar `|Delta| ≥ 65%`, two-tone Amber battle split agar balanced). Kisi bhi bubble par **hover** karein to exact **Buy Volume, Sell Volume, Net Delta & Trade Count** dikhta hai.\n' +
+      '• **Trapped / Absorption Ring:** Agar bade Green bubble ke baad agle 2–3 candles niche close hon (ya Red bubble ke baad upar), to dashed warning ring automatically buyers/sellers trap highlight karti hai.\n' +
+      '• **Swing Institutional Rays & Key-Level Context:** Swing mode mein untested mega-bubbles se horizontal ray extend hoti hai jab tak price use clean break na kar de. Optional **Key-Level Dimming** sirf `VAH/VAL/POC/VWAP` ke paas wale bubbles ko 100% highlight rakhta hai.\n' +
+      '• **Anti-Clutter Engine:** Square-root/log clamped radius + viewport Top-N LOD + pixel-space collision merging.',
+    followUps: [
+      'Advanced Periodic Volume Profile (PVP) kaise use karein?',
+      'Footprint & Imbalance kaise dekhein?',
+      'HTF Candles, Period Separators & Templates',
+    ],
+  },
+  {
+    id: 'periodic_volume_profile',
+    title: 'Advanced Periodic Volume Profile (PVP)',
+    phrases: [
+      'periodic volume profile',
+      'periodic vp',
+      'pvp settings',
+      'developing poc',
+      'period boundary',
+    ],
+    keywords: ['pvp', 'periodic', 'multiplier', 'boundary', 'developing'],
+    answer:
+      '**Advanced Periodic Volume Profile (`Indicators` → Volume Profile → Periodic Volume Profile):**\n' +
+      '• Chart ko fixed calendar/time periods mein tod kar har period ka independent **Volume Profile (`POC`, `VAH`, `VAL`)** aur **Developing POC/VA** draw karta hai.\n' +
+      '• **Customizable Periods:** `15m`, `30m`, `1h`, `2h`, `4h`, `1D`, `1W`, `1M`, `3M` + **Period Multiplier (`1×–12×`)** (e.g. 2-Week ya 3-Day composite profiles).\n' +
+      '• **Boundary Alignment:** `Auto` (exchange-aware), `UTC`, `NY Close (17:00 ET)` Forex ke liye, aur `IST (09:15)` NSE India ke liye.\n' +
+      '• **Settings (`⚙`):** Row size (`10–300`), Value Area `%`, Max Periods, histogram width, inside/outside VA opacity aur POC/Developing POC colors.',
+    followUps: [
+      'Volume Profile, Delta Profile & VWAP kya hai?',
+      'Big Trade Bubbles kaise kaam karte hain?',
+      'Indicator Templates kaise save karein?',
+    ],
+  },
+  {
+    id: 'htf_candles',
+    title: 'Higher Timeframe (HTF) Candles Overlay',
+    phrases: [
+      'htf candle',
+      'htf candles',
+      'higher timeframe candle',
+      'higher timeframe overlay',
+      'candle overlay',
+    ],
+    keywords: ['htf', 'htfcandles', 'countdown', 'translucent'],
+    answer:
+      '**Higher Timeframe (`HTF`) Candles Overlay (`Chart Overlay` → HTF Candles | Desktop, Web & Mobile):**\n' +
+      '• Lower timeframe chart (jaise `5m` ya `15m`) ke right side par live **Higher Timeframe candles** (`15m`, `30m`, `1h`, `4h`, `1D`, `1W`, `1M`) plot karta hai.\n' +
+      '• **3 Modes (`⚙` Settings):** **`Single`** (aap jo exact timeframe choose karein wahi show hoga), **`Custom`** (ek saath multiple HTF candles, jaise `1h, 4h, 1D`), ya **`Auto`** (current chart timeframe ke hisaab se auto-selected).\n' +
+      '• **Pro Visuals:** Live HTF close countdown timer, hover par HTF `O/H/L/C` price levels, optional Open line, custom right offset, aur Dark/Light theme high-contrast colors.',
+    followUps: [
+      'Unified Period Separators Matrix kya hai?',
+      'Indicator Templates kaise save karein?',
+      'Big Trade Bubbles kaise kaam karte hain?',
+    ],
+  },
+  {
+    id: 'period_separators',
+    title: 'Unified Period Separators Matrix (Day / Week / Month / Year + Prev H/L)',
+    phrases: [
+      'period separator',
+      'period separators',
+      'day break',
+      'week break',
+      'previous day high',
+      'prev day high low',
+      'pdh pdl',
+    ],
+    keywords: ['separator', 'separators', 'pdh', 'pdl', 'pwh', 'pwl', 'pmh', 'pml', 'breaks'],
+    answer:
+      '**Unified Period Separators Matrix (`Chart Overlay` → Period Separators | Desktop, Web & Mobile):**\n' +
+      '• Ek hi panel mein **Day, Week, Month aur Year** sabhi session breaks aur key reference levels toggle kar sakte hain:\n' +
+      '  • **Vertical Breaks & Open Lines:** Day / Week / Month / Year session start lines aur Open price levels.\n' +
+      '  • **Previous Period High / Low:** Previous Day (`PDH/PDL`), Previous Week (`PWH/PWL`), Previous Month (`PMH/PML`) aur Previous Year High/Low levels.\n' +
+      '  • **Auto Mode:** Timeframe ke hisaab se clutter-free optimal breaks auto-select karta hai (ya manual matrix mein sab individually control karein with custom color, width & line style).',
+    followUps: [
+      'HTF Candles Overlay kaise use karein?',
+      'Indicator Templates kaise save karein?',
+      'What is ETH / RTH?',
+    ],
+  },
+  {
+    id: 'indicator_templates',
+    title: 'Dedicated Indicator Templates (Top Toolbar + Cloud Sync)',
+    phrases: [
+      'indicator template',
+      'indicator templates',
+      'save template',
+      'apply template',
+      'templates menu',
+    ],
+    keywords: ['template', 'templates', 'preset', 'presets'],
+    answer:
+      '**Dedicated `Templates` Section (Top Toolbar → `Templates ▾` | Mobile → `Templates` Tab):**\n' +
+      '• Indicators se alag ek clean dedicated menu jahan aap apna poora chart setup 1 click mein save aur switch kar sakte hain.\n' +
+      '• **Kya Save Hota Hai:** Active Indicators, **Big Trade Bubbles** (mode sahit), **HTF Candles**, **Periodic/Session/Visible Volume Profile**, **Period Separators**, **Economic News**, **Market Profile**, plus optional **Remember Timeframe** aur **Remember Chart Type**.\n' +
+      '• **Features:** Save, 1-Click Apply, Rename, Star Favorite, Delete — aur **Cloud Sync** ke through Desktop, Web aur Mobile par automatically sync hota hai.',
+    followUps: [
+      'Cross-System Cloud Sync & Mobile App features',
+      'Big Trade Bubbles kaise kaam karte hain?',
+      'HTF Candles Overlay kaise use karein?',
+    ],
+  },
+  {
+    id: 'economic_calendar',
+    title: 'Forex Factory-Style Economic Calendar & Bottom-Chart News Markers',
+    phrases: [
+      'economic calendar',
+      'economic news',
+      'forex factory',
+      'news icon',
+      'news markers',
+      'actual forecast previous',
+      'high impact news',
+    ],
+    keywords: ['calendar', 'news', 'economic', 'fomc', 'cpi', 'nfp', 'pce', 'forecast', 'actual', 'impact'],
+    answer:
+      '**Forex Factory-Style Economic Calendar & Chart News Markers:**\n' +
+      '• **On-Chart Bottom News Icons (`Chart Overlay` → Economic News):** Chart ke bottom par clean compact impact icons dikhte hain (bina cluttered vertical lines ya top-right overlap ke). Icon par mouse hover karte hi full card khulta hai jisme **Event Name, Currency, Impact, Countdown Timer, Actual, Forecast aur Previous** values dikhti hain.\n' +
+      '• **Dedicated Full-Tab Economic Calendar (Right Dock → Calendar Icon):** Naye top tab mein exact Forex Factory-style calendar khulta hai — har upcoming news ke aage live **Countdown Timer**, **Date Range Picker**, **Expected Impact Filter** (High / Medium / Low / Holiday), **Currency Filter** (`USD/EUR/GBP/JPY/CAD/AUD/NZD/CHF/CNY`), **Event Type Filter**, aur color-coded Actual vs Forecast surprises ke saath.',
+    followUps: [
+      'COT Report & Institutional Bias kaise dekhein?',
+      'HTF Candles Overlay kaise use karein?',
+      'Show all features',
+    ],
+  },
+  {
+    id: 'cot_report',
+    title: 'Institutional COT Report (CFTC Commitments of Traders)',
+    phrases: [
+      'cot report',
+      'commitments of traders',
+      'cftc',
+      'institutional bias',
+      'managed money',
+      'leveraged funds',
+      'cot sub pane',
+      'cot index',
+    ],
+    keywords: ['cot', 'cftc', 'commercials', 'noncommercial', 'dealers', 'positioning'],
+    answer:
+      '**Institutional COT Report (`Right Dock` → COT Icon | `Chart Overlay` → COT Sub-Pane):**\n' +
+      '• Har week publish hone wale official **CFTC Commitments of Traders (COT)** data ke basis par institutional smart-money bias track karta hai (Forex Majors, Gold/Silver, Crude Oil, US Indices, BTC/ETH futures).\n' +
+      '• **Dedicated Full-Tab COT Dashboard:** Managed Money / Leveraged Funds / Asset Managers / Commercials breakdown, **Net Position**, **Weekly Change**, **Open Interest**, aur **COT Index (0–100%)** extreme positioning signals.\n' +
+      '• **Automatic Pair Bias & Inversion:** Forex pairs par dono currencies ke institutional bias compare karta hai aur USD-base pairs (`USDJPY`, `USDCAD`, `USDCHF`) par curve ko automatically invert karke accurate chart direction dikhata hai.\n' +
+      '• **On-Chart COT Sub-Pane:** Chart ke neeche multi-week institutional net positioning curve directly price action ke saath align karke dekh sakte hain.',
+    followUps: [
+      'Economic Calendar & News Icons guide',
+      'Big Trade Bubbles kaise kaam karte hain?',
+      'Price-Axis + & Sub-Bar Replay kaise use karein?',
+    ],
+  },
+  {
+    id: 'price_axis_subbar_replay',
+    title: 'Price-Axis `+` Quick Action & Smooth Multi-Timeframe Sub-Bar (`SUB`) Replay',
+    phrases: [
+      'price axis plus',
+      'price axis button',
+      'sub bar replay',
+      'sub-bar replay',
+      'smooth replay',
+      'bar replay',
+      'replay mode',
+    ],
+    keywords: ['replay', 'sub-bar', 'subbar', 'axis', 'quick-action'],
+    answer:
+      '**TradingView-Style Price-Axis `+` & Smooth Sub-Bar (`SUB`) Bar Replay:**\n' +
+      '• **Price-Axis `+` Quick Action:** Right price axis par kisi bhi price level par hover karein → **`+` button** click karein aur turant us exact price par **Create Alert**, **Draw Horizontal Line**, ya **Place Limit / Stop Paper Order** execute karein.\n' +
+      '• **Smooth Multi-Timeframe `SUB` Bar Replay (Top Toolbar → `Replay`):**\n' +
+      '  1. Historical candle par click karke cut-point select karein.\n' +
+      '  2. Replay Control Bar mein **`SUB` (Sub-Bar)** mode choose karein — ab `15m`, `1h`, `4h` ya `1D` candles real lower-timeframe sub-bars (`1m`/`5m`) se step-by-step live wicks aur body banate hue smoothly replay hoti hain!\n' +
+      '  3. Speed slider, Step Forward/Backward, aur Paper Trading ke saath live practice karein.',
+    followUps: [
+      'How to use R:R Position Sizer?',
+      'How do Hotkeys & Trading Journal work?',
+      'How to set Trendline & Telegram Alerts?',
+    ],
+  },
+  {
+    id: 'cloud_sync_mobile',
+    title: 'Cross-System Cloud Sync, Favorite Timeframes Sync & Mobile Save to Gallery',
+    phrases: [
+      'cloud sync',
+      'save to gallery',
+      'mobile app',
+      'android apk',
+      'share chart',
+      'favorite timeframe',
+      'custom timeframe',
+      'rollover spike',
+    ],
+    keywords: ['cloud', 'gallery', 'mobile', 'android', 'pwa', 'favorite', 'timeframes', 'timezone'],
+    answer:
+      '**Cross-System Cloud Sync, Timeframe Sync & Mobile App Parity:**\n' +
+      '• **Automatic Two-Way Cloud Sync (Desktop ↔ Web ↔ Mobile):** Drawings, Indicators, Alerts, Watchlists, Dual Paper Accounts (`USD` + `INR`), Indicator Templates, Chart Overlays + Big Trade Bubbles, aur **Favorite & Custom Timeframes** sab devices par automatically sync hote hain.\n' +
+      '• **Clean Favorite & Custom Timeframes:** Dropdown se kisi bhi built-in ya custom timeframe ka star hatane par woh turant top bar se hide ho jata hai aur sabhi connected systems par sync ho jata hai.\n' +
+      '• **Mobile Chart Share → Save to Gallery:** Mobile chart share button par ab HiDPI preview sheet khulti hai jahan se aap 1-tap **`Save to Gallery`** (`Pictures/Insiderview` Android MediaStore par bina extra permission ke, ya Web PNG download) ya **`Share Chart`** kar sakte hain.\n' +
+      '• **TradingView Chart Polish:** Last-candle anchored zoom, TradingView-exact axis tick density, aur automatic **Forex NY Rollover fake BID-spread spike filter** (`CADCHF`, FX pairs par clean chart clarity).',
+    followUps: [
+      'Indicator Templates kaise save karein?',
+      'Big Trade Bubbles kaise kaam karte hain?',
+      'Paper Trading, Journal & Live Brokers guide',
+    ],
+  },
+  {
     id: 'eth_rth',
     title: 'ETH vs RTH (Extended vs Regular Trading Hours)',
     phrases: ['eth rth', 'eth aur rth', 'regular trading hours', 'extended trading hours', 'session filter'],
@@ -138,17 +369,17 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   },
   {
     id: 'position_sizer',
-    title: 'On-Chart R:R Position Sizer & 1-Click Trade Execution',
+    title: 'On-Chart R:R Position Sizer & TradingView Long/Short Tool',
     phrases: ['position sizer', 'risk reward', 'long position', 'short position', '1 click trade', 'auto qty'],
     keywords: ['sizer', 'risk', 'qty', 'quantity', 'rr', 'r:r', 'position', 'sl', 'tp', 'lot'],
     answer:
-      '**On-Chart R:R Position Sizer → 1-Click Trade Execution:**\n' +
-      '1. Left toolbar se **Long Position** ya **Short Position** draw karein aur Entry / SL / TP adjust karein.\n' +
+      '**On-Chart R:R Position Sizer & TradingView-Style Long/Short Tool:**\n' +
+      '1. Left toolbar se **Long Position** ya **Short Position** draw karein aur Entry / SL / TP adjust karein — Target, Entry & Stop pills clean TradingView style mein sirf **hover / select** par show hote hain aur chart par click karte hi cleanly hide ho jaate hain.\n' +
       '2. Drawing select karte hi upar **Quick Toolbar** mein milta hai:\n' +
       '   • **Risk % Dropdown (`0.25%` – `5%`):** Account Equity ke hisaab se exact `Qty` auto-calculate hoti hai (`NSE Stocks/F&O` ke liye automatic integer step).\n' +
       '   • **Live `R:R` ratio** (jaise `1:2.5`) aur smart order type badge (**`MKT` / `LMT` / `STP`**).\n' +
       '   • **1-Click `Buy / Sell <qty>` Button:** Direct SL & TP ke saath Paper ya Connected Live Broker par Risk Manager safety ke saath order place karta hai!',
-    followUps: ['Paper Trading vs Live Broker kaise switch kare?', 'How to set Trendline & Telegram Alerts?'],
+    followUps: ['Paper Trading vs Live Broker kaise switch kare?', 'Price-Axis + & Sub-Bar Replay kaise use karein?'],
   },
   {
     id: 'alerts_telegram',
@@ -175,15 +406,15 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   },
   {
     id: 'volume_delta_profile_vwap',
-    title: 'Volume Profile, Delta Profile & VWAP Panels',
+    title: 'Volume Profile (VRVP/FRVP/AVP/SVP/PVP), Delta Profile & VWAP',
     phrases: ['volume profile', 'delta profile', 'anchored vwap', 'market profile'],
     keywords: ['vrvp', 'frvp', 'avp', 'svp', 'tpo', 'vdp', 'cvd', 'vwap', 'avwap', 'poc', 'vah', 'val'],
     answer:
       '**Volume Profile, Delta Profile & VWAP (`Indicators` Left Sidebar):**\n' +
-      '• **Volume Profile Tab:** `VRVP` (Visible Range), `FRVP` (2-point Fixed Range, 1-click Volume ↔ Delta), `AVP` (Anchored, 1-click Volume ↔ Delta), `SVP` (Session), aur `Market Profile (TPO)`.\n' +
+      '• **Volume Profile Tab:** `VRVP` (Visible Range), `FRVP` (2-point Fixed Range, 1-click Volume ↔ Delta), `AVP` (Anchored, 1-click Volume ↔ Delta), `SVP` (Session), **Advanced `PVP` (Periodic Volume Profile — `15m–3M` + `1×–12×` multiplier + UTC/NY/IST boundary)**, aur `Market Profile (TPO)`.\n' +
       '• **Delta Profile Tab:** `Visible Delta Profile`, `CVD`, aur `Delta Divergence`.\n' +
       '• **VWAP Tab:** `Session VWAP` (`UTC / Exchange / NSE IST`) aur `Anchored VWAP` (`±1σ/2σ/3σ` bands).',
-    followUps: ['Footprint & Imbalance kaise dekhein?', 'How to use R:R Position Sizer?'],
+    followUps: ['Advanced Periodic Volume Profile (PVP) kaise use karein?', 'Big Trade Bubbles kaise kaam karte hain?'],
   },
   {
     id: 'chart_bar_types',
@@ -210,15 +441,15 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   },
   {
     id: 'replay_hotkeys_journal',
-    title: 'Bar Replay, Hotkey Manager & Trading Journal',
-    phrases: ['bar replay', 'hotkey manager', 'trading journal', 'keyboard shortcuts'],
-    keywords: ['replay', 'hotkey', 'hotkeys', 'shortcut', 'shortcuts', 'journal', 'backtest'],
+    title: 'Hotkey Manager, Trading Journal Tab & Bottom Paper Panel',
+    phrases: ['hotkey manager', 'trading journal', 'keyboard shortcuts'],
+    keywords: ['hotkey', 'hotkeys', 'shortcut', 'shortcuts', 'journal', 'backtest'],
     answer:
-      '**Bar Replay, Hotkeys & Trading Journal:**\n' +
-      '• **Replay (Top Toolbar):** Kisi bhi historical candle par click karke bar-by-bar market replay practice karein (Paper trading ke saath).\n' +
-      '• **Hotkeys (Top-Right):** Apne custom keyboard shortcuts view aur customize karein.\n' +
-      '• **Trading Journal (Bottom Panel):** Apne paper aur live trades ka PnL, R:R, screenshots aur notes track karein.',
-    followUps: ['Paper Trading vs Live Broker kaise switch kare?', 'What are Unlinked / Blue / Green colors?'],
+      '**Hotkeys, Full-Tab Trading Journal & Bottom Paper Trading:**\n' +
+      '• **Trading Journal (Bottom Bar → `Trading Journal`):** Dedicated full-screen top tab mein open hota hai jahan aap Paper, Live aur Manual trades ka PnL, R-Multiple, Equity Curve, Setup/Emotion analytics, screenshots aur notes track kar sakte hain.\n' +
+      '• **Paper Trading (Bottom Bar → `Paper Trading`):** Chart space maximize karne ke liye bottom dock mein compact layout; Equity aur **Switch Account** (`PAPER USD` / `PAPER INR` / Live Brokers) isi panel ke andar milte hain.\n' +
+      '• **Hotkeys (Top-Right):** Apne custom keyboard shortcuts view aur customize karein; **User Manual** ke liye Profile menu ya `Ctrl+K` → **User Manual** kholein.',
+    followUps: ['Price-Axis + & Sub-Bar Replay kaise use karein?', 'Paper Trading vs Live Broker kaise switch kare?'],
   },
   {
     id: 'system_fps_diagnostics',
@@ -235,14 +466,14 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   },
   {
     id: 'paper_brokers',
-    title: 'Paper Trading, Live Brokers (FYERS / CoinDCX / Exness) & Risk Manager',
+    title: 'Paper Trading (USD/INR), Live Brokers (FYERS / CoinDCX / Exness) & Risk Manager',
     phrases: ['paper trading', 'live broker', 'risk manager', 'switch account'],
     keywords: ['paper', 'broker', 'fyers', 'coindcx', 'exness', 'account', 'equity', 'margin'],
     answer:
-      '**Paper Trading & Connected Brokers:**\n' +
-      '• Bottom-right **`Switch Account`** se aap **`PAPER`** (virtual \\$100,000 practice account) aur live brokers (**`FYERS`**, **`CoinDCX`**, **`Exness`**) ke beech switch kar sakte hain.\n' +
-      '• **Risk Manager Safety:** Daily max loss aur trade limits enforce karta hai; live money trade karne se pehle setups ko hamesha Paper mode mein test karein.',
-    followUps: ['How to use R:R Position Sizer?', 'How do Hotkeys & Bar Replay work?'],
+      '**Paper Trading & Connected Brokers (Bottom Bar → `Paper Trading`):**\n' +
+      '• Bottom **`Paper Trading`** panel ke andar hi aapko **Equity** aur **`Switch Account`** milta hai — Dual Paper Wallets (**Global/Crypto/Forex USD** + **NSE India INR**) aur live brokers (**`FYERS`**, **`CoinDCX`**, **`Exness`**) ke beech instantly switch karein.\n' +
+      '• **Risk Manager Safety:** Daily max loss aur trade limits enforce karta hai; live money trade karne se pehle setups ko hamesha Paper mode + **Sub-Bar Replay** mein test karein.',
+    followUps: ['How to use R:R Position Sizer?', 'Price-Axis + & Sub-Bar Replay kaise use karein?'],
   },
 ];
 
@@ -318,7 +549,7 @@ export function answerOfflineInsiderviewQuestion(
       suggestedMode: 'indicator',
       reply:
         'Hello! I am **Insiderview Assistant** — aapke **Insiderview Desktop** software ka built-in free AI guide.\n\n' +
-        'Main aapko chart buttons (`ETH/RTH`, `Compare`, `Color Linking`), indicators (`SMC`, `CPR/ORB`, `MTF`, `Footprint`, `Volume/Delta Profile`, `VWAP`), Position Sizer, Telegram Alerts, aur Python Strategy code mein instant help karta hoon — bina kisi API key ke!',
+        'Main aapko **Big Trade Bubbles**, **COT Report**, **Forex Factory Economic Calendar**, **HTF Candles**, **Period Separators**, **Advanced Periodic Volume Profile**, **Indicator Templates**, **Price-Axis `+` & Sub-Bar Replay**, **Footprint/VWAP/MTF**, **Position Sizer**, **Telegram Alerts**, **Cloud Sync & Mobile Save-to-Gallery**, aur **Python Strategy code** mein instant help karta hoon — bina kisi API key ke!',
       followUps: [...WELCOME_FOLLOW_UPS],
     };
   }
@@ -534,14 +765,14 @@ export function answerOfflineInsiderviewQuestion(
     reply:
       `**Hello! I am Insiderview Assistant (${sym} · ${tf}) — Free Built-In Guide**\n` +
       'Aap mujhse software ke kisi bhi feature ke baare mein Hinglish ya English mein pooch sakte hain:\n' +
-      '• **`ETH / RTH`** — Extended vs Regular Trading Hours session filter\n' +
-      '• **`Compare`** — Benchmark symbol overlay (Rebased & `%` mode)\n' +
-      '• **Color Linking (`Unlinked / Blue / Green / Red`)** — Multi-monitor symbol sync\n' +
-      '• **`MTF` Indicators** — Higher timeframe indicators (`1h`, `4h`, `1D`, `1W`)\n' +
-      '• **R:R Position Sizer** — Auto Risk % Qty & 1-Click `Buy/Sell` with SL/TP\n' +
-      '• **Alerts & Telegram** — Price, Sloped Trendline, RSI/EMA/Supertrend & Telegram Bot\n' +
-      '• **Footprint, Volume Profile, Delta Profile, VWAP & Chart Types (`Renko/UniRenko`)**\n' +
-      '• **System Health (`Live FPS` + `Export Diagnostics`), Replay, Hotkeys & Python Code Templates**',
+      '• **Big Trade Bubbles** — Auto / Scalp / Day / Swing modes, Buy/Sell Delta split, Trapped ring & Institutional Rays\n' +
+      '• **Institutional COT Report & Economic Calendar** — Weekly CFTC bias, COT Sub-Pane, Forex Factory Calendar & bottom-chart News icons\n' +
+      '• **HTF Candles, Period Separators & Advanced PVP** — Multi-TF candle overlay, Day/Week/Month/Year breaks & Periodic Volume Profile\n' +
+      '• **Indicator Templates & Cross-System Cloud Sync** — Dedicated Templates menu + Desktop/Web/Mobile sync (incl. Favorite Timeframes & Save to Gallery)\n' +
+      '• **Price-Axis `+` & Smooth Sub-Bar (`SUB`) Replay** — Hover price axis for instant Alert/Order & realistic lower-TF bar replay\n' +
+      '• **`ETH / RTH`, `Compare`, Color Linking & `MTF` Indicators** — Session filters, benchmarks & multi-monitor sync\n' +
+      '• **R:R Position Sizer, Alerts + Telegram, Footprint/VWAP, Journal, System Health & Python Code Templates**\n' +
+      '• Full step-by-step guide ke liye header mein **Book (`User Manual`)** icon ya `Ctrl+K` → **User Manual** kholein.',
     followUps: [...WELCOME_FOLLOW_UPS],
   };
 }

@@ -1502,31 +1502,64 @@ export function sanitizeUserWorkspacePreferences(
     watchlists.push(...d.watchlists.map((w) => ({ ...w, symbols: [...w.symbols] })));
   }
 
+  const BUILTIN_TIMEFRAME_SET = new Set<string>([
+    '1m',
+    '3m',
+    '5m',
+    '15m',
+    '30m',
+    '1h',
+    '2h',
+    '4h',
+    '6h',
+    '12h',
+    '1D',
+    '1W',
+    '1M',
+  ]);
+  const customTimeframes = sortTimeframesAscending(
+    Array.isArray(raw.customTimeframes)
+      ? Array.from(
+          new Set(
+            raw.customTimeframes.filter(
+              (t): t is string =>
+                isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+            ),
+          ),
+        ).slice(0, 12)
+      : [],
+  );
+  const customTimeframeSet = new Set(customTimeframes);
   const favoriteTimeframes = sortTimeframesAscending(
     Array.isArray(raw.favoriteTimeframes)
       ? Array.from(
           new Set(
             raw.favoriteTimeframes.filter(
               (t): t is Timeframe =>
-                isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+                isValidCanonicalTimeframe(t) &&
+                !isSecondsTimeframe(t) &&
+                !isTickTimeframe(t) &&
+                (BUILTIN_TIMEFRAME_SET.has(t) || customTimeframeSet.has(t)),
             ),
           ),
         )
       : [...d.favoriteTimeframes],
   );
+  const favoriteTimeframesUpdatedAtMs =
+    typeof raw.favoriteTimeframesUpdatedAtMs === 'number' &&
+    Number.isFinite(raw.favoriteTimeframesUpdatedAtMs) &&
+    raw.favoriteTimeframesUpdatedAtMs >= 0
+      ? Math.floor(raw.favoriteTimeframesUpdatedAtMs)
+      : 0;
+  const customTimeframesUpdatedAtMs =
+    typeof raw.customTimeframesUpdatedAtMs === 'number' &&
+    Number.isFinite(raw.customTimeframesUpdatedAtMs) &&
+    raw.customTimeframesUpdatedAtMs >= 0
+      ? Math.floor(raw.customTimeframesUpdatedAtMs)
+      : 0;
   const favoriteChartTypes = Array.isArray(raw.favoriteChartTypes)
     ? (raw.favoriteChartTypes.filter((c) => ALLOWED_CHART_TYPES_SET.has(c as ChartType)) as ChartType[])
     : [...d.favoriteChartTypes];
-  const customTimeframes = Array.isArray(raw.customTimeframes)
-    ? Array.from(
-        new Set(
-          raw.customTimeframes.filter(
-            (t): t is string =>
-              isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
-          ),
-        ),
-      ).slice(0, 12)
-    : [];
   const favoriteDrawingTools = Array.isArray(raw.favoriteDrawingTools)
     ? Array.from(
         new Set(raw.favoriteDrawingTools.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)),
@@ -1649,7 +1682,9 @@ export function sanitizeUserWorkspacePreferences(
     favoriteChartTypes,
     activeTimeframe,
     favoriteTimeframes,
+    favoriteTimeframesUpdatedAtMs,
     customTimeframes,
+    customTimeframesUpdatedAtMs,
     favoriteDrawingTools,
     activeDrawingTool:
       typeof raw.activeDrawingTool === 'string' && raw.activeDrawingTool.trim()

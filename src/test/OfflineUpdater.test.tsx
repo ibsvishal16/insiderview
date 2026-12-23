@@ -194,7 +194,7 @@ releaseNotes: |
     );
 
     fireEvent.click(screen.getByTestId('titlebar-user-badge'));
-    expect(screen.queryByTestId('menu-user-manual-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('menu-user-manual-btn')).toHaveTextContent('User Manual');
     expect(screen.getByTestId('menu-check-updates-btn')).toHaveTextContent('Check for Updates...');
     fireEvent.click(screen.getByTestId('menu-check-updates-btn'));
 

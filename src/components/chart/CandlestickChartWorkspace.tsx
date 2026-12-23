@@ -2949,6 +2949,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         st.isFyersSettingsModalOpen ||
         st.isUpdateModalOpen ||
         st.isAboutModalOpen ||
+        st.isUserManualModalOpen ||
         st.isPythonStudioOpen ||
         st.isAiAssistantOpen ||
         Boolean(st.editingDrawingId) ||

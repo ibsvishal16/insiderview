@@ -26,6 +26,12 @@ import {
   normalizePaperWalletsRecord,
   type CloudSyncedPaperAccountsSnapshot,
 } from './trading/DualPaperAccounts';
+import {
+  isSecondsTimeframe,
+  isTickTimeframe,
+  isValidCanonicalTimeframe,
+  sortTimeframesAscending,
+} from '../utils/timeframe';
 
 export type SyncEntityType = 'drawing' | 'indicator' | 'alert' | 'watchlist' | 'preference';
 
@@ -62,6 +68,13 @@ export interface CloudSyncedChartOverlaysSnapshot {
   overlays: Partial<ChartSettings>;
   volumeBubbles?: Partial<InstitutionalVolumeBubbleSettings>;
   updatedAtMs: number;
+}
+
+export interface CloudSyncedTimeframePrefsSnapshot {
+  favoriteTimeframes?: Timeframe[];
+  favoriteTimeframesUpdatedAtMs?: number;
+  customTimeframes?: string[];
+  customTimeframesUpdatedAtMs?: number;
 }
 
 export const SYNCABLE_CHART_OVERLAY_KEYS: ReadonlyArray<keyof ChartSettings> = [
@@ -226,6 +239,7 @@ export interface CloudSyncLocalSnapshot {
   paperAccounts?: CloudSyncedPaperAccountsSnapshot;
   indicatorTemplates?: CloudSyncedIndicatorTemplatesSnapshot;
   chartOverlays?: CloudSyncedChartOverlaysSnapshot;
+  timeframePrefs?: CloudSyncedTimeframePrefsSnapshot;
 }
 
 export interface CloudSyncPushChunkCheckpoint {
@@ -1061,6 +1075,66 @@ export function buildSyncEntitiesFromSnapshot(
     });
   }
 
+  const favTfUpdatedAt = Number(snapshot.timeframePrefs?.favoriteTimeframesUpdatedAtMs ?? 0);
+  if (
+    snapshot.timeframePrefs &&
+    Array.isArray(snapshot.timeframePrefs.favoriteTimeframes) &&
+    Number.isFinite(favTfUpdatedAt) &&
+    favTfUpdatedAt > 1
+  ) {
+    const cleanFavs = sortTimeframesAscending(
+      Array.from(
+        new Set(
+          snapshot.timeframePrefs.favoriteTimeframes.filter(
+            (t): t is Timeframe =>
+              isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+          ),
+        ),
+      ),
+    );
+    entities.push({
+      entityType: 'preference',
+      entityKey: 'favorite_timeframes_v1',
+      payload: {
+        items: cleanFavs,
+        updatedAtMs: favTfUpdatedAt,
+      },
+      deleted: false,
+      updatedAtMs: favTfUpdatedAt,
+      deviceId,
+    });
+  }
+
+  const customTfUpdatedAt = Number(snapshot.timeframePrefs?.customTimeframesUpdatedAtMs ?? 0);
+  if (
+    snapshot.timeframePrefs &&
+    Array.isArray(snapshot.timeframePrefs.customTimeframes) &&
+    Number.isFinite(customTfUpdatedAt) &&
+    customTfUpdatedAt > 1
+  ) {
+    const cleanCustom = sortTimeframesAscending(
+      Array.from(
+        new Set(
+          snapshot.timeframePrefs.customTimeframes.filter(
+            (t): t is string =>
+              isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+          ),
+        ),
+      ).slice(0, 12),
+    );
+    entities.push({
+      entityType: 'preference',
+      entityKey: 'custom_timeframes_v1',
+      payload: {
+        items: cleanCustom,
+        updatedAtMs: customTfUpdatedAt,
+      },
+      deleted: false,
+      updatedAtMs: customTfUpdatedAt,
+      deviceId,
+    });
+  }
+
   // Include tombstones for recently deleted items, skipping any tombstone superseded by a live item
   const supersededLiveKeys = new Set<string>();
   for (const [compoundKey, deletedAtMs] of Object.entries(tombstones)) {
@@ -1141,6 +1215,22 @@ export function mergeRemoteEntitiesIntoSnapshot(
           ? { volumeBubbles: { ...local.chartOverlays.volumeBubbles } }
           : {}),
         updatedAtMs: local.chartOverlays.updatedAtMs,
+      }
+    : undefined;
+  let timeframePrefs: CloudSyncedTimeframePrefsSnapshot | undefined = local.timeframePrefs
+    ? {
+        ...(Array.isArray(local.timeframePrefs.favoriteTimeframes)
+          ? { favoriteTimeframes: [...local.timeframePrefs.favoriteTimeframes] }
+          : {}),
+        ...(typeof local.timeframePrefs.favoriteTimeframesUpdatedAtMs === 'number'
+          ? { favoriteTimeframesUpdatedAtMs: local.timeframePrefs.favoriteTimeframesUpdatedAtMs }
+          : {}),
+        ...(Array.isArray(local.timeframePrefs.customTimeframes)
+          ? { customTimeframes: [...local.timeframePrefs.customTimeframes] }
+          : {}),
+        ...(typeof local.timeframePrefs.customTimeframesUpdatedAtMs === 'number'
+          ? { customTimeframesUpdatedAtMs: local.timeframePrefs.customTimeframesUpdatedAtMs }
+          : {}),
       }
     : undefined;
 
@@ -1291,6 +1381,50 @@ export function mergeRemoteEntitiesIntoSnapshot(
           };
         }
       }
+    } else if (rec.entityType === 'preference' && rec.entityKey === 'favorite_timeframes_v1') {
+      const localFavTs = Number(timeframePrefs?.favoriteTimeframesUpdatedAtMs ?? 0);
+      if (rec.updatedAtMs >= localFavTs) {
+        const remoteObj = rec.payload as { items?: unknown } | null;
+        if (Array.isArray(remoteObj?.items)) {
+          const cleanFavs = sortTimeframesAscending(
+            Array.from(
+              new Set(
+                remoteObj.items.filter(
+                  (t): t is Timeframe =>
+                    isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+                ),
+              ),
+            ),
+          );
+          timeframePrefs = {
+            ...(timeframePrefs ?? {}),
+            favoriteTimeframes: cleanFavs,
+            favoriteTimeframesUpdatedAtMs: rec.updatedAtMs,
+          };
+        }
+      }
+    } else if (rec.entityType === 'preference' && rec.entityKey === 'custom_timeframes_v1') {
+      const localCustomTs = Number(timeframePrefs?.customTimeframesUpdatedAtMs ?? 0);
+      if (rec.updatedAtMs >= localCustomTs) {
+        const remoteObj = rec.payload as { items?: unknown } | null;
+        if (Array.isArray(remoteObj?.items)) {
+          const cleanCustom = sortTimeframesAscending(
+            Array.from(
+              new Set(
+                remoteObj.items.filter(
+                  (t): t is string =>
+                    isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+                ),
+              ),
+            ).slice(0, 12),
+          );
+          timeframePrefs = {
+            ...(timeframePrefs ?? {}),
+            customTimeframes: cleanCustom,
+            customTimeframesUpdatedAtMs: rec.updatedAtMs,
+          };
+        }
+      }
     }
   }
 
@@ -1303,6 +1437,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
     ...(paperAccounts ? { paperAccounts } : {}),
     ...(indicatorTemplates ? { indicatorTemplates } : {}),
     ...(chartOverlays ? { chartOverlays } : {}),
+    ...(timeframePrefs ? { timeframePrefs } : {}),
   };
 }
 

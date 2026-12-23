@@ -17,6 +17,7 @@ import {
   sharedCloudSyncClient,
   type CloudSyncedChartOverlaysSnapshot,
   type CloudSyncedIndicatorTemplatesSnapshot,
+  type CloudSyncedTimeframePrefsSnapshot,
   type CloudSyncLocalSnapshot,
   type CloudSyncState,
 } from '../../services/cloudSyncClient';
@@ -178,6 +179,25 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
         }
       : undefined;
 
+  const hasLocalTimeframePrefs =
+    st.favoriteTimeframesUpdatedAtMs > 1 || st.customTimeframesUpdatedAtMs > 1;
+  const timeframePrefs: CloudSyncedTimeframePrefsSnapshot | undefined = hasLocalTimeframePrefs
+    ? {
+        ...(st.favoriteTimeframesUpdatedAtMs > 1
+          ? {
+              favoriteTimeframes: [...st.favoriteTimeframes],
+              favoriteTimeframesUpdatedAtMs: st.favoriteTimeframesUpdatedAtMs,
+            }
+          : {}),
+        ...(st.customTimeframesUpdatedAtMs > 1
+          ? {
+              customTimeframes: [...st.customTimeframes],
+              customTimeframesUpdatedAtMs: st.customTimeframesUpdatedAtMs,
+            }
+          : {}),
+      }
+    : undefined;
+
   return {
     drawings: st.drawings,
     indicators: st.indicators,
@@ -193,6 +213,7 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
     ...(paperAccounts ? { paperAccounts } : {}),
     ...(indicatorTemplates ? { indicatorTemplates } : {}),
     ...(chartOverlays ? { chartOverlays } : {}),
+    ...(timeframePrefs ? { timeframePrefs } : {}),
   };
 }
 
@@ -279,6 +300,49 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       (JSON.stringify(prev.chartSettings) !== JSON.stringify(nextChartSettings) ||
         JSON.stringify(prev.volumeBubbleSettings) !== JSON.stringify(nextVolumeBubbles));
 
+    const remoteTfPrefs = merged.timeframePrefs;
+    const remoteFavTs = Number(remoteTfPrefs?.favoriteTimeframesUpdatedAtMs ?? 0);
+    const shouldApplyFavTfs = Boolean(
+      remoteTfPrefs &&
+        Array.isArray(remoteTfPrefs.favoriteTimeframes) &&
+        Number.isFinite(remoteFavTs) &&
+        remoteFavTs > 0 &&
+        remoteFavTs > prev.favoriteTimeframesUpdatedAtMs,
+    );
+    const remoteCustomTs = Number(remoteTfPrefs?.customTimeframesUpdatedAtMs ?? 0);
+    const shouldApplyCustomTfs = Boolean(
+      remoteTfPrefs &&
+        Array.isArray(remoteTfPrefs.customTimeframes) &&
+        Number.isFinite(remoteCustomTs) &&
+        remoteCustomTs > 0 &&
+        remoteCustomTs > prev.customTimeframesUpdatedAtMs,
+    );
+    const nextCustomTimeframes =
+      shouldApplyCustomTfs && remoteTfPrefs?.customTimeframes
+        ? [...remoteTfPrefs.customTimeframes]
+        : prev.customTimeframes;
+    const removedCustomSet = shouldApplyCustomTfs
+      ? new Set(prev.customTimeframes.filter((tf) => !nextCustomTimeframes.includes(tf)))
+      : new Set<string>();
+    const rawNextFavs =
+      shouldApplyFavTfs && remoteTfPrefs?.favoriteTimeframes
+        ? [...remoteTfPrefs.favoriteTimeframes]
+        : prev.favoriteTimeframes;
+    const nextFavoriteTimeframes =
+      removedCustomSet.size > 0 && !shouldApplyFavTfs
+        ? rawNextFavs.filter((tf) => !removedCustomSet.has(tf))
+        : rawNextFavs;
+    const favTfsChanged =
+      (shouldApplyFavTfs &&
+        (JSON.stringify(prev.favoriteTimeframes) !== JSON.stringify(nextFavoriteTimeframes) ||
+          remoteFavTs !== prev.favoriteTimeframesUpdatedAtMs)) ||
+      (removedCustomSet.size > 0 &&
+        JSON.stringify(prev.favoriteTimeframes) !== JSON.stringify(nextFavoriteTimeframes));
+    const customTfsChanged =
+      shouldApplyCustomTfs &&
+      (JSON.stringify(prev.customTimeframes) !== JSON.stringify(nextCustomTimeframes) ||
+        remoteCustomTs !== prev.customTimeframesUpdatedAtMs);
+
     if (
       !drawingsChanged &&
       !indicatorsChanged &&
@@ -286,7 +350,9 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       !watchlistsChanged &&
       !shouldApplyPaper &&
       !indicatorTemplatesChanged &&
-      !overlaysActuallyChanged
+      !overlaysActuallyChanged &&
+      !favTfsChanged &&
+      !customTfsChanged
     ) {
       return prev;
     }
@@ -417,6 +483,18 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
             chartSettings: nextChartSettings,
             volumeBubbleSettings: nextVolumeBubbles,
             chartOverlaysUpdatedAtMs: remoteOverlays.updatedAtMs,
+          }
+        : {}),
+      ...(favTfsChanged
+        ? {
+            favoriteTimeframes: nextFavoriteTimeframes,
+            favoriteTimeframesUpdatedAtMs: shouldApplyFavTfs ? remoteFavTs : Date.now(),
+          }
+        : {}),
+      ...(customTfsChanged
+        ? {
+            customTimeframes: nextCustomTimeframes,
+            customTimeframesUpdatedAtMs: remoteCustomTs,
           }
         : {}),
       ...paperPatch,

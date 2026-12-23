@@ -3,7 +3,7 @@ import { render, screen, fireEvent, act } from '@testing-library/react';
 import { TopToolbar } from '../components/layout/TopToolbar';
 import { TitleBar } from '../components/layout/TitleBar';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
-import { useAppStore } from '../store/useAppStore';
+import { useAppStore, sanitizeUserWorkspacePreferences } from '../store/useAppStore';
 
 describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () => {
   beforeEach(() => {
@@ -336,5 +336,56 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
 
     fireEvent.click(lineBreakOption);
     expect(useAppStore.getState().activeChartType).toBe('line-break');
+  });
+
+  it('hides custom and built-in timeframes immediately when unstarred and never leaves orphans after deleting a custom timeframe', () => {
+    act(() => {
+      useAppStore.setState({
+        activeTimeframe: '2h',
+        favoriteTimeframes: ['15m', '1h'],
+        customTimeframes: [],
+      });
+    });
+
+    render(<TopToolbar />);
+
+    // Add custom timeframe 23h -> pinned immediately with gold star
+    fireEvent.click(screen.getByTestId('timeframe-dropdown-btn'));
+    fireEvent.change(screen.getByTestId('custom-tf-number'), { target: { value: '23' } });
+    fireEvent.change(screen.getByTestId('custom-tf-unit'), { target: { value: 'h' } });
+    fireEvent.click(screen.getByTestId('custom-tf-submit'));
+    expect(useAppStore.getState().customTimeframes).toContain('23h');
+    expect(useAppStore.getState().favoriteTimeframes).toContain('23h');
+    expect(screen.getByTestId('quick-custom-tf-23h')).toBeInTheDocument();
+
+    // Unstar 23h -> immediately disappears from top bar while staying saved in customTimeframes
+    fireEvent.click(screen.getByTestId('tf-star-23h'));
+    expect(useAppStore.getState().favoriteTimeframes).not.toContain('23h');
+    expect(useAppStore.getState().customTimeframes).toContain('23h');
+    expect(screen.queryByTestId('quick-custom-tf-23h')).not.toBeInTheDocument();
+
+    // Re-star 23h, then delete via X -> removed from BOTH customTimeframes and favoriteTimeframes
+    fireEvent.click(screen.getByTestId('tf-star-23h'));
+    expect(screen.getByTestId('quick-custom-tf-23h')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('remove-custom-tf-23h'));
+    expect(useAppStore.getState().customTimeframes).not.toContain('23h');
+    expect(useAppStore.getState().favoriteTimeframes).not.toContain('23h');
+    expect(screen.queryByTestId('quick-custom-tf-23h')).not.toBeInTheDocument();
+
+    // Switch to 2h and unstar remaining favorites -> strip disappears completely leaving only active trigger
+    fireEvent.click(screen.getByTestId('tf-option-2h'));
+    fireEvent.click(screen.getByTestId('timeframe-dropdown-btn'));
+    fireEvent.click(screen.getByTestId('tf-star-15m'));
+    fireEvent.click(screen.getByTestId('tf-star-1h'));
+    expect(useAppStore.getState().favoriteTimeframes).toEqual([]);
+    expect(screen.queryByTestId('favorite-timeframes-strip')).not.toBeInTheDocument();
+    expect(screen.getByTestId('timeframe-dropdown-btn')).toHaveTextContent('2h');
+
+    // Sanitizer auto-cleans legacy orphaned custom timeframes (e.g. '23h' left in favoriteTimeframes after delete)
+    const cleaned = sanitizeUserWorkspacePreferences({
+      favoriteTimeframes: ['23h'],
+      customTimeframes: [],
+    });
+    expect(cleaned.favoriteTimeframes).toEqual([]);
   });
 });

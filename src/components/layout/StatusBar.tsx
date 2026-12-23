@@ -493,7 +493,9 @@ export const StatusBar: React.FC = () => {
         state.watchlists !== prev.watchlists ||
         state.paperAccountsUpdatedAtMs !== prev.paperAccountsUpdatedAtMs ||
         state.indicatorTemplates !== prev.indicatorTemplates ||
-        state.chartOverlaysUpdatedAtMs !== prev.chartOverlaysUpdatedAtMs;
+        state.chartOverlaysUpdatedAtMs !== prev.chartOverlaysUpdatedAtMs ||
+        state.favoriteTimeframes !== prev.favoriteTimeframes ||
+        state.customTimeframes !== prev.customTimeframes;
       if (!changed) return;
 
       localDirtySeq += 1;

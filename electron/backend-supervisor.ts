@@ -4188,9 +4188,9 @@ export class BackendSupervisor {
               ? `\nTrader Journal Stats:\n${chartCtx.journalSummary.trim()}`
               : '';
           const systemPrompt = [
-            'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (Intraday, Swing & Positional Trading, Orderflow, Options & Journal terminal).',
-            'Key Insiderview Features: ETH/RTH session filter, Compare Symbol Overlay (Rebased/Percent), Top-Right Color Channel Symbol Linking, Multi-Timeframe (MTF) Indicators, On-Chart R:R Position Sizer with 1-Click SL/TP Order Execution, Dynamic Sloped Trendline + Indicator (RSI/EMA/Supertrend/VWAP/MACD) + Telegram/Desktop Alerts, Footprint, Volume Bubbles (Split Buy/Sell Delta Ring & Institutional Sweeps), Volume Profile/Delta Profile/Market Profile/VWAP, Bar Replay, Trading Journal with R-Multiple & Snapshots, Hotkeys, and Local Zero-Server Python Strategy Backtester.',
-            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}.${liveSnapshot}${positionsSummary}${journalSummary}`,
+            'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (Intraday, Swing & Positional Trading, Orderflow, Options, Macro COT/News & Journal terminal).',
+            'Key Insiderview Features: Big Trade Bubbles (Auto/Scalp/Day/Swing modes, Sweep Merge & ATR Price-Bin Clustering, Split Buy/Sell Delta Pie + hover breakdown, Trapped/Absorption Ring, Key-Level Dimming & Swing Institutional Rays), Advanced Periodic Volume Profile (PVP: 15m-3M, 1x-12x multiplier, UTC/NY/IST boundary), Higher Timeframe (HTF) Candles Overlay (Single/Custom/Auto with live countdown), Unified Period Separators Matrix (Day/Week/Month/Year breaks & Prev High/Low), Dedicated Indicator Templates menu (2-way Cloud Synced), Forex Factory-Style full-tab Economic Calendar + bottom-chart hover News Icons (Actual/Forecast/Previous & live countdown), Institutional CFTC COT Report Dashboard + On-Chart COT Sub-Pane Overlay (with auto USD-base pair inversion), Price-Axis + Quick Alert/Line/Order Action, Smooth Multi-Timeframe Sub-Bar (SUB) Bar Replay, TradingView-style Long/Short Position Sizer with hover labels & 1-Click SL/TP orders, Footprint Clusters/Imbalances/Delta Divergence, Volume/Delta/Market Profile & VWAP, ETH/RTH, Compare Overlay, Multi-Window Color Linking, MTF Indicators, Bottom-bar Paper Trading (Dual USD/INR) + Full-tab Trading Journal, Dynamic Trendline/Indicator/Telegram Alerts, Local Zero-Server Python Studio, Mobile App parity with Save-to-Gallery, and Cross-System Cloud Sync (including Favorite & Custom Timeframes). Note: Historical Orderbook Heatmap is not implemented yet (planned for future server storage).',
+            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}, ActiveOverlays/Indicators=${Array.isArray(chartCtx.activeIndicators) && chartCtx.activeIndicators.length > 0 ? chartCtx.activeIndicators.join(', ') : 'None'}.${liveSnapshot}${positionsSummary}${journalSummary}`,
             'Answer concisely and practically in the user language (Hinglish/English) grounded strictly in the telemetry/chart image provided. If asked for indicator/strategy code, wrap clean Python in ```python ... ```.',
           ].join(' ');
           const historyRaw = Array.isArray(payload.history) ? payload.history : [];
@@ -4313,14 +4313,44 @@ export class BackendSupervisor {
             '**Footprint & Imbalance Guide:**\n• Top toolbar se chart type **Footprint** select karein aur zoom in karein taaki Bid × Ask clusters clear dikhein.\n• **Stacked Buy Imbalances (3+ levels)** support/demand zone aur **Stacked Sell Imbalances** supply/resistance zone dikhate hain.\n• **Delta Divergence** (naya high par negative delta) absorption / reversal signal deta hai.',
         };
       }
-      if (lower.includes('heatmap') || lower.includes('spoof')) {
+      if (lower.includes('bubble') || lower.includes('trapped') || lower.includes('sweep')) {
         return {
           ok: true,
           modeUsed: 'normal',
           suggestedMode: 'indicator',
           suggestedCode: null,
           reply:
-            '**Orderbook Heatmap & Spoof Wall Guide:**\n• Bright horizontal bands resting limit liquidity (walls) dikhate hain.\n• Agar price wall ke paas aate hi wall gayab ho jaaye bina trade fill hue, toh woh **spoof wall** hoti hai.\n• Agar wall hold kare aur high trade volume absorb ho, toh genuine institutional absorption hota hai.',
+            '**Big Trade Bubbles (`Chart Overlay` → Big Trade Bubbles):**\n• **Modes:** `Auto`, `Scalp`, `Day` (500ms–2s sweep merge + Rolling P95), aur `Swing` (ATR price-bin clustering + P99 + Untested Institutional Rays).\n• **Buyer/Seller Split:** Bubble par hover karne par exact Buy vs Sell volume, Net Delta % aur trade count dikhta hai; dashed ring trapped/absorbed prints highlight karti hai.',
+        };
+      }
+      if (lower.includes('cot') || lower.includes('cftc') || lower.includes('institutional bias')) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'indicator',
+          suggestedCode: null,
+          reply:
+            '**Institutional COT Report (`Right Dock` → COT Icon | `Chart Overlay` → COT Sub-Pane):**\n• Weekly CFTC positioning (Managed Money, Leveraged Funds, Commercials), Net Position, Weekly Change, COT Index (0–100%), aur automatic Forex Pair Bias (USD-base pairs par auto-inverted curve ke saath).',
+        };
+      }
+      if (lower.includes('calendar') || lower.includes('economic news') || lower.includes('forex factory')) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'indicator',
+          suggestedCode: null,
+          reply:
+            '**Forex Factory Economic Calendar & Bottom-Chart News Icons:**\n• Right Dock ke **Calendar** icon se dedicated tab mein live countdown timers, Impact/Currency/Date filters aur Actual/Forecast/Previous values dekhein.\n• Chart ke bottom par compact news icons par hover karte hi full event details show hoti hain.',
+        };
+      }
+      if (lower.includes('heatmap')) {
+        return {
+          ok: true,
+          modeUsed: 'normal',
+          suggestedMode: 'indicator',
+          suggestedCode: null,
+          reply:
+            '**Orderbook Heatmap Note:** Historical Orderbook Heatmap abhi implemented nahi hai (future server/storage expansion ke liye planned hai). Orderflow execution aur institutional prints ke liye abhi **Footprint**, **Big Trade Bubbles (Day/Swing)**, **Advanced Periodic Volume Profile**, aur **Delta Profile** use karein.',
         };
       }
       return {
@@ -4328,7 +4358,7 @@ export class BackendSupervisor {
         modeUsed: 'normal',
         suggestedMode: 'indicator',
         suggestedCode: null,
-        reply: `**Normal Offline Mode (${String(chartCtx.symbol ?? 'BTCUSDT')} · ${String(chartCtx.timeframe ?? '15m')}):**\nAap mujhse Footprint, Orderbook Heatmap, EMA/Delta templates puch sakte hain — ya **API Settings** mein apna Google Gemini API Key save karke **Gemini API Mode** mein live AI analysis use kar sakte hain.`,
+        reply: `**Normal Offline Mode (${String(chartCtx.symbol ?? 'BTCUSDT')} · ${String(chartCtx.timeframe ?? '15m')}):**\nAap mujhse Big Trade Bubbles, COT Report, Economic Calendar, HTF Candles, Period Separators, Periodic Volume Profile, Templates, Price-Axis +, Sub-Bar Replay, Footprint, ya EMA/Delta Python templates pooch sakte hain — ya **API Settings** mein Gemini API Key save karke live AI chart vision use karein.`,
       };
     }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/ai/chat', payload);

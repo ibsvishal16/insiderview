@@ -458,6 +458,8 @@ export function persistUiSessionSnapshot(state: AppState): void {
       multiChartLayout: state.multiChartLayout,
       workspaceLayout: state.workspaceLayout,
       rightDockTab: state.rightDockTab,
+      favoriteTimeframes: state.favoriteTimeframes,
+      customTimeframes: state.customTimeframes,
       showFavoriteBar: state.showFavoriteBar,
       isCandleVisible: state.isCandleVisible,
       drawModeLocked: state.drawModeLocked,
