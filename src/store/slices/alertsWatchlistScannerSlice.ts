@@ -1345,20 +1345,15 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         };
       }
       if (activeWorkspace === 'chart') {
+        const isSpecialTab = (t?: ChartTabItem) =>
+          t?.tabType === 'journal' ||
+          t?.tabType === 'calendar' ||
+          t?.tabType === 'cot' ||
+          t?.tabType === 'option-chain' ||
+          t?.tabType === 'scanner';
         const currentTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
-        if (
-          currentTab?.tabType === 'journal' ||
-          currentTab?.tabType === 'calendar' ||
-          currentTab?.tabType === 'cot'
-        ) {
-          const firstChartTab = prev.chartTabs.find(
-            (t) =>
-              t.tabType !== 'journal' &&
-              t.tabType !== 'calendar' &&
-              t.tabType !== 'cot' &&
-              t.tabType !== 'option-chain' &&
-              t.tabType !== 'scanner',
-          );
+        if (!currentTab || isSpecialTab(currentTab)) {
+          const firstChartTab = prev.chartTabs.find((t) => !isSpecialTab(t));
           if (firstChartTab) {
             persistChartTabs(prev.chartTabs, firstChartTab.id);
             return {
@@ -1370,8 +1365,15 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
               activeChartType: firstChartTab.chartType,
             };
           }
-          const fallbackSymbol = prev.selectedSymbol || 'BTCUSDT';
-          const fallbackInstId = prev.selectedInstrumentId || `BINANCE:SPOT:${fallbackSymbol}`;
+          const invalidPlaceholderSyms = new Set(['COT', 'CALENDAR', 'JOURNAL', 'SCANNER']);
+          const prevSymClean = (prev.selectedSymbol || '').trim().toUpperCase();
+          const fallbackSymbol =
+            prevSymClean && !invalidPlaceholderSyms.has(prevSymClean) ? prev.selectedSymbol : 'BTCUSDT';
+          const prevIdClean = (prev.selectedInstrumentId || '').trim().toUpperCase();
+          const fallbackInstId =
+            prevIdClean && !invalidPlaceholderSyms.has(prevIdClean)
+              ? prev.selectedInstrumentId
+              : `BINANCE:SPOT:${fallbackSymbol}`;
           const fallbackTf = prev.activeTimeframe || '1h';
           const fallbackType = prev.activeChartType || 'candlestick';
           const fallbackId = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;

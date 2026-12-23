@@ -1390,7 +1390,8 @@ export class MarketFeedManager {
     const isMultiHourTf = isForexMultiHourIntervalMs(tfMs);
 
     if (isSubHourTf) {
-      const postGap = detectForexWeekdayGap(outCandles, tfMs, symbol);
+      const scanBars = Math.min(outCandles.length, Math.max(limit, 1200));
+      const postGap = detectForexWeekdayGap(outCandles, tfMs, symbol, scanBars);
       const tailLatestMs = outCandles.length > 0 ? outCandles[outCandles.length - 1].openTimeMs : 0;
       const currentSubBucketMs = Math.floor(nowForHeal / tfMs) * tfMs;
       const needs1mHeal =
@@ -1450,7 +1451,8 @@ export class MarketFeedManager {
       try {
         const currentHourOpenMs = Math.floor(nowForHeal / 3_600_000) * 3_600_000;
         const tailLatestMs = outCandles.length > 0 ? outCandles[outCandles.length - 1].openTimeMs : 0;
-        const postGap = detectForexWeekdayGap(outCandles, 3_600_000, symbol);
+        const scanBars = Math.min(outCandles.length, Math.max(limit, 1200));
+        const postGap = detectForexWeekdayGap(outCandles, 3_600_000, symbol, scanBars);
         const healStartMs = postGap.hasGap
           ? Math.max(0, postGap.earliestGapStartMs - 3_600_000)
           : tailLatestMs > 0
@@ -1555,7 +1557,8 @@ export class MarketFeedManager {
     } else if (isMultiHourTf && !isForexCrypto247Symbol(symbol)) {
       try {
         const currentMultiOpenMs = alignForexMultiHourBucketOpenMs(nowForHeal, tfMs);
-        const multiGap = detectForexWeekdayGap(outCandles, tfMs, symbol);
+        const scanBars = Math.min(outCandles.length, Math.max(limit, 1200));
+        const multiGap = detectForexWeekdayGap(outCandles, tfMs, symbol, scanBars);
         const needsFullMultiScan =
           multiGap.hasGap || outCandles.length < Math.min(limit, 40);
         const earliestMs = needsFullMultiScan
@@ -2373,6 +2376,7 @@ export class MarketFeedManager {
       tfMs,
       instrumentId,
       symbol,
+      Math.min(local.candles.length, Math.max(limit, 1200)),
     );
     const expectedSpanEnd = params.endTimeMs && params.endTimeMs > 0 ? params.endTimeMs : Date.now();
     const expectedTargetBars =
@@ -2398,6 +2402,75 @@ export class MarketFeedManager {
       (local.candles.length === 0 || earliestLocalMs > effectiveTargetStartMs + tfMs * 4) &&
       local.candles.length < expectedTargetBars * 0.85;
     const isOlderPagination = typeof params.endTimeMs === 'number' && params.endTimeMs > 0;
+    const hasTrailingGapToEndMs = (bars: readonly StoredCandle[]): boolean => {
+      if (!isOlderPagination || bars.length === 0 || tfMs <= 0) return false;
+      const lastBar = bars[bars.length - 1];
+      const targetEndMs = params.endTimeMs!;
+      if (targetEndMs <= lastBar.openTimeMs + tfMs) return false;
+      if (isForexActiveNyFeed && tfMs < 86_400_000) {
+        const probeEndBar: StoredCandle = { ...lastBar, openTimeMs: targetEndMs };
+        return detectForexWeekdayGap([lastBar, probeEndBar], tfMs, symbol, 2).hasGap;
+      }
+      return hasDesktopSeriesTimeGap(
+        lastBar.openTimeMs,
+        targetEndMs,
+        params.timeframe,
+        tfMs,
+        instrumentId,
+        symbol,
+      );
+    };
+    let isOlderPageEndGap = hasTrailingGapToEndMs(local.candles);
+    // If scrolling left on Forex sub-hour (e.g. 5m) hit a stale multi-day DuckDB island (e.g. Dec 5 before Dec 22),
+    // try resampling local 1m DuckDB history covering `[endTimeMs - span, endTimeMs]` first before hitting network.
+    if (isOlderPageEndGap && isForexCleanupSeries && tfMs >= 180_000 && tfMs < 3_600_000) {
+      try {
+        const pageEndMs = params.endTimeMs!;
+        const pageSpanStartMs = Math.max(0, pageEndMs - Math.min(limit, 1000) * tfMs * 1.6);
+        const est1m = Math.min(25_000, Math.max(500, Math.ceil((pageEndMs - pageSpanStartMs) / 60_000) + 120));
+        const local1m = await this.storage.getCandles({
+          instrumentId,
+          symbol,
+          timeframe: '1m',
+          startTimeMs: pageSpanStartMs,
+          endTimeMs: pageEndMs,
+          limit: est1m,
+        });
+        if (local1m.candles.length > 0) {
+          const clean1m = sanitizeForexSeriesCandles(local1m.candles, '1m', 60_000, symbol).candles;
+          const derived = sanitizeForexSeriesCandles(
+            resampleStoredCandles(clean1m, params.timeframe, tfMs, pageEndMs, 0, 'FOREX_NY'),
+            params.timeframe,
+            tfMs,
+            symbol,
+          ).candles.filter((c) => c.openTimeMs <= pageEndMs);
+          if (derived.length > 0) {
+            this.storage.ingestCandles(derived);
+            const nextCandles = hasTrailingGapToEndMs(derived)
+              ? (() => {
+                  const mergedMap = new Map<number, StoredCandle>(local.candles.map((c) => [c.openTimeMs, c]));
+                  for (const d of derived) {
+                    const prev = mergedMap.get(d.openTimeMs);
+                    if (!prev || d.updatedAtMs >= prev.updatedAtMs) {
+                      mergedMap.set(d.openTimeMs, d);
+                    }
+                  }
+                  return Array.from(mergedMap.values())
+                    .sort((a, b) => a.openTimeMs - b.openTimeMs)
+                    .slice(-limit);
+                })()
+              : derived.slice(-limit);
+            local = {
+              candles: nextCandles,
+              source: 'duckdb_resampled',
+            };
+            isOlderPageEndGap = hasTrailingGapToEndMs(local.candles);
+          }
+        }
+      } catch {
+        // Fall through to remote backfill
+      }
+    }
     const fyersAlreadyBackfilledRecently =
       isFyersSeries &&
       !isOlderPagination &&
@@ -2419,7 +2492,7 @@ export class MarketFeedManager {
     const needsBackfill =
       !skipPrewarmForRateLimit &&
       params.autoBackfill !== false &&
-      (Boolean(params.forceRefresh) || isInsufficient || isStale || initialClean.hadOffGrid || weekdayGap.hasGap);
+      (Boolean(params.forceRefresh) || isInsufficient || isStale || initialClean.hadOffGrid || weekdayGap.hasGap || isOlderPageEndGap);
 
     const adapter = this.findAdapter(instrumentId);
     let source: string = local.source;
@@ -2443,9 +2516,13 @@ export class MarketFeedManager {
         staleMissingBars > 0 &&
         staleMissingBars <= 120 &&
         local.candles.length >= 100;
+      const cappedGapBars = Math.min(
+        Math.max(limit, expectedTargetBars, 1400),
+        weekdayGap.missingBarsEstimate + 30,
+      );
       const targetBarsNeeded = isTailOnlyRefresh
         ? Math.min(Math.max(limit, expectedTargetBars), Math.max(50, staleMissingBars))
-        : Math.max(limit, expectedTargetBars, weekdayGap.missingBarsEstimate + 30);
+        : Math.max(limit, expectedTargetBars, cappedGapBars);
       const flightKey = `${instrumentId}::${params.timeframe}::${params.startTimeMs ?? 0}::${params.endTimeMs ?? 0}::${targetBarsNeeded}`;
       const coarseKey = `${instrumentId}::${params.timeframe}::tail`;
 
@@ -2602,7 +2679,7 @@ export class MarketFeedManager {
             throw this.createExternalSignalError();
           }
           updateRangeWatermark();
-          const merged = mergeAndPersistFetched(local.candles, fetched, limit);
+          const merged = mergeAndPersistFetched(isOlderPageEndGap ? [] : local.candles, fetched, limit);
           if (fetched.length > 0) {
             local = { candles: merged.candles, source: 'duckdb' };
             source = merged.source;
@@ -2633,6 +2710,14 @@ export class MarketFeedManager {
           reconcileMs += performance.now() - r2StartMs;
         }
       }
+    }
+
+    // Never stitch a disconnected multi-day stale older DuckDB island (e.g. Dec 5 directly onto Dec 22)
+    // when an older pagination request (`endTimeMs`) could not bridge the gap up to `endTimeMs`.
+    let blockedDisconnectedOlderPage = false;
+    if (isOlderPageEndGap && hasTrailingGapToEndMs(local.candles)) {
+      local = { candles: [], source: local.source };
+      blockedDisconnectedOlderPage = true;
     }
 
     // Keep full sorted history with raw exchange-reported OHLC values
@@ -2670,7 +2755,9 @@ export class MarketFeedManager {
       count: finalCandles.length,
       source,
       candles: finalCandles,
-      hasMoreBefore: isOlderPagination ? Boolean(backfillError) || finalCandles.length > 0 : true,
+      hasMoreBefore: isOlderPagination
+        ? Boolean(backfillError) || blockedDisconnectedOlderPage || finalCandles.length > 0
+        : true,
       ...(backfillError && (finalCandles.length === 0 || isOlderPagination) ? { error: backfillError } : {}),
       perf: { path, cacheMs, reconcileMs, networkMs, totalMs },
     };

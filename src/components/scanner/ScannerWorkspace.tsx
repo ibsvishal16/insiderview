@@ -688,7 +688,12 @@ export const ScannerWorkspace: React.FC = () => {
       return;
     }
     const chartTab = store.chartTabs.find(
-      (t) => t.tabType !== 'option-chain' && t.tabType !== 'scanner',
+      (t) =>
+        t.tabType !== 'option-chain' &&
+        t.tabType !== 'scanner' &&
+        t.tabType !== 'journal' &&
+        t.tabType !== 'calendar' &&
+        t.tabType !== 'cot',
     );
     if (chartTab) {
       store.setActiveChartTab(chartTab.id);

@@ -5,6 +5,7 @@ import {
   computeInstitutionalVolumeBubbles,
   resolveBubbleDataTier,
   resolveEffectiveBubbleMode,
+  type BubbleViewportStabilityState,
 } from '../chart-engine/institutional-volume-bubbles';
 import { InstitutionalVolumeBubbleOverlay } from '../components/chart/InstitutionalVolumeBubbleOverlay';
 import { VolumeBubbleSettingsModal } from '../components/chart/VolumeBubbleSettingsModal';
@@ -489,5 +490,212 @@ describe('Institutional Volume Bubbles Engine (10/10 Day & Swing)', () => {
     const elapsedMs = performance.now() - t0;
     expect(perfRes.totalBarsScanned).toBe(5000);
     expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it('prevents bubble flicker: ignores 0-volume forming Forex ticks, keeps closed historical bubbles 100% causal across live ticks, requires closed-bar ray breaks, and stabilizes 1px collision merge jitter', () => {
+    // 1. Live Forex 0-volume forming bar (Swissquote tick before Dukascopy sync) MUST NOT spawn a phantom 2.9K bubble!
+    const fxCandles = buildSyntheticCandles(160, 900_000);
+    for (let i = 0; i < fxCandles.length; i++) {
+      fxCandles[i].symbol = 'XAUUSD';
+      fxCandles[i].timeframe = '15m';
+      fxCandles[i].open = 3580 + (i % 5);
+      fxCandles[i].close = fxCandles[i].open + (i % 2 === 0 ? 1.5 : -1.2);
+      fxCandles[i].high = Math.max(fxCandles[i].open, fxCandles[i].close) + 1.0;
+      fxCandles[i].low = Math.min(fxCandles[i].open, fxCandles[i].close) - 1.0;
+      fxCandles[i].volume = 80 + (i % 9) * 12; // Real Dukascopy scale ~80..180
+      fxCandles[i].isComplete = true;
+    }
+    // Add a genuine historical institutional support bubble at bar 120
+    fxCandles[120].open = 3575;
+    fxCandles[120].low = 3574;
+    fxCandles[120].high = 3581;
+    fxCandles[120].close = 3580;
+    fxCandles[120].volume = 620;
+    for (let k = 121; k < fxCandles.length; k++) {
+      fxCandles[k].open = 3592;
+      fxCandles[k].high = 3596;
+      fxCandles[k].low = 3588;
+      fxCandles[k].close = 3594;
+    }
+    // Append an unclosed live Swissquote tick candle with volume=0 and $29 range (= 2900 pips!)
+    const lastClosed = fxCandles[fxCandles.length - 1];
+    const formingLiveZeroVol: CanonicalCandle = {
+      ...lastClosed,
+      openTimeMs: lastClosed.openTimeMs + 900_000,
+      open: 3595,
+      high: 3624,
+      low: 3595,
+      close: 3622,
+      volume: 0,
+      isComplete: false,
+    };
+    const settings = {
+      ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+      enabled: true,
+      mode: 'swing' as const,
+      percentileCutoff: 95,
+      minRelativeVolume: 2.0,
+      showInstitutionalRays: true,
+    };
+
+    const resWithZeroVolLive = computeInstitutionalVolumeBubbles({
+      candles: [...fxCandles, formingLiveZeroVol],
+      timeframe: '15m',
+      settings,
+      instrument: FOREX_INST,
+    });
+    expect(resWithZeroVolLive.bubbles.some((b) => b.openTimeMs === formingLiveZeroVol.openTimeMs)).toBe(false);
+
+    // 2. Causal stability: historical bubbles [0..159] MUST stay 100% identical when live forming candle ticks wildly
+    //    AND mid-candle dip below ray break buffer MUST NOT break/hide the INST ray until candle closes!
+    const formingDippingLive: CanonicalCandle = {
+      ...formingLiveZeroVol,
+      open: 3595,
+      high: 3596,
+      low: 3540,
+      close: 3545, // temporarily below bar 120 anchor (3578) while unclosed!
+      volume: 5500, // huge tick spike on unclosed bar
+      isComplete: false,
+    };
+    const resBaseline = computeInstitutionalVolumeBubbles({
+      candles: fxCandles,
+      timeframe: '15m',
+      settings,
+      instrument: FOREX_INST,
+    });
+    const resDuringWildLiveTick = computeInstitutionalVolumeBubbles({
+      candles: [...fxCandles, formingDippingLive],
+      timeframe: '15m',
+      settings,
+      instrument: FOREX_INST,
+    });
+
+    const histIdsBefore = resBaseline.bubbles.map((b) => b.id);
+    const histIdsDuring = resDuringWildLiveTick.bubbles
+      .filter((b) => b.openTimeMs !== formingDippingLive.openTimeMs)
+      .map((b) => b.id);
+    expect(histIdsDuring).toEqual(histIdsBefore);
+
+    // Bar 120's INST ray MUST still be unbroken while live bar is unclosed!
+    const rayBefore = resBaseline.bubbles.find((b) => b.barIndex === 120);
+    const rayDuring = resDuringWildLiveTick.bubbles.find((b) => b.barIndex === 120);
+    expect(rayBefore?.hasRay).toBe(true);
+    expect(rayBefore?.rayBroken).toBe(false);
+    expect(rayDuring?.hasRay).toBe(true);
+    expect(rayDuring?.rayBroken).toBe(false);
+
+    // Once that dipping candle CLOSES (isComplete: true), the ray cleanly invalidates!
+    const resAfterClose = computeInstitutionalVolumeBubbles({
+      candles: [...fxCandles, { ...formingDippingLive, isComplete: true }],
+      timeframe: '15m',
+      settings,
+      instrument: FOREX_INST,
+    });
+    expect(resAfterClose.bubbles.find((b) => b.barIndex === 120)?.rayBroken).toBe(true);
+
+    // 3. Collision-Merge Hysteresis: ±1px auto-scale Y jitter near merge threshold MUST NOT flip-flop bubble count!
+    const pairCandles = buildSyntheticCandles(120);
+    pairCandles[80].volume = 3000;
+    pairCandles[80].buyVolume = 2600;
+    pairCandles[80].sellVolume = 400;
+    pairCandles[81].volume = 1800;
+    pairCandles[81].buyVolume = 1500;
+    pairCandles[81].sellVolume = 300;
+    const pairSettings = {
+      ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+      enabled: true,
+      mode: 'day' as const,
+      percentileCutoff: 95,
+      minRelativeVolume: 1.5,
+      maxVisibleBubbles: 10,
+      collisionMergeRatio: 0.65,
+    };
+    const pairRes = computeInstitutionalVolumeBubbles({
+      candles: pairCandles,
+      timeframe: '5m',
+      settings: pairSettings,
+      instrument: CRYPTO_INST,
+    });
+    const b80 = pairRes.bubbles.find((b) => b.barIndex === 80)!;
+    const b81 = pairRes.bubbles.find((b) => b.barIndex === 81)!;
+    const stability: BubbleViewportStabilityState = {
+      visibleIds: new Set<string>(),
+      mergedChildToDom: new Map<string, string>(),
+    };
+    // Frame 1: clearly overlapping (distance 6px -> merged into 1 bubble)
+    const f1 = buildViewportScreenBubbles(
+      [b80, b81],
+      pairRes.resolvedMode,
+      pairRes.dataTier,
+      pairSettings,
+      800,
+      500,
+      (t) => (t === b80.timeSec ? 400 : 406),
+      () => 250,
+      stability,
+    );
+    expect(f1.length).toBe(1);
+    expect(f1[0].clusterCount).toBe(2);
+
+    // Frame 2: auto-scale shifts Y by 2px right around the 0.65 boundary -> hysteresis MUST keep it merged (zero flicker!)
+    const f2 = buildViewportScreenBubbles(
+      [b80, b81],
+      pairRes.resolvedMode,
+      pairRes.dataTier,
+      pairSettings,
+      800,
+      500,
+      (t) => (t === b80.timeSec ? 400 : 406),
+      (p) => (p === b80.anchorPrice ? 250 : 252),
+      stability,
+    );
+    expect(f2.length).toBe(1);
+    expect(f2[0].clusterCount).toBe(2);
+
+    // 4. Exact XAUUSD 15m Dukascopy/Swissquote screenshot regression:
+    //    Historical Dukascopy decimal volumes (0.08..1.85) + 5 gap bars with volume=0 ($5 range = 500 pips)
+    //    + synthetic Swissquote footprint (210 ticks) MUST NOT poison P99 or emit a phantom 210 bubble!
+    const dukaCandles = buildSyntheticCandles(240, 900_000);
+    for (let i = 0; i < dukaCandles.length; i++) {
+      dukaCandles[i].symbol = 'XAUUSD';
+      dukaCandles[i].timeframe = '15m';
+      dukaCandles[i].open = 3590 + (i % 6);
+      dukaCandles[i].close = dukaCandles[i].open + (i % 2 === 0 ? 1.2 : -1.0);
+      dukaCandles[i].high = Math.max(dukaCandles[i].open, dukaCandles[i].close) + 1.5;
+      dukaCandles[i].low = Math.min(dukaCandles[i].open, dukaCandles[i].close) - 1.5;
+      dukaCandles[i].volume = 0.08 + (i % 7) * 0.04; // Real Dukascopy XAUUSD 15m lot-millions: 0.08..0.32
+      dukaCandles[i].isComplete = true;
+    }
+    // 5 zero-volume gap bars with $5 range (old code turned these into 500 -> poisoned P99 for 220 bars!)
+    for (const gapIdx of [90, 91, 92, 93, 94]) {
+      dukaCandles[gapIdx].volume = 0;
+      dukaCandles[gapIdx].high = dukaCandles[gapIdx].open + 5.0;
+    }
+    // Genuine institutional Dukascopy volume surges AFTER the gap bars
+    dukaCandles[150].volume = 1.5;
+    dukaCandles[210].volume = 1.85;
+    // Latest forming candle with Vol 0.10 + synthetic Swissquote footprint summing to 210
+    dukaCandles[239].volume = 0.1;
+    dukaCandles[239].isComplete = false;
+    const swissquoteFp = [
+      {
+        openTimeMs: dukaCandles[239].openTimeMs,
+        levels: [
+          { priceLevel: 3603.5, bidVolume: 90, askVolume: 120 }, // 210 synthetic ticks!
+        ],
+      },
+    ];
+    const dukaRes = computeInstitutionalVolumeBubbles({
+      candles: dukaCandles,
+      timeframe: '15m',
+      settings,
+      instrument: FOREX_INST,
+      footprintLevelsByOpenMs: swissquoteFp,
+    });
+    // Live bar with Vol 0.10 + 210 synthetic Swissquote ticks MUST NOT produce a phantom 210 bubble!
+    expect(dukaRes.bubbles.some((b) => b.barIndex === 239)).toBe(false);
+    // Genuine Dukascopy surges (1.5 & 1.85) AFTER the 0-volume gaps MUST both remain visible!
+    expect(dukaRes.bubbles.some((b) => b.barIndex === 150)).toBe(true);
+    expect(dukaRes.bubbles.some((b) => b.barIndex === 210)).toBe(true);
   });
 });

@@ -236,6 +236,16 @@ export type ChartSessionAuthSlice = Pick<
   | 'clearAuthSessionAndResetWorkspace'
 >;
 
+function isSpecialWorkspaceTab(tab: Pick<ChartTabItem, 'tabType'> | undefined | null): boolean {
+  return (
+    tab?.tabType === 'option-chain' ||
+    tab?.tabType === 'scanner' ||
+    tab?.tabType === 'journal' ||
+    tab?.tabType === 'calendar' ||
+    tab?.tabType === 'cot'
+  );
+}
+
 export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): ChartSessionAuthSlice => ({
   setV2FeedStatus: (v2FeedStatus) => set({ v2FeedStatus }),
   setV2RightPanel: (v2RightPanel) => set({ v2RightPanel }),
@@ -290,8 +300,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       }
 
       const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
-      const targetId = activeTab?.instrumentId || prev.selectedInstrumentId;
-      const targetSym = activeTab?.symbol || prev.selectedSymbol;
+      const activeChartTab = isSpecialWorkspaceTab(activeTab) ? undefined : activeTab;
+      const targetId = activeChartTab?.instrumentId || prev.selectedInstrumentId;
+      const targetSym = activeChartTab?.symbol || prev.selectedSymbol;
 
       const currentMatch =
         merged.find((i) => i.id && i.id === targetId) ||
@@ -376,9 +387,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
-        t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner' &&
-        t.tabType !== 'journal'
+        !isSpecialWorkspaceTab(t)
           ? {
               ...t,
               instrumentId: instId,
@@ -457,9 +466,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
-        t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner' &&
-        t.tabType !== 'journal'
+        !isSpecialWorkspaceTab(t)
           ? {
               ...t,
               instrumentId: nextInstId,
@@ -521,9 +528,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.timeframe;
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
-        t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner' &&
-        t.tabType !== 'journal'
+        !isSpecialWorkspaceTab(t)
           ? {
               ...t,
               timeframe: activeTimeframe,
@@ -556,7 +561,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   setActiveChartType: (activeChartType) =>
     set((prev) => {
       const updatedTabs = prev.chartTabs.map((t) =>
-        t.id === prev.activeTabId
+        t.id === prev.activeTabId && !isSpecialWorkspaceTab(t)
           ? {
               ...t,
               chartType: activeChartType,
@@ -956,7 +961,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       if (prev.multiChartLayout !== '1x' && (patch.symbol === true || patch.timeframe === true)) {
         const updatedTabs = prev.chartTabs.map((t, idx) => {
-          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner' || t.tabType === 'journal') return t;
+          if (idx >= slotCount || isSpecialWorkspaceTab(t)) return t;
           const nextSym = patch.symbol === true ? prev.selectedSymbol : t.symbol;
           const nextInst = patch.symbol === true ? prev.selectedInstrumentId : t.instrumentId;
           const nextTf = patch.timeframe === true ? prev.activeTimeframe : t.timeframe;
@@ -1006,9 +1011,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
       const updatedTabs = prev.chartTabs.map((t, idx) =>
         (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
-        t.tabType !== 'option-chain' &&
-        t.tabType !== 'scanner' &&
-        t.tabType !== 'journal'
+        !isSpecialWorkspaceTab(t)
           ? {
               ...t,
               instrumentId: nextInstId,
@@ -2237,7 +2240,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       if (layout !== '1x' && (prev.multiChartSync.symbol || prev.multiChartSync.timeframe)) {
         const slotCount = layout === '4x' ? 4 : 2;
         nextTabs = nextTabs.map((t, idx) => {
-          if (idx >= slotCount || t.tabType === 'option-chain' || t.tabType === 'scanner' || t.tabType === 'journal') return t;
+          if (idx >= slotCount || isSpecialWorkspaceTab(t)) return t;
           const nextSym = prev.multiChartSync.symbol ? prev.selectedSymbol : t.symbol;
           const nextInst = prev.multiChartSync.symbol ? prev.selectedInstrumentId : t.instrumentId;
           const nextTf = prev.multiChartSync.timeframe ? prev.activeTimeframe : t.timeframe;

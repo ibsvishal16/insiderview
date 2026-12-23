@@ -103,6 +103,11 @@ export interface ScreenVolumeBubble {
   effectiveOpacity: number;
 }
 
+export interface BubbleViewportStabilityState {
+  visibleIds: Set<string>;
+  mergedChildToDom: Map<string, string>;
+}
+
 export interface ComputeBubblesInput {
   candles: readonly CanonicalCandle[];
   timeframe: string;
@@ -344,6 +349,16 @@ export function computeInstitutionalVolumeBubbles(
   const todBucketMs = Math.max(Math.round(tfMin * 60_000), 900_000); // >= 15m seasonality bucket
 
   // 1. Per-bar Layer 1 Aggregation + USD Notional + Effort/Result Density
+  // Enforce a STRICT SINGLE-UNIT INVARIANT for OHLC_EFFORT feeds (e.g. Forex Dukascopy/Swissquote):
+  // Never mix real Dukascopy decimal lot volumes (0.05..1.50) with pip-range proxies (210..508)
+  // or Swissquote synthetic tick footprints (qty=1 -> 210..2900) in the same percentile window!
+  let realVolumeBarCount = 0;
+  for (let i = 0; i < n; i++) {
+    const v = candles[i].volume;
+    if (Number.isFinite(v) && v > 0) realVolumeBarCount++;
+  }
+  const hasSeriesRealVolume = realVolumeBarCount >= Math.max(10, Math.floor(n * 0.5));
+
   const anchorPrices = new Float64Array(n);
   const totalVols = new Float64Array(n);
   const buyVols = new Float64Array(n);
@@ -365,7 +380,7 @@ export function computeInstitutionalVolumeBubbles(
     let sellVol = 0;
     let pCount = 1;
 
-    if (fpLevels && fpLevels.length > 0) {
+    if (dataTier === 'REAL_ORDERFLOW' && fpLevels && fpLevels.length > 0) {
       if (resolvedMode === 'swing') {
         // Swing Mode: Dynamic ATR price-bin clustering (0.08 × ATR)
         const binStep = Math.max(pipSize, barAtr * 0.08);
@@ -480,11 +495,14 @@ export function computeInstitutionalVolumeBubbles(
           sellVol = totalVol * (1 - buyFrac);
         }
       } else {
-        // Tier 2: OHLC_EFFORT (Forex OTC / OHLC-only — never fake aggressor delta)
-        totalVol =
-          Number.isFinite(c.volume) && c.volume > 0
-            ? c.volume
-            : Math.max(1, Math.round(cRange / pipSize));
+        // Tier 2: OHLC_EFFORT (Forex OTC / OHLC-only — never fake aggressor delta or mix units)
+        if (hasSeriesRealVolume) {
+          // Real feed volume mode (e.g. Dukascopy 0.05..1.50): 0-volume forming/gap bars wait for real volume
+          totalVol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
+        } else {
+          // Pure OHLC-only mode (no reliable volume feed): use pip-range uniformly across ALL bars
+          totalVol = Math.max(1, Math.round(cRange / pipSize));
+        }
         buyVol = c.close >= c.open ? totalVol : 0;
         sellVol = c.close >= c.open ? 0 : totalVol;
       }
@@ -505,14 +523,21 @@ export function computeInstitutionalVolumeBubbles(
     printCounts[i] = pCount;
   }
 
-  // Global effort density median for Effort/Result Score
-  const positiveEfforts: number[] = [];
-  const positiveMetrics: number[] = [];
+  // Warmup seed strictly from earliest closed bars (first 30 bars) so historical bars NEVER repaint
+  // when live ticks arrive on the right edge or when new bars open!
+  const closedCount = n > 0 && candles[n - 1].isComplete === false ? n - 1 : n;
+  const warmupEnd = Math.min(closedCount, 30);
+  const warmupMetrics: number[] = [];
+  const warmupEfforts: number[] = [];
+  let positiveMetricCount = 0;
   for (let i = 0; i < n; i++) {
-    if (effortDensities[i] > 0) positiveEfforts.push(effortDensities[i]);
-    if (metrics[i] > 0) positiveMetrics.push(metrics[i]);
+    if (metrics[i] > 0) positiveMetricCount++;
+    if (i < warmupEnd) {
+      if (metrics[i] > 0) warmupMetrics.push(metrics[i]);
+      if (effortDensities[i] > 0) warmupEfforts.push(effortDensities[i]);
+    }
   }
-  if (positiveMetrics.length < 5) {
+  if (positiveMetricCount < 5) {
     return {
       resolvedMode,
       dataTier,
@@ -522,30 +547,48 @@ export function computeInstitutionalVolumeBubbles(
       p99Value: 0,
     };
   }
+  // If earliest 30 bars were all 0-volume (e.g. cold gap), seed warmup from first 30 positive closed bars
+  if (warmupMetrics.length < 5) {
+    for (let i = warmupEnd; i < closedCount && warmupMetrics.length < 30; i++) {
+      if (metrics[i] > 0) warmupMetrics.push(metrics[i]);
+      if (effortDensities[i] > 0) warmupEfforts.push(effortDensities[i]);
+    }
+  }
+  if (warmupMetrics.length === 0) {
+    for (let i = 0; i < n && warmupMetrics.length < 30; i++) {
+      if (metrics[i] > 0) warmupMetrics.push(metrics[i]);
+      if (effortDensities[i] > 0) warmupEfforts.push(effortDensities[i]);
+    }
+  }
 
-  positiveMetrics.sort((a, b) => a - b);
-  const globalMedianMetric = computePercentileSorted(positiveMetrics, 50);
-  const globalCutoffVal = computePercentileSorted(positiveMetrics, effectivePct);
-  const globalP99Val = computePercentileSorted(positiveMetrics, Math.max(98.8, effectivePct));
-  const globalMedianEffort = Math.max(1e-9, computeMedian(positiveEfforts));
+  warmupMetrics.sort((a, b) => a - b);
+  const warmupMedianMetric = computePercentileSorted(warmupMetrics, 50);
+  const warmupCutoffVal = computePercentileSorted(warmupMetrics, effectivePct);
+  const warmupP99Val = computePercentileSorted(warmupMetrics, Math.max(98.8, effectivePct));
+  const warmupMedianEffort = Math.max(1e-9, computeMedian(warmupEfforts));
 
-  // 2. Time-of-Day Seasonality Map + Incremental O(N) Rolling Percentile & Median Windows
+  // 2. Time-of-Day Seasonality Map + 100% Causal O(N) Rolling Percentile, Long-Horizon & Effort Windows
   const useTod = settings.useTimeOfDayNorm && tfMin < 1440;
   const todHistory = new Map<number, IncrementalSortedWindow>();
   const rollingWindowSize = resolvedMode === 'swing' ? 220 : 120;
   const rollingPctWindow = new IncrementalSortedWindow(rollingWindowSize);
+  const longPctWindow = new IncrementalSortedWindow(600);
   const rollingBaseWindow = new IncrementalSortedWindow(50);
+  const causalEffortWindow = new IncrementalSortedWindow(300);
   const rawQualified: InstitutionalBubbleRecord[] = [];
+  let latestPCutoff = warmupCutoffVal;
+  let latestP99 = warmupP99Val;
 
   for (let i = 0; i < n; i++) {
     const metric = metrics[i];
     const c = candles[i];
+    const isUnclosedLiveBar = i === n - 1 && c.isComplete === false;
     const todSlot = useTod
       ? Math.floor((((c.openTimeMs % 86_400_000) + 86_400_000) % 86_400_000) / todBucketMs)
       : 0;
 
-    // Resolve causal baseline median BEFORE inserting bar `i` (zero look-ahead!)
-    let baselineMedian = globalMedianMetric;
+    // Resolve 100% causal baseline median BEFORE inserting bar `i` (zero look-ahead!)
+    let baselineMedian = warmupMedianMetric;
     if (useTod) {
       const slotWin = todHistory.get(todSlot);
       if (slotWin && slotWin.size >= 3) {
@@ -557,32 +600,49 @@ export function computeInstitutionalVolumeBubbles(
       baselineMedian = rollingBaseWindow.median();
     }
 
-    // Push current bar into incremental rolling windows (O(log W) binary insert, zero sort!)
-    rollingBaseWindow.push(metric);
-    rollingPctWindow.push(metric);
-    if (useTod && metric > 0) {
-      let slotWin = todHistory.get(todSlot);
-      if (!slotWin) {
-        slotWin = new IncrementalSortedWindow(20);
-        todHistory.set(todSlot, slotWin);
+    const causalEffortMedian =
+      causalEffortWindow.size >= 10 ? Math.max(1e-9, causalEffortWindow.median()) : warmupMedianEffort;
+
+    // Push closed bars into causal rolling windows (never pollute historical baselines with unclosed ticks)
+    if (!isUnclosedLiveBar) {
+      rollingBaseWindow.push(metric);
+      rollingPctWindow.push(metric);
+      longPctWindow.push(metric);
+      if (effortDensities[i] > 0) {
+        causalEffortWindow.push(effortDensities[i]);
       }
-      slotWin.push(metric);
+      if (useTod && metric > 0) {
+        let slotWin = todHistory.get(todSlot);
+        if (!slotWin) {
+          slotWin = new IncrementalSortedWindow(20);
+          todHistory.set(todSlot, slotWin);
+        }
+        slotWin.push(metric);
+      }
     }
 
     if (metric <= 0) continue;
 
-    // Causal rolling percentile over incremental sorted window
-    let pCutoff = globalCutoffVal;
-    let p99Local = globalP99Val;
+    // Strictly causal rolling percentile (70% short window + 30% causal 600-bar long window)
+    let pCutoff = warmupCutoffVal;
+    let p99Local = warmupP99Val;
     if (rollingPctWindow.size >= 20) {
       const rollCut = rollingPctWindow.percentile(effectivePct);
-      // Blend 70% rolling + 30% global so quiet regimes don't emit tiny junk prints
-      pCutoff = rollCut * 0.7 + globalCutoffVal * 0.3;
-      p99Local = Math.max(pCutoff, rollingPctWindow.percentile(99) * 0.7 + globalP99Val * 0.3);
+      const longCut = longPctWindow.size >= 20 ? longPctWindow.percentile(effectivePct) : rollCut;
+      pCutoff = rollCut * 0.7 + longCut * 0.3;
+
+      const rollP99 = rollingPctWindow.percentile(Math.max(98.8, effectivePct));
+      const longP99 =
+        longPctWindow.size >= 20
+          ? longPctWindow.percentile(Math.max(98.8, effectivePct))
+          : rollP99;
+      p99Local = Math.max(pCutoff, rollP99 * 0.7 + longP99 * 0.3);
     }
+    latestPCutoff = pCutoff;
+    latestP99 = p99Local;
 
     const relativeVolume = metric / Math.max(baselineMedian, 1e-9);
-    const effortScore = effortDensities[i] / globalMedianEffort;
+    const effortScore = effortDensities[i] / causalEffortMedian;
 
     if (metric < pCutoff || relativeVolume < effectiveMinRVol) {
       continue;
@@ -656,8 +716,9 @@ export function computeInstitutionalVolumeBubbles(
       }
     }
 
-    // Layer 5 — Stage 2: Confirmed Trapped Buyers / Sellers (next 1–3 closed candles)
-    const followEnd = Math.min(n - 1, i + 3);
+    // Layer 5 — Stage 2: Confirmed Trapped Buyers / Sellers (next 1–3 CLOSED candles only)
+    const lastClosedIdx = closedCount - 1;
+    const followEnd = Math.min(lastClosedIdx, i + 3);
     if (followEnd > i && side !== 'neutral') {
       const trapBuffer = 0.1 * barAtr;
       if (side === 'buy') {
@@ -679,7 +740,7 @@ export function computeInstitutionalVolumeBubbles(
       }
     }
 
-    // Context Key-Level Proximity Match (VAH / VAL / POC / VWAP)
+    // Context Key-Level Proximity Match (VAH / VAL / POC / VWAP — visual opacity only, never re-sorts Top-N)
     let nearKeyLevel: string | null = null;
     if (keyLevels && keyLevels.length > 0) {
       const proxBand = Math.max(0.4 * barAtr, anchorPrice * 0.0015);
@@ -706,15 +767,13 @@ export function computeInstitutionalVolumeBubbles(
         : outcome === 'live_absorption'
           ? 1.15
           : 1.0;
-    const contextBoost = nearKeyLevel ? 1.2 : 1.0;
     const importanceScore =
       (metric / Math.max(pCutoff, 1e-9)) *
       Math.min(3, relativeVolume * 0.5 + 0.5) *
-      outcomeBoost *
-      contextBoost;
+      outcomeBoost;
 
     rawQualified.push({
-      id: `vb:${i}:${c.openTimeMs}`,
+      id: `vb:${c.openTimeMs}`,
       barIndex: i,
       timeSec: Math.floor(c.openTimeMs / 1000),
       openTimeMs: c.openTimeMs,
@@ -760,7 +819,7 @@ export function computeInstitutionalVolumeBubbles(
       let endSec: number | null = null;
       const touches: number[] = [];
 
-      for (let k = b.barIndex + 1; k < n; k++) {
+      for (let k = b.barIndex + 1; k < closedCount; k++) {
         const ck = candles[k];
         const tSec = Math.floor(ck.openTimeMs / 1000);
         if (b.side === 'buy') {
@@ -806,18 +865,18 @@ export function computeInstitutionalVolumeBubbles(
     dataTier,
     bubbles: rawQualified,
     totalBarsScanned: n,
-    pCutoffValue: globalCutoffVal,
-    p99Value: globalP99Val,
+    pCutoffValue: latestPCutoff,
+    p99Value: latestP99,
   };
 }
 
 /**
  * Viewport Anti-Clutter Pass (< 0.3ms on main thread):
  * 1. Projects bubbles to screen coordinates and culls off-screen items
- * 2. Strict Top-N per viewport LOD (sorted by institutional importance)
+ * 2. Strict Top-N per viewport LOD with sticky retention hysteresis (prevents 1px flicker)
  * 3. Sqrt (Day/Scalp) or Log (Swing) clamped radius scaling
- * 4. Dominant-Anchor Pixel-Space Collision Merging (absorbs overlapping smaller prints
- *    while locking X/Y 100% to the dominant print's exact candle X and exact price Y!)
+ * 4. Dominant-Anchor Pixel-Space Collision Merging with overlap deadband & base-radius test
+ *    (prevents cascade-swallowing and 1px auto-scale flip-flopping)
  */
 export function buildViewportScreenBubbles(
   bubbles: readonly InstitutionalBubbleRecord[],
@@ -828,8 +887,15 @@ export function buildViewportScreenBubbles(
   plotHeight: number,
   timeToX: (timeSec: number) => number | null,
   priceToY: (price: number) => number | null,
+  stabilityState?: BubbleViewportStabilityState,
 ): ScreenVolumeBubble[] {
-  if (bubbles.length === 0 || plotWidth <= 0 || plotHeight <= 0) return [];
+  if (bubbles.length === 0 || plotWidth <= 0 || plotHeight <= 0) {
+    if (stabilityState) {
+      stabilityState.visibleIds.clear();
+      stabilityState.mergedChildToDom.clear();
+    }
+    return [];
+  }
 
   const maxVisible = settings.maxVisibleBubbles;
   const rMin = settings.minRadiusPx;
@@ -843,19 +909,29 @@ export function buildViewportScreenBubbles(
     y: number;
   }> = [];
 
+  const xPad = rMax * 1.5;
+  const yPad = rMax * 2;
   for (let i = 0; i < bubbles.length; i++) {
     const rec = bubbles[i];
     const x = timeToX(rec.timeSec);
-    if (x === null || !Number.isFinite(x) || x < -rMax || x > plotWidth + rMax) continue;
+    if (x === null || !Number.isFinite(x) || x < -xPad || x > plotWidth + xPad) continue;
     const y = priceToY(rec.anchorPrice);
-    if (y === null || !Number.isFinite(y) || y < -rMax || y > plotHeight + rMax) continue;
+    if (y === null || !Number.isFinite(y) || y < -yPad || y > plotHeight + yPad) continue;
     visibleProjected.push({ rec, x, y });
   }
 
-  if (visibleProjected.length === 0) return [];
+  if (visibleProjected.length === 0) {
+    if (stabilityState) {
+      stabilityState.visibleIds.clear();
+      stabilityState.mergedChildToDom.clear();
+    }
+    return [];
+  }
 
-  // Strict Top-N per viewport (keep 1.4x pre-merge headroom so collision merges don't starve slots)
-  visibleProjected.sort((a, b) => b.rec.importanceScore - a.rec.importanceScore);
+  // Strict Top-N per viewport with +12% sticky hysteresis for bubbles already on screen
+  const rankScore = (rec: InstitutionalBubbleRecord) =>
+    stabilityState?.visibleIds.has(rec.id) ? rec.importanceScore * 1.12 : rec.importanceScore;
+  visibleProjected.sort((a, b) => rankScore(b.rec) - rankScore(a.rec));
   const preMergeCap = Math.min(visibleProjected.length, Math.ceil(maxVisible * 1.5));
 
   const computeRadius = (metric: number, pRef: number): number => {
@@ -867,8 +943,12 @@ export function buildViewportScreenBubbles(
     return Math.max(rMin, Math.min(rMax, raw));
   };
 
-  // Dominant-Anchor Pixel-Space Collision Merging (largest dominant print owns exact X & Y!)
+  // Dominant-Anchor Pixel-Space Collision Merging with hysteresis deadband & base-radius check
   const placed: ScreenVolumeBubble[] = [];
+  const placedBaseRadius: number[] = [];
+  const nextVisibleIds = stabilityState ? new Set<string>() : null;
+  const nextMergedChildToDom = stabilityState ? new Map<string, string>() : null;
+
   for (let i = 0; i < preMergeCap; i++) {
     const { rec, x, y } = visibleProjected[i];
     const r = computeRadius(rec.metricValue, rec.pRefValue);
@@ -876,18 +956,26 @@ export function buildViewportScreenBubbles(
     let mergedInto: ScreenVolumeBubble | null = null;
     for (let j = 0; j < placed.length; j++) {
       const dom = placed[j];
+      const domBaseR = placedBaseRadius[j];
       const dx = x - dom.x;
       const dy = y - dom.y;
       const dist = Math.hypot(dx, dy);
-      const minR = Math.min(dom.radius, r);
-      const overlapFrac = minR > 0 ? (dom.radius + r - dist) / (2 * minR) : 0;
-      if (overlapFrac >= mergeRatio) {
+      const minR = Math.min(domBaseR, r);
+      const overlapFrac = minR > 0 ? (domBaseR + r - dist) / (2 * minR) : 0;
+      const wasMergedHere = stabilityState?.mergedChildToDom.get(rec.id) === dom.record.id;
+      const threshold = stabilityState
+        ? wasMergedHere
+          ? Math.max(0.25, mergeRatio - 0.08)
+          : Math.min(0.96, mergeRatio + 0.04)
+        : mergeRatio;
+      if (overlapFrac >= threshold) {
         mergedInto = dom;
         break;
       }
     }
 
     if (mergedInto) {
+      nextMergedChildToDom?.set(rec.id, mergedInto.record.id);
       // Absorb volume into dominant bubble while keeping dominant X & Y 100% locked!
       mergedInto.totalVolume += rec.totalVolume;
       mergedInto.buyVolume += rec.buyVolume;
@@ -923,6 +1011,8 @@ export function buildViewportScreenBubbles(
       effOpacity = rec.nearKeyLevel ? settings.opacity : Math.min(effOpacity, 0.25);
     }
 
+    nextVisibleIds?.add(rec.id);
+    placedBaseRadius.push(r);
     placed.push({
       record: rec,
       x,
@@ -938,6 +1028,11 @@ export function buildViewportScreenBubbles(
       clusterCount: 1,
       effectiveOpacity: Math.max(0.15, Math.min(1, effOpacity)),
     });
+  }
+
+  if (stabilityState && nextVisibleIds && nextMergedChildToDom) {
+    stabilityState.visibleIds = nextVisibleIds;
+    stabilityState.mergedChildToDom = nextMergedChildToDom;
   }
 
   // Sort back chronologically / small-to-large so dominant bubbles paint crisp on top

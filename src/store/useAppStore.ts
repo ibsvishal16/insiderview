@@ -552,7 +552,13 @@ export const useAppStore = create<AppState>((set, get) => {
       ? 'scanner'
       : initialActiveTab?.tabType === 'option-chain'
         ? 'options'
-        : initialUiSnapshot?.activeWorkspace ?? 'chart',
+        : initialActiveTab?.tabType === 'journal'
+          ? 'journal'
+          : initialActiveTab?.tabType === 'calendar'
+            ? 'calendar'
+            : initialActiveTab?.tabType === 'cot'
+              ? 'cot'
+              : initialUiSnapshot?.activeWorkspace ?? 'chart',
   scanners: [],
   scannerStatuses: {},
   selectedScannerId: null,

@@ -1489,4 +1489,100 @@ describe('Forex Multi-Timeframe Alignment, Weekend Closure & No-Sunday Daily Can
       vi.useRealTimers();
     }
   });
+
+  it('prevents stitching a 17-day stale DuckDB island (Dec 5) onto Dec 22 when paginating older XAUUSD 5m candles', async () => {
+    // Reproduce exact user screenshot: DuckDB has stale Dec 4-5 XAUUSD 5m bars ($3795) and fresh Dec 22-23 bars ($3625),
+    // with Dec 6-21 missing. Scrolling left requests endTimeMs = Dec 22 00:30 UTC.
+    const dec5Start = Date.UTC(2026, 11, 4, 20, 0, 0);
+    const staleDec5Bars: StoredCandle[] = Array.from({ length: 100 }, (_, i) =>
+      mkCandle(dec5Start + i * 300_000, [3790, 3796, 3788, 3794], '5m', 0.8, 'XAUUSD'),
+    );
+    const dec22Boundary = Date.UTC(2026, 11, 22, 0, 30, 0); // Tue Dec 22 00:30 UTC
+    const bridgedDec21Bars: StoredCandle[] = Array.from({ length: 60 }, (_, i) =>
+      mkCandle(dec22Boundary - (60 - i) * 300_000, [3624, 3628, 3622, 3626], '5m', 0.9, 'XAUUSD'),
+    );
+
+    const storeData: Record<string, StoredCandle[]> = {
+      '5m': [...staleDec5Bars],
+      '1m': [],
+    };
+    const fakeStorage = {
+      isStarted: () => true,
+      hotCache: {
+        getRecentCandles: () => null,
+        getCandlesInRange: () => null,
+        getQuote: () => null,
+        setQuote: () => {},
+        upsertQuote: () => {},
+        clearSeries: () => true,
+      },
+      getCandles: async (f: { timeframe: string; startTimeMs?: number; endTimeMs?: number; limit?: number }) => {
+        let rows = storeData[f.timeframe] ?? [];
+        if (f.startTimeMs) rows = rows.filter((c) => c.openTimeMs >= f.startTimeMs!);
+        if (f.endTimeMs) rows = rows.filter((c) => c.openTimeMs <= f.endTimeMs!);
+        if (f.limit) rows = rows.slice(-f.limit);
+        return { candles: rows, source: 'duckdb' as const };
+      },
+      ingestCandles: (bars: StoredCandle[]) => {
+        if (bars.length === 0) return;
+        const tf = bars[0].timeframe;
+        const map = new Map<number, StoredCandle>((storeData[tf] ?? []).map((b) => [b.openTimeMs, b]));
+        for (const b of bars) map.set(b.openTimeMs, b);
+        storeData[tf] = Array.from(map.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+      },
+    } as unknown as StorageEngine;
+
+    // Case 1: Adapter is available -> MUST detect trailing 17-day gap to endTimeMs, fetch Dec 21-22 bars,
+    // and return ONLY the continuous bridged page (NEVER mixing stale Dec 5 bars in front!)
+    let adapterFetchCalls = 0;
+    const mockAdapter = {
+      id: 'EXNESS_API',
+      canHandle: () => true,
+      getDefaultInstruments: () => [],
+      fetchInstruments: async () => [],
+      getStatus: () => ({ id: 'EXNESS_API', status: 'OK' }),
+      fetchCandles: async () => {
+        adapterFetchCalls += 1;
+        return bridgedDec21Bars;
+      },
+    };
+    const manager = new MarketFeedManager({
+      storage: fakeStorage,
+      adapters: [mockAdapter as never],
+    });
+
+    const healedPage = await manager.getCandles({
+      instrumentId: 'EXNESS:FOREX:XAUUSD',
+      symbol: 'XAUUSD',
+      timeframe: '5m',
+      endTimeMs: dec22Boundary,
+      limit: 100,
+    });
+    expect(adapterFetchCalls).toBe(1);
+    expect(healedPage.candles.length).toBe(60);
+    expect(healedPage.candles[0].openTimeMs).toBe(bridgedDec21Bars[0].openTimeMs);
+    expect(healedPage.candles[healedPage.candles.length - 1].openTimeMs).toBe(
+      bridgedDec21Bars[bridgedDec21Bars.length - 1].openTimeMs,
+    );
+
+    // Case 2: Adapter rate-limited/empty -> MUST NOT return disconnected Dec 5 island glued onto Dec 22!
+    storeData['5m'] = [...staleDec5Bars];
+    const emptyAdapter = {
+      ...mockAdapter,
+      fetchCandles: async () => [],
+    };
+    const offlineManager = new MarketFeedManager({
+      storage: fakeStorage,
+      adapters: [emptyAdapter as never],
+    });
+    const blockedPage = await offlineManager.getCandles({
+      instrumentId: 'EXNESS:FOREX:XAUUSD',
+      symbol: 'XAUUSD',
+      timeframe: '5m',
+      endTimeMs: dec22Boundary,
+      limit: 100,
+    });
+    expect(blockedPage.candles).toHaveLength(0);
+    expect(blockedPage.hasMoreBefore).toBe(true);
+  });
 });

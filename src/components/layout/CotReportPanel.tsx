@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   BarChart3,
   Eye,
@@ -662,7 +663,8 @@ export const CotReportPanel: React.FC = () => {
   };
 
   const handleOpenSymbolOnChart = (symbolCode: string) => {
-    const targetSym = symbolCode.toUpperCase();
+    const targetSym = symbolCode.trim().toUpperCase();
+    if (!targetSym) return;
     const aliasMap: Record<string, string[]> = {
       XAUUSD: ['XAUUSD', 'GOLD'],
       XAGUSD: ['XAGUSD', 'SILVER'],
@@ -674,11 +676,28 @@ export const CotReportPanel: React.FC = () => {
       DXY: ['DXY', 'USDX'],
     };
     const candidates = new Set(aliasMap[targetSym] ?? [targetSym]);
-    const matched = instruments.find((i) => {
+    const liveStore = useAppStore.getState();
+    const liveInstruments = liveStore.instruments.length > 0 ? liveStore.instruments : instruments;
+
+    const matchesExact = (i: (typeof liveInstruments)[number]) => {
+      const rawSym = i.symbol.toUpperCase();
+      const alnumSym = rawSym.replace(/[^A-Z0-9]/g, '');
+      return rawSym === targetSym || alnumSym === targetSym;
+    };
+    const matchesAlias = (i: (typeof liveInstruments)[number]) => {
       const rawSym = i.symbol.toUpperCase();
       const alnumSym = rawSym.replace(/[^A-Z0-9]/g, '');
       return candidates.has(rawSym) || candidates.has(alnumSym);
-    });
+    };
+    const isSpotOrForex = (i: (typeof liveInstruments)[number]) =>
+      i.productType !== 'FUTURES' && i.productType !== 'OPTIONS';
+
+    const matched =
+      liveInstruments.find((i) => i.isActive !== false && isSpotOrForex(i) && matchesExact(i)) ??
+      liveInstruments.find((i) => matchesExact(i)) ??
+      liveInstruments.find((i) => i.isActive !== false && isSpotOrForex(i) && matchesAlias(i)) ??
+      liveInstruments.find((i) => matchesAlias(i));
+
     updateChartSettings({
       showCotSubPane: true,
       cotSubPaneHidden: false,
@@ -687,12 +706,33 @@ export const CotReportPanel: React.FC = () => {
       cotLookbackWeeks: lookbackWeeks,
     });
     void backendClient.saveChartSettings();
+
+    const resolvedSym = (matched?.symbol ?? targetSym).toUpperCase();
+    const resolvedId = (matched?.id ?? '').toUpperCase();
+    const existingSameSymbolTab = liveStore.chartTabs.find(
+      (t) =>
+        t.tabType !== 'cot' &&
+        t.tabType !== 'calendar' &&
+        t.tabType !== 'journal' &&
+        t.tabType !== 'scanner' &&
+        t.tabType !== 'option-chain' &&
+        ((resolvedId && (t.instrumentId || '').toUpperCase() === resolvedId) ||
+          (t.symbol || '').toUpperCase() === resolvedSym),
+    );
+
+    if (existingSameSymbolTab) {
+      liveStore.setActiveChartTab(existingSameSymbolTab.id);
+      return;
+    }
+
+    // Switch to a regular chart tab FIRST so the COT tab is never mutated
+    // and the restored chart tab does not overwrite our chosen symbol.
+    setActiveWorkspace('chart');
     if (matched) {
       setSelectedInstrument(matched);
     } else {
       setSelectedSymbol(targetSym);
     }
-    setActiveWorkspace('chart');
   };
 
   const handleOpenMarketOnChart = (summary: CotMarketSummary) => {
@@ -768,6 +808,28 @@ export const CotReportPanel: React.FC = () => {
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            data-testid="cot-back-to-chart-btn"
+            onClick={() => setActiveWorkspace('chart')}
+            title="Return to Candlestick Chart Workspace"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 5,
+              padding: '4px 9px',
+              borderRadius: 6,
+              border: `1px solid ${palette.border}`,
+              backgroundColor: palette.surfaceAlt,
+              color: palette.text,
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: 'pointer',
+            }}
+          >
+            <ArrowLeft size={13} color="#2962FF" />
+            <span>Chart</span>
+          </button>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
             <BarChart3 size={17} color="#2962FF" />
             <span style={{ fontWeight: 800, fontSize: 14, letterSpacing: '-0.01em' }}>
@@ -875,6 +937,7 @@ export const CotReportPanel: React.FC = () => {
           <button
             type="button"
             data-testid="cot-chart-pane-toggle"
+            title="Toggle synchronized COT indicator sub-pane at the bottom of your candlestick charts"
             onClick={handleToggleChartPane}
             style={{
               display: 'inline-flex',
@@ -1130,6 +1193,8 @@ export const CotReportPanel: React.FC = () => {
                       </div>
                       <button
                         type="button"
+                        data-testid={`cot-top-open-chart-${p.pair}`}
+                        title={`Open ${p.pair} chart with COT Institutional Bias`}
                         onClick={(e) => {
                           e.stopPropagation();
                           handleOpenSymbolOnChart(p.pair);
@@ -1222,6 +1287,8 @@ export const CotReportPanel: React.FC = () => {
                       </div>
                       <button
                         type="button"
+                        data-testid={`cot-top-open-chart-${p.pair}`}
+                        title={`Open ${p.pair} chart with COT Institutional Bias`}
                         onClick={(e) => {
                           e.stopPropagation();
                           handleOpenSymbolOnChart(p.pair);
@@ -1831,7 +1898,31 @@ export const CotReportPanel: React.FC = () => {
                 </span>
               </div>
 
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  data-testid="cot-detail-open-chart-btn"
+                  title={`Open ${selectedPairCode || activeSummary.market.defaultChartSymbol} chart with COT indicator`}
+                  onClick={() =>
+                    handleOpenSymbolOnChart(selectedPairCode || activeSummary.market.defaultChartSymbol)
+                  }
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '4px 10px',
+                    borderRadius: 6,
+                    border: '1px solid rgba(41,98,255,0.45)',
+                    backgroundColor: 'rgba(41,98,255,0.14)',
+                    color: '#2962FF',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <span>Open {selectedPairCode || activeSummary.market.defaultChartSymbol} Chart</span>
+                  <ExternalLink size={11} />
+                </button>
                 <div
                   style={{
                     display: 'inline-flex',

@@ -320,6 +320,236 @@ describe('CFTC Commitments of Traders (COT) Report & Chart Sub-Pane', () => {
     }
   });
 
+  it('opens the exact clicked COT symbol on a real chart tab without corrupting the COT tab (Top Setups Chart, Bias Matrix Plot, Raw Contract Plot, Deep-Dive Open Chart, Reuse Existing Tab & No-Chart-Tab Fallback)', async () => {
+    const sampleFeed = mergeCftcRawDatasets(SAMPLE_LEGACY_ROWS, SAMPLE_DISAGG_ROWS, SAMPLE_TFF_ROWS);
+    const spy = vi.spyOn(backendClient, 'fetchCotReport').mockResolvedValue(sampleFeed);
+    const saveSpy = vi.spyOn(backendClient, 'saveChartSettings').mockResolvedValue(true);
+
+    const mockInstruments = [
+      {
+        id: 'EXNESS:FOREX:EURUSD',
+        symbol: 'EURUSD',
+        displayName: 'Euro / US Dollar',
+        assetCategory: 'FOREX' as const,
+        dataProvider: 'EXNESS' as const,
+        productType: 'SPOT' as const,
+        baseCurrency: 'EUR',
+        quoteCurrency: 'USD',
+        pipSize: 0.0001,
+        pricePrecision: 5,
+        isActive: true,
+        feedStatus: 'CONNECTED' as const,
+      },
+      {
+        id: 'EXNESS:FOREX:XAUUSD',
+        symbol: 'XAUUSD',
+        displayName: 'Gold / US Dollar',
+        assetCategory: 'FOREX' as const,
+        dataProvider: 'EXNESS' as const,
+        productType: 'SPOT' as const,
+        baseCurrency: 'XAU',
+        quoteCurrency: 'USD',
+        pipSize: 0.01,
+        pricePrecision: 2,
+        isActive: true,
+        feedStatus: 'CONNECTED' as const,
+      },
+      {
+        id: 'EXNESS:FOREX:USDJPY',
+        symbol: 'USDJPY',
+        displayName: 'US Dollar / Japanese Yen',
+        assetCategory: 'FOREX' as const,
+        dataProvider: 'EXNESS' as const,
+        productType: 'SPOT' as const,
+        baseCurrency: 'USD',
+        quoteCurrency: 'JPY',
+        pipSize: 0.01,
+        pricePrecision: 3,
+        isActive: true,
+        feedStatus: 'CONNECTED' as const,
+      },
+      {
+        id: 'EXNESS:FOREX:EURJPY',
+        symbol: 'EURJPY',
+        displayName: 'Euro / Japanese Yen',
+        assetCategory: 'FOREX' as const,
+        dataProvider: 'EXNESS' as const,
+        productType: 'SPOT' as const,
+        baseCurrency: 'EUR',
+        quoteCurrency: 'JPY',
+        pipSize: 0.01,
+        pricePrecision: 3,
+        isActive: true,
+        feedStatus: 'CONNECTED' as const,
+      },
+    ];
+
+    try {
+      // 1. Start on COT tab with an existing EURUSD chart tab -> click Top Setup "Chart" for XAUUSD
+      useAppStore.setState({
+        instruments: mockInstruments,
+        selectedSymbol: 'EURUSD',
+        selectedInstrumentId: 'EXNESS:FOREX:EURUSD',
+        activeWorkspace: 'cot',
+        activeTabId: 'tab-cot-1',
+        chartTabs: [
+          {
+            id: 'tab-chart-1',
+            title: 'EURUSD · 15m',
+            instrumentId: 'EXNESS:FOREX:EURUSD',
+            symbol: 'EURUSD',
+            timeframe: '15m',
+            chartType: 'candlestick',
+            tabType: 'chart',
+          },
+          {
+            id: 'tab-cot-1',
+            title: 'COT Report',
+            instrumentId: 'COT',
+            symbol: 'COT',
+            timeframe: '1W',
+            chartType: 'candlestick',
+            tabType: 'cot',
+          },
+        ],
+        chartSettings: { ...DEFAULT_CHART_SETTINGS, showCotSubPane: false },
+      });
+
+      const { unmount } = render(<CotReportPanel />);
+      await waitFor(() => {
+        expect(screen.getByTestId('cot-top-open-chart-USDJPY')).toBeDefined();
+      });
+
+      fireEvent.click(screen.getByTestId('cot-top-open-chart-USDJPY'));
+
+      let st = useAppStore.getState();
+      expect(st.activeWorkspace).toBe('chart');
+      expect(st.activeTabId).toBe('tab-chart-1');
+      expect(st.selectedSymbol).toBe('USDJPY');
+      expect(st.selectedInstrumentId).toBe('EXNESS:FOREX:USDJPY');
+      expect(st.chartSettings.showCotSubPane).toBe(true);
+      expect(st.chartSettings.cotSubPaneHidden).toBe(false);
+      // COT tab MUST remain intact (never corrupted to USDJPY · 1W!)
+      const cotTab = st.chartTabs.find((t) => t.id === 'tab-cot-1');
+      expect(cotTab?.tabType).toBe('cot');
+      expect(cotTab?.title).toBe('COT Report');
+      expect(cotTab?.symbol).toBe('COT');
+      // Chart tab MUST now hold USDJPY
+      const chartTab = st.chartTabs.find((t) => t.id === 'tab-chart-1');
+      expect(chartTab?.symbol).toBe('USDJPY');
+      expect(chartTab?.instrumentId).toBe('EXNESS:FOREX:USDJPY');
+
+      // 2. Return to COT tab and click Bias Matrix "Plot" on XAUUSD
+      act(() => {
+        useAppStore.getState().setActiveWorkspace('cot');
+      });
+      fireEvent.click(screen.getByTestId('cot-pair-open-chart-XAUUSD'));
+      st = useAppStore.getState();
+      expect(st.activeWorkspace).toBe('chart');
+      expect(st.activeTabId).toBe('tab-chart-1');
+      expect(st.selectedSymbol).toBe('XAUUSD');
+      expect(st.selectedInstrumentId).toBe('EXNESS:FOREX:XAUUSD');
+      expect(st.chartTabs.find((t) => t.id === 'tab-cot-1')?.title).toBe('COT Report');
+
+      // 2B. Return to COT tab, switch to Raw CFTC Contracts and click "Plot" on EUR
+      act(() => {
+        useAppStore.getState().setActiveWorkspace('cot');
+      });
+      fireEvent.click(screen.getByTestId('cot-view-contracts'));
+      fireEvent.click(screen.getByTestId('cot-open-chart-EUR'));
+      st = useAppStore.getState();
+      expect(st.activeWorkspace).toBe('chart');
+      expect(st.activeTabId).toBe('tab-chart-1');
+      expect(st.selectedSymbol).toBe('EURUSD');
+      expect(st.selectedInstrumentId).toBe('EXNESS:FOREX:EURUSD');
+      expect(st.chartTabs.find((t) => t.id === 'tab-cot-1')?.title).toBe('COT Report');
+      // Switch back to Bias Matrix for next step
+      fireEvent.click(screen.getByTestId('cot-view-bias-matrix'));
+
+      // 3. When a chart tab for EURJPY is ALREADY open, clicking Plot reuses THAT tab (keeps its timeframe!)
+      act(() => {
+        useAppStore.setState({
+          activeWorkspace: 'cot',
+          activeTabId: 'tab-cot-1',
+          chartTabs: [
+            {
+              id: 'tab-chart-1',
+              title: 'USDJPY · 15m',
+              instrumentId: 'EXNESS:FOREX:USDJPY',
+              symbol: 'USDJPY',
+              timeframe: '15m',
+              chartType: 'candlestick',
+              tabType: 'chart',
+            },
+            {
+              id: 'tab-chart-eurjpy',
+              title: 'EURJPY · 4h',
+              instrumentId: 'EXNESS:FOREX:EURJPY',
+              symbol: 'EURJPY',
+              timeframe: '4h',
+              chartType: 'candlestick',
+              tabType: 'chart',
+            },
+            {
+              id: 'tab-cot-1',
+              title: 'COT Report',
+              instrumentId: 'COT',
+              symbol: 'COT',
+              timeframe: '1W',
+              chartType: 'candlestick',
+              tabType: 'cot',
+            },
+          ],
+        });
+      });
+      fireEvent.click(screen.getByTestId('cot-pair-open-chart-EURJPY'));
+      st = useAppStore.getState();
+      expect(st.activeWorkspace).toBe('chart');
+      expect(st.activeTabId).toBe('tab-chart-eurjpy');
+      expect(st.selectedSymbol).toBe('EURJPY');
+      expect(st.activeTimeframe).toBe('4h');
+
+      // 4. Deep-Dive "Open Chart" button works when ONLY the COT tab exists (creates a new chart tab cleanly)
+      act(() => {
+        useAppStore.setState({
+          activeWorkspace: 'cot',
+          activeTabId: 'tab-cot-only',
+          chartTabs: [
+            {
+              id: 'tab-cot-only',
+              title: 'COT Report',
+              instrumentId: 'COT',
+              symbol: 'COT',
+              timeframe: '1W',
+              chartType: 'candlestick',
+              tabType: 'cot',
+            },
+          ],
+        });
+      });
+      fireEvent.click(screen.getByTestId('cot-detail-open-chart-btn'));
+      st = useAppStore.getState();
+      expect(st.activeWorkspace).toBe('chart');
+      expect(st.activeTabId).not.toBe('tab-cot-only');
+      const createdTab = st.chartTabs.find((t) => t.id === st.activeTabId);
+      expect(createdTab?.tabType).toBe('chart');
+      expect(createdTab?.symbol).toBe(st.selectedSymbol);
+      expect(st.chartTabs.find((t) => t.id === 'tab-cot-only')?.title).toBe('COT Report');
+
+      // 5. Header "← Chart" button switches back from COT workspace cleanly
+      act(() => {
+        useAppStore.getState().setActiveWorkspace('cot');
+      });
+      expect(useAppStore.getState().activeWorkspace).toBe('cot');
+      fireEvent.click(screen.getByTestId('cot-back-to-chart-btn'));
+      expect(useAppStore.getState().activeWorkspace).toBe('chart');
+      unmount();
+    } finally {
+      spy.mockRestore();
+      saveSpy.mockRestore();
+    }
+  });
+
   it('renders synchronized CotSubPaneOverlay below chart and switches Legacy/TFF & Net/Index inline', async () => {
     const sampleFeed = mergeCftcRawDatasets(SAMPLE_LEGACY_ROWS, SAMPLE_DISAGG_ROWS, SAMPLE_TFF_ROWS);
     const spy = vi.spyOn(backendClient, 'fetchCotReport').mockResolvedValue(sampleFeed);

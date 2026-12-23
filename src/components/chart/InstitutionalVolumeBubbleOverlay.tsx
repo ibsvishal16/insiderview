@@ -17,6 +17,7 @@ import {
   resolveBubbleDataTier,
   resolveEffectiveBubbleMode,
   type BubbleKeyLevel,
+  type BubbleViewportStabilityState,
   type InstitutionalBubbleEngineResult,
   type ScreenVolumeBubble,
 } from '../../chart-engine/institutional-volume-bubbles';
@@ -146,8 +147,13 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
   const hostRef = useRef<HTMLDivElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const requestIdRef = useRef(0);
+  const resultRevisionRef = useRef(0);
   const lastDrawSigRef = useRef('');
   const screenBubblesRef = useRef<ScreenVolumeBubble[]>([]);
+  const viewportStabilityRef = useRef<BubbleViewportStabilityState>({
+    visibleIds: new Set<string>(),
+    mergedChildToDom: new Map<string, string>(),
+  });
   const lastEngineStructKeyRef = useRef('');
   const lastEngineDispatchMsRef = useRef(0);
   const liveThrottleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -173,12 +179,27 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
   const engineResultRef = useRef(engineResult);
   engineResultRef.current = engineResult;
 
+  const commitEngineResult = useCallback((next: InstitutionalBubbleEngineResult) => {
+    resultRevisionRef.current += 1;
+    setEngineResult(next);
+  }, []);
+
   useEffect(() => {
     pinnedTouchRef.current = false;
     setPinnedTouch(false);
     setHoveredBubble(null);
     lastPointerPlotRef.current = null;
-  }, [instrument?.id, timeframe]);
+    viewportStabilityRef.current.visibleIds.clear();
+    viewportStabilityRef.current.mergedChildToDom.clear();
+  }, [
+    instrument?.id,
+    timeframe,
+    settings.mode,
+    settings.percentileCutoff,
+    settings.minRelativeVolume,
+    settings.maxVisibleBubbles,
+    settings.collisionMergeRatio,
+  ]);
 
   // Initialize background Worker (safe fallback to synchronous engine in JSDOM/restricted envs)
   useEffect(() => {
@@ -191,7 +212,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       });
       worker.onmessage = (event: MessageEvent<VolumeBubblesWorkerResponse>) => {
         if (event.data && event.data.requestId === requestIdRef.current) {
-          setEngineResult(event.data.result);
+          commitEngineResult(event.data.result);
         }
       };
       worker.onerror = () => {
@@ -200,7 +221,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
         // Synchronous fallback so mobile/CSP Worker failures never leave bubbles blank
         const pending = lastWorkerSyncFallbackRef.current;
         if (pending && pending.requestId === requestIdRef.current) {
-          setEngineResult(computeInstitutionalVolumeBubbles(pending.input));
+          commitEngineResult(computeInstitutionalVolumeBubbles(pending.input));
         }
       };
       workerRef.current = worker;
@@ -215,10 +236,17 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
     };
   }, [isEnabled, isHidden]);
 
+  // Compute structural key levels ONLY when bar count / bar open time / symbol changes (not on every live tick!)
+  const candlesRef = useRef(candles);
+  candlesRef.current = candles;
+  const keyLevelStructKey =
+    isEnabled && !isHidden && settings.contextKeyLevelDimming
+      ? `${instrument?.id ?? ''}|${candles.length}|${candles[0]?.openTimeMs ?? 0}|${candles[candles.length - 1]?.openTimeMs ?? 0}`
+      : '';
   const contextKeyLevels = useMemo<BubbleKeyLevel[] | undefined>(() => {
-    if (!isEnabled || isHidden || !settings.contextKeyLevelDimming) return undefined;
-    return computeContextKeyLevels(candles, instrument);
-  }, [isEnabled, isHidden, settings.contextKeyLevelDimming, candles, instrument]);
+    if (!keyLevelStructKey) return undefined;
+    return computeContextKeyLevels(candlesRef.current, instrument);
+  }, [keyLevelStructKey, instrument]);
 
   const engineSettingsKey = `${settings.mode}|${settings.percentileCutoff}|${settings.minRelativeVolume}|${settings.useTimeOfDayNorm ? 1 : 0}|${settings.useNotionalUsd ? 1 : 0}|${settings.showInstitutionalRays ? 1 : 0}|${settings.contextKeyLevelDimming ? 1 : 0}`;
   const settingsRef = useRef(settings);
@@ -241,7 +269,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       requestIdRef.current += 1;
       lastWorkerSyncFallbackRef.current = null;
       lastEngineStructKeyRef.current = '';
-      setEngineResult({
+      commitEngineResult({
         resolvedMode: resolveEffectiveBubbleMode(settingsRef.current.mode, timeframe),
         dataTier: resolveBubbleDataTier(instrument, candles, false),
         bubbles: [],
@@ -261,7 +289,6 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       lastEngineStructKeyRef.current = structKey;
       lastEngineDispatchMsRef.current = Date.now();
       const curSettings = settingsRef.current;
-      const fpLevels = extractFootprintLevelsForWorker(candles, footprintCandlesMapRef?.current);
       const compactInst = instrument
         ? {
             id: instrument.id,
@@ -273,6 +300,10 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
             productType: instrument.productType,
           }
         : null;
+      const isOrderflowTier = resolveBubbleDataTier(compactInst, candles, false) === 'REAL_ORDERFLOW';
+      const fpLevels = isOrderflowTier
+        ? extractFootprintLevelsForWorker(candles, footprintCandlesMapRef?.current)
+        : undefined;
 
       const reqId = ++requestIdRef.current;
       const syncInput = {
@@ -306,7 +337,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       }
       lastWorkerSyncFallbackRef.current = null;
       const syncRes = computeInstitutionalVolumeBubbles(syncInput);
-      setEngineResult(syncRes);
+      commitEngineResult(syncRes);
     };
 
     const elapsedMs = Date.now() - lastEngineDispatchMsRef.current;
@@ -367,7 +398,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
         typeof controller.getViewportSyncSignature === 'function'
           ? controller.getViewportSyncSignature()
           : '';
-      const drawSig = `${viewportSig}|${targetW}x${targetH}|${dpr}|${appTheme}|${res.resolvedMode}|${res.dataTier}|${res.bubbles.length}|${res.pCutoffValue}|${settings.maxVisibleBubbles}|${settings.minRadiusPx}|${settings.maxRadiusPx}|${settings.collisionMergeRatio}|${settings.showDeltaSplit}|${settings.showTrappedRing}|${settings.showInstitutionalRays}|${settings.contextKeyLevelDimming}|${settings.showVolumeText}|${settings.opacity}|${settings.buyColor}|${settings.sellColor}|${settings.neutralColor}|${settings.trappedColor}|${settings.rayColor}`;
+      const drawSig = `${viewportSig}|rev:${resultRevisionRef.current}|${targetW}x${targetH}|${dpr}|${appTheme}|${res.resolvedMode}|${res.dataTier}|${res.bubbles.length}|${res.pCutoffValue}|${settings.maxVisibleBubbles}|${settings.minRadiusPx}|${settings.maxRadiusPx}|${settings.collisionMergeRatio}|${settings.showDeltaSplit}|${settings.showTrappedRing}|${settings.showInstitutionalRays}|${settings.contextKeyLevelDimming}|${settings.showVolumeText}|${settings.opacity}|${settings.buyColor}|${settings.sellColor}|${settings.neutralColor}|${settings.trappedColor}|${settings.rayColor}`;
 
       if (!force && viewportSig && drawSig === lastDrawSigRef.current && canvas.width === targetW && canvas.height === targetH) {
         return;
@@ -475,7 +506,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
         ctx.restore();
       }
 
-      // 2. Viewport Top-N + Dominant-Anchor Collision Lock Pass (< 0.3ms)
+      // 2. Viewport Top-N + Dominant-Anchor Collision Lock Pass (< 0.3ms, hysteresis-stabilized)
       const screenBubbles = buildViewportScreenBubbles(
         res.bubbles,
         res.resolvedMode,
@@ -485,6 +516,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
         h,
         timeToX,
         priceToY,
+        viewportStabilityRef.current,
       );
       screenBubblesRef.current = screenBubbles;
 
