@@ -9,17 +9,17 @@ const LOG_BACKUP_COUNT = 3;
 type LogFileOperations = Pick<typeof fs, 'existsSync' | 'statSync' | 'unlinkSync' | 'renameSync'>;
 
 const sensitiveFieldNames = new Set([
-  'access_token', 'api_key', 'api_secret', 'app_secret', 'authorization',
-  'client_secret', 'password', 'pin', 'refresh_token', 'secret', 'secret_key',
-  'session_token', 'token', 'totp_key',
+  'access_token', 'api_key', 'api_secret', 'app_secret', 'auth_code', 'authorization',
+  'client_secret', 'cloud_refresh_token', 'cloud_token', 'github_token', 'password',
+  'pin', 'refresh_token', 'secret', 'secret_key', 'session_token', 'token', 'totp_key',
 ]);
 const normalizedSensitiveFieldNames = new Set(
   [...sensitiveFieldNames].map((name) => name.replace(/[^a-z0-9]/g, '')),
 );
-const inlineSecretPattern = /["']?(api[_-]?key|api[_-]?secret|app[_-]?secret|client[_-]?secret|secret[_-]?key|secret|access[_-]?token|refresh[_-]?token|session[_-]?token|totp[_-]?key|password|pin|authorization|token)["']?\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&}]+)/gi;
+const inlineSecretPattern = /["']?(api[_-]?key|api[_-]?secret|app[_-]?secret|auth[_-]?code|client[_-]?secret|cloud[_-]?refresh[_-]?token|cloud[_-]?token|github[_-]?token|secret[_-]?key|secret|access[_-]?token|refresh[_-]?token|session[_-]?token|totp[_-]?key|password|pin|authorization|token)["']?\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;&}]+)/gi;
 const authHeaderPattern = /\bauthorization\b\s*[:=]\s*(?:bearer|basic)\s+[^\s,;&}]+/gi;
 const bearerPattern = /\bbearer\s+[A-Za-z0-9._~+/-]+=*/gi;
-const querySecretPattern = /([?&](?:access[_-]?token|api[_-]?key|api[_-]?secret|app[_-]?secret|password|pin|refresh[_-]?token|session[_-]?token|token)=)[^&#\s]+/gi;
+const querySecretPattern = /([?&](?:access[_-]?token|api[_-]?key|api[_-]?secret|app[_-]?secret|auth[_-]?code|key|password|pin|refresh[_-]?token|session[_-]?token|token)=)[^&#\s]+/gi;
 
 export function sanitizeLogText(value: string): string {
   return value
@@ -29,16 +29,36 @@ export function sanitizeLogText(value: string): string {
     .replace(querySecretPattern, '$1[REDACTED]');
 }
 
-export function sanitizeLogValue(value: unknown, fieldName = ''): unknown {
+export function sanitizeLogValue(
+  value: unknown,
+  fieldName = '',
+  seen = new WeakSet<object>(),
+): unknown {
   const normalizedFieldName = fieldName.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (sensitiveFieldNames.has(fieldName.toLowerCase()) || normalizedSensitiveFieldNames.has(normalizedFieldName)) {
     return '[REDACTED]';
   }
   if (typeof value === 'string') return sanitizeLogText(value);
-  if (Array.isArray(value)) return value.map((item) => sanitizeLogValue(item));
+  if (typeof value === 'bigint') return value.toString();
+  if (Array.isArray(value)) {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    return value.map((item) => sanitizeLogValue(item, '', seen));
+  }
   if (value && typeof value === 'object') {
+    if (seen.has(value)) return '[Circular]';
+    seen.add(value);
+    if (value instanceof Error) {
+      return {
+        name: value.name,
+        message: sanitizeLogText(value.message),
+      };
+    }
     return Object.fromEntries(
-      Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, sanitizeLogValue(item, key)]),
+      Object.entries(value as Record<string, unknown>).map(([key, item]) => [
+        key,
+        sanitizeLogValue(item, key, seen),
+      ]),
     );
   }
   return value;
@@ -49,9 +69,14 @@ export function getAppDataRoot(): string {
   return path.join(appData, 'InsiderviewDesktop');
 }
 
+let cachedLogsDir: string | null = null;
+
 export function getLogsDirectory(): string {
   const logsDir = path.join(getAppDataRoot(), 'logs');
-  fs.mkdirSync(logsDir, { recursive: true });
+  if (cachedLogsDir !== logsDir) {
+    fs.mkdirSync(logsDir, { recursive: true });
+    cachedLogsDir = logsDir;
+  }
   return logsDir;
 }
 

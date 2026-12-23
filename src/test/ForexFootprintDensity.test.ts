@@ -234,4 +234,148 @@ describe('Forex & Live Footprint Density & Unified Tick Grid Regression', () => 
     expect(rebinMap.get(openMs)!.tickSize).toBe(0.02);
     expect(rebinMap.get(openMs)!.levels.length).toBe(7);
   });
+
+  it('preserves full-candle price ladder when partial Forex real ticks have larger unit volume than Dukascopy OHLCV & merges newly fetched latest tail bar', async () => {
+    // Reproduces XAUUSD / USOIL 1D screenshots where Dec 22 has partial ticks only in the bottom half
+    // (real tick volume = 8,500 vs Dukascopy OHLCV lots = 26.8) and Dec 23 is freshly fetched at the tail.
+    const dayMs = 86_400_000;
+    const dec20 = Date.UTC(2026, 11, 20, 0, 0, 0);
+    const dec21 = dec20 + dayMs;
+    const dec22 = dec21 + dayMs;
+    const dec23 = dec22 + dayMs;
+
+    const storedOld: StoredCandle[] = [
+      { instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', productType: 'FOREX', timeframe: '1D', openTimeMs: dec20, open: 80, high: 82, low: 79, close: 81.5, volume: 4.5, isComplete: true, source: 'dukascopy_ecn', updatedAtMs: dec21 },
+      { instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', productType: 'FOREX', timeframe: '1D', openTimeMs: dec21, open: 81.5, high: 83, low: 80.5, close: 82.0, volume: 4.8, isComplete: true, source: 'dukascopy_ecn', updatedAtMs: dec22 },
+      { instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', productType: 'FOREX', timeframe: '1D', openTimeMs: dec22, open: 82.0, high: 85.0, low: 81.5, close: 84.4, volume: 5.1, isComplete: true, source: 'dukascopy_ecn', updatedAtMs: dec23 },
+    ];
+    const fetchedWithToday: StoredCandle[] = [
+      ...storedOld.slice(1),
+      { instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', productType: 'FOREX', timeframe: '1D', openTimeMs: dec23, open: 84.38, high: 84.43, low: 81.73, close: 81.81, volume: 4.82, isComplete: false, source: 'dukascopy_ecn', updatedAtMs: dec23 + 36_000_000 },
+    ];
+
+    // Partial ticks only at bottom half of Dec 22 (81.5..82.5) with much larger tick-count volume (~250 vs OHLCV 5.1)
+    const partialBottomTicks: TimeSalesTick[] = [
+      { tradeId: 'u1', instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', price: 81.6, qty: 60, quoteValue: 4896, side: 'SELL', timestampMs: dec22 + 12 * 3_600_000 },
+      { tradeId: 'u2', instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', price: 82.0, qty: 90, quoteValue: 7380, side: 'BUY', timestampMs: dec22 + 13 * 3_600_000 },
+      { tradeId: 'u3', instrumentId: 'EXNESS:USOIL', symbol: 'USOIL', provider: 'EXNESS_API', price: 82.4, qty: 100, quoteValue: 8240, side: 'BUY', timestampMs: dec22 + 14 * 3_600_000 },
+    ];
+
+    const fakeStorage = {
+      isStarted: () => true,
+      appStore: {
+        getFastLookupInstrument: () => ({
+          id: 'EXNESS:USOIL',
+          symbol: 'USOIL',
+          dataProvider: 'EXNESS_API',
+          productType: 'FOREX',
+          pipSize: 0.01,
+          pricePrecision: 2,
+        }),
+      },
+      getTimeSales: async () => ({ ticks: partialBottomTicks, hasMore: false }),
+      getCandles: async (q: { timeframe: string }) => ({
+        candles: q.timeframe === '1D' ? storedOld : [],
+        hasMore: false,
+      }),
+      getFootprintClusters: async () => [],
+      upsertFootprintClusters: async () => {},
+      persistHistoricalTicksBulk: async () => {},
+    } as unknown as StorageEngine;
+
+    const engine = new OrderflowEngine(fakeStorage, {
+      fetchSubCandles: async (req) => (req.timeframe === '1D' ? fetchedWithToday : []),
+    });
+
+    const out = await engine.computeFootprint({
+      instrumentId: 'EXNESS:USOIL',
+      symbol: 'USOIL',
+      timeframe: '1D',
+      limit: 4,
+      startTimeMs: dec20,
+      endTimeMs: dec23 + 36_000_000,
+    });
+    const fpCandles = out.candles as Array<{ candleOpenMs: number; levels: Array<{ priceLevel: number }> }>;
+    const fpDec22 = fpCandles.find((c) => c.candleOpenMs === dec22);
+    const fpDec23 = fpCandles.find((c) => c.candleOpenMs === dec23);
+
+    expect(fpDec22).toBeDefined();
+    // Upper half (83.0..85.0) MUST be preserved instead of wiped out by unit-volume mismatch!
+    expect(Math.max(...fpDec22!.levels.map((l) => l.priceLevel))).toBeGreaterThanOrEqual(84.0);
+    expect(fpDec22!.levels.length).toBeGreaterThanOrEqual(6);
+
+    // Today's forming Dec 23 candle MUST be present even though fetchedWithToday.length === storedOld.length!
+    expect(fpDec23).toBeDefined();
+    expect(fpDec23!.levels.length).toBeGreaterThanOrEqual(5);
+
+    // Also verify a 2-level live Swissquote update does NOT wipe out a 12-level full-day estimated candle
+    const denseDayLevels = Array.from({ length: 12 }, (_, i) => ({
+      priceLevel: 3580 + i * 3,
+      bidVolume: 2.5,
+      askVolume: 2.7,
+      unclassifiedVolume: 0,
+      delta: 0.2,
+      totalVolume: 5.2,
+      tradeCount: 10,
+      unclassifiedTradeCount: 0,
+    }));
+    const dayMap = new Map<number, FootprintCandle>([
+      [
+        dec23,
+        {
+          instrumentId: 'EXNESS:XAUUSD',
+          symbol: 'XAUUSD',
+          provider: 'EXNESS_API',
+          productType: 'FOREX',
+          timeframe: '1D',
+          candleOpenMs: dec23,
+          tickSize: 3,
+          captureStartMs: dec23,
+          lastTradeMs: dec23 + 10_000,
+          totalBidVolume: 30,
+          totalAskVolume: 32.4,
+          totalUnclassifiedVolume: 0,
+          candleDelta: 2.4,
+          totalVolume: 62.4,
+          tradeCount: 120,
+          unclassifiedTradeCount: 0,
+          provenance: 'EXNESS_REAL_INTRABAR',
+          aggressorClassification: 'INTRABAR_5M_REAL_POLARITY',
+          completenessStatus: 'COMPLETE',
+          isComplete: false,
+          hasMissingData: false,
+          isEstimated: true,
+          updatedAtMs: dec23 + 10_000,
+          levels: denseDayLevels,
+        },
+      ],
+    ]);
+    const twoLevelLiveUpdate: FootprintCandle = {
+      ...dayMap.get(dec23)!,
+      isEstimated: false,
+      provenance: 'SWISS_ECN_TICKS',
+      totalBidVolume: 1400,
+      totalAskVolume: 1330,
+      totalVolume: 2730,
+      updatedAtMs: dec23 + 20_000,
+      levels: [
+        { priceLevel: 3601, bidVolume: 1320, askVolume: 1240, unclassifiedVolume: 0, delta: -80, totalVolume: 2560, tradeCount: 2560, unclassifiedTradeCount: 0 },
+        { priceLevel: 3604, bidVolume: 77, askVolume: 92, unclassifiedVolume: 0, delta: 15, totalVolume: 169, tradeCount: 169, unclassifiedTradeCount: 0 },
+      ],
+    };
+    mergeLiveFootprintUpdate(dayMap, {
+      instrumentId: 'EXNESS:XAUUSD',
+      symbol: 'XAUUSD',
+      productType: 'FOREX',
+      timeframe: '1D',
+      candleOpenMs: dec23,
+      priceLevel: 3604,
+      tickSize: 3,
+      cluster: twoLevelLiveUpdate.levels[1],
+      candle: twoLevelLiveUpdate,
+      wasRollover: false,
+      wasOutOfOrder: false,
+    });
+    expect(dayMap.get(dec23)!.levels.length).toBeGreaterThanOrEqual(12);
+  });
 });

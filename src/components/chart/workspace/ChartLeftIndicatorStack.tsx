@@ -795,7 +795,11 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
           {chartSettings.eventsShowEconomic && (() => {
             const econHidden = Boolean(chartSettings.economicNewsHidden);
             const tierLabel =
-              chartSettings.economicNewsImpactFilter === 'high_medium' ? 'High+Med' : 'High';
+              chartSettings.economicNewsImpactFilter === 'all'
+                ? 'All'
+                : chartSettings.economicNewsImpactFilter === 'high_medium'
+                  ? 'High+Med'
+                  : 'High';
             return (
               <div
                 className={`chart-indicator-status-row${econHidden ? ' hidden' : ''}`}

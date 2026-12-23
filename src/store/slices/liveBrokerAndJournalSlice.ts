@@ -604,7 +604,18 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       };
     }
 
-    if (acct === 'PAPER') {
+    if (
+      order.type !== 'MARKET' &&
+      !(typeof order.price === 'number' && Number.isFinite(order.price) && order.price > 0)
+    ) {
+      return {
+        ok: false,
+        routedTo: 'BLOCKED',
+        reason: 'Limit and Stop orders require a valid positive price.',
+      };
+    }
+
+    if (acct === 'PAPER' || state.isReplayActive) {
       const paperRes = state.placePaperOrder({
         side: order.side,
         type: order.type,

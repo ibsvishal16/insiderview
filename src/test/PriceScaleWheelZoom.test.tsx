@@ -431,4 +431,110 @@ describe('Price Scale Wheel Vertical Zoom & Price/Time Separation', () => {
     const afterSettings = controller.getVisiblePriceRange()!;
     expect(afterSettings.maxPrice - afterSettings.minPrice).toBeCloseTo(spanAfter, 2);
   });
+
+  it('keeps Auto-Scale live after resetChartView and never freezes Y-axis or goes blank when zooming out to higher-priced historical candles', async () => {
+    // Build 400 1m candles: earlier candles around 1.07150, recent candles around 1.06785 (exact video repro!)
+    const baseMs = Date.UTC(2026, 11, 22, 6, 0, 0);
+    const trendingCandles: CanonicalCandle[] = Array.from({ length: 400 }, (_, i) => {
+      const price = i < 180 ? 1.0715 : 1.06785;
+      return {
+        symbol: 'EURUSD',
+        timeframe: '1m',
+        openTimeMs: baseMs + i * 60_000,
+        open: price - 0.0001,
+        high: price + 0.00025,
+        low: price - 0.00025,
+        close: price + 0.0001,
+        volume: 100,
+        isComplete: true,
+        source: 'TEST_FIXTURE',
+        ingestedAt: new Date(baseMs + i * 60_000).toISOString(),
+      };
+    });
+
+    controller.setCandles(trendingCandles);
+    await controller.resetView(undefined, 'test');
+
+    // Reset must keep Auto-Scale active (never silently locking Y-axis while A button stays blue!)
+    expect(controller.isAutoScale()).toBe(true);
+    expect(controller.isPriceLocked()).toBe(false);
+
+    // Horizontal chart drag with natural 24px vertical hand drift MUST NOT break Auto-Scale
+    const bounds = controller.getPlotAreaBounds();
+    const startX = bounds.left + bounds.width * 0.6;
+    container.dispatchEvent(
+      new MouseEvent('mousedown', { clientX: startX, clientY: 280, button: 0, buttons: 1, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mousemove', { clientX: startX + 200, clientY: 304, button: 0, buttons: 1, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mouseup', { clientX: startX + 200, clientY: 304, button: 0, buttons: 0, bubbles: true }),
+    );
+    expect(controller.isAutoScale()).toBe(true);
+    expect(controller.isPriceLocked()).toBe(false);
+
+    // Zoom out aggressively until the earlier 1.0715 candles enter the viewport
+    for (let k = 0; k < 12; k += 1) {
+      controller.zoomOut(startX);
+    }
+
+    const expandedPriceRange = controller.getVisiblePriceRange()!;
+    expect(controller.isAutoScale()).toBe(true);
+    // Y-axis MUST expand dynamically to include 1.0715 candles instead of staying frozen at 1.0689!
+    expect(expandedPriceRange.maxPrice).toBeGreaterThanOrEqual(1.0714);
+    expect(expandedPriceRange.minPrice).toBeLessThanOrEqual(1.0679);
+  });
+
+  it('anchors zoom in/out at the last candle position like TradingView regardless of mouse cursor X, so live price never leaves the chart', async () => {
+    const baseMs = Date.UTC(2026, 11, 23, 4, 0, 0);
+    const candles: CanonicalCandle[] = Array.from({ length: 400 }, (_, i) => ({
+      symbol: 'EURUSD',
+      timeframe: '1m',
+      openTimeMs: baseMs + i * 60_000,
+      open: 1.068 + Math.sin(i / 20) * 0.001,
+      high: 1.0684 + Math.sin(i / 20) * 0.001,
+      low: 1.0676 + Math.sin(i / 20) * 0.001,
+      close: 1.0681 + Math.sin(i / 20) * 0.001,
+      volume: 100,
+      isComplete: true,
+      source: 'TEST_FIXTURE',
+      ingestedAt: new Date(baseMs + i * 60_000).toISOString(),
+    }));
+
+    controller.setCandles(candles);
+    await controller.resetView(undefined, 'test');
+
+    const bounds = controller.getPlotAreaBounds();
+    const lastCandle = candles[candles.length - 1];
+    const lastSec = Math.floor(lastCandle.openTimeMs / 1000);
+    const initialPt = controller.pointToCoordinate(lastSec, lastCandle.close)!;
+    expect(initialPt).not.toBeNull();
+    expect(initialPt.x).toBeGreaterThan(0);
+    expect(initialPt.x).toBeLessThan(bounds.width);
+
+    // 1. Zoom IN aggressively with mouse cursor on the FAR LEFT (15% of chart)
+    for (let i = 0; i < 6; i += 1) {
+      controller.zoomIn(bounds.left + bounds.width * 0.15);
+    }
+    const afterFarLeftZoomIn = controller.pointToCoordinate(lastSec, lastCandle.close)!;
+    expect(afterFarLeftZoomIn).not.toBeNull();
+    expect(Math.abs(afterFarLeftZoomIn.x - initialPt.x)).toBeLessThan(1.5);
+
+    // 2. Zoom OUT aggressively with mouse cursor in the CENTER (50% of chart)
+    for (let i = 0; i < 10; i += 1) {
+      controller.zoomOut(bounds.left + bounds.width * 0.5);
+    }
+    const afterCenterZoomOut = controller.pointToCoordinate(lastSec, lastCandle.close)!;
+    expect(afterCenterZoomOut).not.toBeNull();
+    expect(Math.abs(afterCenterZoomOut.x - initialPt.x)).toBeLessThan(1.5);
+
+    // 3. Zoom IN aggressively with mouse cursor in EMPTY WHITESPACE RIGHT OF LAST CANDLE (98% of chart)
+    for (let i = 0; i < 8; i += 1) {
+      controller.zoomIn(bounds.left + bounds.width * 0.98);
+    }
+    const afterRightWhitespaceZoomIn = controller.pointToCoordinate(lastSec, lastCandle.close)!;
+    expect(afterRightWhitespaceZoomIn).not.toBeNull();
+    expect(Math.abs(afterRightWhitespaceZoomIn.x - initialPt.x)).toBeLessThan(1.5);
+  });
 });

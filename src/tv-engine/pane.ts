@@ -94,7 +94,7 @@ export class ChartPane implements IPaneApi {
         {
           visible: isLeftOrRight ? cleanId === 'right' : false,
           autoScale: true,
-          scaleMargins: cleanId === 'volume' ? { top: 0.8, bottom: 0 } : { top: 0.1, bottom: 0.08 },
+          scaleMargins: cleanId === 'volume' ? { top: 0.8, bottom: 0 } : { top: 0.12, bottom: 0.10 },
         },
         this.onChange,
       );

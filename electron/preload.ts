@@ -418,6 +418,9 @@ const insiderviewBridge = Object.freeze({
     economicNews: (params?: {
       refresh?: boolean;
     }) => ipcRenderer.invoke('scanner:economic-news', params),
+    cotReport: (params?: {
+      refresh?: boolean;
+    }) => ipcRenderer.invoke('scanner:cot-report', params),
     orderflow: (params?: {
       market?: string;
       signalFilter?: string;

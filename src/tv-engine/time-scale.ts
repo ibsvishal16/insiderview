@@ -24,6 +24,7 @@ export interface TimeTickMark {
   x: number;
   label: string;
   weight: TickMarkType;
+  isMajor?: boolean;
 }
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -59,6 +60,7 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     >
   > & {
     tickMarkFormatter?: TimeScaleOptions['tickMarkFormatter'];
+    timezoneOffsetResolver?: TimeScaleOptions['timezoneOffsetResolver'];
   };
 
   private plotWidth = 800;
@@ -87,6 +89,7 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
       secondsVisible: initial.secondsVisible ?? false,
       shiftVisibleRangeOnNewBar: initial.shiftVisibleRangeOnNewBar ?? false,
       tickMarkFormatter: initial.tickMarkFormatter,
+      timezoneOffsetResolver: initial.timezoneOffsetResolver,
     };
   }
 
@@ -119,6 +122,9 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     }
     if (options.tickMarkFormatter !== undefined) {
       this.opts.tickMarkFormatter = options.tickMarkFormatter;
+    }
+    if (options.timezoneOffsetResolver !== undefined) {
+      this.opts.timezoneOffsetResolver = options.timezoneOffsetResolver;
     }
     this.clampScroll();
     this.notifyRangeChange();
@@ -482,7 +488,9 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
   }
 
   /**
-   * Compute non-overlapping TradingView-style calendar/time axis ticks for the visible window.
+   * Compute non-overlapping TradingView-style round clock & calendar axis ticks for the visible window.
+   * Snaps intraday labels to clean multiples (:00, :05, :10, :15, :30, 1h, 2h, 3h, 6h, 12h) in the
+   * user's active timezone and bolds major calendar boundaries (Year, Month, Day, and full hours on sub-hourly zoom).
    */
   public computeTickMarks(locale = 'en-US'): TimeTickMark[] {
     const n = this.masterTimes.length;
@@ -494,73 +502,205 @@ export class TimeScaleModel implements ITimeScaleApi<Time> {
     const endIdx = Math.min(n - 1, Math.ceil(lr.to) + 1);
     if (startIdx > endIdx) return [];
 
-    const minLabelGapPx = 76;
-    const candidates: TimeTickMark[] = [];
+    const minLabelGapPx = 66;
+    const typicalBarSec = this.getTypicalBarIntervalSec();
+    const tzResolver = this.opts.timezoneOffsetResolver;
+
+    // Fast constant-offset path ONLY when window < 90 days and start, midpoint, and end share identical DST offset
+    const offsetStart = tzResolver ? tzResolver(this.masterTimes[startIdx]) : 0;
+    const offsetEnd = tzResolver ? tzResolver(this.masterTimes[endIdx]) : 0;
+    const midIdx = (startIdx + endIdx) >>> 1;
+    const offsetMid = tzResolver ? tzResolver(this.masterTimes[midIdx]) : 0;
+    const spanSec = this.masterTimes[endIdx] - this.masterTimes[startIdx];
+    const constantOffset =
+      !tzResolver || (spanSec < 90 * 86400 && offsetStart === offsetEnd && offsetStart === offsetMid);
+    const getOffsetSec = (timeSec: number): number =>
+      constantOffset ? offsetStart : tzResolver ? tzResolver(timeSec) : 0;
+
+    // Choose TradingView clean clock step from visible pixel density
+    const minSecPerTick =
+      (minLabelGapPx / Math.max(0.05, this.opts.barSpacing)) * Math.max(1, typicalBarSec);
+    const stepLadder =
+      this.opts.secondsVisible && typicalBarSec < 60
+        ? [5, 10, 15, 30, 60, 120, 180, 300, 360, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 28800, 43200, 86400]
+        : [60, 120, 180, 300, 360, 600, 900, 1800, 3600, 7200, 10800, 14400, 21600, 28800, 43200, 86400];
+    const isStandardIntradayBar =
+      typicalBarSec >= 1 && typicalBarSec < 86400 && 86400 % typicalBarSec === 0;
+    let targetStepSec = 86400;
+    for (const candStep of stepLadder) {
+      if (candStep < minSecPerTick * 0.92) continue;
+      if ((candStep === 180 || candStep === 360) && typicalBarSec !== 180) continue;
+      if (isStandardIntradayBar && candStep < 86400 && candStep % typicalBarSec !== 0) continue;
+      targetStepSec = candStep;
+      break;
+    }
+
+    const isIntradayGrid = typicalBarSec < 86400 && targetStepSec < 86400;
+    // Compute local phase mode across recent bars (immune to irregular close bar or DST boundary flips)
+    const phaseCounts = new Map<number, number>();
+    let baseUtcPhase = 0;
+    if (isStandardIntradayBar && typicalBarSec >= 60) {
+      const sampleStart = Math.max(startIdx, endIdx - 11);
+      let bestPhase = 0;
+      let bestCount = -1;
+      for (let s = sampleStart; s <= endIdx; s += 1) {
+        const st = this.masterTimes[s];
+        const ph = (((st % typicalBarSec) + typicalBarSec) % typicalBarSec);
+        const nextC = (phaseCounts.get(ph) ?? 0) + 1;
+        phaseCounts.set(ph, nextC);
+        if (nextC > bestCount) {
+          bestCount = nextC;
+          bestPhase = ph;
+        }
+      }
+      baseUtcPhase = bestPhase;
+    }
+
+    interface ScoredTick extends TimeTickMark {
+      priority: number;
+    }
+
+    const alignedCandidates: ScoredTick[] = [];
+    const fallbackCandidates: ScoredTick[] = [];
 
     let prevYear = -1;
     let prevMonth = -1;
     let prevDay = -1;
 
-    // Seed previous bar's calendar values if startIdx > 0
     if (startIdx > 0) {
-      const pd = new Date(this.masterTimes[startIdx - 1] * 1000);
+      const pt = this.masterTimes[startIdx - 1];
+      const pd = new Date((pt + getOffsetSec(pt)) * 1000);
       prevYear = pd.getUTCFullYear();
       prevMonth = pd.getUTCMonth();
       prevDay = pd.getUTCDate();
     }
 
-    const step = Math.max(1, Math.floor((endIdx - startIdx) / Math.max(1, this.plotWidth * 2)));
+    const formatTick = (t: number, weight: TickMarkType): string => {
+      const formatted = this.opts.tickMarkFormatter
+        ? this.opts.tickMarkFormatter(t, weight, locale)
+        : defaultFormatTickMark(t, weight);
+      return formatted ?? defaultFormatTickMark(t, weight);
+    };
 
-    for (let i = startIdx; i <= endIdx; i += step) {
+    // Keep iteration bounded when heavily zoomed out while never skipping calendar rollovers
+    const maxScanBars = 12_000;
+    const scanStep = endIdx - startIdx > maxScanBars
+      ? Math.max(1, Math.floor((endIdx - startIdx) / maxScanBars))
+      : 1;
+
+    for (let i = startIdx; i <= endIdx; i += scanStep) {
       const t = this.masterTimes[i];
       const x = this.logicalToCoordinate(i);
-      if (x === null || x < 18 || x > this.plotWidth - 18) continue;
 
-      const d = new Date(t * 1000);
+      const offSec = getOffsetSec(t);
+      const d = new Date((t + offSec) * 1000);
       const yr = d.getUTCFullYear();
       const mo = d.getUTCMonth();
       const dy = d.getUTCDate();
+      const hr = d.getUTCHours();
+      const mn = d.getUTCMinutes();
+      const sc = d.getUTCSeconds();
+      const dow = d.getUTCDay();
 
       let weight: TickMarkType;
+      let priority: number;
+      let isMajor = false;
+      let isCleanAligned = false;
+
       if (prevYear !== -1 && yr !== prevYear) {
         weight = TickMarkType.Year;
+        priority = 0;
+        isMajor = true;
+        isCleanAligned = true;
       } else if (prevMonth !== -1 && mo !== prevMonth) {
         weight = TickMarkType.Month;
+        priority = 1;
+        isMajor = true;
+        isCleanAligned = true;
       } else if (prevDay !== -1 && dy !== prevDay) {
         weight = TickMarkType.DayOfMonth;
-      } else if (this.opts.secondsVisible) {
-        weight = TickMarkType.TimeWithSeconds;
+        if (typicalBarSec < 86400) {
+          // Day rollover on intraday chart (e.g. bold `22`, `23`)
+          priority = 2;
+          isMajor = true;
+          isCleanAligned = true;
+        } else {
+          // Daily/Weekly chart: prioritize Mondays & clean month dates (1, 8, 15, 22)
+          priority = dow === 1 || dy === 1 || dy === 8 || dy === 15 || dy === 22 ? 3 : 5;
+          isCleanAligned = true;
+        }
       } else {
-        weight = TickMarkType.Time;
+        weight = this.opts.secondsVisible ? TickMarkType.TimeWithSeconds : TickMarkType.Time;
+        const secOfDay = hr * 3600 + mn * 60 + sc;
+        const localBarPhase =
+          isStandardIntradayBar && typicalBarSec >= 60
+            ? (((baseUtcPhase + offSec) % typicalBarSec) + typicalBarSec) % typicalBarSec
+            : 0;
+        const alignedStepRem =
+          (((secOfDay - localBarPhase) % targetStepSec) + targetStepSec) % targetStepSec;
+        const alignedHourRem = (((secOfDay - localBarPhase) % 3600) + 3600) % 3600;
+        if (isIntradayGrid && alignedStepRem === 0) {
+          isCleanAligned = true;
+          if (alignedHourRem === 0) {
+            priority = 3;
+            isMajor = targetStepSec <= 1800; // Bold exact full hours (`07:00`, `12:00`) on 1m–30m zoom!
+          } else {
+            priority = 4;
+          }
+        } else {
+          // Non-aligned intraday bar (used ONLY as fallback for Renko/Tick bars with non-clock timestamps)
+          priority = alignedHourRem === 0 ? 5 : secOfDay % 900 === 0 ? 6 : secOfDay % 300 === 0 ? 7 : 8;
+        }
       }
 
       prevYear = yr;
       prevMonth = mo;
       prevDay = dy;
 
-      const formatted = this.opts.tickMarkFormatter
-        ? this.opts.tickMarkFormatter(t, weight, locale)
-        : defaultFormatTickMark(t, weight);
-      const label = formatted ?? defaultFormatTickMark(t, weight);
-      if (!label) continue;
+      if (x === null || x < 22 || x > this.plotWidth - 22) continue;
 
-      candidates.push({ index: i, timeSec: t, x, label, weight });
-    }
-
-    // Greedy priority-ordered placement: higher calendar weight (Year < Month < Day < Time) wins spacing
-    const placed: TimeTickMark[] = [];
-    const byPriority = [...candidates].sort((a, b) => a.weight - b.weight || a.x - b.x);
-    for (const cand of byPriority) {
-      let overlaps = false;
-      for (const p of placed) {
-        if (Math.abs(p.x - cand.x) < minLabelGapPx) {
-          overlaps = true;
-          break;
+      if (isCleanAligned) {
+        const label = formatTick(t, weight);
+        if (label) {
+          alignedCandidates.push({ index: i, timeSec: t, x, label, weight, isMajor, priority });
+        }
+      } else if (fallbackCandidates.length < 400 || i % Math.max(1, Math.floor((endIdx - startIdx) / 200)) === 0) {
+        const label = formatTick(t, weight);
+        if (label) {
+          fallbackCandidates.push({ index: i, timeSec: t, x, label, weight, isMajor, priority });
         }
       }
-      if (!overlaps) {
-        placed.push(cand);
+    }
+
+    // Place clean clock-aligned ticks first; if synthetic Renko/Tick/75m bars leave wide gaps, fill gaps from fallbackCandidates
+    const placed: TimeTickMark[] = [];
+    const tryPlaceCandidates = (cands: ScoredTick[], gapPx: number) => {
+      const sorted = [...cands].sort((a, b) => a.priority - b.priority || a.x - b.x);
+      for (const cand of sorted) {
+        let overlaps = false;
+        for (const p of placed) {
+          if (Math.abs(p.x - cand.x) < gapPx) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (!overlaps) {
+          placed.push({
+            index: cand.index,
+            timeSec: cand.timeSec,
+            x: cand.x,
+            label: cand.label,
+            weight: cand.weight,
+            isMajor: cand.isMajor,
+          });
+        }
       }
+    };
+
+    tryPlaceCandidates(alignedCandidates, minLabelGapPx);
+    const minExpectedTicks = Math.max(2, Math.floor(this.plotWidth / (minLabelGapPx * 3.2)));
+    if (placed.length < minExpectedTicks && fallbackCandidates.length > 0) {
+      tryPlaceCandidates(fallbackCandidates, minLabelGapPx);
     }
     placed.sort((a, b) => a.x - b.x);
     return placed;

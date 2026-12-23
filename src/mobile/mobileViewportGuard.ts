@@ -28,6 +28,7 @@ export function useMobileKeyboardVisible(enabled: boolean): boolean {
     }
 
     let baselineHeight = window.innerHeight || 0;
+    let lastIsLandscape = (window.innerWidth || 0) > (window.innerHeight || 0);
     let scrollTimer: ReturnType<typeof setTimeout> | null = null;
 
     const evaluateViewport = () => {
@@ -74,8 +75,14 @@ export function useMobileKeyboardVisible(enabled: boolean): boolean {
     };
 
     const handleOrientationOrResize = () => {
+      const currentW = window.innerWidth || 0;
       const currentH = window.innerHeight || 0;
-      if (!isTextInputElement(document.activeElement) && currentH > 0) {
+      const nowIsLandscape = currentW > currentH;
+      // Always reset baseline on portrait <-> landscape flip so focused inputs never lock keyboardOpen in landscape
+      if (nowIsLandscape !== lastIsLandscape && currentH > 0) {
+        lastIsLandscape = nowIsLandscape;
+        baselineHeight = currentH;
+      } else if (!isTextInputElement(document.activeElement) && currentH > 0) {
         baselineHeight = currentH;
       }
       evaluateViewport();

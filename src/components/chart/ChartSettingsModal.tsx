@@ -2611,7 +2611,7 @@ export const ChartSettingsModal: React.FC = () => {
                     onChange={(v) =>
                       applyAndPersist({
                         eventsShowEconomic: v,
-                        ...(v ? { economicNewsHidden: false } : {}),
+                        ...(v ? { economicNewsHidden: false, eventsMarkersVisible: true } : {}),
                       })
                     }
                     testId="setting-events-economic"

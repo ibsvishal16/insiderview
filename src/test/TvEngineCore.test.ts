@@ -341,4 +341,69 @@ describe('Insiderview Native TV-Style Chart Engine (src/tv-engine)', () => {
       container.remove();
     }
   });
+
+  it('aligns intraday time axis ticks to clean TradingView round clock multiples in UTC and IST (+05:30)', () => {
+    const startSec = Math.floor(Date.UTC(2026, 11, 23, 4, 30, 0) / 1000); // 10:00 IST
+    const times = Float64Array.from({ length: 240 }, (_, i) => startSec + i * 60); // 4 hours of 1m bars
+
+    // 1. IST (+05:30 = +19800s) at standard barSpacing = 6 on 1000px plot -> exact 15m multiples (:00, :15, :30, :45)
+    const istOffsetSec = 5.5 * 3600;
+    const tsIst = new TimeScaleModel(
+      {
+        barSpacing: 6,
+        rightOffset: 10,
+        timezoneOffsetResolver: () => istOffsetSec,
+        tickMarkFormatter: (t, type) => {
+          const d = new Date(((t as number) + istOffsetSec) * 1000);
+          if (type === 2) return String(d.getUTCDate());
+          return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+        },
+      },
+      () => {},
+    );
+    tsIst.setMasterTimes(times);
+    tsIst.setPlotWidth(1000);
+    const istTicks = tsIst.computeTickMarks();
+    expect(istTicks.length).toBeGreaterThanOrEqual(5);
+    for (const tk of istTicks) {
+      expect(tk.label).toMatch(/^\d{2}:(00|15|30|45)$/);
+      if (tk.label.endsWith(':00')) {
+        expect(tk.isMajor).toBe(true);
+      }
+    }
+
+    // 2. Zoomed-in (barSpacing = 18 -> 5m multiples :00, :05, :10, ..., :55)
+    tsIst.applyOptions({ barSpacing: 18 });
+    const zoomedInTicks = tsIst.computeTickMarks();
+    expect(zoomedInTicks.length).toBeGreaterThanOrEqual(4);
+    for (const tk of zoomedInTicks) {
+      const mm = Number(tk.label.split(':')[1]);
+      expect(mm % 5).toBe(0);
+    }
+
+    // 3. 1h UTC candles displayed in IST (+05:30 -> bars open at :30 IST) stay cleanly spaced on :30 multiples
+    const hourlyStartSec = Math.floor(Date.UTC(2026, 11, 22, 0, 0, 0) / 1000); // 05:30 IST
+    const hourlyTimes = Float64Array.from({ length: 48 }, (_, i) => hourlyStartSec + i * 3600);
+    const tsIstHourly = new TimeScaleModel(
+      {
+        barSpacing: 28,
+        rightOffset: 2,
+        timezoneOffsetResolver: () => istOffsetSec,
+        tickMarkFormatter: (t, type) => {
+          const d = new Date(((t as number) + istOffsetSec) * 1000);
+          if (type === 2) return String(d.getUTCDate());
+          return `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+        },
+      },
+      () => {},
+    );
+    tsIstHourly.setMasterTimes(hourlyTimes);
+    tsIstHourly.setPlotWidth(1000);
+    const hourlyTicks = tsIstHourly.computeTickMarks();
+    const intradayHourly = hourlyTicks.filter((tk) => tk.label.includes(':'));
+    expect(intradayHourly.length).toBeGreaterThanOrEqual(4);
+    for (const tk of intradayHourly) {
+      expect(tk.label.endsWith(':30')).toBe(true);
+    }
+  });
 });

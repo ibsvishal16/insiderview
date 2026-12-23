@@ -1555,11 +1555,17 @@ export class MarketFeedManager {
     } else if (isMultiHourTf && !isForexCrypto247Symbol(symbol)) {
       try {
         const currentMultiOpenMs = alignForexMultiHourBucketOpenMs(nowForHeal, tfMs);
-        const earliestMs =
-          outCandles.length > 0
+        const multiGap = detectForexWeekdayGap(outCandles, tfMs, symbol);
+        const needsFullMultiScan =
+          multiGap.hasGap || outCandles.length < Math.min(limit, 40);
+        const earliestMs = needsFullMultiScan
+          ? outCandles.length > 0
             ? Math.max(0, alignForexMultiHourBucketOpenMs(outCandles[0].openTimeMs, tfMs) - tfMs)
-            : Math.max(0, nowForHeal - Math.min(limit, 500) * tfMs);
-        const est1hBars = Math.min(12_000, Math.max(200, Math.ceil((nowForHeal - earliestMs) / 3_600_000) + 48));
+            : Math.max(0, nowForHeal - Math.min(limit, 500) * tfMs)
+          : Math.max(0, currentMultiOpenMs - tfMs * 2);
+        const est1hBars = needsFullMultiScan
+          ? Math.min(12_000, Math.max(200, Math.ceil((nowForHeal - earliestMs) / 3_600_000) + 48))
+          : Math.min(96, Math.max(24, Math.ceil((nowForHeal - earliestMs) / 3_600_000) + 8));
         const tailStartMs = Math.max(0, currentMultiOpenMs - 3_600_000);
         const [clean1h, tail1m, tail15m] = await Promise.all([
           loadCleanLocalSeries('1h', 3_600_000, earliestMs, est1hBars),
@@ -1814,6 +1820,15 @@ export class MarketFeedManager {
       try {
         const daySessionStartMs = getForexNyTradingDayStartMs(nowForHeal);
         const currentDayOpenMs = alignTimeframeBucketOpenMs(nowForHeal, '1D', 86_400_000, 0, 'FOREX_NY');
+        const latestDayBar = outCandles.length > 0 ? outCandles[outCandles.length - 1] : null;
+        if (
+          latestDayBar &&
+          latestDayBar.openTimeMs >= currentDayOpenMs &&
+          latestDayBar.updatedAtMs > 0 &&
+          Date.now() - latestDayBar.updatedAtMs < 20_000
+        ) {
+          return outCandles;
+        }
         const [raw1h, raw4h, clean15m, clean1m] = await Promise.all([
           loadCleanLocalSeries('1h', 3_600_000, daySessionStartMs, 48),
           loadCleanLocalSeries('4h', 14_400_000, daySessionStartMs, 16),
@@ -2496,12 +2511,12 @@ export class MarketFeedManager {
         });
       };
 
-      // SWR fast-path is only safe for WARM, continuous, on-grid caches (<= ~3 bars behind);
-      // never flash a 24h-stale or gapped cache immediately and risk silent background 429 stalls!
+      // SWR fast-path is safe for continuous, on-grid warm caches: return DuckDB candles in <15ms
+      // while refreshing the tail asynchronously so timeframe switches feel instantaneous!
       const swrMaxStaleLagMs =
         tfMs > 0
-          ? Math.min(Math.max(tfMs * 3, 10 * 60_000), 3 * 86_400_000)
-          : 10 * 60_000;
+          ? Math.min(Math.max(tfMs * 12, 90 * 60_000), 3 * 86_400_000)
+          : 90 * 60_000;
       const localTailLagMs =
         latestLocalMs > 0 ? Math.max(0, effectiveNowMs - latestLocalMs) : Infinity;
       const isWarmForSwr =

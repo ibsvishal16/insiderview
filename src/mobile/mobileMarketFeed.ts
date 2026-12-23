@@ -463,26 +463,38 @@ export async function fetchMobileOhlcCandles(
             low: number;
             close: number;
             volume: number;
+            buyVolume?: number;
+            sellVolume?: number;
             isComplete?: boolean;
           }>;
         };
         if (json.ok && Array.isArray(json.candles) && json.candles.length > 0) {
-          const mappedCandles: CanonicalCandle[] = json.candles.map((c) => ({
-            instrumentId: entry.id,
-            symbol: entry.symbol,
-            provider: entry.provider,
-            productType: entry.productType,
-            timeframe,
-            openTimeMs: c.openTimeMs,
-            open: c.open,
-            high: c.high,
-            low: c.low,
-            close: c.close,
-            volume: c.volume,
-            isComplete: c.isComplete !== false,
-            source: 'cloudflare_edge',
-            ingestedAt: nowIso,
-          }));
+          const mappedCandles: CanonicalCandle[] = json.candles.map((c) => {
+            const hasSplit =
+              typeof c.buyVolume === 'number' &&
+              typeof c.sellVolume === 'number' &&
+              Number.isFinite(c.buyVolume) &&
+              Number.isFinite(c.sellVolume) &&
+              c.buyVolume >= 0 &&
+              c.sellVolume >= 0;
+            return {
+              instrumentId: entry.id,
+              symbol: entry.symbol,
+              provider: entry.provider,
+              productType: entry.productType,
+              timeframe,
+              openTimeMs: c.openTimeMs,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              volume: c.volume,
+              ...(hasSplit ? { buyVolume: c.buyVolume, sellVolume: c.sellVolume } : {}),
+              isComplete: c.isComplete !== false,
+              source: 'cloudflare_edge',
+              ingestedAt: nowIso,
+            };
+          });
           return {
             source: 'cloudflare_proxy',
             candles: sanitizeAndAlignMobileCandles(mappedCandles, entry, timeframe),
@@ -520,22 +532,35 @@ export async function fetchMobileOhlcCandles(
     const nowMs = Date.now();
     const rawCandles: CanonicalCandle[] = rows
       .filter((r) => Array.isArray(r) && r.length >= 7)
-      .map((r) => ({
-        instrumentId: entry.id,
-        symbol: entry.symbol,
-        provider: entry.provider,
-        productType: entry.productType,
-        timeframe,
-        openTimeMs: Number(r[0]),
-        open: Number(r[1]),
-        high: Number(r[2]),
-        low: Number(r[3]),
-        close: Number(r[4]),
-        volume: Number(r[5]),
-        isComplete: Number(r[6]) <= nowMs,
-        source: 'binance_direct',
-        ingestedAt: nowIso,
-      }))
+      .map((r) => {
+        const totalVol = Number(r[5]);
+        const rawTakerBuy = r.length >= 10 ? Number(r[9]) : NaN;
+        const hasSplit =
+          Number.isFinite(totalVol) &&
+          totalVol >= 0 &&
+          Number.isFinite(rawTakerBuy) &&
+          rawTakerBuy >= 0 &&
+          rawTakerBuy <= totalVol * 1.01;
+        const buyVol = hasSplit ? Math.min(totalVol, rawTakerBuy) : undefined;
+        const sellVol = hasSplit ? Math.max(0, totalVol - (buyVol ?? 0)) : undefined;
+        return {
+          instrumentId: entry.id,
+          symbol: entry.symbol,
+          provider: entry.provider,
+          productType: entry.productType,
+          timeframe,
+          openTimeMs: Number(r[0]),
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: totalVol,
+          ...(hasSplit ? { buyVolume: buyVol, sellVolume: sellVol } : {}),
+          isComplete: Number(r[6]) <= nowMs,
+          source: 'binance_direct',
+          ingestedAt: nowIso,
+        };
+      })
       .filter((c) => Number.isFinite(c.openTimeMs) && c.close > 0);
     const candles = sanitizeAndAlignMobileCandles(rawCandles, entry, timeframe).slice(-limit);
     return { source: 'binance_direct', candles };
@@ -886,6 +911,8 @@ export async function fetchWatchlistLiveQuotes(
 
 export interface MobileLiveStreamCallbacks {
   authToken?: string | null;
+  /** Dynamic getter so live pollers always use rotated JWTs without reconnecting */
+  getAuthToken?: () => string | null;
   onQuoteTick?: (quote: {
     price: number;
     bid: number | null;
@@ -950,6 +977,7 @@ export function subscribeMobileLiveCandle(
     source: string,
     highOverride?: number,
     lowOverride?: number,
+    aggressorSide?: 'buy' | 'sell' | null,
   ) => {
     if (closed || !Number.isFinite(price) || price <= 0) return;
     const safeTs = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : Date.now();
@@ -994,8 +1022,15 @@ export function subscribeMobileLiveCandle(
       }
       // For contiguous intra-session candle rollovers, chain new bar open = prev.close (eliminates tick-delay open gaps!)
       const nextOpen = isContiguousRollover && prev.close > 0 ? prev.close : price;
+      const newBarSplit =
+        aggressorSide === 'buy'
+          ? { buyVolume: incVol, sellVolume: 0 }
+          : aggressorSide === 'sell'
+            ? { buyVolume: 0, sellVolume: incVol }
+            : { buyVolume: undefined, sellVolume: undefined };
       onCandleUpdate({
         ...prev,
+        ...newBarSplit,
         instrumentId: entry.id,
         symbol: entry.symbol,
         provider: entry.provider,
@@ -1012,8 +1047,18 @@ export function subscribeMobileLiveCandle(
         ingestedAt: new Date(safeTs).toISOString(),
       });
     } else {
+      const prevBuy = typeof prev.buyVolume === 'number' && Number.isFinite(prev.buyVolume) ? prev.buyVolume : undefined;
+      const prevSell = typeof prev.sellVolume === 'number' && Number.isFinite(prev.sellVolume) ? prev.sellVolume : undefined;
+      const sameBarSplit =
+        aggressorSide && incVol > 0
+          ? {
+              buyVolume: (prevBuy ?? 0) + (aggressorSide === 'buy' ? incVol : 0),
+              sellVolume: (prevSell ?? 0) + (aggressorSide === 'sell' ? incVol : 0),
+            }
+          : {};
       onCandleUpdate({
         ...prev,
+        ...sameBarSplit,
         instrumentId: entry.id,
         symbol: entry.symbol,
         provider: entry.provider,
@@ -1219,7 +1264,8 @@ export function subscribeMobileLiveCandle(
       const timeoutId = typeof window !== 'undefined' ? window.setTimeout(() => ac.abort(), 8_000) : null;
       try {
         const optHeaders: Record<string, string> = { Accept: 'application/json' };
-        const optTok = typeof callbacks?.authToken === 'string' ? callbacks.authToken.trim() : '';
+        const rawOptTok = callbacks?.getAuthToken?.() ?? callbacks?.authToken;
+        const optTok = typeof rawOptTok === 'string' ? rawOptTok.trim() : '';
         if (optTok) optHeaders.Authorization = `Bearer ${optTok}`;
 
         // Fast 1-symbol live FYERS quote when canonical FYERS option symbol is known
@@ -1371,10 +1417,19 @@ export function subscribeMobileLiveCandle(
     }
   };
 
+  let quotePollAbort: AbortController | null = null;
   const stopWorkerQuotePoller = () => {
     if (pollTimer !== null && typeof window !== 'undefined') {
       window.clearInterval(pollTimer);
       pollTimer = null;
+    }
+    if (quotePollAbort) {
+      try {
+        quotePollAbort.abort();
+      } catch {
+        // ignore
+      }
+      quotePollAbort = null;
     }
   };
 
@@ -1416,10 +1471,26 @@ export function subscribeMobileLiveCandle(
             ? `&pair=${encodeURIComponent(entry.providerPair)}`
             : '';
         const qHeaders: Record<string, string> = { Accept: 'application/json' };
-        const cleanLiveTok = typeof callbacks?.authToken === 'string' ? callbacks.authToken.trim() : '';
+        const rawLiveTok = callbacks?.getAuthToken?.() ?? callbacks?.authToken;
+        const cleanLiveTok = typeof rawLiveTok === 'string' ? rawLiveTok.trim() : '';
         if (isNse && cleanLiveTok) qHeaders.Authorization = `Bearer ${cleanLiveTok}`;
+        const pollAc = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        quotePollAbort = pollAc;
         const res = await fetchWithTimeout(
-          (input, init) => fetch(input, { ...init, cache: 'no-store', headers: qHeaders }),
+          (input, init) => {
+            if (pollAc) {
+              const onPollAbort = () => {
+                // Compose cleanup abort with fetchWithTimeout signal
+                if (init?.signal && 'abort' in init.signal) return;
+              };
+              void onPollAbort;
+            }
+            const mergedSignal =
+              pollAc && init?.signal && typeof AbortSignal !== 'undefined' && typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
+                ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any([pollAc.signal, init.signal])
+                : pollAc?.signal ?? init?.signal;
+            return fetch(input, { ...init, cache: 'no-store', headers: qHeaders, signal: mergedSignal });
+          },
           `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&live=1`,
           4_500,
         );
@@ -1530,6 +1601,10 @@ export function subscribeMobileLiveCandle(
       es.onerror = () => {
         if (closed || sseSource !== es) return;
         stopWorkerSseStream();
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          callbacks?.onStateChange?.('RECONNECTING', 'REST_FALLBACK');
+          return;
+        }
         sseErrorStreak += 1;
         if (sseErrorStreak >= 2) {
           startWorkerQuotePoller();
@@ -1811,9 +1886,11 @@ export function subscribeMobileLiveCandle(
               const price = Number(inner.p ?? inner.price);
               const qty = Number(inner.q ?? inner.quantity ?? 0);
               const ts = Number(inner.T ?? inner.timestamp ?? Date.now());
+              const aggressorSide: 'buy' | 'sell' | undefined =
+                typeof inner.m === 'boolean' ? (inner.m ? 'sell' : 'buy') : undefined;
               if (Number.isFinite(price) && price > 0) {
                 markTickReceived();
-                applyLivePriceTick(price, qty, ts, null, null, 'coindcx_ws');
+                applyLivePriceTick(price, qty, ts, null, null, 'coindcx_ws', undefined, undefined, aggressorSide);
               }
             } catch {
               // Ignore malformed frame
@@ -1832,9 +1909,11 @@ export function subscribeMobileLiveCandle(
                 const price = Number(d.p);
                 const qty = Number(d.q ?? 0);
                 const ts = Number(d.T ?? d.E ?? Date.now());
+                const aggressorSide: 'buy' | 'sell' | null =
+                  typeof d.m === 'boolean' ? (d.m ? 'sell' : 'buy') : null;
                 if (Number.isFinite(price) && price > 0) {
                   markTickReceived();
-                  applyLivePriceTick(price, qty, ts, null, null, 'binance_ws');
+                  applyLivePriceTick(price, qty, ts, null, null, 'binance_ws', undefined, undefined, aggressorSide);
                 }
                 return;
               }
@@ -1859,6 +1938,23 @@ export function subscribeMobileLiveCandle(
                 const isSameBar = prevSame.openTimeMs === openTimeMs;
                 const kVolRaw = Number(k.v ?? 0);
                 const kVol = Number.isFinite(kVolRaw) && kVolRaw >= 0 ? kVolRaw : 0;
+                const kBuyRaw = Number(k.V);
+                const nextVol = wsBasePlan.needsResample
+                  ? isSameBar
+                    ? Math.max(prevSame.volume, kVol)
+                    : kVol
+                  : kVol > 0
+                    ? kVol
+                    : isSameBar
+                      ? prevSame.volume
+                      : 0;
+                const hasKlineBuySplit =
+                  !wsBasePlan.needsResample &&
+                  Number.isFinite(kBuyRaw) &&
+                  kBuyRaw >= 0 &&
+                  kBuyRaw <= nextVol * 1.01;
+                const klineBuyVol = hasKlineBuySplit ? Math.min(nextVol, kBuyRaw) : undefined;
+                const klineSellVol = hasKlineBuySplit ? Math.max(0, nextVol - (klineBuyVol ?? 0)) : undefined;
                 const customCloseBoundary = getMobileCandleCloseTimeMs(openTimeMs, timeframe, entry);
                 onCandleUpdate({
                   instrumentId: entry.id,
@@ -1871,15 +1967,14 @@ export function subscribeMobileLiveCandle(
                   high: isSameBar ? Math.max(kHigh, prevSame.high) : kHigh,
                   low: isSameBar ? Math.min(kLow, prevSame.low) : kLow,
                   close,
-                  volume: wsBasePlan.needsResample
-                    ? isSameBar
-                      ? Math.max(prevSame.volume, kVol)
-                      : kVol
-                    : kVol > 0
-                      ? kVol
-                      : isSameBar
-                        ? prevSame.volume
-                        : 0,
+                  volume: nextVol,
+                  ...(hasKlineBuySplit
+                    ? { buyVolume: klineBuyVol, sellVolume: klineSellVol }
+                    : isSameBar &&
+                        typeof prevSame.buyVolume === 'number' &&
+                        typeof prevSame.sellVolume === 'number'
+                      ? { buyVolume: prevSame.buyVolume, sellVolume: prevSame.sellVolume }
+                      : {}),
                   isComplete: wsBasePlan.needsResample
                     ? customCloseBoundary <= nowMs && Boolean(k.x)
                     : Boolean(k.x),
@@ -1900,6 +1995,8 @@ export function subscribeMobileLiveCandle(
                   const lastTrade = rows[rows.length - 1];
                   const price = Number(lastTrade.p);
                   let totalQty = 0;
+                  let buyQty = 0;
+                  let sellQty = 0;
                   let batchHigh = 0;
                   let batchLow = Number.POSITIVE_INFINITY;
                   for (const row of rows) {
@@ -1909,9 +2006,16 @@ export function subscribeMobileLiveCandle(
                       if (rp < batchLow) batchLow = rp;
                     }
                     const q = Number(row.v ?? 0);
-                    if (Number.isFinite(q) && q > 0) totalQty += q;
+                    if (Number.isFinite(q) && q > 0) {
+                      totalQty += q;
+                      const sideStr = String(row.S ?? '').toLowerCase();
+                      if (sideStr === 'buy') buyQty += q;
+                      else if (sideStr === 'sell') sellQty += q;
+                    }
                   }
                   const ts = Number(lastTrade.T ?? parsed.ts ?? Date.now());
+                  const dominantSide: 'buy' | 'sell' | undefined =
+                    buyQty > 0 || sellQty > 0 ? (buyQty >= sellQty ? 'buy' : 'sell') : undefined;
                   if (Number.isFinite(price) && price > 0) {
                     markTickReceived();
                     applyLivePriceTick(
@@ -1923,6 +2027,7 @@ export function subscribeMobileLiveCandle(
                       'bybit_ws',
                       batchHigh > 0 ? batchHigh : price,
                       Number.isFinite(batchLow) ? batchLow : price,
+                      dominantSide,
                     );
                   }
                 }
@@ -1957,6 +2062,8 @@ export function subscribeMobileLiveCandle(
               if (arg?.channel === 'trades') {
                 const price = Number(item.px);
                 let totalQty = 0;
+                let buyQty = 0;
+                let sellQty = 0;
                 let batchHigh = 0;
                 let batchLow = Number.POSITIVE_INFINITY;
                 for (const row of rows) {
@@ -1966,9 +2073,16 @@ export function subscribeMobileLiveCandle(
                     if (rp < batchLow) batchLow = rp;
                   }
                   const rq = Number(row.sz ?? 0);
-                  if (Number.isFinite(rq) && rq > 0) totalQty += rq;
+                  if (Number.isFinite(rq) && rq > 0) {
+                    totalQty += rq;
+                    const sideStr = String(row.side ?? '').toLowerCase();
+                    if (sideStr === 'buy') buyQty += rq;
+                    else if (sideStr === 'sell') sellQty += rq;
+                  }
                 }
                 const ts = Number(item.ts ?? Date.now());
+                const dominantSide: 'buy' | 'sell' | undefined =
+                  buyQty > 0 || sellQty > 0 ? (buyQty >= sellQty ? 'buy' : 'sell') : undefined;
                 if (Number.isFinite(price) && price > 0) {
                   markTickReceived();
                   applyLivePriceTick(
@@ -1980,6 +2094,7 @@ export function subscribeMobileLiveCandle(
                     'okx_ws',
                     batchHigh > 0 ? batchHigh : price,
                     Number.isFinite(batchLow) ? batchLow : price,
+                    dominantSide,
                   );
                 }
               } else if (arg?.channel === 'tickers') {

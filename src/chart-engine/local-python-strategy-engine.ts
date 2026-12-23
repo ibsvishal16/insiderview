@@ -209,21 +209,41 @@ function calcEma(src: readonly number[], period: number): number[] {
 }
 
 function calcRsi(src: readonly number[], period = 14): number[] {
-  const p = Math.max(1, Math.round(period));
+  const p = Math.max(1, Math.min(5000, Math.round(period)));
   const out = new Array<number>(src.length).fill(Number.NaN);
   if (src.length <= p) return out;
+  // Skip leading NaNs (e.g. ta.rsi(ta.ema(close, 20), 14)) before seeding Wilder averages
+  let seedStart = -1;
   let avgGain = 0;
   let avgLoss = 0;
-  for (let i = 1; i <= p; i += 1) {
-    const diff = src[i] - src[i - 1];
+  let validDiffs = 0;
+  for (let i = 1; i < src.length; i += 1) {
+    const prev = src[i - 1];
+    const curr = src[i];
+    if (!Number.isFinite(prev) || !Number.isFinite(curr)) {
+      avgGain = 0;
+      avgLoss = 0;
+      validDiffs = 0;
+      continue;
+    }
+    const diff = curr - prev;
     if (diff > 0) avgGain += diff;
     else avgLoss += -diff;
+    validDiffs += 1;
+    if (validDiffs === p) {
+      avgGain /= p;
+      avgLoss /= p;
+      out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      seedStart = i + 1;
+      break;
+    }
   }
-  avgGain /= p;
-  avgLoss /= p;
-  out[p] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
-  for (let i = p + 1; i < src.length; i += 1) {
-    const diff = src[i] - src[i - 1];
+  if (seedStart < 0) return out;
+  for (let i = seedStart; i < src.length; i += 1) {
+    const prev = src[i - 1];
+    const curr = src[i];
+    if (!Number.isFinite(prev) || !Number.isFinite(curr)) continue;
+    const diff = curr - prev;
     const gain = diff > 0 ? diff : 0;
     const loss = diff < 0 ? -diff : 0;
     avgGain = (avgGain * (p - 1) + gain) / p;
@@ -239,26 +259,46 @@ function calcAtr(
   close: readonly number[],
   period = 14,
 ): number[] {
-  const p = Math.max(1, Math.round(period));
+  const p = Math.max(1, Math.min(5000, Math.round(period)));
   const n = close.length;
   const tr = new Array<number>(n).fill(Number.NaN);
   for (let i = 0; i < n; i += 1) {
-    const hl = high[i] - low[i];
-    if (i === 0) {
+    const h = high[i];
+    const l = low[i];
+    if (!Number.isFinite(h) || !Number.isFinite(l)) continue;
+    const hl = h - l;
+    if (i === 0 || !Number.isFinite(close[i - 1])) {
       tr[i] = hl;
     } else {
-      const hc = Math.abs(high[i] - close[i - 1]);
-      const lc = Math.abs(low[i] - close[i - 1]);
+      const hc = Math.abs(h - close[i - 1]);
+      const lc = Math.abs(l - close[i - 1]);
       tr[i] = Math.max(hl, hc, lc);
     }
   }
   const out = new Array<number>(n).fill(Number.NaN);
   if (n < p) return out;
   let atr = 0;
-  for (let i = 0; i < p; i += 1) atr += tr[i];
-  atr /= p;
-  out[p - 1] = atr;
-  for (let i = p; i < n; i += 1) {
+  let validCount = 0;
+  let seedStart = -1;
+  for (let i = 0; i < n; i += 1) {
+    const v = tr[i];
+    if (!Number.isFinite(v)) {
+      atr = 0;
+      validCount = 0;
+      continue;
+    }
+    atr += v;
+    validCount += 1;
+    if (validCount === p) {
+      atr /= p;
+      out[i] = atr;
+      seedStart = i + 1;
+      break;
+    }
+  }
+  if (seedStart < 0) return out;
+  for (let i = seedStart; i < n; i += 1) {
+    if (!Number.isFinite(tr[i])) continue;
     atr = (atr * (p - 1) + tr[i]) / p;
     out[i] = atr;
   }
@@ -294,25 +334,45 @@ function calcVwap(
 }
 
 function calcStdev(src: readonly number[], period: number): number[] {
-  const p = Math.max(1, Math.round(period));
-  const out = new Array<number>(src.length).fill(Number.NaN);
-  for (let i = p - 1; i < src.length; i += 1) {
-    let sum = 0;
-    let valid = 0;
-    for (let j = i - p + 1; j <= i; j += 1) {
-      if (Number.isFinite(src[j])) {
-        sum += src[j];
-        valid += 1;
+  const n = src.length;
+  const p = Math.max(1, Math.min(Math.max(1, n), 5000, Math.round(period)));
+  const out = new Array<number>(n).fill(Number.NaN);
+  if (n < p) return out;
+  // O(N) sliding window with periodic exact resync (prevents catastrophic cancellation & O(N*P) UI hangs)
+  let sum = 0;
+  let sumSq = 0;
+  let validCount = 0;
+  for (let i = 0; i < n; i += 1) {
+    const addV = src[i];
+    if (Number.isFinite(addV)) {
+      sum += addV;
+      sumSq += addV * addV;
+      validCount += 1;
+    }
+    if (i >= p) {
+      const remV = src[i - p];
+      if (Number.isFinite(remV)) {
+        sum -= remV;
+        sumSq -= remV * remV;
+        validCount -= 1;
       }
     }
-    if (valid < p) continue;
-    const mean = sum / p;
-    let sq = 0;
-    for (let j = i - p + 1; j <= i; j += 1) {
-      const d = src[j] - mean;
-      sq += d * d;
+    if (i >= p - 1 && validCount === p) {
+      if ((i - p + 1) % 256 === 0) {
+        let rSum = 0;
+        let rSq = 0;
+        for (let j = i - p + 1; j <= i; j += 1) {
+          const v = src[j];
+          rSum += v;
+          rSq += v * v;
+        }
+        sum = rSum;
+        sumSq = rSq;
+      }
+      const mean = sum / p;
+      const variance = Math.max(0, sumSq / p - mean * mean);
+      out[i] = Math.sqrt(variance);
     }
-    out[i] = Math.sqrt(sq / p);
   }
   return out;
 }
@@ -430,17 +490,34 @@ function calcCrossunder(a: readonly number[], b: readonly number[]): boolean[] {
 }
 
 function calcRollingExtremum(src: readonly number[], period: number, isMax: boolean): number[] {
-  const p = Math.max(1, Math.round(period));
-  const out = new Array<number>(src.length).fill(Number.NaN);
-  for (let i = p - 1; i < src.length; i += 1) {
-    let best = isMax ? Number.NEGATIVE_INFINITY : Number.POSITIVE_INFINITY;
-    for (let j = i - p + 1; j <= i; j += 1) {
-      const v = src[j];
-      if (Number.isFinite(v)) {
-        best = isMax ? Math.max(best, v) : Math.min(best, v);
-      }
+  const n = src.length;
+  const p = Math.max(1, Math.min(Math.max(1, n), 5000, Math.round(period)));
+  const out = new Array<number>(n).fill(Number.NaN);
+  if (n < p) return out;
+  // O(N) monotonic deque (eliminates O(N*P) UI freeze on 35k-bar charts with large lookbacks)
+  const deque = new Int32Array(n);
+  let head = 0;
+  let tail = 0;
+  for (let i = 0; i < n; i += 1) {
+    const winStart = i - p + 1;
+    while (head < tail && deque[head] < winStart) {
+      head += 1;
     }
-    if (Number.isFinite(best)) out[i] = best;
+    const v = src[i];
+    if (Number.isFinite(v)) {
+      while (head < tail) {
+        const backVal = src[deque[tail - 1]];
+        if (isMax ? backVal <= v : backVal >= v) {
+          tail -= 1;
+        } else {
+          break;
+        }
+      }
+      deque[tail++] = i;
+    }
+    if (i >= p - 1 && head < tail) {
+      out[i] = src[deque[head]];
+    }
   }
   return out;
 }
@@ -1065,7 +1142,8 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         return { kind: 'series', data: calcStdev(src, period) };
       }
       case 'ta.bollinger':
-      case 'ta.bbands': {
+      case 'ta.bbands':
+      case 'ta.bb': {
         const src = toNumArray(getArg(0, 'series', env.get('close')!), n);
         const period = toScalarNumber(getArg(1, 'period', getArg(1, 'length', 20)), 20);
         const stdDev = toScalarNumber(
@@ -1199,16 +1277,19 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
       case 'signal': {
         let maskArg: RuntimeVal;
         let sideStr: string;
+        let positionalLabel: RuntimeVal | undefined;
         if (typeof posArgs[0] === 'string' && posArgs.length >= 2) {
           sideStr = posArgs[0].toUpperCase();
           maskArg = posArgs[1];
+          positionalLabel = posArgs[2];
         } else {
           maskArg = getArg(0, 'condition', getArg(0, 'mask', false));
           sideStr = toScalarString(kwArgs.side ?? 'BUY', 'BUY').toUpperCase();
+          positionalLabel = posArgs[1];
         }
         const mask = toBoolArray(maskArg, n);
         const side: 'BUY' | 'SELL' = sideStr.includes('SELL') || sideStr.includes('SHORT') ? 'SELL' : 'BUY';
-        const label = toScalarString(kwArgs.label ?? (side === 'BUY' ? 'Buy' : 'Sell'), side);
+        const label = toScalarString(kwArgs.label ?? positionalLabel ?? (side === 'BUY' ? 'Buy' : 'Sell'), side);
         const color = toScalarString(kwArgs.color ?? (side === 'BUY' ? '#089981' : '#F23645'));
         for (let i = 0; i < n; i += 1) {
           if (mask[i]) {
@@ -1292,17 +1373,33 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
       }
       case 'min': {
         if (posArgs.length === 1 && isSeries(posArgs[0])) {
-          const valid = posArgs[0].data.filter((x) => Number.isFinite(x));
-          return valid.length ? Math.min(...valid) : Number.NaN;
+          let best = Number.POSITIVE_INFINITY;
+          for (const x of posArgs[0].data) {
+            if (Number.isFinite(x) && x < best) best = x;
+          }
+          return Number.isFinite(best) ? best : Number.NaN;
         }
-        return Math.min(...posArgs.map((a) => toScalarNumber(a, Number.POSITIVE_INFINITY)));
+        let best = Number.POSITIVE_INFINITY;
+        for (const a of posArgs) {
+          const v = toScalarNumber(a, Number.POSITIVE_INFINITY);
+          if (v < best) best = v;
+        }
+        return best;
       }
       case 'max': {
         if (posArgs.length === 1 && isSeries(posArgs[0])) {
-          const valid = posArgs[0].data.filter((x) => Number.isFinite(x));
-          return valid.length ? Math.max(...valid) : Number.NaN;
+          let best = Number.NEGATIVE_INFINITY;
+          for (const x of posArgs[0].data) {
+            if (Number.isFinite(x) && x > best) best = x;
+          }
+          return Number.isFinite(best) ? best : Number.NaN;
         }
-        return Math.max(...posArgs.map((a) => toScalarNumber(a, Number.NEGATIVE_INFINITY)));
+        let best = Number.NEGATIVE_INFINITY;
+        for (const a of posArgs) {
+          const v = toScalarNumber(a, Number.NEGATIVE_INFINITY);
+          if (v > best) best = v;
+        }
+        return best;
       }
       default:
         throw new Error(`Unsupported function "${callee}()" in local strategy sandbox`);
@@ -1395,25 +1492,50 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
     return calcNum(toScalarNumber(l, Number.NaN), toScalarNumber(r, Number.NaN));
   };
 
+  const evalStartedMs = Date.now();
+  const MAX_EXPR_DEPTH = 64;
+  const MAX_EVAL_MS = 3_500;
+
   const evalExpression = (expr: string): RuntimeVal => {
     const tokens = tokenize(expr);
     let pos = 0;
+    let depth = 0;
     const peek = () => tokens[pos];
     const next = () => tokens[pos++];
+    const checkBudget = () => {
+      if (Date.now() - evalStartedMs > MAX_EVAL_MS) {
+        throw new Error('Strategy execution exceeded 3.5s safety time limit');
+      }
+    };
+    const enterDepth = () => {
+      depth += 1;
+      if (depth > MAX_EXPR_DEPTH) {
+        throw new Error('Expression nesting depth exceeds safety limit (64)');
+      }
+      checkBudget();
+    };
+    const leaveDepth = () => {
+      depth = Math.max(0, depth - 1);
+    };
 
     const parseTernary = (): RuntimeVal => {
-      const first = parseOr();
-      if (peek().type === 'IDENT' && peek().value === 'if') {
-        next();
-        const cond = parseOr();
-        if (!(peek().type === 'IDENT' && peek().value === 'else')) {
-          throw new Error('Expected "else" in conditional expression');
+      enterDepth();
+      try {
+        const first = parseOr();
+        if (peek().type === 'IDENT' && peek().value === 'if') {
+          next();
+          const cond = parseOr();
+          if (!(peek().type === 'IDENT' && peek().value === 'else')) {
+            throw new Error('Expected "else" in conditional expression');
+          }
+          next();
+          const alt = parseTernary();
+          return toScalarBool(cond, false) ? first : alt;
         }
-        next();
-        const alt = parseTernary();
-        return toScalarBool(cond, false) ? first : alt;
+        return first;
+      } finally {
+        leaveDepth();
       }
-      return first;
     };
 
     const parseOr = (): RuntimeVal => {
@@ -1483,29 +1605,34 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
     };
 
     const parseUnary = (): RuntimeVal => {
-      if (peek().type === 'OP' && (peek().value === '-' || peek().value === '+' || peek().value === '~')) {
-        const op = next().value;
-        const val = unwrapPrimary(parseUnary());
-        if (op === '+') return val;
-        if (op === '-') {
-          if (isSeries(val)) return { kind: 'series', data: val.data.map((x) => -x) };
-          return -toScalarNumber(val, Number.NaN);
+      enterDepth();
+      try {
+        if (peek().type === 'OP' && (peek().value === '-' || peek().value === '+' || peek().value === '~')) {
+          const op = next().value;
+          const val = unwrapPrimary(parseUnary());
+          if (op === '+') return val;
+          if (op === '-') {
+            if (isSeries(val)) return { kind: 'series', data: val.data.map((x) => -x) };
+            return -toScalarNumber(val, Number.NaN);
+          }
+          // Bitwise/logical invert ~
+          if (isBoolSeries(val) || isSeries(val)) {
+            return { kind: 'bool_series', data: toBoolArray(val, n).map((b) => !b) };
+          }
+          return !toScalarBool(val, false);
         }
-        // Bitwise/logical invert ~
-        if (isBoolSeries(val) || isSeries(val)) {
-          return { kind: 'bool_series', data: toBoolArray(val, n).map((b) => !b) };
+        if (peek().type === 'IDENT' && peek().value === 'not') {
+          next();
+          const val = unwrapPrimary(parseUnary());
+          if (isBoolSeries(val) || isSeries(val)) {
+            return { kind: 'bool_series', data: toBoolArray(val, n).map((b) => !b) };
+          }
+          return !toScalarBool(val, false);
         }
-        return !toScalarBool(val, false);
+        return parsePostfix();
+      } finally {
+        leaveDepth();
       }
-      if (peek().type === 'IDENT' && peek().value === 'not') {
-        next();
-        const val = unwrapPrimary(parseUnary());
-        if (isBoolSeries(val) || isSeries(val)) {
-          return { kind: 'bool_series', data: toBoolArray(val, n).map((b) => !b) };
-        }
-        return !toScalarBool(val, false);
-      }
-      return parsePostfix();
     };
 
     const parsePostfix = (): RuntimeVal => {
@@ -1518,18 +1645,21 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         }
         next();
         const rawIdx = Math.trunc(toScalarNumber(idxVal, 0));
-        const u = unwrapPrimary(val);
-        if (isSeries(u)) {
-          const resolved = rawIdx < 0 ? u.data.length + rawIdx : rawIdx;
-          val = resolved >= 0 && resolved < u.data.length ? u.data[resolved] : Number.NaN;
-        } else if (isBoolSeries(u)) {
-          const resolved = rawIdx < 0 ? u.data.length + rawIdx : rawIdx;
-          val = resolved >= 0 && resolved < u.data.length ? u.data[resolved] : false;
-        } else if (isTuple(val)) {
+        // Check Tuple BEFORE unwrapPrimary so ta.bollinger(close, 20, 2)[2] returns lower band instead of bar[2] of upper!
+        if (isTuple(val)) {
           const resolved = rawIdx < 0 ? val.items.length + rawIdx : rawIdx;
           val = resolved >= 0 && resolved < val.items.length ? val.items[resolved] : null;
         } else {
-          val = null;
+          const u = unwrapPrimary(val);
+          if (isSeries(u)) {
+            const resolved = rawIdx < 0 ? u.data.length + rawIdx : rawIdx;
+            val = resolved >= 0 && resolved < u.data.length ? u.data[resolved] : Number.NaN;
+          } else if (isBoolSeries(u)) {
+            const resolved = rawIdx < 0 ? u.data.length + rawIdx : rawIdx;
+            val = resolved >= 0 && resolved < u.data.length ? u.data[resolved] : false;
+          } else {
+            val = null;
+          }
         }
       }
       return val;

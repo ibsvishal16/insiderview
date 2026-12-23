@@ -231,9 +231,12 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
       }
     }, [initialCloudFootprint, fpOwnerKey]);
 
-    // Fetch 30-day Cloud Footprint Archive for Mobile Footprint
+    // Fetch 30-day Cloud Footprint Archive for Mobile Footprint (keyed on hasCandles, not exact bar count)
+    const hasOverlayCandles = candles.length > 0;
     useEffect(() => {
-      if (!showFootprint || isForex || !instrumentId || initialCloudFootprint) return;
+      if (!showFootprint || isForex || !instrumentId || initialCloudFootprint || !hasOverlayCandles) return;
+      const sample = candles[candles.length - 1];
+      if (sample?.instrumentId && sample.instrumentId.toUpperCase() !== instrumentId.toUpperCase()) return;
       const ac = new AbortController();
       const latestMs = candles.length > 0 ? candles[candles.length - 1].openTimeMs : Date.now();
       const earliestMs = candles.length > 0 ? candles[0].openTimeMs : latestMs - 7 * 86_400_000;
@@ -250,7 +253,8 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
         }
       });
       return () => ac.abort();
-    }, [showFootprint, isForex, instrumentId, timeframe, fpOwnerKey, candles.length, initialCloudFootprint]);
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [showFootprint, isForex, instrumentId, timeframe, fpOwnerKey, hasOverlayCandles, initialCloudFootprint]);
 
     const activeCloudFpMap = useMemo(() => {
       const m = new Map<number, FootprintCandle>();

@@ -3,9 +3,12 @@ import {
   abbreviateEconomicEventTitle,
   buildEconomicNewsMarkers,
   buildOfficialMacroSchedule,
+  compareEconomicActualVsForecast,
   filterEconomicNewsEvents,
   findNextUpcomingEconomicEvent,
+  formatEconomicCountdown,
   getEconomicCurrencyBadge,
+  getEconomicImpactColor,
   mergeEconomicNewsEvents,
   type CandlestickChartController,
   type EconomicNewsEvent,
@@ -13,6 +16,7 @@ import {
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
 import type { AppThemeId, CanonicalCandle, ChartSettings } from '../../types/market';
+import { resolveEffectiveIanaTimezone, resolveExchangeIanaTimezone } from '../../utils/timezones';
 import type { PlotBounds } from './workspace/drawingRenderTypes';
 
 export interface EconomicNewsOverlayProps {
@@ -31,10 +35,11 @@ export interface EconomicNewsOverlayProps {
 
 const DAY_MS = 86_400_000;
 
-function formatEventDateTime(timeMs: number): string {
+function formatEventDateTime(timeMs: number, ianaZone?: string): string {
   try {
     const dt = new Date(timeMs);
     return dt.toLocaleString(undefined, {
+      ...(ianaZone ? { timeZone: ianaZone } : {}),
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
@@ -63,7 +68,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
     const enabled = Boolean(chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden);
     const impactFilter = chartSettings.economicNewsImpactFilter || 'high';
     const currencyScope = chartSettings.economicNewsCurrencyScope || 'auto';
-    const showVerticalLines = chartSettings.economicNewsShowVerticalLines ?? true;
+    const showVerticalLines = Boolean(chartSettings.economicNewsShowVerticalLines);
     const showCountdown = chartSettings.economicNewsShowCountdown ?? true;
     const showPast = chartSettings.economicNewsShowPast ?? true;
     const showMarkers = chartSettings.eventsMarkersVisible !== false;
@@ -77,12 +82,41 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
     const clipPathId = `econ-news-clip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
     const [liveFeedEvents, setLiveFeedEvents] = useState<EconomicNewsEvent[]>([]);
     const [hoveredClusterId, setHoveredClusterId] = useState<string | null>(null);
+    const [pinnedClusterId, setPinnedClusterId] = useState<string | null>(null);
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-    // Clear stale hover card when symbol, filter, or visibility changes
+    const effectiveIanaTz = useMemo(
+      () =>
+        resolveEffectiveIanaTimezone(
+          chartSettings.timezone,
+          resolveExchangeIanaTimezone({
+            id: effectiveInstrumentId,
+            dataProvider: provider,
+          }),
+        ),
+      [chartSettings.timezone, effectiveInstrumentId, provider],
+    );
+
+    // Clear stale hover/pinned card when symbol, filter, or visibility changes
     useEffect(() => {
       setHoveredClusterId(null);
+      setPinnedClusterId(null);
     }, [effectiveInstrumentId, selectedSymbol, impactFilter, currencyScope, enabled]);
+
+    // Dismiss pinned card on Escape or outside chart click
+    useEffect(() => {
+      if (!pinnedClusterId) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') setPinnedClusterId(null);
+      };
+      const onDocClick = () => setPinnedClusterId(null);
+      window.addEventListener('keydown', onKey);
+      window.addEventListener('click', onDocClick);
+      return () => {
+        window.removeEventListener('keydown', onKey);
+        window.removeEventListener('click', onDocClick);
+      };
+    }, [pinnedClusterId]);
 
     // Fetch live weekly economic calendar once (cached 10m in backendClient)
     useEffect(() => {
@@ -92,7 +126,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
         if (cancelled || !res || !Array.isArray(res.items)) return;
         const normalized = res.items.map((ev) => ({
           ...ev,
-          shortTitle: abbreviateEconomicEventTitle(ev.title),
+          shortTitle: abbreviateEconomicEventTitle(ev.title, ev.currency),
         }));
         setLiveFeedEvents(normalized);
       });
@@ -112,7 +146,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
         candles.length > 0 && Number.isFinite(candles[candles.length - 1].openTimeMs)
           ? candles[candles.length - 1].openTimeMs
           : now;
-      const fromMs = Math.min(firstCandleMs, now - 14 * DAY_MS);
+      const fromMs = Math.min(firstCandleMs, now - 60 * DAY_MS);
       const toMs = isReplayActive ? lastCandleMs : Math.max(lastCandleMs, now) + 35 * DAY_MS;
       return { fromMs, toMs, lastCandleMs };
     }, [candles.length > 0 ? candles[0].openTimeMs : 0, candles.length > 0 ? candles[candles.length - 1].openTimeMs : 0, isReplayActive]);
@@ -201,18 +235,30 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
     const isLight = appTheme === 'light';
     const htfOverlayActive = Boolean(chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden);
 
+    const activeClusterId = hoveredClusterId ?? pinnedClusterId;
     const hoveredCluster =
-      hoveredClusterId ? clusters.find((c) => c.id === hoveredClusterId) ?? null : null;
+      activeClusterId ? clusters.find((c) => c.id === activeClusterId) ?? null : null;
 
     const markerY = effH - 14;
-    const highColor = isLight ? '#DC2626' : '#F23645';
-    const medColor = isLight ? '#D97706' : '#F59E0B';
-    const flagLightFillHigh = '#FEE2E2';
-    const flagLightFillMed = '#FEF3C7';
-    const cardBg = isLight ? '#F8FAFC' : 'rgba(18, 22, 33, 0.96)';
-    const cardBorder = isLight ? '#94A3B8' : '#2E3444';
+    const highColor = getEconomicImpactColor('high', isLight);
+    const medColor = getEconomicImpactColor('medium', isLight);
+    const lowColor = getEconomicImpactColor('low', isLight);
+    const betterColor = isLight ? '#059669' : '#10B981';
+    const cardBg = isLight ? 'rgba(255, 255, 255, 0.98)' : 'rgba(18, 22, 33, 0.97)';
+    const cardBorder = isLight ? '#CBD5E1' : '#2E3444';
     const textPrimary = isLight ? '#0F172A' : '#E2E8F0';
     const textMuted = isLight ? '#475569' : '#94A3B8';
+
+    const impactColorOf = (imp: EconomicNewsEvent['impact']) =>
+      imp === 'high' ? highColor : imp === 'medium' ? medColor : lowColor;
+    const impactTintOf = (imp: EconomicNewsEvent['impact']) =>
+      isLight
+        ? imp === 'high'
+          ? '#FEF2F2'
+          : imp === 'medium'
+            ? '#FFFBEB'
+            : '#FEFCE8'
+        : '#131722';
 
     return (
       <div
@@ -248,37 +294,39 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
           <g clipPath={`url(#${clipPathId})`}>
             {clusters.map((cluster) => {
               const isHovered = hoveredCluster?.id === cluster.id;
-              const accent = customEventColor || (cluster.maxImpact === 'high' ? highColor : medColor);
+              const accent = customEventColor || impactColorOf(cluster.maxImpact);
               const badge = getEconomicCurrencyBadge(cluster.primaryCurrency);
               const count = cluster.events.length;
               const primaryShort = cluster.events[0]?.shortTitle || '';
 
               return (
                 <g key={cluster.id} data-testid={`economic-news-marker-${cluster.maxImpact}`}>
-                  {showVerticalLines && (
+                  {/* Subtle vertical guide line: OFF by default (shown on hover or when user explicitly turns V-Lines ON) */}
+                  {(showVerticalLines || isHovered) && (
                     <line
+                      data-testid="economic-news-vline"
                       x1={cluster.x}
                       y1={0}
                       x2={cluster.x}
-                      y2={showMarkers ? markerY - 10 : effH}
+                      y2={showMarkers ? markerY - 11 : effH}
                       stroke={accent}
-                      strokeWidth={isHovered ? 1.5 : isLight ? 1.2 : 1}
-                      strokeDasharray={isHovered ? '4,2' : '2,4'}
+                      strokeWidth={isHovered ? 1.25 : 1}
+                      strokeDasharray={isHovered ? '4,3' : '2,4'}
                       strokeOpacity={
                         isHovered
-                          ? 0.9
+                          ? 0.72
                           : isLight
                             ? cluster.isUpcoming
-                              ? 0.62
-                              : 0.45
+                              ? 0.45
+                              : 0.3
                             : cluster.isUpcoming
-                              ? 0.34
-                              : 0.2
+                              ? 0.28
+                              : 0.16
                       }
                     />
                   )}
 
-                  {/* Bottom Timeline Flag Pill */}
+                  {/* TradingView-Style Bottom Circular News Icon */}
                   {showMarkers && (
                   <g
                     data-testid="economic-news-flag-btn"
@@ -289,78 +337,74 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
                     }
                     onClick={(e) => {
                       e.stopPropagation();
-                      setHoveredClusterId((prev) => (prev === cluster.id ? null : cluster.id));
+                      setPinnedClusterId((prev) => (prev === cluster.id ? null : cluster.id));
                     }}
                     onDoubleClick={(e) => {
                       e.stopPropagation();
                       onOpenSettings?.();
                     }}
                   >
-                    {/* Generous invisible hit box */}
+                    {/* Generous invisible hit box for effortless hovering */}
                     <rect
-                      x={cluster.x - 13}
-                      y={markerY - 12}
-                      width={26}
-                      height={24}
+                      x={cluster.x - 14}
+                      y={markerY - 14}
+                      width={28}
+                      height={28}
                       fill="transparent"
                     />
-                    <rect
-                      x={Math.round(cluster.x - 11)}
-                      y={Math.round(markerY - 9)}
-                      width={22}
-                      height={18}
-                      rx={4.5}
-                      fill={
-                        isHovered
-                          ? accent
-                          : isLight
-                            ? cluster.maxImpact === 'high'
-                              ? flagLightFillHigh
-                              : flagLightFillMed
-                            : '#131722'
-                      }
+                    {/* Soft hover ring */}
+                    {isHovered && (
+                      <circle
+                        cx={cluster.x}
+                        cy={markerY}
+                        r={13}
+                        fill={accent}
+                        fillOpacity={0.18}
+                      />
+                    )}
+                    {/* Circular icon badge */}
+                    <circle
+                      cx={cluster.x}
+                      cy={markerY}
+                      r={10}
+                      fill={isHovered ? accent : impactTintOf(cluster.maxImpact)}
                       fillOpacity={0.98}
                       stroke={accent}
-                      strokeWidth={isHovered ? 1.7 : isLight ? 1.45 : 1.25}
+                      strokeWidth={isHovered ? 1.8 : 1.45}
                     />
-                    {/* Impact top dot */}
-                    <circle
-                      cx={cluster.x - 6}
-                      cy={markerY}
-                      r={2.3}
-                      fill={isHovered ? '#FFFFFF' : accent}
-                    />
+                    {/* Mini currency badge code inside circle */}
                     <text
-                      x={cluster.x + 2.5}
+                      x={cluster.x}
                       y={markerY + 0.5}
                       textAnchor="middle"
                       dominantBaseline="central"
                       fill={isHovered ? '#FFFFFF' : isLight ? '#0F172A' : '#E2E8F0'}
-                      fontSize={8.5}
-                      fontWeight={700}
+                      fontSize={8}
+                      fontWeight={800}
+                      letterSpacing="0.02em"
                       fontFamily="var(--font-ui)"
                     >
                       {badge.code}
                     </text>
 
-                    {/* Cluster count micro-badge when multiple events share this slot */}
+                    {/* Cluster count micro-badge when multiple events share this candle */}
                     {count > 1 && (
                       <g>
                         <circle
-                          cx={cluster.x + 10}
+                          cx={cluster.x + 8.5}
                           cy={markerY - 8}
-                          r={6}
+                          r={5.5}
                           fill={accent}
                           stroke={isLight ? '#FFFFFF' : '#131722'}
                           strokeWidth={1.1}
                         />
                         <text
-                          x={cluster.x + 10}
+                          x={cluster.x + 8.5}
                           y={markerY - 7.5}
                           textAnchor="middle"
                           dominantBaseline="central"
                           fill="#FFFFFF"
-                          fontSize={8}
+                          fontSize={7.5}
                           fontWeight={700}
                           fontFamily="var(--font-ui)"
                         >
@@ -409,12 +453,14 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
           </g>
         </svg>
 
-        {/* Rich Glass Hover Card above active timeline flag */}
+        {/* Rich Glass Hover Card above active bottom news icon */}
         {hoveredCluster && (() => {
-          const cardW = 264;
+          const cardW = 296;
           const clampedLeft = Math.max(10, Math.min(effW - cardW - 10, hoveredCluster.x - cardW / 2));
           const shownEvents = hoveredCluster.events.slice(0, 5);
           const extraCount = hoveredCluster.events.length - shownEvents.length;
+          const clusterAccent = impactColorOf(hoveredCluster.maxImpact);
+          const deltaMs = hoveredCluster.timeMs - nowMs;
 
           return (
             <div
@@ -453,22 +499,34 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
                     fontSize: '9.5px',
                     fontWeight: 700,
                     letterSpacing: '0.04em',
-                    color: hoveredCluster.maxImpact === 'high' ? highColor : medColor,
+                    color: clusterAccent,
                     textTransform: 'uppercase',
                   }}
                 >
-                  {hoveredCluster.maxImpact === 'high' ? 'High Impact News' : 'Medium Impact News'}
+                  {hoveredCluster.maxImpact === 'high'
+                    ? 'High Impact News'
+                    : hoveredCluster.maxImpact === 'medium'
+                      ? 'Medium Impact News'
+                      : 'Low Impact News'}
                 </span>
-                <span style={{ fontSize: '10px', color: textMuted, fontWeight: 500 }}>
-                  {formatEventDateTime(hoveredCluster.timeMs)}
+                <span style={{ fontSize: '10px', color: textMuted, fontWeight: 500, fontVariantNumeric: 'tabular-nums' }}>
+                  {formatEventDateTime(hoveredCluster.timeMs, effectiveIanaTz)}
+                  {deltaMs > 0 ? ` · in ${formatEconomicCountdown(deltaMs)}` : ''}
                 </span>
               </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '7px' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                 {shownEvents.map((ev) => {
-                  const accent = ev.impact === 'high' ? highColor : medColor;
+                  const accent = impactColorOf(ev.impact);
+                  const verdict = compareEconomicActualVsForecast(ev.actual, ev.forecast, ev.title);
+                  const actualColor =
+                    verdict === 'better'
+                      ? betterColor
+                      : verdict === 'worse'
+                        ? highColor
+                        : textPrimary;
                   return (
-                    <div key={ev.id} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                    <div key={ev.id} style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                         <span
                           style={{
@@ -503,34 +561,24 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
                       </div>
                       <div
                         style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '8px',
+                          display: 'grid',
+                          gridTemplateColumns: 'repeat(3, 1fr)',
+                          gap: '4px',
                           paddingLeft: '12px',
                           fontSize: '10px',
                           color: textMuted,
+                          fontVariantNumeric: 'tabular-nums',
                         }}
                       >
-                        {ev.actual && (
-                          <span>
-                            Act: <strong style={{ color: textPrimary }}>{ev.actual}</strong>
-                          </span>
-                        )}
-                        {ev.forecast && (
-                          <span>
-                            Fcst: <strong style={{ color: textPrimary }}>{ev.forecast}</strong>
-                          </span>
-                        )}
-                        {ev.previous && (
-                          <span>
-                            Prev: <strong style={{ color: textPrimary }}>{ev.previous}</strong>
-                          </span>
-                        )}
-                        {!ev.actual && !ev.forecast && !ev.previous && (
-                          <span>
-                            {ev.source === 'SCHEDULED' ? 'Official Schedule' : 'Live Calendar'}
-                          </span>
-                        )}
+                        <span>
+                          Act: <strong style={{ color: actualColor }}>{ev.actual || '--'}</strong>
+                        </span>
+                        <span>
+                          Fcst: <strong style={{ color: textPrimary }}>{ev.forecast || '--'}</strong>
+                        </span>
+                        <span>
+                          Prev: <strong style={{ color: textPrimary }}>{ev.previous || '--'}</strong>
+                        </span>
                       </div>
                     </div>
                   );
@@ -545,26 +593,26 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
           );
         })()}
 
-        {/* Upcoming High-Impact News Countdown Badge (top-right inside plot) */}
+        {/* Upcoming High-Impact News Countdown Badge (positioned cleanly BELOW LIVE REST / Vol strip) */}
         {upcoming && (
           <button
             type="button"
             data-testid="economic-news-countdown-badge"
-            title={`${upcoming.event.currency} · ${upcoming.event.title} (${formatEventDateTime(upcoming.event.timeMs)}) — Click to open Economic News settings`}
+            title={`${upcoming.event.currency} · ${upcoming.event.title} (${formatEventDateTime(upcoming.event.timeMs, effectiveIanaTz)}) — Click to open Economic Calendar`}
             onClick={(e) => {
               e.stopPropagation();
-              onOpenSettings?.();
+              window.dispatchEvent(new CustomEvent('insiderview:open-economic-calendar'));
             }}
             style={{
               position: 'absolute',
-              top: '10px',
+              top: '38px',
               ...(htfOverlayActive
                 ? { left: '50%', transform: 'translateX(-50%)' }
-                : { right: '14px' }),
+                : { right: '12px' }),
               display: 'inline-flex',
               alignItems: 'center',
               gap: '6px',
-              padding: '4px 9px',
+              padding: '3.5px 9px',
               borderRadius: '999px',
               border: `1px solid ${
                 upcoming.event.impact === 'high'
@@ -581,7 +629,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
                   ? upcoming.event.impact === 'high'
                     ? '#FEF2F2'
                     : '#FFFBEB'
-                  : 'rgba(19, 23, 34, 0.9)',
+                  : 'rgba(19, 23, 34, 0.92)',
               color: textPrimary,
               fontFamily: 'var(--font-ui)',
               fontSize: '11px',
@@ -598,11 +646,11 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
                 width: 7,
                 height: 7,
                 borderRadius: '50%',
-                backgroundColor: upcoming.event.impact === 'high' ? highColor : medColor,
+                backgroundColor: impactColorOf(upcoming.event.impact),
                 boxShadow: upcoming.isImminent ? '0 0 8px rgba(242, 54, 69, 0.9)' : 'none',
               }}
             />
-            <span style={{ color: upcoming.event.impact === 'high' ? highColor : medColor, fontWeight: 700 }}>
+            <span style={{ color: impactColorOf(upcoming.event.impact), fontWeight: 700 }}>
               {upcoming.event.currency}
             </span>
             <span>{upcoming.event.shortTitle}</span>
@@ -611,6 +659,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
                 fontFamily: 'var(--font-mono, var(--font-ui))',
                 color: upcoming.isImminent ? highColor : textMuted,
                 fontWeight: 700,
+                fontVariantNumeric: 'tabular-nums',
               }}
             >
               in {upcoming.countdownText}

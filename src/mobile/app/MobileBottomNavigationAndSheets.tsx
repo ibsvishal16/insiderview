@@ -4,6 +4,7 @@ import {
   BarChart3,
   Bell,
   Briefcase,
+  CircleDot,
   Cloud,
   Eye,
   EyeOff,
@@ -45,6 +46,10 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
     indicators,
     chartSettings,
     updateChartSettings,
+    volumeBubbleSettings,
+    updateVolumeBubbleSettings,
+    resetVolumeBubbleSettings,
+    activeSymbol,
     indicatorTemplates,
     activeIndicatorTemplateId,
     handleSaveIndicatorTemplate,
@@ -513,7 +518,7 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                   <div style={{ display: 'flex', gap: 5, overflowX: 'auto', paddingBottom: 1 }}>
                     {(
                       [
-                        { id: 'ALL', label: `All (${MOBILE_INDICATOR_TEMPLATES.length + MOBILE_VP_INDICATORS.length})` },
+                        { id: 'ALL', label: `All (${MOBILE_INDICATOR_TEMPLATES.length + MOBILE_VP_INDICATORS.length + 1})` },
                         { id: 'Overlays', label: `Overlays${activeExtrasCount > 0 ? ` (${activeExtrasCount})` : ''}` },
                         { id: 'Templates', label: `Templates (${indicatorTemplates.length})` },
                         { id: 'VolumeProfile', label: `Volume Profile (${MOBILE_VP_INDICATORS.length})` },
@@ -557,6 +562,11 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                     <MobileOverlaysPanel
                       chartSettings={chartSettings}
                       onUpdateChartSettings={updateChartSettings}
+                      volumeBubbleSettings={volumeBubbleSettings}
+                      onUpdateVolumeBubbleSettings={updateVolumeBubbleSettings}
+                      onResetVolumeBubbleSettings={resetVolumeBubbleSettings}
+                      activeTimeframe={timeframe}
+                      activeSymbol={activeSymbol}
                       P={P}
                       isLight={isLight}
                     />
@@ -575,6 +585,99 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                       isLight={isLight}
                     />
                   )}
+
+                  {(indicatorCatFilter === 'ALL' || indicatorCatFilter === 'VolumeProfile' || indicatorCatFilter === 'Volume') &&
+                    (() => {
+                      const q = indicatorSearch.trim().toLowerCase();
+                      const matchesBubbles =
+                        !q ||
+                        'big trade bubbles volume bubble institutional orderflow delta trapped absorption'.includes(q);
+                      const vbOn = Boolean(volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden);
+                      if (!matchesBubbles) return null;
+                      return (
+                        <div
+                          data-testid="mobile-ind-opt-volume-bubbles"
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                            padding: '8px 10px',
+                            borderRadius: 8,
+                            border: `1px solid ${vbOn ? P.accent : P.border}`,
+                            backgroundColor: vbOn ? P.accentSoft : P.inputBg,
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              triggerMobileHaptic('light', hapticsEnabled);
+                              updateVolumeBubbleSettings({ enabled: !vbOn, hidden: false });
+                            }}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 8,
+                              background: 'transparent',
+                              border: 'none',
+                              padding: 0,
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <CircleDot size={14} color="#089981" style={{ flexShrink: 0 }} />
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontWeight: 700, fontSize: 12, color: P.textStrong }}>
+                                Big Trade Bubbles
+                              </div>
+                              <div style={{ fontSize: 10, color: P.muted }}>
+                                Institutional Volume Bubbles · Delta Split · Trapped Ring
+                              </div>
+                            </div>
+                          </button>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              aria-label="Open Big Trade Bubbles Settings"
+                              onClick={() => setIndicatorCatFilter('Overlays')}
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: '2px 6px',
+                                borderRadius: 6,
+                                border: `1px solid ${P.borderStrong}`,
+                                backgroundColor: P.surfaceAlt,
+                                color: P.muted,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Settings
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                triggerMobileHaptic('light', hapticsEnabled);
+                                updateVolumeBubbleSettings({ enabled: !vbOn, hidden: false });
+                              }}
+                              style={{
+                                fontSize: 10,
+                                fontWeight: 700,
+                                padding: '2px 7px',
+                                borderRadius: 999,
+                                border: 'none',
+                                backgroundColor: vbOn ? 'rgba(16,185,129,0.2)' : P.surfaceAlt,
+                                color: vbOn ? P.green : P.muted,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {vbOn ? 'ON ✓' : 'OFF'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                   {(indicatorCatFilter === 'ALL' || indicatorCatFilter === 'VolumeProfile' || indicatorCatFilter === 'Volume') &&
                     filteredVpIndicators.map((vp) => {
@@ -641,6 +744,31 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                       </div>
                     ) : (
                       <>
+                        {volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden && (
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              padding: '7px 10px',
+                              borderRadius: 8,
+                              backgroundColor: P.inputBg,
+                              border: `1px solid ${P.accent}`,
+                            }}
+                          >
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                              <CircleDot size={13} color="#089981" />
+                              Big Trade Bubbles ({volumeBubbleSettings.mode.toUpperCase()})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => updateVolumeBubbleSettings({ enabled: false })}
+                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        )}
                         {(chartSettings.showPeriodSeparators ||
                           chartSettings.periodSeparatorAutoMode ||
                           chartSettings.showDayBreak ||

@@ -228,6 +228,11 @@ function aggregateCloudCandles(candles: CloudOhlcCandle[], bucketMs: number, now
   for (const c of candles) {
     const key = Math.floor(c.openTimeMs / bucketMs) * bucketMs;
     const prev = buckets.get(key);
+    const hasSplit =
+      typeof c.buyVolume === 'number' &&
+      typeof c.sellVolume === 'number' &&
+      Number.isFinite(c.buyVolume) &&
+      Number.isFinite(c.sellVolume);
     if (!prev) {
       buckets.set(key, {
         openTimeMs: key,
@@ -236,6 +241,7 @@ function aggregateCloudCandles(candles: CloudOhlcCandle[], bucketMs: number, now
         low: c.low,
         close: c.close,
         volume: c.volume,
+        ...(hasSplit ? { buyVolume: c.buyVolume, sellVolume: c.sellVolume } : {}),
         isComplete: key + bucketMs <= nowMs,
       });
     } else {
@@ -243,6 +249,10 @@ function aggregateCloudCandles(candles: CloudOhlcCandle[], bucketMs: number, now
       prev.low = Math.min(prev.low, c.low);
       prev.close = c.close;
       prev.volume += c.volume;
+      if (hasSplit) {
+        prev.buyVolume = (prev.buyVolume ?? 0) + (c.buyVolume ?? 0);
+        prev.sellVolume = (prev.sellVolume ?? 0) + (c.sellVolume ?? 0);
+      }
     }
   }
   return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
@@ -533,6 +543,11 @@ function aggregateCloudCandlesAligned(
         ? Math.min(minBars, Math.max(1, Math.round((closeMs - key) / sourceBarMs)))
         : minBars;
     const prev = buckets.get(key);
+    const hasSplit =
+      typeof c.buyVolume === 'number' &&
+      typeof c.sellVolume === 'number' &&
+      Number.isFinite(c.buyVolume) &&
+      Number.isFinite(c.sellVolume);
     if (!prev) {
       const allComplete = c.isComplete !== false;
       buckets.set(key, {
@@ -543,6 +558,7 @@ function aggregateCloudCandlesAligned(
           low: c.low,
           close: c.close,
           volume: c.volume,
+          ...(hasSplit ? { buyVolume: c.buyVolume, sellVolume: c.sellVolume } : {}),
           isComplete: closeMs <= nowMs && allComplete && (bucketMinBars <= 1 || 1 >= bucketMinBars),
         },
         count: 1,
@@ -557,6 +573,10 @@ function aggregateCloudCandlesAligned(
       prev.candle.low = Math.min(prev.candle.low, c.low);
       prev.candle.close = c.close;
       prev.candle.volume += c.volume;
+      if (hasSplit) {
+        prev.candle.buyVolume = (prev.candle.buyVolume ?? 0) + (c.buyVolume ?? 0);
+        prev.candle.sellVolume = (prev.candle.sellVolume ?? 0) + (c.sellVolume ?? 0);
+      }
       prev.candle.isComplete =
         prev.closeMs <= nowMs && prev.allChildrenComplete && (bucketMinBars <= 1 || prev.count >= bucketMinBars);
     }
@@ -1467,15 +1487,28 @@ export async function fetchCloudCandles(
         return normalizeCloudCandleContinuity(
           rows
             .filter((r) => Array.isArray(r) && r.length >= 7)
-            .map((r) => ({
-              openTimeMs: Number(r[0]),
-              open: Number(r[1]),
-              high: Number(r[2]),
-              low: Number(r[3]),
-              close: Number(r[4]),
-              volume: Number(r[5]),
-              isComplete: Number(r[6]) <= nowMs,
-            }))
+            .map((r) => {
+              const totalVol = Number(r[5]);
+              const rawTakerBuy = r.length >= 10 ? Number(r[9]) : NaN;
+              const hasRealSplit =
+                Number.isFinite(totalVol) &&
+                totalVol >= 0 &&
+                Number.isFinite(rawTakerBuy) &&
+                rawTakerBuy >= 0 &&
+                rawTakerBuy <= totalVol * 1.01;
+              const buyVol = hasRealSplit ? Math.min(totalVol, rawTakerBuy) : undefined;
+              const sellVol = hasRealSplit ? Math.max(0, totalVol - (buyVol ?? 0)) : undefined;
+              return {
+                openTimeMs: Number(r[0]),
+                open: Number(r[1]),
+                high: Number(r[2]),
+                low: Number(r[3]),
+                close: Number(r[4]),
+                volume: totalVol,
+                ...(hasRealSplit ? { buyVolume: buyVol, sellVolume: sellVol } : {}),
+                isComplete: Number(r[6]) <= nowMs,
+              };
+            })
             .filter((c) => Number.isFinite(c.openTimeMs) && Number.isFinite(c.close) && c.close > 0),
           tf,
           'CRYPTO_UTC',
@@ -2176,9 +2209,16 @@ export async function fetchCloudQuote(
     const sqPair =
       def?.swissquotePair ??
       (symbol.length === 6 ? `${symbol.slice(0, 3)}/${symbol.slice(3)}` : symbol);
-    const url = `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${sqPair}`;
+    if (!/^[A-Z0-9]{2,6}\/[A-Z0-9]{2,6}$/.test(sqPair)) {
+      throw new Error('Invalid forex instrument format');
+    }
+    const [sqBase, sqQuote] = sqPair.split('/');
+    const url = `https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${encodeURIComponent(sqBase)}/${encodeURIComponent(sqQuote)}`;
     const res = await fetchWithTimeout(fetchFn, url, { headers: { Accept: 'application/json' } });
-    if (!res.ok) throw new Error(`Swissquote HTTP ${res.status}`);
+    if (!res.ok) {
+      void res.body?.cancel?.().catch(() => {});
+      throw new Error(`Swissquote HTTP ${res.status}`);
+    }
     const payload = (await res.json()) as Array<{
       ts?: number;
       spreadProfilePrices?: Array<{ bid?: number; ask?: number }>;

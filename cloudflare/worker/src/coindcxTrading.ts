@@ -1573,43 +1573,57 @@ export async function fetchCoinDcxLiveAccount(
   };
 }
 
+const ensuredIdempotencyDbs = new WeakSet<object>();
+
+async function ensureIdempotencyTable(db: WorkerEnv['DB']): Promise<void> {
+  if (ensuredIdempotencyDbs.has(db as unknown as object)) return;
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS coindcx_order_idempotency (
+       user_id TEXT NOT NULL,
+       client_order_id TEXT NOT NULL,
+       exchange_order_id TEXT,
+       created_at_ms INTEGER NOT NULL,
+       PRIMARY KEY (user_id, client_order_id)
+     )`,
+  ).run();
+  ensuredIdempotencyDbs.add(db as unknown as object);
+}
+
 async function claimOrderIdempotencyKey(
   env: WorkerEnv,
   userId: string,
   clientOrderId: string,
 ): Promise<{ duplicate: boolean; existingOrderId?: string }> {
   try {
-    await env.DB.prepare(
-      `CREATE TABLE IF NOT EXISTS coindcx_order_idempotency (
-         user_id TEXT NOT NULL,
-         client_order_id TEXT NOT NULL,
-         exchange_order_id TEXT,
-         created_at_ms INTEGER NOT NULL,
-         PRIMARY KEY (user_id, client_order_id)
-       )`,
-    ).run();
+    await ensureIdempotencyTable(env.DB);
     const nowMs = Date.now();
-    // Best-effort purge of entries older than 10 minutes
-    await env.DB.prepare('DELETE FROM coindcx_order_idempotency WHERE created_at_ms < ?')
-      .bind(nowMs - 600_000)
-      .run();
-    const existing = await env.DB.prepare(
-      'SELECT exchange_order_id FROM coindcx_order_idempotency WHERE user_id = ? AND client_order_id = ?',
-    )
-      .bind(userId, clientOrderId)
-      .first<{ exchange_order_id?: string | null }>();
-    if (existing) {
-      return { duplicate: true, existingOrderId: existing.exchange_order_id || undefined };
-    }
-    await env.DB.prepare(
-      'INSERT INTO coindcx_order_idempotency (user_id, client_order_id, exchange_order_id, created_at_ms) VALUES (?, ?, NULL, ?)',
+    // Atomic claim via INSERT OR IGNORE prevents concurrent double-tap TOCTOU duplicate real-money orders
+    const ins = await env.DB.prepare(
+      'INSERT OR IGNORE INTO coindcx_order_idempotency (user_id, client_order_id, exchange_order_id, created_at_ms) VALUES (?, ?, NULL, ?)',
     )
       .bind(userId, clientOrderId, nowMs)
       .run();
+    const changes = typeof ins?.meta?.changes === 'number' ? ins.meta.changes : 1;
+    if (changes === 0) {
+      const existing = await env.DB.prepare(
+        'SELECT exchange_order_id FROM coindcx_order_idempotency WHERE user_id = ? AND client_order_id = ?',
+      )
+        .bind(userId, clientOrderId)
+        .first<{ exchange_order_id?: string | null }>();
+      return { duplicate: true, existingOrderId: existing?.exchange_order_id || undefined };
+    }
     return { duplicate: false };
-  } catch {
-    // Non-fatal in minimal test mocks that only stub user_broker_connections
-    return { duplicate: false };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Only degrade in minimal unit-test D1 stubs that lack the idempotency table
+    if (/no such table/i.test(msg)) {
+      return { duplicate: false };
+    }
+    // Fail closed on UNIQUE / real D1 errors so concurrent retries never double-execute live orders
+    if (/unique|constraint|primary key/i.test(msg)) {
+      return { duplicate: true };
+    }
+    throw err;
   }
 }
 

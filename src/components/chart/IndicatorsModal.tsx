@@ -45,6 +45,7 @@ interface ScriptItem {
     | 'volume_bubbles'
     | 'htf_candles'
     | 'economic_news'
+    | 'cot_report'
     | 'sweep_divergence_markers'
     | 'compare_symbol_overlay';
   description?: string;
@@ -220,6 +221,14 @@ const ALL_SCRIPTS: ScriptItem[] = [
     isAction: 'economic_news',
     description:
       'High-impact macro news markers on the chart timeline with hover details, symbol-aware currency filters & upcoming event countdown',
+  },
+  {
+    id: 'cftc_cot_report',
+    name: 'CFTC COT Report (Institutional Positioning & COT Index)',
+    category: 'indicators',
+    isAction: 'cot_report',
+    description:
+      'Official CFTC Commitments of Traders lower sub-pane (Legacy Specs/Commercials & TFF/Disaggregated Hedge Funds, Net Contracts & 0–100% COT Index)',
   },
   {
     id: 'compare_symbol_overlay',
@@ -449,7 +458,21 @@ export const IndicatorsModal: React.FC = () => {
     setApplyingCustomId(script.id);
     try {
       const st = useAppStore.getState();
-      const safeCandles = Array.isArray(st.candles) ? st.candles : [];
+      const targetInstId = st.selectedInstrumentId;
+      const targetTf = st.activeTimeframe;
+      const baseCandles = Array.isArray(st.candles) ? st.candles : [];
+      const live = st.latestLiveCandle;
+      const safeCandles =
+        live &&
+        baseCandles.length > 0 &&
+        live.timeframe === targetTf &&
+        (!live.instrumentId || live.instrumentId === targetInstId || live.symbol === st.selectedSymbol)
+          ? baseCandles[baseCandles.length - 1].openTimeMs === live.openTimeMs
+            ? [...baseCandles.slice(0, -1), live]
+            : live.openTimeMs > baseCandles[baseCandles.length - 1].openTimeMs
+              ? [...baseCandles, live]
+              : baseCandles
+          : baseCandles;
       const res = await backendClient.runPythonScript({
         code: script.code,
         candles: safeCandles.map((c) => ({
@@ -463,10 +486,14 @@ export const IndicatorsModal: React.FC = () => {
           ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
         })),
         symbol: st.selectedSymbol,
-        timeframe: st.activeTimeframe,
-        instrumentId: st.selectedInstrumentId,
+        timeframe: targetTf,
+        instrumentId: targetInstId,
         mode: script.mode,
       });
+      const stNow = useAppStore.getState();
+      if (stNow.selectedInstrumentId !== targetInstId || stNow.activeTimeframe !== targetTf) {
+        return;
+      }
       if (res?.ok) {
         setActivePythonOverlay(
           script.id,
@@ -474,7 +501,11 @@ export const IndicatorsModal: React.FC = () => {
           Array.isArray(res.plots) ? res.plots : [],
           Array.isArray(res.markers) ? res.markers : [],
         );
+      } else if (res?.error) {
+        console.warn('[IndicatorsModal] Custom script execution failed:', res.error);
       }
+    } catch (err) {
+      console.warn('[IndicatorsModal] Custom script execution threw:', err);
     } finally {
       setApplyingCustomId(null);
     }
@@ -520,9 +551,19 @@ export const IndicatorsModal: React.FC = () => {
       return;
     }
     if (item.isAction === 'economic_news') {
+      const nextOn = !chartSettings.eventsShowEconomic;
       updateChartSettings({
-        eventsShowEconomic: !chartSettings.eventsShowEconomic,
+        eventsShowEconomic: nextOn,
         economicNewsHidden: false,
+        ...(nextOn ? { eventsMarkersVisible: true } : {}),
+      });
+      return;
+    }
+    if (item.isAction === 'cot_report') {
+      const nextOn = !chartSettings.showCotSubPane;
+      updateChartSettings({
+        showCotSubPane: nextOn,
+        cotSubPaneHidden: false,
       });
       return;
     }
@@ -596,10 +637,25 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'economic_news') {
       if (!chartSettings.eventsShowEconomic) {
-        updateChartSettings({ eventsShowEconomic: true, economicNewsHidden: false });
+        updateChartSettings({
+          eventsShowEconomic: true,
+          economicNewsHidden: false,
+          eventsMarkersVisible: true,
+        });
       }
       setIndicatorsModalOpen(false);
       window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
+      return;
+    }
+    if (item.isAction === 'cot_report') {
+      if (!chartSettings.showCotSubPane) {
+        updateChartSettings({
+          showCotSubPane: true,
+          cotSubPaneHidden: false,
+        });
+      }
+      setIndicatorsModalOpen(false);
+      window.dispatchEvent(new CustomEvent('insiderview:open-cot-report'));
       return;
     }
     if (item.isAction === 'avwap') {
@@ -664,6 +720,9 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'economic_news') {
       return Boolean(chartSettings.eventsShowEconomic);
+    }
+    if (item.isAction === 'cot_report') {
+      return Boolean(chartSettings.showCotSubPane);
     }
     if (item.isAction === 'vdp') {
       return Boolean(vdpSettings.enabled);

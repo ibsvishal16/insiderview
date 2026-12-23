@@ -10,6 +10,7 @@ import {
 } from '../services/cloudSyncClient';
 import { MobileDrawingOverlay } from '../mobile/MobileDrawingOverlay';
 import { captureMobileChartWithLevelsSnapshot } from '../mobile/mobileChartSnapshot';
+import { saveMobileChartToGallery } from '../mobile/mobileNativeBridge';
 import type { MobileSymbolEntry } from '../mobile/mobileMarketFeed';
 import type { CanonicalCandle } from '../types/market';
 
@@ -576,5 +577,50 @@ describe('Desktop-to-Mobile Drawing Sync & Mobile Chart Share (Drawings + Buy/Se
     expect(hiddenDrawingsSnap.tradingLevelsRenderedCount).toBe(3);
     expect(drawnTexts.some((t) => t.startsWith('BUY 2 ·'))).toBe(true);
     expect(drawnTexts.some((t) => t.includes('Key Resistance'))).toBe(false);
+  });
+
+  it('saves chart snapshot directly to Android Gallery via InsiderviewNative.saveChartImageToGallery and falls back to PNG download on Web', async () => {
+    const sampleDataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+    const nativeSaveSpy = vi.fn(async () => ({
+      ok: true,
+      method: 'android_gallery',
+      fileName: 'XAUUSD_1D.png',
+      album: 'Pictures/Insiderview',
+    }));
+
+    (window as unknown as { Capacitor?: unknown }).Capacitor = {
+      isNativePlatform: () => true,
+      Plugins: {
+        InsiderviewNative: {
+          saveChartImageToGallery: nativeSaveSpy,
+        },
+      },
+    };
+
+    try {
+      const nativeRes = await saveMobileChartToGallery({
+        dataUrl: sampleDataUrl,
+        fileName: 'XAUUSD_1D.png',
+      });
+      expect(nativeRes.ok).toBe(true);
+      expect(nativeRes.method).toBe('android_gallery');
+      expect(nativeRes.album).toBe('Pictures/Insiderview');
+      expect(nativeSaveSpy).toHaveBeenCalledWith({
+        base64Png: sampleDataUrl,
+        fileName: 'XAUUSD_1D.png',
+      });
+    } finally {
+      delete (window as unknown as { Capacitor?: unknown }).Capacitor;
+    }
+
+    // Web fallback downloads PNG cleanly
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const webRes = await saveMobileChartToGallery({
+      dataUrl: sampleDataUrl,
+      fileName: 'USOIL_1D.png',
+    });
+    expect(webRes.ok).toBe(true);
+    expect(webRes.method).toBe('download');
+    expect(clickSpy).toHaveBeenCalledTimes(1);
   });
 });

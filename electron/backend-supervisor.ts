@@ -1427,21 +1427,45 @@ export class BackendSupervisor {
       const saved = this.storage?.isStarted()
         ? (this.storage.appStore.getSetting('provider_exness_config').value as Record<string, unknown> | null)
         : null;
+      const savedRestBaseUrl =
+        typeof saved?.restBaseUrl === 'string' ? saved.restBaseUrl.trim() : '';
+      const requestedRestBaseUrl =
+        typeof payload?.restBaseUrl === 'string' ? payload.restBaseUrl.trim() : savedRestBaseUrl;
+      if (requestedRestBaseUrl) {
+        let parsedUrl: URL | null = null;
+        try {
+          parsedUrl = new URL(requestedRestBaseUrl);
+        } catch {
+          parsedUrl = null;
+        }
+        const isDevLoopback =
+          app?.isPackaged !== true &&
+          parsedUrl !== null &&
+          parsedUrl.protocol === 'http:' &&
+          (parsedUrl.hostname === '127.0.0.1' || parsedUrl.hostname === 'localhost');
+        const isHttps = parsedUrl !== null && parsedUrl.protocol === 'https:';
+        if (!parsedUrl || (!isHttps && !isDevLoopback) || parsedUrl.username || parsedUrl.password) {
+          return {
+            success: false,
+            state: 'ERROR',
+            mode: 'local_standalone',
+            message: 'Exness gateway URL must use HTTPS (or local 127.0.0.1 in development).',
+          };
+        }
+      }
+      // Prevent credential exfiltration: never inject saved DPAPI secrets when testing a different gateway URL
+      const allowSavedCreds =
+        !requestedRestBaseUrl || requestedRestBaseUrl === savedRestBaseUrl;
       const pick = (candidate: unknown, fallback?: string | null) => {
         const s = typeof candidate === 'string' ? candidate.trim() : '';
         if (s && !s.startsWith('****')) return s;
-        return (fallback ?? '').trim();
+        return allowSavedCreds ? (fallback ?? '').trim() : '';
       };
       const effectiveCreds = {
         apiKey: pick(payload?.apiKey ?? payload?.api_key, creds?.apiKey),
         apiSecret: pick(payload?.apiSecret ?? payload?.api_secret, creds?.apiSecret),
         accountId: pick(payload?.accountId ?? payload?.account_id, creds?.accountId),
-        restBaseUrl:
-          typeof payload?.restBaseUrl === 'string'
-            ? payload.restBaseUrl.trim()
-            : typeof saved?.restBaseUrl === 'string'
-              ? saved.restBaseUrl.trim()
-              : '',
+        restBaseUrl: requestedRestBaseUrl,
         symbolSuffix:
           typeof payload?.symbolSuffix === 'string'
             ? payload.symbolSuffix.trim()
@@ -3974,13 +3998,84 @@ export class BackendSupervisor {
     return `${clean.slice(0, 4)}...${clean.slice(-4)}`;
   }
 
+  private getAiApiKeyFilePath(): string {
+    return path.join(app.getPath('userData'), 'secure_ai_api_key.bin');
+  }
+
+  private readAiSecureApiKey(legacyCfg?: Record<string, unknown> | null): string {
+    try {
+      const filePath = this.getAiApiKeyFilePath();
+      if (fs.existsSync(filePath) && safeStorage.isEncryptionAvailable()) {
+        const buf = fs.readFileSync(filePath);
+        const decrypted = safeStorage.decryptString(buf).trim();
+        if (decrypted) return decrypted;
+      }
+    } catch {
+      // Preserve encrypted file on transient Windows read/lock failures
+    }
+
+    // Transparent migration of any legacy plaintext apiKey stored in SQLite ai_config
+    const legacyKey = typeof legacyCfg?.apiKey === 'string' ? legacyCfg.apiKey.trim() : '';
+    if (legacyKey && safeStorage.isEncryptionAvailable()) {
+      const migrated = this.saveAiSecureApiKey(legacyKey);
+      if (migrated && this.storage?.isStarted()) {
+        const { apiKey: _dropped, ...safeMeta } = legacyCfg ?? {};
+        this.storage.appStore.saveSetting('ai_config', safeMeta, 'ai');
+      }
+      return legacyKey;
+    }
+    return legacyKey;
+  }
+
+  private saveAiSecureApiKey(rawKey: string): boolean {
+    const clean = rawKey.trim();
+    let filePath: string;
+    try {
+      filePath = this.getAiApiKeyFilePath();
+    } catch {
+      return false;
+    }
+    if (!clean) {
+      try {
+        if (fs.existsSync(filePath)) fs.rmSync(filePath, { force: true });
+      } catch {
+        // Ignore cleanup failure
+      }
+      return true;
+    }
+    if (!safeStorage.isEncryptionAvailable()) {
+      logDesktopEvent(
+        'ai_key_secure_storage_unavailable',
+        'OS DPAPI encryption unavailable; refusing plaintext persistence of Gemini API key',
+        'WARN',
+      );
+      return false;
+    }
+    const tmpPath = `${filePath}.${Date.now()}.tmp`;
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const encrypted = safeStorage.encryptString(clean);
+      fs.writeFileSync(tmpPath, encrypted, { mode: 0o600 });
+      fs.renameSync(tmpPath, filePath);
+      return true;
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore
+      }
+      logDesktopEvent('ai_key_persist_failed', `Failed to save encrypted AI API key: ${String(err)}`, 'WARN');
+      return false;
+    }
+  }
+
   public async getAiConfig(): Promise<Record<string, unknown>> {
     if (!this.port) {
       const supportedModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
       const cfg = this.storage?.isStarted()
         ? (this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null)
         : null;
-      const rawKey = typeof cfg?.apiKey === 'string' ? cfg.apiKey.trim() : '';
+      const rawKey = this.readAiSecureApiKey(cfg);
       const hasApiKey = Boolean(rawKey);
       const model =
         typeof cfg?.model === 'string' && cfg.model.trim() ? cfg.model.trim() : 'gemini-2.5-flash';
@@ -4008,26 +4103,40 @@ export class BackendSupervisor {
         : {};
       const clearApiKey = Boolean(payload.clearApiKey);
       const incomingKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
-      const nextKey = clearApiKey
-        ? ''
-        : incomingKey || (typeof prev.apiKey === 'string' ? prev.apiKey.trim() : '');
+      const existingKey = this.readAiSecureApiKey(prev);
+      const nextKey = clearApiKey ? '' : incomingKey || existingKey;
       const nextModel =
         typeof payload.model === 'string' && payload.model.trim()
           ? payload.model.trim()
           : typeof prev.model === 'string' && prev.model.trim()
             ? prev.model.trim()
             : 'gemini-2.5-flash';
+      if (clearApiKey || incomingKey) {
+        const persisted = this.saveAiSecureApiKey(nextKey);
+        if (!persisted && nextKey) {
+          return {
+            ok: false,
+            status: 'ERROR',
+            error: 'OS secure credential storage (DPAPI) is unavailable; refusing to store API key in plaintext.',
+            hasApiKey: Boolean(existingKey),
+            maskedKey: existingKey ? this.maskSecretKey(existingKey) : '',
+            model: nextModel,
+            defaultMode: existingKey && prev.defaultMode === 'api' ? 'api' : 'normal',
+            supportedModels,
+          };
+        }
+      }
       const hasApiKey = Boolean(nextKey);
       const nextDefaultMode =
         !clearApiKey && payload.defaultMode === 'api' && hasApiKey ? 'api' : 'normal';
 
-      const stored = {
-        apiKey: nextKey,
+      // Store only non-secret metadata in SQLite; the API key stays DPAPI-encrypted on disk.
+      const storedMeta = {
         model: nextModel,
         defaultMode: nextDefaultMode,
       };
       if (this.storage?.isStarted()) {
-        this.storage.appStore.saveSetting('ai_config', stored, 'ai');
+        this.storage.appStore.saveSetting('ai_config', storedMeta, 'ai');
       }
       return {
         ok: true,
@@ -4049,7 +4158,7 @@ export class BackendSupervisor {
       const savedCfg = this.storage?.isStarted()
         ? (this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null)
         : null;
-      const savedKey = typeof savedCfg?.apiKey === 'string' ? savedCfg.apiKey.trim() : '';
+      const savedKey = this.readAiSecureApiKey(savedCfg);
       const overrideKey = typeof payload.apiKey === 'string' ? payload.apiKey.trim() : '';
       const apiKey = overrideKey || savedKey;
       const model =
@@ -4114,12 +4223,15 @@ export class BackendSupervisor {
           }
           contents.push({ role: 'user', parts: userParts });
 
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
           const resp = await this.fetchWithTimeout(
             url,
             {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey,
+              },
               body: JSON.stringify({ contents }),
             },
             25_000,
@@ -4145,7 +4257,7 @@ export class BackendSupervisor {
               suggestedMode,
             };
           }
-          const errBody = await resp.text().catch(() => '');
+          const errBody = (await resp.text().catch(() => '')).replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
           return {
             ok: false,
             reply: `Gemini API HTTP ${resp.status}. Please check your API key or model in API Settings.`,
@@ -4155,13 +4267,14 @@ export class BackendSupervisor {
             error: errBody.slice(0, 240) || `HTTP ${resp.status}`,
           };
         } catch (err) {
+          const rawErr = err instanceof Error ? err.message : String(err);
           return {
             ok: false,
             reply: 'Unable to reach Gemini API right now. You can switch to Normal (No Key) mode or retry.',
             modeUsed: 'api',
             suggestedCode: null,
             suggestedMode: 'indicator',
-            error: err instanceof Error ? err.message : String(err),
+            error: rawErr.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]'),
           };
         }
       }
@@ -4402,7 +4515,17 @@ export class BackendSupervisor {
         return decoded || null;
       }
       return null;
-    } catch {
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      // Do not wipe a valid remembered session file on transient Windows file/AV lock errors
+      if (code === 'EBUSY' || code === 'EACCES' || code === 'EPERM' || code === 'EMFILE' || code === 'ENFILE') {
+        logDesktopEvent(
+          'auth_remember_read_transient',
+          `Transient file error (${code}) reading remembered session; preserving token file`,
+          'WARN',
+        );
+        return null;
+      }
       this.clearRememberedToken();
       return null;
     }
@@ -5480,15 +5603,31 @@ export class BackendSupervisor {
     this.fyersSyncRetryCount = 0;
     const proc = this.child;
 
+    const teardownLocalSubsystems = async (): Promise<void> => {
+      try {
+        this.feedManager?.stop();
+      } catch {
+        // Non-fatal
+      }
+      try {
+        this.liveBatcher?.stop();
+      } catch {
+        // Non-fatal
+      }
+      this.liveBatcher = null;
+      if (this.storage?.isStarted()) {
+        try {
+          await this.storage.stop();
+        } catch {
+          // Non-fatal
+        }
+      }
+    };
+
     if (!proc || proc.exitCode !== null || !proc.pid) {
       this.child = null;
       this.port = null;
-      this.feedManager?.stop();
-      this.liveBatcher?.stop();
-      this.liveBatcher = null;
-      if (this.storage?.isStarted()) {
-        await this.storage.stop();
-      }
+      await teardownLocalSubsystems();
       this.setState('DISCONNECTED', null);
       return;
     }
@@ -5513,94 +5652,98 @@ export class BackendSupervisor {
         proc.once('exit', onExit);
       });
 
-    // 1. First attempt: Authenticated graceful HTTP shutdown request
-    let gracefulSent = false;
-    if (this.port) {
-      try {
-        const url = this.usePlatformV2
-          ? `http://127.0.0.1:${this.port}/api/v2/shutdown`
-          : `http://127.0.0.1:${this.port}/api/v1/system/shutdown`;
-        const resp = await fetch(url, {
-          method: 'POST',
-          headers: this.usePlatformV2
-            ? { 'Content-Type': 'application/json' }
-            : {
-                Authorization: `Bearer ${this.sessionToken}`,
-                'Content-Type': 'application/json',
-              },
-          signal: AbortSignal.timeout(800),
-        });
-        if (resp.ok) {
-          gracefulSent = true;
-          logDesktopEvent(
-            'backend_graceful_shutdown_sent',
-            `Graceful shutdown HTTP request acknowledged by Python backend PID ${pid}`,
-            'INFO',
-            { pid },
-          );
-        }
-      } catch {
-        // Backend HTTP may already be unavailable or timing out; proceed to wait / process signals
-      }
-    }
-
-    // On Unix or if HTTP failed, dispatch SIGTERM
-    if (!gracefulSent && process.platform !== 'win32') {
-      try {
-        proc.kill('SIGTERM');
-      } catch {
-        // Process may already have exited
-      }
-    }
-
-    // 2. Allow bounded graceful exit period (up to 1800ms)
-    let exited = await waitForExit(1800);
-    let shutdownMode: 'GRACEFUL' | 'FORCED' = exited ? 'GRACEFUL' : 'FORCED';
-
-    // 3. Controlled escalation: If not exited within graceful budget, terminate process tree
-    if (!exited) {
-      logDesktopEvent(
-        'backend_forced_escalation',
-        `Python backend PID ${pid} did not exit within graceful timeout; escalating to forced termination`,
-        'WARN',
-        { pid },
-      );
-      try {
-        if (process.platform === 'win32') {
-          await promisify(execFile)('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-            timeout: 1500,
-            windowsHide: true,
+    try {
+      // 1. First attempt: Authenticated graceful HTTP shutdown request
+      let gracefulSent = false;
+      if (this.port) {
+        try {
+          const url = this.usePlatformV2
+            ? `http://127.0.0.1:${this.port}/api/v2/shutdown`
+            : `http://127.0.0.1:${this.port}/api/v1/system/shutdown`;
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: this.usePlatformV2
+              ? { 'Content-Type': 'application/json' }
+              : {
+                  Authorization: `Bearer ${this.sessionToken}`,
+                  'Content-Type': 'application/json',
+                },
+            signal: AbortSignal.timeout(800),
           });
-        } else {
-          proc.kill('SIGKILL');
+          if (resp.ok) {
+            gracefulSent = true;
+            logDesktopEvent(
+              'backend_graceful_shutdown_sent',
+              `Graceful shutdown HTTP request acknowledged by Python backend PID ${pid}`,
+              'INFO',
+              { pid },
+            );
+          }
+        } catch {
+          // Backend HTTP may already be unavailable or timing out; proceed to wait / process signals
         }
-      } catch {
-        // Verify process exit below; never assume termination succeeded
       }
-      exited = await waitForExit(1500);
-    }
 
-    if (!exited) {
-      const message = `Python backend PID ${pid} survived forced shutdown.`;
-      this.setState('ERROR', message);
-      logDesktopEvent('backend_shutdown_incomplete', message, 'ERROR', { pid });
-      throw new Error(message);
-    }
+      // On Unix or if HTTP failed, dispatch SIGTERM
+      if (!gracefulSent && process.platform !== 'win32') {
+        try {
+          proc.kill('SIGTERM');
+        } catch {
+          // Process may already have exited
+        }
+      }
 
-    if (this.child === proc) {
-      this.child = null;
+      // 2. Allow bounded graceful exit period (up to 1800ms)
+      let exited = await waitForExit(1800);
+      const shutdownMode: 'GRACEFUL' | 'FORCED' = exited ? 'GRACEFUL' : 'FORCED';
+
+      // 3. Controlled escalation: If not exited within graceful budget, terminate process tree
+      if (!exited) {
+        logDesktopEvent(
+          'backend_forced_escalation',
+          `Python backend PID ${pid} did not exit within graceful timeout; escalating to forced termination`,
+          'WARN',
+          { pid },
+        );
+        try {
+          if (process.platform === 'win32') {
+            await promisify(execFile)('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+              timeout: 1500,
+              windowsHide: true,
+            });
+          } else {
+            proc.kill('SIGKILL');
+          }
+        } catch {
+          // Verify process exit below; never assume termination succeeded
+        }
+        exited = await waitForExit(1500);
+      }
+
+      if (!exited) {
+        const message = `Python backend PID ${pid} survived forced shutdown.`;
+        this.setState('ERROR', message);
+        logDesktopEvent('backend_shutdown_incomplete', message, 'ERROR', { pid });
+        throw new Error(message);
+      }
+
+      if (this.child === proc) {
+        this.child = null;
+      }
+      this.port = null;
+      this.setState('DISCONNECTED', null);
+      logDesktopEvent(
+        'backend_shutdown_complete',
+        `Python backend PID ${pid} terminated (${shutdownMode})`,
+        'INFO',
+        {
+          pid,
+          mode: shutdownMode,
+          clean: shutdownMode === 'GRACEFUL',
+        },
+      );
+    } finally {
+      await teardownLocalSubsystems();
     }
-    this.port = null;
-    this.setState('DISCONNECTED', null);
-    logDesktopEvent(
-      'backend_shutdown_complete',
-      `Python backend PID ${pid} terminated (${shutdownMode})`,
-      'INFO',
-      {
-        pid,
-        mode: shutdownMode,
-        clean: shutdownMode === 'GRACEFUL',
-      },
-    );
   }
 }

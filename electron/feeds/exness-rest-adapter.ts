@@ -508,7 +508,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     const startMs =
       params.startTimeMs && params.startTimeMs > 0
         ? params.startTimeMs
-        : endMs - 12 * 3_600_000;
+        : endMs - 6 * 3_600_000;
     const bi5Ticks = await this.bi5Client.fetchTicksRange({
       instrumentId: target.instrumentId,
       symbol: target.symbol,
@@ -516,10 +516,15 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       pricePrecision: def.pricePrecision,
       startMs,
       endMs,
-      maxHours: params.maxHours ?? 18,
+      maxHours: Math.min(8, params.maxHours ?? 6),
     });
     if (bi5Ticks.length > 0) {
       return bi5Ticks;
+    }
+
+    // Never queue behind background ForexBootstrapSync or hit Dukascopy during active 429 cooldown
+    if (this.getDukascopyRateLimitRemainingMs() > 0) {
+      return [];
     }
 
     // Fallback: `freeserv.dukascopy.com` `interval=TICK` returns live millisecond [tsMs, bid, ask, bidVol, askVol]
@@ -529,7 +534,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         dukascopyInterval: 'TICK',
         endMs,
         chunkLimit: 350,
-        priority: 'low',
+        priority: 'high',
         offerSide: 'B',
       });
       if (rawTicks.length === 0) return [];

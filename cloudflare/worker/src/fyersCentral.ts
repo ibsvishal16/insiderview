@@ -168,7 +168,56 @@ const FYERS_TF_MAP: Readonly<Record<string, { resolution: string; lookbackDays: 
 
 // Lightweight per-isolate cache (re-checked against D1 on expiry)
 let isolateTokenCache: FyersCachedTokenState | null = null;
-let isolateTableEnsured = false;
+let ensuredKvDbs = new WeakSet<object>();
+const consumedFyersOAuthStates = new Map<string, number>();
+
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function readStoredTokenState(env: WorkerEnv): Promise<FyersCachedTokenState | null> {
+  const raw = await readKvJson<Record<string, unknown>>(env.DB, KV_TOKEN_KEY);
+  if (!raw) return null;
+  if (typeof raw.ct === 'string' && typeof raw.iv === 'string') {
+    const { data, needsReEncrypt } = await decryptVaultJsonDetailed<FyersCachedTokenState>(
+      JSON.stringify(raw),
+      env,
+      KV_TOKEN_KEY,
+    );
+    if (data && needsReEncrypt && data.expiresAtMs > Date.now()) {
+      await writeStoredTokenState(env, data, data.expiresAtMs);
+    }
+    return data;
+  }
+  if (typeof raw.appId === 'string' && typeof raw.accessToken === 'string') {
+    const legacy = raw as unknown as FyersCachedTokenState;
+    if (legacy.expiresAtMs > Date.now()) {
+      await writeStoredTokenState(env, legacy, legacy.expiresAtMs);
+    }
+    return legacy;
+  }
+  return null;
+}
+
+async function writeStoredTokenState(
+  env: WorkerEnv,
+  state: FyersCachedTokenState,
+  expiresAtMs: number,
+): Promise<void> {
+  try {
+    const encrypted = await encryptVaultJson(state, env, KV_TOKEN_KEY);
+    await writeKvJson(env.DB, KV_TOKEN_KEY, JSON.parse(encrypted), expiresAtMs);
+  } catch {
+    if (!state.accessToken) {
+      await writeKvJson(env.DB, KV_TOKEN_KEY, state, expiresAtMs);
+    }
+  }
+}
 
 export function normalizeFyersAppId(raw: string): string {
   const cleaned = String(raw || '').trim().toUpperCase();
@@ -433,7 +482,7 @@ async function decryptVaultJsonDetailed<T>(
 
 async function ensureKvTable(db: D1DatabaseLike | undefined): Promise<boolean> {
   if (!db) return false;
-  if (isolateTableEnsured) return true;
+  if (ensuredKvDbs.has(db as unknown as object)) return true;
   try {
     await db
       .prepare(
@@ -445,7 +494,7 @@ async function ensureKvTable(db: D1DatabaseLike | undefined): Promise<boolean> {
         )`,
       )
       .run();
-    isolateTableEnsured = true;
+    ensuredKvDbs.add(db as unknown as object);
     return true;
   } catch {
     return false;
@@ -504,7 +553,8 @@ async function deleteKvKey(db: D1DatabaseLike | undefined, key: string): Promise
 
 export function resetFyersCentralIsolateCacheForTests(): void {
   isolateTokenCache = null;
-  isolateTableEnsured = false;
+  ensuredKvDbs = new WeakSet<object>();
+  consumedFyersOAuthStates.clear();
 }
 
 export async function resolveCentralFyersCredentials(
@@ -760,17 +810,49 @@ async function signOAuthState(payload: string, env: WorkerEnv): Promise<string> 
   if (secret.length < 16) {
     throw new Error('Server JWT_SECRET is not configured for FYERS OAuth state signing.');
   }
-  const hex = await sha256Hex(`fyers-oauth-state:${secret}:${payload}`);
-  return `${payload}.${hex.slice(0, 24)}`;
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sigBuf = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    new TextEncoder().encode(`fyers-oauth-state:${payload}`),
+  );
+  const sigHex = Array.from(new Uint8Array(sigBuf))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `${payload}.${sigHex.slice(0, 32)}`;
 }
 
-async function verifyOAuthState(state: string, env: WorkerEnv): Promise<boolean> {
-  const parts = String(state || '').trim().split('.');
-  if (parts.length !== 3 || parts[0] !== 'ivf1') return false;
+async function verifyAndConsumeOAuthState(state: string, env: WorkerEnv): Promise<boolean> {
+  const clean = String(state || '').trim();
+  const parts = clean.split('.');
+  if ((parts.length !== 3 && parts.length !== 4) || parts[0] !== 'ivf1') return false;
   const tsMs = Number(parts[1]);
-  if (!Number.isFinite(tsMs) || Math.abs(Date.now() - tsMs) > 15 * 60_000) return false;
-  const expected = await signOAuthState(`${parts[0]}.${parts[1]}`, env);
-  return expected === state;
+  const nowMs = Date.now();
+  if (!Number.isFinite(tsMs) || tsMs > nowMs + 60_000 || nowMs - tsMs > 15 * 60_000) return false;
+  const payload = parts.slice(0, -1).join('.');
+  const expected = await signOAuthState(payload, env);
+  if (expected.length !== clean.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i += 1) {
+    diff |= expected.charCodeAt(i) ^ clean.charCodeAt(i);
+  }
+  if (diff !== 0) return false;
+  for (const [k, exp] of consumedFyersOAuthStates.entries()) {
+    if (exp <= nowMs) consumedFyersOAuthStates.delete(k);
+  }
+  if (consumedFyersOAuthStates.has(clean)) return false;
+  consumedFyersOAuthStates.set(clean, nowMs + 15 * 60_000);
+  if (consumedFyersOAuthStates.size > 200) {
+    const oldest = consumedFyersOAuthStates.keys().next().value;
+    if (oldest) consumedFyersOAuthStates.delete(oldest);
+  }
+  return true;
 }
 
 /**
@@ -799,7 +881,12 @@ export async function buildFyersCentralOAuthStart(
   const workerCallbackUrl = `${cleanOrigin}/api/fyers/oauth/callback`;
   const redirectUri = opts?.useWorkerCallback ? workerCallbackUrl : (creds.redirectUri || DEFAULT_REDIRECT_URI);
   const isWorkerCallback = redirectUri.toLowerCase().startsWith(workerCallbackUrl.toLowerCase());
-  const state = await signOAuthState(`ivf1.${Date.now()}`, env);
+  const nonceBytes = new Uint8Array(12);
+  crypto.getRandomValues(nonceBytes);
+  const nonceHex = Array.from(nonceBytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  const state = await signOAuthState(`ivf1.${Date.now()}.${nonceHex}`, env);
   const qs = new URLSearchParams({
     client_id: creds.appId,
     redirect_uri: redirectUri,
@@ -890,7 +977,7 @@ export async function exchangeFyersAuthCodeForCentralHub(
       lastError: null,
     };
     isolateTokenCache = nextState;
-    await writeKvJson(env.DB, KV_TOKEN_KEY, nextState, expiresAtMs);
+    await writeStoredTokenState(env, nextState, expiresAtMs);
 
     let savedRefresh = false;
     if (data.refresh_token && data.refresh_token.trim().length > 10) {
@@ -927,14 +1014,16 @@ export async function handleFyersCentralOAuthCallback(
   url: URL,
   fetchFn: FyersFetchLike = (i, init) => fetch(i, init),
 ): Promise<Response> {
-  const renderHtml = (ok: boolean, title: string, detail: string) =>
-    new Response(
+  const renderHtml = (ok: boolean, title: string, detail: string) => {
+    const safeTitle = escapeHtml(title);
+    const safeDetail = escapeHtml(detail);
+    return new Response(
       `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${title} — Insiderview</title>
+<title>${safeTitle} — Insiderview</title>
 <style>
   body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0B101B; color:#E5E7EB; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
   .card { max-width:420px; width:calc(100% - 32px); background:#111827; border:1px solid #1F2937; border-radius:16px; padding:26px; text-align:center; box-shadow:0 20px 50px rgba(0,0,0,0.5); }
@@ -946,21 +1035,30 @@ export async function handleFyersCentralOAuthCallback(
 <body>
   <div class="card">
     <div class="badge">${ok ? '✓' : '!'}</div>
-    <h1>${title}</h1>
-    <p>${detail}</p>
+    <h1>${safeTitle}</h1>
+    <p>${safeDetail}</p>
   </div>
   ${ok ? '<script>setTimeout(function(){ try{window.close();}catch(e){} }, 1200);</script>' : ''}
 </body>
 </html>`,
       {
         status: ok ? 200 : 400,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' },
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+          'Referrer-Policy': 'no-referrer',
+          'Content-Security-Policy':
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+        },
       },
     );
+  };
 
   const state = url.searchParams.get('state') || '';
   const authCode = url.searchParams.get('auth_code') || '';
-  if (!(await verifyOAuthState(state, env))) {
+  if (!(await verifyAndConsumeOAuthState(state, env))) {
     return renderHtml(false, 'FYERS Session Expired', 'OAuth state expired or invalid. Please click Authorize FYERS again from Insiderview.');
   }
   if (!authCode) {
@@ -1205,8 +1303,8 @@ export async function getCentralFyersAuthHeader(
     return `${creds.appId}:${isolateTokenCache.accessToken}`;
   }
 
-  // 2. Check shared Cloudflare D1 token cache
-  const stored = await readKvJson<FyersCachedTokenState>(env.DB, KV_TOKEN_KEY);
+  // 2. Check shared Cloudflare D1 encrypted token cache
+  const stored = await readStoredTokenState(env);
   if (stored && stored.appId === creds.appId) {
     isolateTokenCache = stored;
     if (!forceRefresh && stored.accessToken && stored.expiresAtMs > nowMs + 60_000) {
@@ -1240,29 +1338,33 @@ export async function getCentralFyersAuthHeader(
           lastError: null,
         };
         isolateTokenCache = nextState;
-        await writeKvJson(env.DB, KV_TOKEN_KEY, nextState, expiresAtMs);
+        await writeStoredTokenState(env, nextState, expiresAtMs);
         if (refRes.refreshToken && !creds.refreshToken) {
           await writeStoredRefreshToken(env, creds.appId, refRes.refreshToken);
         }
         return `${creds.appId}:${refRes.accessToken}`;
       }
+      const hasTotpFallback = Boolean(creds.totpKey && creds.pin && creds.secretKey && creds.fyersId);
       if (refRes.expired && !creds.refreshToken) {
         await deleteKvKey(env.DB, KV_REFRESH_KEY);
       }
-      const failedRefState: FyersCachedTokenState = {
-        appId: creds.appId,
-        accessToken: '',
-        generatedAtMs: stored?.generatedAtMs ?? 0,
-        expiresAtMs: 0,
-        lastAttemptMs: nowMs,
-        rateLimitedUntilMs: refRes.rateLimited ? nowMs + 5 * 60_000 : 0,
-        lastError: refRes.message,
-      };
-      isolateTokenCache = failedRefState;
-      await writeKvJson(env.DB, KV_TOKEN_KEY, failedRefState, nowMs + 10 * 60_000);
+      if (!(refRes.expired && hasTotpFallback)) {
+        const failedRefState: FyersCachedTokenState = {
+          appId: creds.appId,
+          accessToken: '',
+          generatedAtMs: stored?.generatedAtMs ?? 0,
+          expiresAtMs: 0,
+          lastAttemptMs: nowMs,
+          rateLimitedUntilMs: refRes.rateLimited ? nowMs + 5 * 60_000 : 0,
+          lastError: refRes.message,
+        };
+        isolateTokenCache = failedRefState;
+        await writeStoredTokenState(env, failedRefState, nowMs + 10 * 60_000);
+        return null;
+      }
+    } else {
       return null;
     }
-    return null;
   }
 
   // Enforce Vagator rate-limit lockout cooldown & retry spacing for TOTP fallback
@@ -1297,7 +1399,7 @@ export async function getCentralFyersAuthHeader(
       lastError: null,
     };
     isolateTokenCache = nextState;
-    await writeKvJson(env.DB, KV_TOKEN_KEY, nextState, expiresAtMs);
+    await writeStoredTokenState(env, nextState, expiresAtMs);
     if (loginRes.refreshToken) {
       await writeStoredRefreshToken(env, creds.appId, loginRes.refreshToken);
     }
@@ -1314,7 +1416,7 @@ export async function getCentralFyersAuthHeader(
     lastError: loginRes.message,
   };
   isolateTokenCache = failedState;
-  await writeKvJson(env.DB, KV_TOKEN_KEY, failedState, nowMs + RATE_LIMIT_COOLDOWN_MS);
+  await writeStoredTokenState(env, failedState, nowMs + RATE_LIMIT_COOLDOWN_MS);
   return null;
 }
 
@@ -1327,7 +1429,7 @@ export async function ensureCentralFyersTokenFresh(
 ): Promise<{ refreshed: boolean; connected: boolean }> {
   const creds = await resolveCentralFyersCredentials(env);
   if (!creds) return { refreshed: false, connected: false };
-  const stored = await readKvJson<FyersCachedTokenState>(env.DB, KV_TOKEN_KEY);
+  const stored = await readStoredTokenState(env);
   const nowMs = Date.now();
   // Refresh if missing or expiring within the next 2 hours
   const needsRefresh = !stored?.accessToken || stored.expiresAtMs <= nowMs + 2 * 3_600_000;
@@ -1359,7 +1461,7 @@ export async function getFyersCentralStatus(env: WorkerEnv): Promise<FyersCentra
 
   const stored =
     (isolateTokenCache && isolateTokenCache.appId === creds.appId ? isolateTokenCache : null) ??
-    (await readKvJson<FyersCachedTokenState>(env.DB, KV_TOKEN_KEY));
+    (await readStoredTokenState(env));
   const storedRefresh = await readStoredRefreshToken(env, creds.appId);
   const nowMs = Date.now();
   const hasValidStored = Boolean(
@@ -1481,7 +1583,7 @@ export async function saveFyersCentralVaultConfig(
     lastError: null,
   };
   isolateTokenCache = tokenState;
-  await writeKvJson(env.DB, KV_TOKEN_KEY, tokenState, expiresAtMs);
+  await writeStoredTokenState(env, tokenState, expiresAtMs);
 
   return {
     ok: true,

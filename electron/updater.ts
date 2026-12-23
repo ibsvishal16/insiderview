@@ -517,9 +517,56 @@ export async function inspectManualInstaller(
   };
 }
 
+interface SafeStorageLike {
+  isEncryptionAvailable: () => boolean;
+  encryptString: (plainText: string) => Buffer;
+  decryptString: (encrypted: Buffer) => string;
+}
+
+function getSafeStorageIfAvailable(): SafeStorageLike | null {
+  try {
+    // Lazy require keeps electron/updater importable in pure Node/Vitest environments
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const electronMod = require('electron') as { safeStorage?: SafeStorageLike } | undefined;
+    const ss = electronMod?.safeStorage;
+    if (ss && typeof ss.isEncryptionAvailable === 'function' && ss.isEncryptionAvailable()) {
+      return ss;
+    }
+  } catch {
+    // Not inside Electron runtime
+  }
+  return null;
+}
+
+const ALLOWED_GITHUB_TOKEN_HOSTS = new Set<string>([
+  'api.github.com',
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+function isAllowedGithubAuthUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_GITHUB_TOKEN_HOSTS.has(host) || host.endsWith('.githubusercontent.com');
+  } catch {
+    return false;
+  }
+}
+
+function buildFetchTimeoutSignal(ms: number): AbortSignal | undefined {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(ms);
+  }
+  return undefined;
+}
+
 export class OfflineUpdaterService {
   private readonly userDataPath: string;
   private readonly configPath: string;
+  private readonly tokenBinPath: string;
   private readonly currentVersion: string;
   private readonly appName: string;
   private readonly isPackaged: boolean;
@@ -532,6 +579,8 @@ export class OfflineUpdaterService {
   private status: UpdaterStatus = 'idle';
   private candidate: UpdateCandidate | null = null;
   private error: string | null = null;
+  private checkInFlight: Promise<UpdaterStateSnapshot> | null = null;
+  private downloadInFlight: Promise<UpdaterStateSnapshot> | null = null;
 
   constructor(opts: {
     userDataPath: string;
@@ -541,37 +590,83 @@ export class OfflineUpdaterService {
   }) {
     this.userDataPath = opts.userDataPath;
     this.configPath = path.join(opts.userDataPath, 'update-config.json');
+    this.tokenBinPath = path.join(opts.userDataPath, 'update-github-token.bin');
     this.currentVersion = opts.currentVersion;
     this.appName = opts.appName;
     this.isPackaged = opts.isPackaged;
     this.loadConfig();
   }
 
+  private loadEncryptedGithubToken(): string | null {
+    try {
+      if (!fs.existsSync(this.tokenBinPath)) return null;
+      const ss = getSafeStorageIfAvailable();
+      if (!ss) return null;
+      const buf = fs.readFileSync(this.tokenBinPath);
+      const plain = ss.decryptString(buf).trim();
+      return plain || null;
+    } catch {
+      return null;
+    }
+  }
+
+  private persistEncryptedGithubToken(token: string | null): void {
+    try {
+      if (!token) {
+        if (fs.existsSync(this.tokenBinPath)) fs.rmSync(this.tokenBinPath, { force: true });
+        return;
+      }
+      const ss = getSafeStorageIfAvailable();
+      if (!ss) {
+        // Never write plaintext token to disk when OS safeStorage is unavailable
+        return;
+      }
+      fs.mkdirSync(path.dirname(this.tokenBinPath), { recursive: true });
+      const tmpPath = `${this.tokenBinPath}.tmp`;
+      fs.writeFileSync(tmpPath, ss.encryptString(token), { mode: 0o600 });
+      fs.renameSync(tmpPath, this.tokenBinPath);
+    } catch (err) {
+      logDesktopEvent('updater_token_save_failed', `Failed to persist encrypted GitHub token: ${String(err)}`, 'WARN');
+    }
+  }
+
   private loadConfig(): void {
     try {
-      if (!fs.existsSync(this.configPath)) return;
-      const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf-8')) as Partial<PersistedUpdateConfig>;
-      if (typeof raw.configuredFolder === 'string' && raw.configuredFolder.trim()) {
-        this.configuredFolder = raw.configuredFolder.trim();
+      let migratedLegacyToken = false;
+      if (fs.existsSync(this.configPath)) {
+        const raw = JSON.parse(fs.readFileSync(this.configPath, 'utf-8')) as Partial<PersistedUpdateConfig>;
+        if (typeof raw.configuredFolder === 'string' && raw.configuredFolder.trim()) {
+          this.configuredFolder = raw.configuredFolder.trim();
+        }
+        if ('githubOwner' in raw) {
+          this.githubOwner =
+            typeof raw.githubOwner === 'string' && raw.githubOwner.trim() ? raw.githubOwner.trim() : null;
+        }
+        if ('githubRepo' in raw) {
+          const parsedRepo =
+            typeof raw.githubRepo === 'string' && raw.githubRepo.trim() ? raw.githubRepo.trim() : null;
+          // Transparently migrate old default `ibsvishal16/insiderview-releases` -> unified `ibsvishal16/insiderview`
+          this.githubRepo =
+            this.githubOwner === DEFAULT_GITHUB_OWNER && parsedRepo === LEGACY_GITHUB_REPO
+              ? DEFAULT_GITHUB_REPO
+              : parsedRepo;
+        }
+        if (typeof raw.githubToken === 'string' && raw.githubToken.trim()) {
+          this.githubToken = raw.githubToken.trim();
+          migratedLegacyToken = true;
+        }
+        if (typeof raw.autoCheckGithub === 'boolean') {
+          this.autoCheckGithub = raw.autoCheckGithub;
+        }
       }
-      if ('githubOwner' in raw) {
-        this.githubOwner =
-          typeof raw.githubOwner === 'string' && raw.githubOwner.trim() ? raw.githubOwner.trim() : null;
-      }
-      if ('githubRepo' in raw) {
-        const parsedRepo =
-          typeof raw.githubRepo === 'string' && raw.githubRepo.trim() ? raw.githubRepo.trim() : null;
-        // Transparently migrate old default `ibsvishal16/insiderview-releases` -> unified `ibsvishal16/insiderview`
-        this.githubRepo =
-          this.githubOwner === DEFAULT_GITHUB_OWNER && parsedRepo === LEGACY_GITHUB_REPO
-            ? DEFAULT_GITHUB_REPO
-            : parsedRepo;
-      }
-      if (typeof raw.githubToken === 'string' && raw.githubToken.trim()) {
-        this.githubToken = raw.githubToken.trim();
-      }
-      if (typeof raw.autoCheckGithub === 'boolean') {
-        this.autoCheckGithub = raw.autoCheckGithub;
+
+      const encryptedToken = this.loadEncryptedGithubToken();
+      if (encryptedToken) {
+        this.githubToken = encryptedToken;
+      } else if (migratedLegacyToken && this.githubToken) {
+        // Migrate legacy plaintext token into DPAPI file and strip from JSON config
+        this.persistEncryptedGithubToken(this.githubToken);
+        this.saveConfig();
       }
     } catch {
       this.configuredFolder = null;
@@ -585,10 +680,12 @@ export class OfflineUpdaterService {
         configuredFolder: this.configuredFolder,
         githubOwner: this.githubOwner,
         githubRepo: this.githubRepo,
-        githubToken: this.githubToken,
         autoCheckGithub: this.autoCheckGithub,
       };
-      fs.writeFileSync(this.configPath, JSON.stringify(payload, null, 2), 'utf-8');
+      const tmpPath = `${this.configPath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+      fs.renameSync(tmpPath, this.configPath);
+      this.persistEncryptedGithubToken(this.githubToken);
     } catch (err) {
       logDesktopEvent('updater_config_save_failed', `Failed to persist update config: ${String(err)}`, 'WARN');
     }
@@ -696,13 +793,16 @@ export class OfflineUpdaterService {
     return this.getState();
   }
 
-  private buildGithubHeaders(accept = 'application/vnd.github+json'): Record<string, string> {
+  private buildGithubHeaders(
+    accept = 'application/vnd.github+json',
+    targetUrl?: string,
+  ): Record<string, string> {
     const headers: Record<string, string> = {
       Accept: accept,
       'User-Agent': `${this.appName.replace(/\s+/g, '-')}/${this.currentVersion}`,
       'X-GitHub-Api-Version': '2022-11-28',
     };
-    if (this.githubToken) {
+    if (this.githubToken && (!targetUrl || isAllowedGithubAuthUrl(targetUrl))) {
       headers.Authorization = `Bearer ${this.githubToken}`;
     }
     return headers;
@@ -723,6 +823,7 @@ export class OfflineUpdaterService {
     try {
       const edgeRes = await fetchFn(`${EDGE_LATEST_RELEASE_URL}?platform=windows&refresh=true`, {
         headers: { Accept: 'application/json' },
+        signal: buildFetchTimeoutSignal(15_000),
       });
       if (!edgeRes.ok) return null;
       const edgeJson = (await edgeRes.json()) as {
@@ -778,6 +879,32 @@ export class OfflineUpdaterService {
       this.error = null;
       return this.getState();
     }
+    if (this.status === 'downloading' || this.status === 'installing') {
+      return this.getState();
+    }
+    if (this.checkInFlight) {
+      return this.checkInFlight;
+    }
+
+    const run = this.performCheckGithubUpdates(opts);
+    this.checkInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.checkInFlight === run) {
+        this.checkInFlight = null;
+      }
+    }
+  }
+
+  private async performCheckGithubUpdates(opts?: {
+    fetchImpl?: typeof fetch;
+  }): Promise<UpdaterStateSnapshot> {
+    if (!this.githubOwner || !this.githubRepo) {
+      this.status = 'idle';
+      this.error = null;
+      return this.getState();
+    }
 
     const fetchFn = opts?.fetchImpl ?? fetch;
     this.status = 'checking';
@@ -804,7 +931,8 @@ export class OfflineUpdaterService {
         if (isDefaultUnifiedRepo) {
           const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=50`;
           const res = await fetchFn(listUrl, {
-            headers: this.buildGithubHeaders(),
+            headers: this.buildGithubHeaders('application/vnd.github+json', listUrl),
+            signal: buildFetchTimeoutSignal(15_000),
           });
           if (res.ok) {
             const list = (await res.json()) as GithubReleasePayload[];
@@ -827,14 +955,16 @@ export class OfflineUpdaterService {
         } else {
           const latestUrl = `https://api.github.com/repos/${owner}/${repo}/releases/latest`;
           let res = await fetchFn(latestUrl, {
-            headers: this.buildGithubHeaders(),
+            headers: this.buildGithubHeaders('application/vnd.github+json', latestUrl),
+            signal: buildFetchTimeoutSignal(15_000),
           });
 
           if (res.status === 404) {
             // Fallback to /releases list sorted by true numeric semver (so beta.31 beats beta.9)
             const listUrl = `https://api.github.com/repos/${owner}/${repo}/releases?per_page=50`;
             res = await fetchFn(listUrl, {
-              headers: this.buildGithubHeaders(),
+              headers: this.buildGithubHeaders('application/vnd.github+json', listUrl),
+              signal: buildFetchTimeoutSignal(15_000),
             });
             if (res.ok) {
               const list = (await res.json()) as GithubReleasePayload[];
@@ -871,22 +1001,40 @@ export class OfflineUpdaterService {
 
       const selected = selectGithubReleaseCandidate(release, this.currentVersion);
       if (selected.candidate && selected.candidate.downloadUrl && selected.candidate.version) {
+        const versionFolder = selected.candidate.version.replace(/[^0-9A-Za-z._-]/g, '_');
         const safeName = path.basename(selected.candidate.fileName);
-        const downloadedPath = path.join(
-          this.userDataPath,
-          'github-updates',
-          selected.candidate.version,
-          safeName,
-        );
+        const downloadedDir = path.join(this.userDataPath, 'github-updates', versionFolder);
+        const downloadedPath = path.join(downloadedDir, safeName);
         if (fs.existsSync(downloadedPath) && fs.statSync(downloadedPath).isFile()) {
           const stat = fs.statSync(downloadedPath);
           if (
             selected.candidate.fileSizeBytes === 0 ||
             stat.size === selected.candidate.fileSizeBytes
           ) {
-            selected.candidate.filePath = downloadedPath;
-            selected.candidate.downloaded = true;
-            selected.candidate.downloadProgress = 100;
+            let cacheValid = true;
+            const cachedYmlPath = path.join(downloadedDir, 'latest.yml');
+            if (fs.existsSync(cachedYmlPath) && fs.statSync(cachedYmlPath).isFile()) {
+              try {
+                const parsedYml = parseLatestYml(fs.readFileSync(cachedYmlPath, 'utf-8'));
+                if (parsedYml.sha512) {
+                  const actualSha = await computeFileSha512Base64(downloadedPath);
+                  if (actualSha === parsedYml.sha512) {
+                    selected.candidate.sha512Expected = parsedYml.sha512;
+                    selected.candidate.sha512Verified = true;
+                  } else {
+                    fs.rmSync(downloadedPath, { force: true });
+                    cacheValid = false;
+                  }
+                }
+              } catch {
+                // Keep size-validated cache if sibling yml is unreadable
+              }
+            }
+            if (cacheValid) {
+              selected.candidate.filePath = downloadedPath;
+              selected.candidate.downloaded = true;
+              selected.candidate.downloadProgress = 100;
+            }
           }
         }
       }
@@ -912,6 +1060,27 @@ export class OfflineUpdaterService {
   }
 
   public async downloadGithubUpdate(opts?: {
+    fetchImpl?: typeof fetch;
+    onProgress?: (snapshot: UpdaterStateSnapshot) => void;
+  }): Promise<UpdaterStateSnapshot> {
+    if (this.status === 'installing') {
+      return this.getState();
+    }
+    if (this.downloadInFlight) {
+      return this.downloadInFlight;
+    }
+    const run = this.performDownloadGithubUpdate(opts);
+    this.downloadInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.downloadInFlight === run) {
+        this.downloadInFlight = null;
+      }
+    }
+  }
+
+  private async performDownloadGithubUpdate(opts?: {
     fetchImpl?: typeof fetch;
     onProgress?: (snapshot: UpdaterStateSnapshot) => void;
   }): Promise<UpdaterStateSnapshot> {
@@ -956,7 +1125,8 @@ export class OfflineUpdaterService {
       if (target.latestYmlUrl) {
         try {
           const ymlRes = await fetchFn(target.latestYmlUrl, {
-            headers: this.buildGithubHeaders('application/octet-stream'),
+            headers: this.buildGithubHeaders('application/octet-stream', target.latestYmlUrl),
+            signal: buildFetchTimeoutSignal(15_000),
           });
           if (ymlRes.ok) {
             const ymlText = await ymlRes.text();
@@ -972,7 +1142,8 @@ export class OfflineUpdaterService {
       }
 
       const res = await fetchFn(target.downloadUrl, {
-        headers: this.buildGithubHeaders('application/octet-stream'),
+        headers: this.buildGithubHeaders('application/octet-stream', target.downloadUrl),
+        signal: buildFetchTimeoutSignal(120_000),
       });
       if (!res.ok) {
         throw new Error(`Failed to download installer from GitHub (HTTP ${res.status})`);
@@ -984,14 +1155,34 @@ export class OfflineUpdaterService {
       if (res.body && typeof res.body.getReader === 'function') {
         const reader = res.body.getReader();
         const fileStream = fs.createWriteStream(tmpPath);
+        let streamError: Error | null = null;
+        fileStream.on('error', (err) => {
+          streamError = err;
+        });
         let received = 0;
         let lastPct = -1;
         try {
           while (true) {
+            if (streamError) throw streamError;
             const { done, value } = await reader.read();
             if (done) break;
             if (value) {
-              fileStream.write(Buffer.from(value));
+              if (streamError) throw streamError;
+              const okToContinue = fileStream.write(Buffer.from(value));
+              if (!okToContinue) {
+                await new Promise<void>((resolve, reject) => {
+                  const onDrain = () => {
+                    fileStream.removeListener('error', onErr);
+                    resolve();
+                  };
+                  const onErr = (err: Error) => {
+                    fileStream.removeListener('drain', onDrain);
+                    reject(err);
+                  };
+                  fileStream.once('drain', onDrain);
+                  fileStream.once('error', onErr);
+                });
+              }
               received += value.byteLength;
               if (totalBytes > 0) {
                 const pct = Math.min(99, Math.floor((received / totalBytes) * 100));
@@ -1003,9 +1194,10 @@ export class OfflineUpdaterService {
               }
             }
           }
+          if (streamError) throw streamError;
           await new Promise<void>((resolve, reject) => {
-            fileStream.on('finish', () => resolve());
-            fileStream.on('error', reject);
+            fileStream.once('finish', () => resolve());
+            fileStream.once('error', reject);
             fileStream.end();
           });
         } catch (err) {
@@ -1115,25 +1307,38 @@ export class OfflineUpdaterService {
       version: target.version,
     });
 
-    await hooks.beforeSpawnStopBackend();
+    try {
+      await hooks.beforeSpawnStopBackend();
 
-    const installerArgs = process.platform === 'win32' ? ['--updated'] : [];
+      const installerArgs = process.platform === 'win32' ? ['--updated'] : [];
 
-    if (hooks.spawnInstallerFn) {
-      hooks.spawnInstallerFn(target.filePath, installerArgs);
-    } else {
-      const child = spawn(target.filePath, installerArgs, {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: false,
-      });
-      child.unref();
+      if (hooks.spawnInstallerFn) {
+        hooks.spawnInstallerFn(target.filePath, installerArgs);
+      } else {
+        const child = spawn(target.filePath, installerArgs, {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        });
+        child.on('error', (err) => {
+          this.status = 'error';
+          this.error = `Failed to launch update installer: ${err.message}`;
+          logDesktopEvent('updater_install_spawn_failed', this.error, 'ERROR');
+        });
+        child.unref();
+      }
+    } catch (err) {
+      this.status = 'error';
+      this.error = err instanceof Error ? err.message : String(err);
+      logDesktopEvent('updater_install_failed', this.error, 'ERROR');
+      throw err;
     }
 
     // Defer app shutdown slightly on caller or execute immediately after IPC returns cleanly
-    setTimeout(() => {
+    const exitTimer = setTimeout(() => {
       void hooks.triggerAppExit();
     }, 150);
+    exitTimer.unref?.();
 
     return {
       started: true,

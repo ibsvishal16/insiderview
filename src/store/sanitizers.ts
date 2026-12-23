@@ -649,6 +649,36 @@ export function mergeHydratedScannerAndWorkspace(
     persistChartTabs(nextTabs, newId);
     patch.chartTabs = nextTabs;
     patch.activeTabId = newId;
+  } else if (profile.activeWorkspace === 'calendar' && !tabsToInspect.some((t) => t.tabType === 'calendar')) {
+    const newId = `tab-calendar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newTab: ChartTabItem = {
+      id: newId,
+      title: 'Economic Calendar',
+      instrumentId: 'CALENDAR',
+      symbol: 'CALENDAR',
+      timeframe: '1D',
+      chartType: 'candlestick',
+      tabType: 'calendar',
+    };
+    const nextTabs = [...tabsToInspect, newTab];
+    persistChartTabs(nextTabs, newId);
+    patch.chartTabs = nextTabs;
+    patch.activeTabId = newId;
+  } else if (profile.activeWorkspace === 'cot' && !tabsToInspect.some((t) => t.tabType === 'cot')) {
+    const newId = `tab-cot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const newTab: ChartTabItem = {
+      id: newId,
+      title: 'COT Report',
+      instrumentId: 'COT',
+      symbol: 'COT',
+      timeframe: '1W',
+      chartType: 'candlestick',
+      tabType: 'cot',
+    };
+    const nextTabs = [...tabsToInspect, newTab];
+    persistChartTabs(nextTabs, newId);
+    patch.chartTabs = nextTabs;
+    patch.activeTabId = newId;
   } else if (profile.activeWorkspace === 'journal' && !tabsToInspect.some((t) => t.tabType === 'journal')) {
     const newId = `tab-journal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const newTab: ChartTabItem = {
@@ -728,6 +758,7 @@ export const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
 export const VALID_RIGHT_DOCK_TABS = new Set<RightDockTab>([
   'watchlist',
   'alerts',
+  'calendar',
   'objects',
   'indicators',
   'papertrading',
@@ -1700,6 +1731,8 @@ export function sanitizeUserWorkspacePreferences(
       raw.activeWorkspace === 'scanner' ||
       raw.activeWorkspace === 'options' ||
       raw.activeWorkspace === 'journal' ||
+      raw.activeWorkspace === 'calendar' ||
+      raw.activeWorkspace === 'cot' ||
       raw.activeWorkspace === 'chart'
         ? raw.activeWorkspace
         : undefined,

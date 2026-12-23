@@ -520,7 +520,7 @@ export async function pruneExpiredOhlcBuffer(
         db
           .prepare(
             `UPDATE ohlc_hot_buffer
-             SET candles_json = ?, bar_count = ?, oldest_bar_ms = ?, newest_bar_ms = ?, updated_at_ms = ?
+             SET candles_json = ?, bar_count = ?, oldest_bar_ms = ?, newest_bar_ms = ?
              WHERE buffer_key = ?`,
           )
           .bind(
@@ -528,7 +528,6 @@ export async function pruneExpiredOhlcBuffer(
             kept.length,
             kept[0].openTimeMs,
             kept[kept.length - 1].openTimeMs,
-            nowMs,
             r.buffer_key,
           ),
       );

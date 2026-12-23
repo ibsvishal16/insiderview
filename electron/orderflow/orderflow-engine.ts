@@ -14,6 +14,7 @@ import type { StoredCandle, StoredFootprintCluster, TimeSalesTick } from '../sto
 import { getTimeframeMs } from '../feeds/market-feed-manager';
 import {
   getForexMultiHourBucketCloseMs,
+  isForexCrypto247Symbol,
   isForexMultiHourIntervalMs,
   isForexNySeries,
 } from '../feeds/forex-session-utils';
@@ -103,6 +104,35 @@ export interface DeltaProfileRowDTO {
   deltaPercent: number;
   tradeCount: number;
   isPoc: boolean;
+}
+
+function resolveOrderflowBucketOpenMs(
+  tsMs: number,
+  meta: { instrumentId: string; symbol: string; provider: string; productType: string },
+  timeframe: string,
+  tfMs: number,
+): number {
+  const isForexNy =
+    isForexNySeries(meta.instrumentId, meta.provider, meta.productType) &&
+    !isForexCrypto247Symbol(meta.symbol);
+  if (isForexNy && (tfMs === 86_400_000 || isForexMultiHourIntervalMs(tfMs))) {
+    let openMs = alignTimeframeBucketOpenMs(tsMs, timeframe, tfMs, 0, 'FOREX_NY');
+    // Roll Sunday evening NY-open 1D bars forward onto Monday 00:00 UTC to match TradingView/Dukascopy 5-day 1D candles
+    if (tfMs === 86_400_000 && new Date(openMs).getUTCDay() === 0) {
+      openMs += 86_400_000;
+    }
+    return openMs;
+  }
+  const isNseIst =
+    meta.provider === 'FYERS' ||
+    meta.instrumentId.startsWith('FYERS:') ||
+    meta.instrumentId.startsWith('NSE:') ||
+    meta.instrumentId.startsWith('BSE:') ||
+    meta.instrumentId.startsWith('MCX:');
+  if (isNseIst) {
+    return alignTimeframeBucketOpenMs(tsMs, timeframe, tfMs, 19_800_000, 'NSE_IST');
+  }
+  return alignTimeframeBucketOpenMs(tsMs, timeframe, tfMs, 0, 'UTC');
 }
 
 function roundPrice(value: number, precision: number): number {
@@ -418,13 +448,7 @@ export class OrderflowEngine {
     }
 
     const observedRealTotal = Math.max(0, realTotalFromLevels > 0 ? realTotalFromLevels : realBar.totalVolume);
-    const residualScale =
-      est.totalVolume > observedRealTotal
-        ? Math.min(1, (est.totalVolume - observedRealTotal) / Math.max(1e-9, est.totalVolume))
-        : 0;
-    const targetTotalVolume = Math.max(observedRealTotal, est.totalVolume);
-    const remainingGap =
-      residualScale > 0 ? Math.max(0, targetTotalVolume - observedRealTotal) : 0;
+    const unmatchedLevels = est.levels.filter((lv) => !realByPrice.has(lv.priceLevel));
 
     const hybridLevels = new Map<number, FootprintClusterLevelDTO>();
     // Preserve matching observed real tick price levels untouched (no synthetic 0.35 inflation)
@@ -432,16 +456,39 @@ export class OrderflowEngine {
       hybridLevels.set(snapped, rlv);
     }
 
-    if (remainingGap > 0) {
-      const unmatchedLevels = est.levels.filter((lv) => !realByPrice.has(lv.priceLevel));
+    if (unmatchedLevels.length > 0) {
       let unmatchedEstVol = 0;
-      for (const lv of unmatchedLevels) {
-        unmatchedEstVol += Math.max(0, lv.bidVolume + lv.askVolume + lv.unclassifiedVolume);
+      let matchedEstVol = 0;
+      for (const lv of est.levels) {
+        const v = Math.max(0, lv.bidVolume + lv.askVolume + lv.unclassifiedVolume);
+        if (realByPrice.has(lv.priceLevel)) {
+          matchedEstVol += v;
+        } else {
+          unmatchedEstVol += v;
+        }
       }
-      if (unmatchedEstVol > 0) {
-        // Distribute only the positive uncovered residual proportionally across unmatched rows so total
-        // blended volume never exceeds max(realBar.totalVolume, est.totalVolume).
-        const unmatchedScale = remainingGap / unmatchedEstVol;
+
+      // Compute the uncovered residual volume for unmatched price levels:
+      // 1. Same-unit feeds (e.g. Binance OHLCV vs live trades): conserve exact volume via `est.totalVolume - observedRealTotal`.
+      // 2. Unit-mismatched feeds (e.g. Dukascopy OHLCV lots=26.8 vs .bi5/Swissquote real tick count=8,500):
+      //    NEVER drop unmatched levels (which previously left half the candle blank!). Instead, project
+      //    consistent density onto the uncovered price levels from the observed real tick levels.
+      let unmatchedScale = 0;
+      if (est.totalVolume > observedRealTotal && unmatchedEstVol > 0) {
+        const remainingGap = Math.max(0, est.totalVolume - observedRealTotal);
+        unmatchedScale = remainingGap / unmatchedEstVol;
+      } else if (observedRealTotal > 0 && unmatchedEstVol > 0) {
+        if (matchedEstVol > 1e-9) {
+          // Scale unmatched est rows using the exact observed-to-estimated ratio on covered rows (clamped conservatively)
+          unmatchedScale = Math.min(observedRealTotal / matchedEstVol, (observedRealTotal / Math.max(1, realByPrice.size)) / (unmatchedEstVol / unmatchedLevels.length) * 1.25);
+        } else {
+          const avgRealPerLevel = observedRealTotal / Math.max(1, realByPrice.size);
+          const avgEstPerUnmatched = unmatchedEstVol / unmatchedLevels.length;
+          unmatchedScale = avgEstPerUnmatched > 1e-9 ? (avgRealPerLevel * 0.75) / avgEstPerUnmatched : 1;
+        }
+      }
+
+      if (unmatchedScale > 0) {
         for (const lv of unmatchedLevels) {
           const bid = lv.bidVolume * unmatchedScale;
           const ask = lv.askVolume * unmatchedScale;
@@ -539,7 +586,7 @@ export class OrderflowEngine {
         if (!Number.isFinite(t.timestampMs) || !Number.isFinite(t.price)) continue;
         if (t.price < globalMin) globalMin = t.price;
         if (t.price > globalMax) globalMax = t.price;
-        const openMs = alignTimeframeBucketOpenMs(t.timestampMs, timeframe, tfMs);
+        const openMs = resolveOrderflowBucketOpenMs(t.timestampMs, meta, timeframe, tfMs);
         const ext = bucketExtents.get(openMs);
         if (!ext) {
           bucketExtents.set(openMs, { min: t.price, max: t.price });
@@ -575,7 +622,7 @@ export class OrderflowEngine {
 
     for (const t of ticks) {
       if (!Number.isFinite(t.timestampMs) || !Number.isFinite(t.price) || !Number.isFinite(t.qty)) continue;
-      const openMs = alignTimeframeBucketOpenMs(t.timestampMs, timeframe, tfMs);
+      const openMs = resolveOrderflowBucketOpenMs(t.timestampMs, meta, timeframe, tfMs);
       let bucket = byBucket.get(openMs);
       if (!bucket) {
         bucket = {
@@ -830,7 +877,7 @@ export class OrderflowEngine {
       const map = new Map<number, StoredCandle[]>();
       if (subs.length === 0 || tfMs <= 0) return map;
       for (const s of subs) {
-        const parentOpen = alignTimeframeBucketOpenMs(s.openTimeMs, timeframe, tfMs);
+        const parentOpen = resolveOrderflowBucketOpenMs(s.openTimeMs, meta, timeframe, tfMs);
         let arr = map.get(parentOpen);
         if (!arr) {
           arr = [];
@@ -1050,7 +1097,7 @@ export class OrderflowEngine {
       const map = new Map<number, StoredCandle[]>();
       if (subs.length === 0 || tfMs <= 0) return map;
       for (const sBar of subs) {
-        const parentOpen = alignTimeframeBucketOpenMs(sBar.openTimeMs, timeframe, tfMs);
+        const parentOpen = resolveOrderflowBucketOpenMs(sBar.openTimeMs, meta, timeframe, tfMs);
         let bucket = map.get(parentOpen);
         if (!bucket) {
           bucket = [];
@@ -1456,25 +1503,33 @@ export class OrderflowEngine {
     ]);
 
     // For Exness/Forex instruments, automatically hydrate recent Dukascopy Swiss ECN `.bi5` real ticks
-    // when local DuckDB ticks are sparse, so recent bars render true tick-level Footprint clusters!
+    // when local DuckDB ticks are sparse — strictly bounded to 2.5s / 6h so slow or 503 CDNs never stall Footprint!
     let effectiveTicks = tickRes.ticks;
     if (isExnessForex && this.fetchSwissEcnTicks && effectiveTicks.length < 25) {
       const nowSwissMs = Date.now();
       const swissCoolKey = `${meta.instrumentId}::${Math.floor(effectiveEndMs / 3_600_000)}`;
       if ((this.swissTickFetchCooldown.get(swissCoolKey) ?? 0) <= nowSwissMs) {
-        this.setBoundedCooldown(this.swissTickFetchCooldown, swissCoolKey, nowSwissMs + 60_000);
+        this.setBoundedCooldown(this.swissTickFetchCooldown, swissCoolKey, nowSwissMs + 180_000);
         try {
-          const swissStartMs = Math.max(effectiveStartMs ?? 0, effectiveEndMs - 18 * 3_600_000);
-          const fetchedSwiss = await this.fetchSwissEcnTicks({
-            instrumentId: meta.instrumentId,
-            symbol: meta.symbol,
-            startTimeMs: swissStartMs,
-            endTimeMs: effectiveEndMs,
-            maxHours: 18,
-          });
+          const swissStartMs = Math.max(effectiveStartMs ?? 0, effectiveEndMs - 6 * 3_600_000);
+          let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+          const fetchedSwiss = await Promise.race([
+            this.fetchSwissEcnTicks({
+              instrumentId: meta.instrumentId,
+              symbol: meta.symbol,
+              startTimeMs: swissStartMs,
+              endTimeMs: effectiveEndMs,
+              maxHours: 6,
+            }),
+            new Promise<readonly TimeSalesTick[]>((resolve) => {
+              timeoutHandle = setTimeout(() => resolve([]), 2_500);
+              timeoutHandle.unref?.();
+            }),
+          ]);
+          if (timeoutHandle) clearTimeout(timeoutHandle);
           if (fetchedSwiss.length > 0) {
             // Persist bulk historical .bi5 ticks directly into DuckDB (bypasses live crash-WAL & 25k buffer cap)
-            await this.storage.persistHistoricalTicksBulk(fetchedSwiss);
+            void this.storage.persistHistoricalTicksBulk(fetchedSwiss).catch(() => {});
             effectiveTicks = this.deduplicateAndSortTicks([...effectiveTicks, ...fetchedSwiss]);
           }
         } catch {
@@ -1507,24 +1562,57 @@ export class OrderflowEngine {
       let candleRes = initialCandleRes;
 
       const earliestStoredMs = candleRes.candles.length > 0 ? candleRes.candles[0].openTimeMs : 0;
+      const latestStoredMs =
+        candleRes.candles.length > 0 ? candleRes.candles[candleRes.candles.length - 1].openTimeMs : 0;
+      const isQueryNearLiveTail = !params.endTimeMs || params.endTimeMs >= Date.now() - tfMs * 2;
+      const expectedTailOpenMs = resolveOrderflowBucketOpenMs(effectiveEndMs, meta, params.timeframe, tfMs);
       const missingStartCoverage =
         typeof effectiveStartMs === 'number' &&
         effectiveStartMs > 0 &&
         (candleRes.candles.length === 0 || earliestStoredMs > effectiveStartMs + tfMs * 4);
+      const missingEndCoverage =
+        isQueryNearLiveTail &&
+        (latestStoredMs === 0 ||
+          latestStoredMs < expectedTailOpenMs ||
+          effectiveEndMs - latestStoredMs > Math.max(tfMs * 1.15, 60_000));
       const missingCountCoverage = candleRes.candles.length < limit * 0.85;
 
-      if (this.fetchSubCandles && (missingStartCoverage || missingCountCoverage)) {
+      if (this.fetchSubCandles && (missingStartCoverage || missingEndCoverage || missingCountCoverage)) {
         try {
-          const fetched = await this.fetchSubCandles({
-            instrumentId: meta.instrumentId,
-            symbol: meta.symbol,
-            timeframe: params.timeframe,
-            limit,
-            startTimeMs: effectiveStartMs,
-            endTimeMs: params.endTimeMs,
-          });
-          if (fetched.length > candleRes.candles.length) {
-            candleRes = { ...candleRes, candles: [...fetched] };
+          const isTailOnlyHydration =
+            missingEndCoverage && !missingStartCoverage && !missingCountCoverage && candleRes.candles.length > 0;
+          const fetchLimit = isTailOnlyHydration ? Math.min(limit, 12) : limit;
+          let fetchTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+          const fetched = await Promise.race([
+            this.fetchSubCandles({
+              instrumentId: meta.instrumentId,
+              symbol: meta.symbol,
+              timeframe: params.timeframe,
+              limit: fetchLimit,
+              startTimeMs: isTailOnlyHydration ? Math.max(0, latestStoredMs - tfMs * 2) : effectiveStartMs,
+              endTimeMs: params.endTimeMs,
+            }),
+            new Promise<readonly StoredCandle[]>((resolve) => {
+              fetchTimeoutHandle = setTimeout(() => resolve([]), 3_500);
+              fetchTimeoutHandle.unref?.();
+            }),
+          ]);
+          if (fetchTimeoutHandle) clearTimeout(fetchTimeoutHandle);
+          if (fetched.length > 0) {
+            // Merge by openTimeMs so a newer forming/tail candle (e.g. today's 1D bar) is NEVER discarded
+            // when `fetched.length <= candleRes.candles.length`!
+            const byOpen = new Map<number, StoredCandle>();
+            for (const c of candleRes.candles) byOpen.set(c.openTimeMs, c);
+            for (const c of fetched) {
+              const prev = byOpen.get(c.openTimeMs);
+              if (!prev || (c.updatedAtMs ?? 0) >= (prev.updatedAtMs ?? 0) || (c.isComplete && !prev.isComplete)) {
+                byOpen.set(c.openTimeMs, c);
+              }
+            }
+            const mergedCandles = Array.from(byOpen.values())
+              .sort((a, b) => a.openTimeMs - b.openTimeMs)
+              .slice(-limit);
+            candleRes = { ...candleRes, candles: mergedCandles };
             // On cold cache where initialCandleRes was sparse/empty, re-bin ticks onto the fetched canonical grid
             if (initialCandleRes.candles.length < 3 && effectiveTicks.length > 0) {
               const refreshedTick = this.computeCanonicalCandleTickSize(
@@ -1640,7 +1728,15 @@ export class OrderflowEngine {
               );
             }
             if (subFetchPromises.length > 0) {
-              await Promise.all(subFetchPromises);
+              let subTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+              await Promise.race([
+                Promise.all(subFetchPromises),
+                new Promise<void>((resolve) => {
+                  subTimeoutHandle = setTimeout(resolve, 2_500);
+                  subTimeoutHandle.unref?.();
+                }),
+              ]);
+              if (subTimeoutHandle) clearTimeout(subTimeoutHandle);
             }
           }
 
@@ -1769,7 +1865,15 @@ export class OrderflowEngine {
               );
             }
             if (subFetchPromises.length > 0) {
-              await Promise.all(subFetchPromises);
+              let subTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
+              await Promise.race([
+                Promise.all(subFetchPromises),
+                new Promise<void>((resolve) => {
+                  subTimeoutHandle = setTimeout(resolve, 2_500);
+                  subTimeoutHandle.unref?.();
+                }),
+              ]);
+              if (subTimeoutHandle) clearTimeout(subTimeoutHandle);
             }
           }
 

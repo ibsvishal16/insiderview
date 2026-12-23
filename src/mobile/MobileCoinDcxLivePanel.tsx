@@ -2153,12 +2153,19 @@ export const MobileCoinDcxLivePanel: React.FC<{
                         const parsedTp = tpDraft.trim() ? Number(tpDraft.trim()) : NaN;
                         const dir = pos.side === 'LONG' ? 1 : -1;
                         const isInrPos = String(pos.marginCurrency || '').toUpperCase() === 'INR';
-                        const fxMult = isInrPos && Number.isFinite(pos.settlementRate) && pos.settlementRate > 0 ? pos.settlementRate : 1;
-                        const ccySym = isInrPos ? '₹' : '$';
+                        const validPosRate =
+                          Number.isFinite(pos.settlementRate) && pos.settlementRate > 10
+                            ? pos.settlementRate
+                            : Number.isFinite(account?.usdtInrRate) && (account?.usdtInrRate ?? 0) > 10
+                              ? (account?.usdtInrRate as number)
+                              : 0;
+                        const hasInrRate = isInrPos && validPosRate > 10;
+                        const fxMult = hasInrRate ? validPosRate : 1;
+                        const ccySym = hasInrRate ? '₹' : '$';
                         const fmtProj = (val: number) => {
                           const norm = Math.abs(val) < 0.005 ? 0 : val;
                           const sign = norm > 0 ? '+' : norm < 0 ? '-' : '';
-                          return `${sign}${ccySym}${Math.abs(norm).toLocaleString(isInrPos ? 'en-IN' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+                          return `${sign}${ccySym}${Math.abs(norm).toLocaleString(hasInrRate ? 'en-IN' : 'en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
                         };
                         const slProj =
                           Number.isFinite(parsedSl) && parsedSl > 0 && pos.avgPrice > 0 && pos.quantity > 0

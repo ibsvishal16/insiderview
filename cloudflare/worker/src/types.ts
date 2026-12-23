@@ -94,6 +94,8 @@ export interface CloudOhlcCandle {
   low: number;
   close: number;
   volume: number;
+  buyVolume?: number;
+  sellVolume?: number;
   isComplete: boolean;
 }
 

@@ -15,6 +15,14 @@ import {
   openOAuthBrowserWindow,
 } from './oauth-browser';
 import { applySecurityPolicy, getPinnedWorkerOrigins } from './security';
+import {
+  fetchElectronEconomicNews,
+  type ElectronEconomicNewsEvent,
+} from './economic-news-feed';
+import {
+  fetchElectronCotReport,
+  type ElectronCotReportResponse,
+} from './cot-report-feed';
 
 export class IpcSecurityError extends Error {
   constructor(message: string) {
@@ -214,6 +222,35 @@ function validateTrustedCloudUrl(
   return parsed.origin;
 }
 
+const RESTRICTED_SETTINGS_EXACT_KEYS = new Set<string>([
+  'ai_config',
+  'saved_python_scripts',
+]);
+const RESTRICTED_SETTINGS_PREFIXES = [
+  'provider_',
+  'storage_',
+  'auth_',
+  'broker_',
+  'secret_',
+];
+
+function assertSafePublicSettingKey(rawKey: unknown): string {
+  const safeKey =
+    typeof rawKey === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(rawKey)
+      ? rawKey
+      : 'chart_settings';
+  const lower = safeKey.toLowerCase();
+  if (
+    RESTRICTED_SETTINGS_EXACT_KEYS.has(lower) ||
+    RESTRICTED_SETTINGS_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  ) {
+    throw new IpcSecurityError(
+      `Direct settings access to protected key '${safeKey}' is forbidden; use its dedicated IPC channel.`,
+    );
+  }
+  return safeKey;
+}
+
 /**
  * Registers strictly validated IPC handlers.
  * The permanent backend session token never leaves the Main Process.
@@ -223,8 +260,10 @@ export function registerIpcHandlers(
   supervisor: BackendSupervisor,
   orchestrator?: ShutdownOrchestrator,
   watchdog?: RuntimeHealthWatchdog,
+  sharedWindows?: Set<BrowserWindow>,
 ): void {
-  const appWindows = new Set<BrowserWindow>([mainWindow]);
+  const appWindows = sharedWindows ?? new Set<BrowserWindow>();
+  appWindows.add(mainWindow);
 
   function handleSecure<T>(
     channel: string,
@@ -784,11 +823,11 @@ export function registerIpcHandlers(
     ) => {
       const safeInstrumentId =
         typeof params?.instrumentId === 'string'
-          ? params.instrumentId.replace(/[^A-Za-z0-9:_-]/g, '').slice(0, 64)
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
           : undefined;
       const safeSymbol =
         typeof params?.symbol === 'string'
-          ? params.symbol.replace(/[^A-Za-z0-9:_-]/g, '').toUpperCase().slice(0, 64)
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
           : 'BTCUSDT';
       const safeTimeframe = sanitizeTimeframeParam(params?.timeframe, '1m');
       const safeLimit =
@@ -1331,114 +1370,89 @@ export function registerIpcHandlers(
   );
 
   let economicNewsCache: {
-    items: Array<{
-      id: string;
-      title: string;
-      shortTitle: string;
-      currency: string;
-      impact: 'high' | 'medium' | 'low';
-      timeMs: number;
-      forecast?: string;
-      previous?: string;
-      actual?: string;
-      source: 'LIVE_FEED';
-    }>;
+    items: ElectronEconomicNewsEvent[];
     source: 'LIVE_FEED' | 'UNAVAILABLE';
     updatedAtMs: number;
   } | null = null;
+  let economicNewsInflight: Promise<{
+    items: ElectronEconomicNewsEvent[];
+    source: 'LIVE_FEED' | 'UNAVAILABLE';
+    updatedAtMs: number;
+  }> | null = null;
 
   handleSecure(
     'scanner:economic-news',
     async (_event, params?: { refresh?: boolean }) => {
       const now = Date.now();
+      const cacheTtlMs =
+        economicNewsCache && economicNewsCache.items.length > 0 ? 15 * 60_000 : 20_000;
       if (
         !params?.refresh &&
         economicNewsCache &&
-        now - economicNewsCache.updatedAtMs < 15 * 60_000
+        now - economicNewsCache.updatedAtMs < cacheTtlMs
       ) {
         return economicNewsCache;
       }
-
-      const urls = [
-        'https://nfs.faireconomy.media/ff_calendar_thisweek.json',
-        'https://nfs.faireconomy.media/ff_calendar_nextweek.json',
-      ];
-      const collected: Array<{
-        id: string;
-        title: string;
-        shortTitle: string;
-        currency: string;
-        impact: 'high' | 'medium' | 'low';
-        timeMs: number;
-        forecast?: string;
-        previous?: string;
-        actual?: string;
-        source: 'LIVE_FEED';
-      }> = [];
-      const seen = new Set<string>();
-
-      for (const url of urls) {
-        try {
-          const ctrl = new AbortController();
-          const timer = setTimeout(() => ctrl.abort(), 5500);
-          const res = await fetch(url, {
-            signal: ctrl.signal,
-            headers: {
-              Accept: 'application/json',
-              'User-Agent': 'InsiderviewDesktop/0.2',
-            },
-          });
-          clearTimeout(timer);
-          if (!res.ok) continue;
-          const json = (await res.json()) as unknown;
-          if (!Array.isArray(json)) continue;
-          for (const raw of json) {
-            const row = raw as Record<string, unknown> | null;
-            if (!row || typeof row !== 'object') continue;
-            const title = typeof row.title === 'string' ? row.title.trim() : '';
-            const currency = typeof row.country === 'string' ? row.country.trim().toUpperCase() : '';
-            const dateStr = typeof row.date === 'string' ? row.date.trim() : '';
-            const rawImpact = typeof row.impact === 'string' ? row.impact.trim().toLowerCase() : '';
-            if (!title || !currency || !dateStr) continue;
-            const impact: 'high' | 'medium' | 'low' | null =
-              rawImpact === 'high'
-                ? 'high'
-                : rawImpact === 'medium'
-                  ? 'medium'
-                  : rawImpact === 'low'
-                    ? 'low'
-                    : null;
-            if (!impact) continue;
-            const timeMs = Date.parse(dateStr);
-            if (!Number.isFinite(timeMs)) continue;
-            const id = `ff-${currency}-${timeMs}-${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 28)}`;
-            if (seen.has(id)) continue;
-            seen.add(id);
-            collected.push({
-              id,
-              title,
-              shortTitle: title.length <= 16 ? title : `${title.slice(0, 15).trim()}…`,
-              currency,
-              impact,
-              timeMs,
-              forecast: typeof row.forecast === 'string' && row.forecast.trim() ? row.forecast.trim() : undefined,
-              previous: typeof row.previous === 'string' && row.previous.trim() ? row.previous.trim() : undefined,
-              actual: typeof row.actual === 'string' && row.actual.trim() ? row.actual.trim() : undefined,
-              source: 'LIVE_FEED',
-            });
-          }
-        } catch {
-          // Non-fatal: fallback schedule remains active in renderer
-        }
+      if (!params?.refresh && economicNewsInflight) {
+        return economicNewsInflight;
       }
 
-      collected.sort((a, b) => a.timeMs - b.timeMs);
-      economicNewsCache = {
-        items: collected,
-        source: collected.length > 0 ? 'LIVE_FEED' : 'UNAVAILABLE',
-        updatedAtMs: Date.now(),
-      };
-      return economicNewsCache;
+      const req = (async () => {
+        const collected = await fetchElectronEconomicNews();
+        const next = {
+          items: collected,
+          source: collected.length > 0 ? ('LIVE_FEED' as const) : ('UNAVAILABLE' as const),
+          updatedAtMs: Date.now(),
+        };
+        economicNewsCache = next;
+        return next;
+      })();
+
+      economicNewsInflight = req;
+      try {
+        return await req;
+      } finally {
+        if (economicNewsInflight === req) {
+          economicNewsInflight = null;
+        }
+      }
+    },
+  );
+
+  let cotReportCache: ElectronCotReportResponse | null = null;
+  let cotReportInflight: Promise<ElectronCotReportResponse> | null = null;
+
+  handleSecure(
+    'scanner:cot-report',
+    async (_event, params?: { refresh?: boolean }) => {
+      const now = Date.now();
+      const cacheTtlMs =
+        cotReportCache && cotReportCache.markets.length > 0 ? 60 * 60_000 : 20_000;
+      if (
+        !params?.refresh &&
+        cotReportCache &&
+        now - cotReportCache.updatedAtMs < cacheTtlMs
+      ) {
+        return cotReportCache;
+      }
+      if (!params?.refresh && cotReportInflight) {
+        return cotReportInflight;
+      }
+
+      const req = (async () => {
+        const next = await fetchElectronCotReport();
+        cotReportCache = next;
+        return next;
+      })();
+
+      cotReportInflight = req;
+      try {
+        return await req;
+      } finally {
+        if (cotReportInflight === req) {
+          cotReportInflight = null;
+        }
+      }
     },
   );
 
@@ -1493,20 +1507,14 @@ export function registerIpcHandlers(
   });
 
   handleSecure('settings:get', async (_event, key: string) => {
-    const safeKey =
-      typeof key === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(key)
-        ? key
-        : 'chart_settings';
+    const safeKey = assertSafePublicSettingKey(key);
     return await supervisor.getSetting(safeKey);
   });
 
   handleSecure(
     'settings:set',
     async (_event, params: { key: string; value: Record<string, unknown> }) => {
-      const safeKey =
-        typeof params?.key === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(params.key)
-          ? params.key
-          : 'chart_settings';
+      const safeKey = assertSafePublicSettingKey(params?.key);
       const safeValue =
         params?.value && typeof params.value === 'object' && !Array.isArray(params.value)
           ? params.value
@@ -1775,6 +1783,7 @@ export function registerIpcHandlers(
         const res = await fetch(parsed.toString(), {
           method,
           headers: cleanHeaders,
+          redirect: 'error',
           ...(hasBody ? { body: params.body } : {}),
           signal: controller.signal,
         });
@@ -2096,6 +2105,9 @@ export function registerIpcHandlers(
   const runAutoGithubCheck = async () => {
     const cur = updater.getState();
     if (!cur.githubRepo || cur.autoCheckGithub === false) return;
+    if (cur.status === 'downloading' || cur.status === 'installing' || cur.status === 'checking') {
+      return;
+    }
     const next = await updater.checkGithubUpdates();
     broadcastUpdaterState(next);
   };

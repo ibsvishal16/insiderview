@@ -120,8 +120,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   lockPriceScale: false,
   invertPriceScale: false,
   priceScaleMode: 'regular',
-  scaleMarginTop: 0.10,
-  scaleMarginBottom: 0.08,
+  scaleMarginTop: 0.12,
+  scaleMarginBottom: 0.10,
   timeScaleVisible: true,
   showDateLabels: true,
   showTimeLabels: true,
@@ -251,7 +251,7 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   economicNewsHidden: false,
   economicNewsImpactFilter: 'high',
   economicNewsCurrencyScope: 'auto',
-  economicNewsShowVerticalLines: true,
+  economicNewsShowVerticalLines: false,
   economicNewsShowCountdown: true,
   economicNewsShowPast: true,
   eventsShowEarnings: false,
@@ -261,6 +261,14 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   eventsMarkersVisible: true,
   eventsLabelsVisible: false,
   eventsColor: '#2962FF',
+
+  // COT (Commitments of Traders) Chart Indicator Sub-Pane
+  showCotSubPane: false,
+  cotSubPaneHidden: false,
+  cotReportMode: 'legacy',
+  cotDisplayMetric: 'net',
+  cotLookbackWeeks: 52,
+  cotSubPaneHeight: 156,
 });
 
 const HEX_COLOR_REGEX = /^#([0-9A-Fa-f]{6})$/;
@@ -395,6 +403,8 @@ const BOOLEAN_KEYS: ReadonlyArray<keyof ChartSettings> = [
   'eventsShowOther',
   'eventsMarkersVisible',
   'eventsLabelsVisible',
+  'showCotSubPane',
+  'cotSubPaneHidden',
 ];
 
 const HEX_COLOR_KEYS: ReadonlyArray<keyof ChartSettings> = [
@@ -643,7 +653,8 @@ export function sanitizeChartSettings(
   }
   if (
     partial.economicNewsImpactFilter === 'high' ||
-    partial.economicNewsImpactFilter === 'high_medium'
+    partial.economicNewsImpactFilter === 'high_medium' ||
+    partial.economicNewsImpactFilter === 'all'
   ) {
     next.economicNewsImpactFilter = partial.economicNewsImpactFilter;
   }
@@ -653,6 +664,22 @@ export function sanitizeChartSettings(
   ) {
     next.economicNewsCurrencyScope = partial.economicNewsCurrencyScope;
   }
+  if (partial.cotReportMode === 'legacy' || partial.cotReportMode === 'institutional') {
+    next.cotReportMode = partial.cotReportMode;
+  }
+  if (partial.cotDisplayMetric === 'net' || partial.cotDisplayMetric === 'cot_index') {
+    next.cotDisplayMetric = partial.cotDisplayMetric;
+  }
+  if (
+    partial.cotLookbackWeeks === 26 ||
+    partial.cotLookbackWeeks === 52 ||
+    partial.cotLookbackWeeks === 156
+  ) {
+    next.cotLookbackWeeks = partial.cotLookbackWeeks;
+  }
+  if (typeof partial.cotSubPaneHeight === 'number' && Number.isFinite(partial.cotSubPaneHeight)) {
+    next.cotSubPaneHeight = Math.max(108, Math.min(280, Math.round(partial.cotSubPaneHeight)));
+  }
 
   if (typeof partial.scaleMarginTop === 'number' && Number.isFinite(partial.scaleMarginTop)) {
     next.scaleMarginTop = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginTop.toFixed(2))));
@@ -660,16 +687,17 @@ export function sanitizeChartSettings(
   if (typeof partial.scaleMarginBottom === 'number' && Number.isFinite(partial.scaleMarginBottom)) {
     next.scaleMarginBottom = Math.max(0.01, Math.min(0.35, Number(partial.scaleMarginBottom.toFixed(2))));
   }
-  // Auto-upgrade untouched legacy default margins to exact TradingView default proportions (0.10 / 0.08)
+  // Auto-upgrade untouched legacy default margins to exact TradingView vertical height proportions (0.12 / 0.10)
   if (
     ((partial.scaleMarginTop === 0.06 && partial.scaleMarginBottom === 0.04) ||
+      (partial.scaleMarginTop === 0.1 && partial.scaleMarginBottom === 0.08) ||
       (partial.scaleMarginTop === 0.16 && partial.scaleMarginBottom === 0.18) ||
       (partial.scaleMarginTop === 0.2 && partial.scaleMarginBottom === 0.2)) &&
-    base.scaleMarginTop === 0.10 &&
-    base.scaleMarginBottom === 0.08
+    base.scaleMarginTop === 0.12 &&
+    base.scaleMarginBottom === 0.10
   ) {
-    next.scaleMarginTop = 0.10;
-    next.scaleMarginBottom = 0.08;
+    next.scaleMarginTop = 0.12;
+    next.scaleMarginBottom = 0.10;
   }
   if (typeof partial.scaleTextSize === 'number' && Number.isFinite(partial.scaleTextSize)) {
     next.scaleTextSize = Math.max(9, Math.min(18, Math.round(partial.scaleTextSize)));

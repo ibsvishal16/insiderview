@@ -21,7 +21,10 @@ import {
   type CloudSyncState,
 } from '../../services/cloudSyncClient';
 import { sanitizeChartSettings } from '../../chart-engine/chart-settings';
-import { sanitizeIndicatorTemplates } from '../../store/sanitizers';
+import {
+  sanitizeIndicatorTemplates,
+  sanitizeVolumeBubbleSettings,
+} from '../../store/sanitizers';
 import { persistIndicatorTemplates } from '../../store/storageHelpers';
 import {
   PAPER_ACCOUNT_IDS,
@@ -170,6 +173,7 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
     st.chartOverlaysUpdatedAtMs > 1
       ? {
           overlays: extractSyncableChartOverlays(st.chartSettings),
+          volumeBubbles: st.volumeBubbleSettings,
           updatedAtMs: st.chartOverlaysUpdatedAtMs,
         }
       : undefined;
@@ -258,13 +262,22 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
         typeof remoteOverlays.updatedAtMs === 'number' &&
         remoteOverlays.updatedAtMs > 0 &&
         remoteOverlays.updatedAtMs > prev.chartOverlaysUpdatedAtMs &&
-        Object.keys(remoteOverlays.overlays || {}).length > 0,
+        (Object.keys(remoteOverlays.overlays || {}).length > 0 || Boolean(remoteOverlays.volumeBubbles)),
     );
     const nextChartSettings = shouldApplyOverlays && remoteOverlays
       ? sanitizeChartSettings(remoteOverlays.overlays, prev.chartSettings)
       : prev.chartSettings;
+    const nextVolumeBubbles =
+      shouldApplyOverlays && remoteOverlays?.volumeBubbles
+        ? sanitizeVolumeBubbleSettings({
+            ...prev.volumeBubbleSettings,
+            ...remoteOverlays.volumeBubbles,
+          })
+        : prev.volumeBubbleSettings;
     const overlaysActuallyChanged =
-      shouldApplyOverlays && JSON.stringify(prev.chartSettings) !== JSON.stringify(nextChartSettings);
+      shouldApplyOverlays &&
+      (JSON.stringify(prev.chartSettings) !== JSON.stringify(nextChartSettings) ||
+        JSON.stringify(prev.volumeBubbleSettings) !== JSON.stringify(nextVolumeBubbles));
 
     if (
       !drawingsChanged &&
@@ -402,6 +415,7 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       ...(overlaysActuallyChanged && remoteOverlays
         ? {
             chartSettings: nextChartSettings,
+            volumeBubbleSettings: nextVolumeBubbles,
             chartOverlaysUpdatedAtMs: remoteOverlays.updatedAtMs,
           }
         : {}),

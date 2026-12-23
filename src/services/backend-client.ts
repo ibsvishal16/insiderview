@@ -2682,10 +2682,12 @@ export class BackendCommunicationClient {
     refresh?: boolean;
   }): Promise<import('../chart-engine/economic-news').EconomicNewsFeedResponse> {
     const refresh = Boolean(params?.refresh);
+    const cacheTtlMs =
+      this.economicNewsCache && this.economicNewsCache.items.length > 0 ? 10 * 60_000 : 20_000;
     if (
       !refresh &&
       this.economicNewsCache &&
-      Date.now() - this.economicNewsCache.updatedAtMs < 10 * 60_000
+      Date.now() - this.economicNewsCache.updatedAtMs < cacheTtlMs
     ) {
       return this.economicNewsCache;
     }
@@ -2720,6 +2722,58 @@ export class BackendCommunicationClient {
     } finally {
       if (this.economicNewsInflight === req) {
         this.economicNewsInflight = null;
+      }
+    }
+  }
+
+  private cotReportCache: import('../chart-engine/cot-report').CotReportFeedResponse | null = null;
+  private cotReportInflight: Promise<import('../chart-engine/cot-report').CotReportFeedResponse> | null = null;
+
+  public async fetchCotReport(params?: {
+    refresh?: boolean;
+  }): Promise<import('../chart-engine/cot-report').CotReportFeedResponse> {
+    const refresh = Boolean(params?.refresh);
+    const cacheTtlMs =
+      this.cotReportCache && this.cotReportCache.markets.length > 0 ? 30 * 60_000 : 20_000;
+    if (
+      !refresh &&
+      this.cotReportCache &&
+      Date.now() - this.cotReportCache.updatedAtMs < cacheTtlMs
+    ) {
+      return this.cotReportCache;
+    }
+    if (!refresh && this.cotReportInflight) {
+      return this.cotReportInflight;
+    }
+
+    const req = (async (): Promise<import('../chart-engine/cot-report').CotReportFeedResponse> => {
+      try {
+        if (window.insiderview?.scanner?.cotReport) {
+          const res = await window.insiderview.scanner.cotReport({ refresh });
+          if (res && Array.isArray(res.markets)) {
+            this.cotReportCache = res;
+            return res;
+          }
+        }
+      } catch {
+        // Non-fatal: returns unavailable state with 20s retry cooldown
+      }
+      const fallback: import('../chart-engine/cot-report').CotReportFeedResponse = {
+        markets: [],
+        latestReportDate: null,
+        source: 'UNAVAILABLE',
+        updatedAtMs: Date.now(),
+      };
+      this.cotReportCache = fallback;
+      return fallback;
+    })();
+
+    this.cotReportInflight = req;
+    try {
+      return await req;
+    } finally {
+      if (this.cotReportInflight === req) {
+        this.cotReportInflight = null;
       }
     }
   }
@@ -3533,6 +3587,9 @@ export class BackendCommunicationClient {
 
     try {
       if (window.insiderview?.scripts?.run) {
+        if ((this as { _pythonSidecarUnavailable?: boolean })._pythonSidecarUnavailable) {
+          return await runLocally();
+        }
         const raw = await window.insiderview.scripts.run(payload);
         const statusStr = String((raw as { status?: string } | null)?.status || '').toUpperCase();
         const isZeroServerDisabled =
@@ -3555,6 +3612,7 @@ export class BackendCommunicationClient {
             backtest: raw?.backtest ?? null,
           };
         }
+        (this as { _pythonSidecarUnavailable?: boolean })._pythonSidecarUnavailable = true;
         return await runLocally();
       }
       const res = await fetch(`${this.getBaseApiUrl()}/scripts/run`, {

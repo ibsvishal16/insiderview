@@ -132,12 +132,28 @@ export async function ingestTelemetryBatch(
     const appVersion = sanitizeTelemetryString(ev?.appVersion || diag?.versionName || 'unknown', 32) || 'unknown';
     const message = sanitizeTelemetryString(ev?.message || kind, 400) || kind;
     const stack = ev?.stack ? sanitizeTelemetryString(ev.stack, 900) : null;
-    const mergedMetrics = {
-      ...(ev?.metrics && typeof ev.metrics === 'object' ? ev.metrics : {}),
-      ...(diag?.sdkInt !== undefined ? { sdkInt: diag.sdkInt } : {}),
-      ...(diag?.model ? { model: sanitizeTelemetryString(diag.model, 48) } : {}),
+    const safeMetrics: Record<string, string | number | boolean> = {};
+    if (ev?.metrics && typeof ev.metrics === 'object') {
+      for (const [mk, mv] of Object.entries(ev.metrics)) {
+        if (typeof mv === 'number' && Number.isFinite(mv)) safeMetrics[mk] = mv;
+        else if (typeof mv === 'boolean') safeMetrics[mk] = mv;
+        else if (typeof mv === 'string') safeMetrics[mk] = sanitizeTelemetryString(mv, 80);
+      }
+    }
+    const mergedMetrics: Record<string, string | number | boolean> = {
+      ...safeMetrics,
+      ...(typeof diag?.sdkInt === 'number' && Number.isFinite(diag.sdkInt) ? { sdkInt: diag.sdkInt } : {}),
+      ...(typeof diag?.model === 'string' && diag.model ? { model: sanitizeTelemetryString(diag.model, 48) } : {}),
     };
-    const metricsJson = JSON.stringify(mergedMetrics).slice(0, 600);
+    const rawMetricsJson = JSON.stringify(mergedMetrics);
+    const metricsJson =
+      rawMetricsJson.length <= 600
+        ? rawMetricsJson
+        : JSON.stringify({
+            truncated: true,
+            ...(typeof mergedMetrics.ttidMs === 'number' ? { ttidMs: mergedMetrics.ttidMs } : {}),
+            ...(typeof mergedMetrics.sdkInt === 'number' ? { sdkInt: mergedMetrics.sdkInt } : {}),
+          });
     const createdAtMs =
       typeof ev?.tsMs === 'number' && Number.isFinite(ev.tsMs) && Math.abs(nowMs - ev.tsMs) < 7 * 86_400_000
         ? Math.floor(ev.tsMs)

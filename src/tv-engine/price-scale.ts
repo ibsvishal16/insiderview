@@ -84,16 +84,16 @@ export class PriceScaleModel implements IPriceScaleApi {
       entireTextOnly: initial.entireTextOnly ?? true,
       ticksVisible: initial.ticksVisible ?? false,
       minimumWidth: initial.minimumWidth ?? 68,
-      tickMarkDensity: initial.tickMarkDensity ?? 2.2,
+      tickMarkDensity: initial.tickMarkDensity ?? 4.2,
       labelAlign: initial.labelAlign ?? 'inner',
       compactPadding: initial.compactPadding ?? false,
       scaleMargins: (() => {
         let top = Number.isFinite(initial.scaleMargins?.top)
           ? Math.max(0, Math.min(0.95, initial.scaleMargins!.top))
-          : 0.1;
+          : 0.12;
         let bottom = Number.isFinite(initial.scaleMargins?.bottom)
           ? Math.max(0, Math.min(0.95, initial.scaleMargins!.bottom))
-          : 0.08;
+          : 0.10;
         if (top + bottom > 0.95) {
           const k = 0.95 / (top + bottom);
           top *= k;
@@ -393,8 +393,8 @@ export class PriceScaleModel implements IPriceScaleApi {
   public computeTickMarks(fontSize = 11): PriceTickMark[] {
     if (!this.hasRange || this.paneHeight < 24) return [];
 
-    const minPxSpacing = Math.max(26, fontSize * Math.max(1.8, this.opts.tickMarkDensity * 1.4));
-    const targetTicks = Math.max(2, Math.min(20, Math.floor(this.paneHeight / minPxSpacing)));
+    const minPxSpacing = Math.max(52, fontSize * Math.max(4.2, this.opts.tickMarkDensity * 1.5));
+    const targetTicks = Math.max(2, Math.min(14, Math.floor(this.paneHeight / minPxSpacing)));
 
     if (this.isEffectiveLogMode()) {
       const safeMin = Math.max(LOG_MIN_EPSILON, this.minPrice);

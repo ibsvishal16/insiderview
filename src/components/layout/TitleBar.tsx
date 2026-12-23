@@ -128,6 +128,10 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
         q.set('view', 'scanner');
       } else if (tab.tabType === 'journal') {
         q.set('view', 'journal');
+      } else if (tab.tabType === 'calendar') {
+        q.set('view', 'calendar');
+      } else if (tab.tabType === 'cot') {
+        q.set('view', 'cot');
       }
       if (windowLinkGroup) q.set('linkGroup', windowLinkGroup);
       q.set('popout', '1');
@@ -438,6 +442,12 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
         }
       } else if (incomingTab.tabType === 'scanner') {
         useAppStore.setState({ activeWorkspace: 'scanner' });
+      } else if (incomingTab.tabType === 'journal') {
+        useAppStore.setState({ activeWorkspace: 'journal' });
+      } else if (incomingTab.tabType === 'calendar') {
+        useAppStore.setState({ activeWorkspace: 'calendar' });
+      } else if (incomingTab.tabType === 'cot') {
+        useAppStore.setState({ activeWorkspace: 'cot' });
       } else {
         useAppStore.setState({ activeWorkspace: 'chart' });
       }
@@ -544,6 +554,8 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
               const isOptionChainTab = tab.tabType === 'option-chain';
               const isScannerTab = tab.tabType === 'scanner';
               const isJournalTab = tab.tabType === 'journal';
+              const isCalendarTab = tab.tabType === 'calendar';
+              const isCotTab = tab.tabType === 'cot';
               const isDraggingThis = tab.id === draggedTabId;
               const isOverThis = dragOverIndex === idx;
               const overClass = isOverThis ? (dragOverPos === 'left' ? 'drag-over-left' : 'drag-over-right') : '';
@@ -554,7 +566,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                   role="tab"
                   aria-selected={isActive}
                   data-testid={`chart-tab-${tab.id}`}
-                  className={`titlebar-tab-item ${isActive ? 'active' : ''} ${isOptionChainTab ? 'option-chain-tab' : ''} ${isScannerTab ? 'scanner-tab' : ''} ${isJournalTab ? 'journal-tab' : ''} ${isDraggingThis ? 'is-dragging' : ''} ${overClass}`}
+                  className={`titlebar-tab-item ${isActive ? 'active' : ''} ${isOptionChainTab ? 'option-chain-tab' : ''} ${isScannerTab ? 'scanner-tab' : ''} ${isJournalTab ? 'journal-tab' : ''} ${isCalendarTab ? 'calendar-tab' : ''} ${isCotTab ? 'cot-tab' : ''} ${isDraggingThis ? 'is-dragging' : ''} ${overClass}`}
                   draggable={true}
                   onDragStart={(e) => handleDragStart(e, tab)}
                   onDrag={(e) => handleDrag(e)}
@@ -569,7 +581,11 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                         ? `${tab.title || 'Scanner'} (Drag to reorder or drag outside to pop out)`
                         : isJournalTab
                           ? `${tab.title || 'Trading Journal'} (Drag to reorder or drag outside to pop out)`
-                          : `${tab.symbol} · ${tab.timeframe} (Drag to reorder or drag outside to pop out)`
+                          : isCalendarTab
+                            ? `${tab.title || 'Economic Calendar'} (Drag to reorder or drag outside to pop out)`
+                            : isCotTab
+                              ? `${tab.title || 'COT Report'} (Drag to reorder or drag outside to pop out)`
+                              : `${tab.symbol} · ${tab.timeframe} (Drag to reorder or drag outside to pop out)`
                   }
                 >
                   {isOptionChainTab ? (
@@ -593,6 +609,26 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
                       }}
                     >
                       JRN
+                    </span>
+                  ) : isCalendarTab ? (
+                    <span
+                      className="titlebar-tab-badge-opt"
+                      style={{
+                        background: 'rgba(242, 54, 69, 0.16)',
+                        color: '#F23645',
+                      }}
+                    >
+                      CAL
+                    </span>
+                  ) : isCotTab ? (
+                    <span
+                      className="titlebar-tab-badge-opt"
+                      style={{
+                        background: 'rgba(41, 98, 255, 0.18)',
+                        color: '#3B82F6',
+                      }}
+                    >
+                      COT
                     </span>
                   ) : (
                     <span className="titlebar-tab-dot" aria-hidden="true" />

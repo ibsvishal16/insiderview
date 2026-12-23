@@ -1,8 +1,9 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { shell, type BrowserWindow } from 'electron';
 import { logDesktopEvent } from './logger';
+import { getPinnedWorkerOrigins } from './security';
 
 const CHROMIUM_BROWSER_EXES = new Set([
   'msedge.exe',
@@ -26,21 +27,23 @@ interface TrackedOAuthBrowserSession {
   openedAtMs: number;
   hwnd: string | null;
   pendingCapture: Promise<string | null> | null;
+  launchChild?: ChildProcess | null;
 }
 
 let activeOAuthBrowserSession: TrackedOAuthBrowserSession | null = null;
 
 /**
- * Validates that a URL is an allowed HTTPS OAuth endpoint (Google Accounts or Cloudflare Worker).
+ * Validates that a URL is an allowed HTTPS OAuth endpoint (Google Accounts or pinned Insiderview Worker).
  */
 export function isAllowedOAuthUrl(rawUrl: string): URL | null {
   try {
     const parsed = new URL(String(rawUrl || '').trim());
-    const isGoogleAuth =
-      parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com';
-    const isWorkerAuth =
-      parsed.protocol === 'https:' && parsed.hostname.endsWith('.workers.dev');
-    if (isGoogleAuth || isWorkerAuth) {
+    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+      return null;
+    }
+    const isGoogleAuth = parsed.hostname === 'accounts.google.com';
+    const isPinnedWorker = getPinnedWorkerOrigins().includes(parsed.origin);
+    if (isGoogleAuth || isPinnedWorker) {
       return parsed;
     }
   } catch {
@@ -55,7 +58,10 @@ export function isAllowedOAuthUrl(rawUrl: string): URL | null {
  */
 export function shouldUseDedicatedAppPopup(parsed: URL): boolean {
   if (parsed.hostname === 'accounts.google.com') return true;
-  if (parsed.hostname.endsWith('.workers.dev') && parsed.pathname.startsWith('/api/auth/google')) {
+  if (
+    getPinnedWorkerOrigins().includes(parsed.origin) &&
+    parsed.pathname.startsWith('/api/auth/google')
+  ) {
     return true;
   }
   return false;
@@ -369,11 +375,22 @@ function launchDedicatedChromiumAppPopup(
       };
     });
 
+    // Terminate any lingering PowerShell helper from a previous OAuth launch attempt
+    if (activeOAuthBrowserSession?.launchChild) {
+      try {
+        activeOAuthBrowserSession.launchChild.kill();
+      } catch {
+        // ignore
+      }
+      activeOAuthBrowserSession.launchChild = null;
+    }
+
     const session: TrackedOAuthBrowserSession = {
       processName: browser.processName,
       openedAtMs: Date.now(),
       hwnd: null,
       pendingCapture,
+      launchChild: null,
     };
     activeOAuthBrowserSession = session;
 
@@ -398,14 +415,24 @@ function launchDedicatedChromiumAppPopup(
           },
         },
       );
+      session.launchChild = child;
 
       let stdoutBuf = '';
       const launchTimer = setTimeout(() => {
-        // Fallback so UI never stalls waiting on PowerShell startup + C# compilation
+        // Fallback so UI never stalls waiting on PowerShell startup + C# compilation;
+        // terminate PowerShell immediately so it cannot spawn a duplicate popup after fallback runs.
         if (!launchResolved) {
+          try {
+            child.kill();
+          } catch {
+            // ignore
+          }
+          if (session.launchChild === child) session.launchChild = null;
+          resolveCapture(null);
           finishLaunch(false);
         }
       }, 7500);
+      launchTimer.unref?.();
 
       const hardKillTimer = setTimeout(() => {
         try {
@@ -413,8 +440,10 @@ function launchDedicatedChromiumAppPopup(
         } catch {
           // ignore
         }
+        if (session.launchChild === child) session.launchChild = null;
         resolveCapture(null);
       }, 13000);
+      hardKillTimer.unref?.();
 
       child.stdout?.on('data', (chunk: Buffer | string) => {
         stdoutBuf += chunk.toString();
@@ -438,6 +467,7 @@ function launchDedicatedChromiumAppPopup(
       child.on('error', () => {
         clearTimeout(launchTimer);
         clearTimeout(hardKillTimer);
+        if (session.launchChild === child) session.launchChild = null;
         finishLaunch(false);
         resolveCapture(null);
       });
@@ -445,6 +475,7 @@ function launchDedicatedChromiumAppPopup(
       child.on('close', () => {
         clearTimeout(launchTimer);
         clearTimeout(hardKillTimer);
+        if (session.launchChild === child) session.launchChild = null;
         if (stdoutBuf.trim().startsWith('HWND:')) {
           const hwnd = stdoutBuf.trim().slice('HWND:'.length).trim();
           if (/^\d+$/.test(hwnd) && hwnd !== '0') {
@@ -555,6 +586,7 @@ export async function closeTrackedOAuthBrowserWindow(): Promise<void> {
         }
         resolve();
       }, 9500);
+      timer.unref?.();
       child.on('error', () => {
         clearTimeout(timer);
         resolve();
@@ -587,7 +619,7 @@ export function focusDesktopWindow(win: BrowserWindow | null | undefined): void 
     }
     win.focus?.();
     if (!wasAlwaysOnTop && typeof win.setAlwaysOnTop === 'function') {
-      setTimeout(() => {
+      const resetTopTimer = setTimeout(() => {
         try {
           if (typeof win.isDestroyed !== 'function' || !win.isDestroyed()) {
             win.setAlwaysOnTop(false);
@@ -596,6 +628,7 @@ export function focusDesktopWindow(win: BrowserWindow | null | undefined): void 
           // ignore
         }
       }, 150);
+      resetTopTimer.unref?.();
     }
   } catch {
     // Non-fatal in headless / test environments

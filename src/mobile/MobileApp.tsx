@@ -8,7 +8,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Fingerprint, ShieldCheck, X } from 'lucide-react';
+import { Download, Fingerprint, Share2, ShieldCheck, X } from 'lucide-react';
 import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
 import {
@@ -17,7 +17,11 @@ import {
   type ChartDrawingObject,
   type DrawingToolTemplate,
 } from '../chart-engine/drawing-tools';
-import { sanitizeDrawingStyleSettings, sanitizeIndicatorTemplates } from '../store/sanitizers';
+import {
+  sanitizeDrawingStyleSettings,
+  sanitizeIndicatorTemplates,
+  sanitizeVolumeBubbleSettings,
+} from '../store/sanitizers';
 import {
   DEFAULT_CLOUD_SYNC_URL,
   extractSyncableChartOverlays,
@@ -46,21 +50,23 @@ import {
   sanitizeMobileCustomTimeframes,
 } from './mobileTimeframeAlign';
 import type { TimeframeUnit } from '../utils/timeframe';
-import type {
-  AlertSoundType,
-  AlertSourceKind,
-  CanonicalCandle,
-  ChartSettings,
-  ChartType,
-  CrosshairLegendData,
-  IndicatorConfig,
-  IndicatorTemplate,
-  IndicatorTemplateOverlaySnapshot,
-  PriceAlertCondition,
-  PriceAlertItem,
-  PriceAlertTriggerMode,
-  Timeframe,
-  UserWatchlistCollection,
+import {
+  DEFAULT_VOLUME_BUBBLE_SETTINGS,
+  type AlertSoundType,
+  type AlertSourceKind,
+  type CanonicalCandle,
+  type ChartSettings,
+  type ChartType,
+  type CrosshairLegendData,
+  type IndicatorConfig,
+  type IndicatorTemplate,
+  type IndicatorTemplateOverlaySnapshot,
+  type InstitutionalVolumeBubbleSettings,
+  type PriceAlertCondition,
+  type PriceAlertItem,
+  type PriceAlertTriggerMode,
+  type Timeframe,
+  type UserWatchlistCollection,
 } from '../types/market';
 import {
   MOBILE_DEFAULT_SYMBOLS,
@@ -173,6 +179,7 @@ import {
   runMobileGoogleOAuthFlow,
   setMobileLandscapeFullscreen,
   setNativeScreenPrivacy,
+  saveMobileChartToGallery,
   shareMobileChartSnapshot,
   showMobileAlertNotification,
   supportsNativeInAppApkUpdate,
@@ -182,7 +189,10 @@ import {
   type NativeBiometricStatus,
   type NativeDeviceIntegrityStatus,
 } from './mobileNativeBridge';
-import { captureMobileChartWithLevelsSnapshot } from './mobileChartSnapshot';
+import {
+  captureMobileChartWithLevelsSnapshot,
+  type MobileChartSnapshotResult,
+} from './mobileChartSnapshot';
 import {
   checkForMobileAppUpdate,
   resolveExpectedApkSha256,
@@ -250,6 +260,11 @@ const LazyMobileOrderflowOverlay = lazy(() =>
 const LazyMobileChartExtrasOverlay = lazy(() =>
   import('./MobileChartExtrasOverlay').then((m) => ({
     default: m.MobileChartExtrasOverlay,
+  })),
+);
+const LazyMobileVolumeBubbleOverlay = lazy(() =>
+  import('./MobileVolumeBubbleOverlay').then((m) => ({
+    default: m.MobileVolumeBubbleOverlay,
   })),
 );
 const LazyMobileOptionChainScreen = lazy(() =>
@@ -414,6 +429,8 @@ export const MobileApp: React.FC = () => {
   const [timeframeDropdownOpen, setTimeframeDropdownOpen] = useState(false);
   const [sharingChart, setSharingChart] = useState(false);
   const sharingChartRef = useRef(false);
+  const [chartShareSheet, setChartShareSheet] = useState<MobileChartSnapshotResult | null>(null);
+  const [chartShareActionBusy, setChartShareActionBusy] = useState<'gallery' | 'share' | null>(null);
   const [chartTypeDropdownOpen, setChartTypeDropdownOpen] = useState(false);
   const [indicatorsDropdownOpen, setIndicatorsDropdownOpen] = useState(false);
   const [indicatorCatFilter, setIndicatorCatFilter] = useState<
@@ -448,6 +465,11 @@ export const MobileApp: React.FC = () => {
   const [chartSettings, setChartSettings] = useState<ChartSettings>(initial.chartSettings);
   const chartSettingsRef = useRef<ChartSettings>(chartSettings);
   chartSettingsRef.current = chartSettings;
+  const [volumeBubbleSettings, setVolumeBubbleSettings] = useState<InstitutionalVolumeBubbleSettings>(
+    initial.volumeBubbleSettings,
+  );
+  const volumeBubbleSettingsRef = useRef<InstitutionalVolumeBubbleSettings>(volumeBubbleSettings);
+  volumeBubbleSettingsRef.current = volumeBubbleSettings;
   const chartOverlaysUpdatedAtRef = useRef<number>(initial.chartOverlaysUpdatedAtMs ?? 0);
   const [chartOverlaysVersion, setChartOverlaysVersion] = useState<number>(0);
 
@@ -458,6 +480,33 @@ export const MobileApp: React.FC = () => {
         chartOverlaysUpdatedAtRef.current = Date.now();
         setChartOverlaysVersion((v) => v + 1);
       }
+      return next;
+    });
+  }, []);
+
+  const updateVolumeBubbleSettings = useCallback(
+    (partial: Partial<InstitutionalVolumeBubbleSettings>) => {
+      setVolumeBubbleSettings((prev) => {
+        const next = sanitizeVolumeBubbleSettings({ ...prev, ...partial });
+        if (JSON.stringify(prev) !== JSON.stringify(next)) {
+          chartOverlaysUpdatedAtRef.current = Date.now();
+          setChartOverlaysVersion((v) => v + 1);
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const resetVolumeBubbleSettings = useCallback(() => {
+    setVolumeBubbleSettings((prev) => {
+      const next: InstitutionalVolumeBubbleSettings = {
+        ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+        enabled: prev.enabled,
+        hidden: prev.hidden,
+      };
+      chartOverlaysUpdatedAtRef.current = Date.now();
+      setChartOverlaysVersion((v) => v + 1);
       return next;
     });
   }, []);
@@ -838,7 +887,7 @@ export const MobileApp: React.FC = () => {
         },
       },
     );
-  }, [cloudState.token, cloudState.user, cloudState.serverUrl, cloudState.deviceId, notificationsEnabled]);
+  }, [vaultReady, cloudState.token, cloudState.refreshToken, cloudState.user, cloudState.serverUrl, cloudState.deviceId, notificationsEnabled]);
 
   const chartHostRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<CandlestickChartController | null>(null);
@@ -1531,6 +1580,7 @@ export const MobileApp: React.FC = () => {
       quickTradeCollapsed,
       hapticsEnabled,
       chartSettings,
+      volumeBubbleSettings,
     }),
     [
       selectedInstrumentId,
@@ -1557,6 +1607,7 @@ export const MobileApp: React.FC = () => {
       quickTradeCollapsed,
       hapticsEnabled,
       chartSettings,
+      volumeBubbleSettings,
     ],
   );
   const workspacePersistRef = useRef(workspaceSnapshotForPersist);
@@ -2444,6 +2495,7 @@ export const MobileApp: React.FC = () => {
       chartOverlaysUpdatedAtRef.current > 1
         ? {
             overlays: extractSyncableChartOverlays(chartSettingsRef.current),
+            volumeBubbles: volumeBubbleSettingsRef.current,
             updatedAtMs: chartOverlaysUpdatedAtRef.current,
           }
         : undefined;
@@ -2625,13 +2677,23 @@ export const MobileApp: React.FC = () => {
         remoteOverlays.updatedAtMs > 0 &&
         (chartOverlaysUpdatedAtRef.current === 0 ||
           remoteOverlays.updatedAtMs > chartOverlaysUpdatedAtRef.current) &&
-        Object.keys(remoteOverlays.overlays || {}).length > 0
+        (Object.keys(remoteOverlays.overlays || {}).length > 0 || Boolean(remoteOverlays.volumeBubbles))
       ) {
         const nextSettings = sanitizeChartSettings(remoteOverlays.overlays, chartSettingsRef.current);
+        const nextBubbles = remoteOverlays.volumeBubbles
+          ? sanitizeVolumeBubbleSettings({
+              ...volumeBubbleSettingsRef.current,
+              ...remoteOverlays.volumeBubbles,
+            })
+          : volumeBubbleSettingsRef.current;
         chartOverlaysUpdatedAtRef.current = remoteOverlays.updatedAtMs;
         if (JSON.stringify(chartSettingsRef.current) !== JSON.stringify(nextSettings)) {
           appliedRemoteState = true;
           setChartSettings(nextSettings);
+        }
+        if (JSON.stringify(volumeBubbleSettingsRef.current) !== JSON.stringify(nextBubbles)) {
+          appliedRemoteState = true;
+          setVolumeBubbleSettings(nextBubbles);
         }
       }
     } finally {
@@ -2759,6 +2821,7 @@ export const MobileApp: React.FC = () => {
     setIndicatorTemplates([]);
     setActiveIndicatorTemplateId(null);
     setChartSettings({ ...DEFAULT_CHART_SETTINGS });
+    setVolumeBubbleSettings({ ...DEFAULT_VOLUME_BUBBLE_SETTINGS });
     setAlerts([]);
     setPaperPositions([]);
     setClosedTrades([]);
@@ -3133,13 +3196,15 @@ export const MobileApp: React.FC = () => {
       const nowIso = new Date().toISOString();
       const nowMs = Date.now();
       const cs = chartSettingsRef.current;
+      const vb = volumeBubbleSettingsRef.current;
       const overlays: IndicatorTemplateOverlaySnapshot = {
         volumeProfileEnabled: Boolean(vpConfig.vrvp),
         svpEnabled: Boolean(vpConfig.svp),
         pvpEnabled: Boolean(vpConfig.pvp),
         vdpEnabled: Boolean(vpConfig.vdp),
         marketProfileEnabled: Boolean(vpConfig.tpo),
-        volumeBubblesEnabled: false,
+        volumeBubblesEnabled: Boolean(vb.enabled && !vb.hidden),
+        volumeBubbleMode: vb.mode,
         htfCandlesEnabled: Boolean(cs.showHtfCandles && !cs.htfCandlesHidden),
         economicNewsEnabled: Boolean(cs.eventsShowEconomic && !cs.economicNewsHidden),
         periodSeparatorsEnabled: Boolean(cs.showPeriodSeparators),
@@ -3242,6 +3307,12 @@ export const MobileApp: React.FC = () => {
         tpo: Boolean(ov.marketProfileEnabled),
       }));
 
+      updateVolumeBubbleSettings({
+        enabled: Boolean(ov.volumeBubblesEnabled),
+        hidden: false,
+        ...(ov.volumeBubbleMode ? { mode: ov.volumeBubbleMode } : {}),
+      });
+
       updateChartSettings({
         showVolume: Boolean(ov.showVolume),
         showHtfCandles: Boolean(ov.htfCandlesEnabled),
@@ -3278,7 +3349,7 @@ export const MobileApp: React.FC = () => {
       triggerMobileHaptic('success', hapticsEnabled);
       showToast(`Applied "${found.name}"`, 2_200);
     },
-    [updateChartSettings, hapticsEnabled, showToast],
+    [updateChartSettings, updateVolumeBubbleSettings, hapticsEnabled, showToast],
   );
 
   const handleToggleFavoriteIndicatorTemplate = useCallback(
@@ -5614,7 +5685,8 @@ export const MobileApp: React.FC = () => {
     (vpConfig.vdp ? 1 : 0) +
     (vpConfig.tpo ? 1 : 0);
   const activeOrderflowOverlay = Boolean(vpConfig.footprint);
-  const activeExtrasCount =
+  const activeVolumeBubbles = Boolean(volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden);
+  const activeChartExtrasOnlyCount =
     (chartSettings.showPeriodSeparators ||
     chartSettings.periodSeparatorAutoMode ||
     chartSettings.showDayBreak ||
@@ -5625,6 +5697,7 @@ export const MobileApp: React.FC = () => {
       : 0) +
     (chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden ? 1 : 0) +
     (chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden ? 1 : 0);
+  const activeExtrasCount = activeChartExtrasOnlyCount + (activeVolumeBubbles ? 1 : 0);
   const enabledIndicatorCount = indicators.filter((i) => i.enabled).length + activeVpCount + activeExtrasCount;
   const filteredVpIndicators = useMemo(() => {
     const q = indicatorSearch.trim().toLowerCase();
@@ -5691,36 +5764,7 @@ export const MobileApp: React.FC = () => {
           isLight,
         },
       });
-
-      const res = await shareMobileChartSnapshot({
-        dataUrl: snapshot.dataUrl,
-        fileName: snapshot.fileName,
-        title: snapshot.title,
-        text: snapshot.caption,
-      });
-
-      if (res.ok) {
-        triggerMobileHaptic('success', hapticsEnabled);
-        const summaryParts: string[] = [];
-        if (snapshot.drawingsRenderedCount > 0) {
-          summaryParts.push(
-            `${snapshot.drawingsRenderedCount} drawing${snapshot.drawingsRenderedCount === 1 ? '' : 's'}`,
-          );
-        }
-        if (snapshot.tradingLevelsRenderedCount > 0) {
-          summaryParts.push(
-            `${snapshot.tradingLevelsRenderedCount} level${snapshot.tradingLevelsRenderedCount === 1 ? '' : 's'}`,
-          );
-        }
-        const lvlNote = summaryParts.length > 0 ? ` (${summaryParts.join(', ')} included)` : '';
-        if (res.method === 'download') {
-          showToast(`Chart snapshot saved${lvlNote}.`, 2_800);
-        } else if (res.method === 'web_share') {
-          showToast(`Chart shared${lvlNote}.`, 2_600);
-        }
-      } else if (res.method !== 'cancelled') {
-        showToast(res.error || 'Unable to share chart snapshot right now.', 3_200);
-      }
+      setChartShareSheet(snapshot);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Could not capture chart snapshot.', 3_200);
     } finally {
@@ -5758,6 +5802,79 @@ export const MobileApp: React.FC = () => {
     timeframe,
     watchlistQuotes,
   ]);
+
+  const formatShareSummarySuffix = useCallback((snapshot: MobileChartSnapshotResult): string => {
+    const summaryParts: string[] = [];
+    if (snapshot.drawingsRenderedCount > 0) {
+      summaryParts.push(
+        `${snapshot.drawingsRenderedCount} drawing${snapshot.drawingsRenderedCount === 1 ? '' : 's'}`,
+      );
+    }
+    if (snapshot.tradingLevelsRenderedCount > 0) {
+      summaryParts.push(
+        `${snapshot.tradingLevelsRenderedCount} level${snapshot.tradingLevelsRenderedCount === 1 ? '' : 's'}`,
+      );
+    }
+    return summaryParts.length > 0 ? ` (${summaryParts.join(', ')} included)` : '';
+  }, []);
+
+  const handleSaveChartToGallery = useCallback(async () => {
+    if (!chartShareSheet || chartShareActionBusy) return;
+    setChartShareActionBusy('gallery');
+    triggerMobileHaptic('light', hapticsEnabled);
+    try {
+      const res = await saveMobileChartToGallery({
+        dataUrl: chartShareSheet.dataUrl,
+        fileName: chartShareSheet.fileName,
+      });
+      if (res.ok) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        const lvlNote = formatShareSummarySuffix(chartShareSheet);
+        if (res.method === 'android_gallery') {
+          showToast(`Saved to Gallery (${res.album || 'Pictures/Insiderview'})${lvlNote}.`, 3_000);
+        } else {
+          showToast(`Chart saved to device${lvlNote}.`, 2_800);
+        }
+        setChartShareSheet(null);
+      } else {
+        showToast(res.error || 'Could not save chart to gallery.', 3_200);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save chart to gallery.', 3_200);
+    } finally {
+      setChartShareActionBusy(null);
+    }
+  }, [chartShareActionBusy, chartShareSheet, formatShareSummarySuffix, hapticsEnabled, showToast]);
+
+  const handleConfirmShareChart = useCallback(async () => {
+    if (!chartShareSheet || chartShareActionBusy) return;
+    setChartShareActionBusy('share');
+    triggerMobileHaptic('light', hapticsEnabled);
+    try {
+      const res = await shareMobileChartSnapshot({
+        dataUrl: chartShareSheet.dataUrl,
+        fileName: chartShareSheet.fileName,
+        title: chartShareSheet.title,
+        text: chartShareSheet.caption,
+      });
+      if (res.ok) {
+        triggerMobileHaptic('success', hapticsEnabled);
+        const lvlNote = formatShareSummarySuffix(chartShareSheet);
+        if (res.method === 'download') {
+          showToast(`Chart snapshot saved${lvlNote}.`, 2_800);
+        } else if (res.method === 'web_share') {
+          showToast(`Chart shared${lvlNote}.`, 2_600);
+        }
+        setChartShareSheet(null);
+      } else if (res.method !== 'cancelled') {
+        showToast(res.error || 'Unable to share chart snapshot right now.', 3_200);
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to share chart snapshot right now.', 3_200);
+    } finally {
+      setChartShareActionBusy(null);
+    }
+  }, [chartShareActionBusy, chartShareSheet, formatShareSummarySuffix, hapticsEnabled, showToast]);
 
   useEffect(() => {
     if (!hasOpenOptionPositions) return;
@@ -6066,6 +6183,9 @@ export const MobileApp: React.FC = () => {
     setIndicators,
     chartSettings,
     updateChartSettings,
+    volumeBubbleSettings,
+    updateVolumeBubbleSettings,
+    resetVolumeBubbleSettings,
     indicatorTemplates,
     activeIndicatorTemplateId,
     handleSaveIndicatorTemplate,
@@ -6942,7 +7062,7 @@ export const MobileApp: React.FC = () => {
             )}
 
             {/* Mobile Parity Overlays: Period Separators Matrix + HTF Candles + Economic News */}
-            {activeExtrasCount > 0 && (
+            {activeChartExtrasOnlyCount > 0 && (
               <MobileErrorBoundary sectionName="Chart Overlays">
                 <Suspense fallback={null}>
                   <LazyMobileChartExtrasOverlay
@@ -6954,6 +7074,22 @@ export const MobileApp: React.FC = () => {
                     cloudWorkerUrl={effectiveWorkerUrl}
                     isLight={isLight}
                     isOnline={isOnline}
+                  />
+                </Suspense>
+              </MobileErrorBoundary>
+            )}
+
+            {/* Mobile Institutional Big Trade Bubbles (Tier 1 Real Orderflow / Tier 2 OHLC Effort + Touch Inspector) */}
+            {activeVolumeBubbles && (
+              <MobileErrorBoundary sectionName="Big Trade Bubbles">
+                <Suspense fallback={null}>
+                  <LazyMobileVolumeBubbleOverlay
+                    controller={chartController}
+                    candles={candles}
+                    activeSymbol={activeSymbol}
+                    timeframe={timeframe}
+                    settings={volumeBubbleSettings}
+                    appTheme={appTheme}
                   />
                 </Suspense>
               </MobileErrorBoundary>
@@ -7492,6 +7628,174 @@ export const MobileApp: React.FC = () => {
       )}
 
       <MobileOptionDepthSheetHost ctx={viewCtx} />
+
+      {/* ==================== CHART SNAPSHOT SHARE / SAVE TO GALLERY SHEET ==================== */}
+      {chartShareSheet && (
+        <div
+          data-testid="mobile-chart-share-sheet"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Chart Snapshot"
+          onClick={() => {
+            if (!chartShareActionBusy) setChartShareSheet(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            backgroundColor: 'rgba(2, 6, 23, 0.72)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'flex-end',
+            justifyContent: 'center',
+            padding: 12,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: '100%',
+              maxWidth: 440,
+              maxHeight: '92dvh',
+              overflowY: 'auto',
+              borderRadius: 16,
+              border: `1px solid ${P.borderStrong}`,
+              backgroundColor: P.surface,
+              boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
+              padding: 14,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+              }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
+                <span
+                  style={{
+                    fontSize: 14,
+                    fontWeight: 800,
+                    color: P.textStrong,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {chartShareSheet.title}
+                </span>
+                <span style={{ fontSize: 11, color: P.muted }}>
+                  {chartShareSheet.drawingsRenderedCount > 0 || chartShareSheet.tradingLevelsRenderedCount > 0
+                    ? `${chartShareSheet.drawingsRenderedCount} drawings · ${chartShareSheet.tradingLevelsRenderedCount} trading levels`
+                    : 'HiDPI Chart Snapshot ready'}
+                </span>
+              </div>
+              <button
+                type="button"
+                aria-label="Close Chart Share"
+                disabled={Boolean(chartShareActionBusy)}
+                onClick={() => setChartShareSheet(null)}
+                style={{
+                  width: 30,
+                  height: 30,
+                  borderRadius: 8,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.surfaceAlt,
+                  color: P.muted,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div
+              style={{
+                width: '100%',
+                borderRadius: 10,
+                overflow: 'hidden',
+                border: `1px solid ${P.borderStrong}`,
+                backgroundColor: P.bg,
+                maxHeight: '42dvh',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+            >
+              <img
+                src={chartShareSheet.dataUrl}
+                alt={chartShareSheet.title}
+                style={{
+                  width: '100%',
+                  maxHeight: '42dvh',
+                  objectFit: 'contain',
+                  display: 'block',
+                }}
+              />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <button
+                type="button"
+                data-testid="mobile-share-save-gallery-btn"
+                disabled={Boolean(chartShareActionBusy)}
+                onClick={() => void handleSaveChartToGallery()}
+                style={{
+                  height: 44,
+                  borderRadius: 11,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.surfaceAlt,
+                  color: P.textStrong,
+                  fontSize: 13,
+                  fontWeight: 800,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 7,
+                  cursor: chartShareActionBusy ? 'wait' : 'pointer',
+                  opacity: chartShareActionBusy && chartShareActionBusy !== 'gallery' ? 0.55 : 1,
+                }}
+              >
+                <Download size={15} />
+                <span>{chartShareActionBusy === 'gallery' ? 'Saving…' : 'Save to Gallery'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="mobile-share-send-btn"
+                disabled={Boolean(chartShareActionBusy)}
+                onClick={() => void handleConfirmShareChart()}
+                style={{
+                  height: 44,
+                  borderRadius: 11,
+                  border: 'none',
+                  backgroundColor: P.accent,
+                  color: '#FFFFFF',
+                  fontSize: 13,
+                  fontWeight: 800,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 7,
+                  cursor: chartShareActionBusy ? 'wait' : 'pointer',
+                  opacity: chartShareActionBusy && chartShareActionBusy !== 'share' ? 0.55 : 1,
+                }}
+              >
+                <Share2 size={15} />
+                <span>{chartShareActionBusy === 'share' ? 'Opening…' : 'Share Chart'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ==================== PER-SCRIPT COINDCX FUTURES LEVERAGE PICKER (LIVE + PAPER + LIMIT LINES) ==================== */}
       {coinDcxLeveragePickerOpen && isActiveCoinDcxFuturesChart && (

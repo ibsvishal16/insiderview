@@ -443,8 +443,139 @@ export function normalizeForexDailyCandlesNoSunday(
 }
 
 /**
+ * Returns true if a sub-daily Forex bar falls within the NY 17:00 bank rollover window
+ * (`±75 min` around 21:00 UTC EDT / 22:00 UTC EST, or the final 60 min before Friday NY close),
+ * where OTC BID-only feeds (`offer_side=B`) suffer artificial 15–40 pip downward spread blowouts
+ * that do not exist on Midpoint `(Bid + Ask) / 2` institutional charts.
+ */
+export function isInForexNyRolloverWindowMs(tsMs: number, tfMs: number): boolean {
+  if (!Number.isFinite(tsMs) || tsMs <= 0 || tfMs <= 0 || tfMs > 4 * 3_600_000) return false;
+  const rolloverHour = getForexNyRolloverUtcHour(tsMs);
+  const dt = new Date(tsMs);
+  const dayUtcMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  const rolloverMs = dayUtcMs + rolloverHour * 3_600_000;
+  const barEndMs = tsMs + tfMs;
+  // Window covers [rollover - 60m, rollover + 75m] (and handles midnight wrap when rollover is 22:00 UTC)
+  const winStart = rolloverMs - 60 * 60_000;
+  const winEnd = rolloverMs + 75 * 60_000;
+  if (barEndMs >= winStart && tsMs <= winEnd) return true;
+  // Also catch 00:00 UTC bar immediately after a 22:00 UTC winter rollover if tfMs overlaps
+  const prevRolloverMs = rolloverMs - 86_400_000;
+  return tsMs <= prevRolloverMs + 75 * 60_000;
+}
+
+/**
+ * Surgically removes artificial Dukascopy `offer_side=B` (raw BID) downward spread spikes
+ * occurring strictly during the NY 17:00 rollover window when price immediately snaps right back
+ * to the pre-rollover level within 1–4 bars.
+ *
+ * Guarantees:
+ *  - NEVER touches bars outside the NY 17:00 rollover liquidity window (real CPI/NFP/FOMC moves untouched).
+ *  - NEVER touches a genuine directional selloff during rollover (requires clean post-rollover snapback).
+ */
+export function repairForexRolloverSpreadSpikes(
+  candles: readonly StoredCandle[],
+  tfMs: number,
+  symbolOrId: string,
+): { candles: StoredCandle[]; repairedCount: number } {
+  if (
+    candles.length < 5 ||
+    tfMs <= 0 ||
+    tfMs > 4 * 3_600_000 ||
+    isForexCrypto247Symbol(symbolOrId)
+  ) {
+    return { candles: candles.slice(), repairedCount: 0 };
+  }
+
+  const out = candles.map((c) => ({ ...c }));
+  let repairedCount = 0;
+
+  // Pre-flag rollover-window bars so neighbor anchors always come from clean liquid bars
+  const inRollover = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i += 1) {
+    if (isInForexNyRolloverWindowMs(out[i].openTimeMs, tfMs)) {
+      inRollover[i] = 1;
+    }
+  }
+
+  const maxAnchorLook = Math.max(4, Math.min(24, Math.ceil((270 * 60_000) / tfMs)));
+
+  for (let i = 1; i < out.length - 1; i += 1) {
+    if (!inRollover[i]) continue;
+
+    // Locate nearest clean liquid bar immediately before and after this rollover window
+    let prevIdx = -1;
+    for (let k = i - 1; k >= Math.max(0, i - maxAnchorLook); k -= 1) {
+      if (!inRollover[k]) {
+        prevIdx = k;
+        break;
+      }
+    }
+    let nextIdx = -1;
+    for (let k = i + 1; k <= Math.min(out.length - 1, i + maxAnchorLook); k += 1) {
+      if (!inRollover[k]) {
+        nextIdx = k;
+        break;
+      }
+    }
+    if (prevIdx < 0 || nextIdx < 0) continue;
+
+    // Compute local median true bar range from up to 16 nearby non-rollover bars
+    const localRanges: number[] = [];
+    for (let k = Math.max(0, i - 16); k <= Math.min(out.length - 1, i + 16); k += 1) {
+      if (inRollover[k]) continue;
+      const r = out[k].high - out[k].low;
+      if (Number.isFinite(r) && r > 0) localRanges.push(r);
+    }
+    if (localRanges.length < 3) continue;
+    localRanges.sort((a, b) => a - b);
+    const medRange = localRanges[Math.floor(localRanges.length * 0.5)];
+    if (!Number.isFinite(medRange) || medRange <= 0) continue;
+
+    const prevBar = out[prevIdx];
+    const nextBar = out[nextIdx];
+    const bar = out[i];
+
+    const bridgeRefLow = Math.min(prevBar.close, nextBar.open, nextBar.close);
+    const bridgeMid = (prevBar.close + nextBar.close) * 0.5;
+    if (!(bridgeMid > 0)) continue;
+
+    const downExcursion = bridgeRefLow - bar.low;
+    // Spike must be abnormally deep (>= 2.8x typical bar range AND >= 0.10% of price)
+    const minSpikeThreshold = Math.max(medRange * 2.8, bridgeMid * 0.001);
+    if (downExcursion <= minSpikeThreshold) continue;
+
+    // Post-rollover price must snap back near pre-rollover level (proves temporary Bid-spread blowout, not a real crash!)
+    const netDirectionalMove = Math.abs(nextBar.close - prevBar.close);
+    if (netDirectionalMove > downExcursion * 0.45) continue;
+
+    // Clamp distorted downward Bid-spread excursion smoothly into the bridged liquid envelope
+    const floorLow = Math.min(prevBar.low, nextBar.low) - medRange * 0.45;
+    const clampedLow = Math.max(bar.low, floorLow);
+    const clampedOpen = bar.open < floorLow ? Math.max(bar.open, bridgeRefLow - medRange * 0.25) : bar.open;
+    const clampedClose = bar.close < floorLow ? Math.max(bar.close, bridgeRefLow - medRange * 0.25) : bar.close;
+    const nextLow = Math.min(clampedLow, clampedOpen, clampedClose);
+    const nextHigh = Math.max(bar.high, clampedOpen, clampedClose);
+
+    if (
+      nextLow > bar.low ||
+      clampedOpen !== bar.open ||
+      clampedClose !== bar.close
+    ) {
+      bar.open = clampedOpen;
+      bar.close = clampedClose;
+      bar.low = nextLow;
+      bar.high = nextHigh;
+      repairedCount += 1;
+    }
+  }
+
+  return { candles: out, repairedCount };
+}
+
+/**
  * Sanitizes any Forex candle array across all timeframes:
- * - Sub-daily (< 1D): drops pure weekend bars & flat weekend stubs
+ * - Sub-daily (< 1D): drops pure weekend bars & flat weekend stubs, and cleans NY-rollover BID spread spikes
  * - Daily (1D): drops Saturday & rolls Sunday's 2-hour session into Monday (5 clean Mon-Fri bars/week)
  * - 24/7 Crypto (BTCUSD/ETHUSD): untouched
  */
@@ -453,9 +584,9 @@ export function sanitizeForexSeriesCandles(
   timeframe: string,
   tfMs: number,
   symbolOrId: string,
-): { candles: StoredCandle[]; removedOrMergedCount: number } {
+): { candles: StoredCandle[]; removedOrMergedCount: number; repairedSpikeCount?: number } {
   if (candles.length === 0 || isForexCrypto247Symbol(symbolOrId)) {
-    return { candles: candles.slice(), removedOrMergedCount: 0 };
+    return { candles: candles.slice(), removedOrMergedCount: 0, repairedSpikeCount: 0 };
   }
 
   const tfNorm = timeframe.trim();
@@ -464,18 +595,23 @@ export function sanitizeForexSeriesCandles(
     return {
       candles: normalized,
       removedOrMergedCount: Math.max(0, candles.length - normalized.length),
+      repairedSpikeCount: 0,
     };
   }
 
   if (tfMs > 0 && tfMs < 86_400_000) {
     const filtered = candles.filter((c) => !isForexWeekendSubDailyBar(c, tfMs, symbolOrId));
+    const repaired = repairForexRolloverSpreadSpikes(filtered, tfMs, symbolOrId);
     return {
-      candles: filtered,
+      candles: repaired.candles,
+      // Keep `removedOrMergedCount` strictly for dropped weekend/grid bars so in-place rollover
+      // spike repairs never trigger redundant `hadOffGrid` cold-network backfills.
       removedOrMergedCount: Math.max(0, candles.length - filtered.length),
+      repairedSpikeCount: repaired.repairedCount,
     };
   }
 
-  return { candles: candles.slice(), removedOrMergedCount: 0 };
+  return { candles: candles.slice(), removedOrMergedCount: 0, repairedSpikeCount: 0 };
 }
 
 export interface ForexWeekdayGapInfo {

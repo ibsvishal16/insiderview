@@ -152,6 +152,8 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
             timeframe: tf,
             limit: 6,
             autoBackfill: true,
+            staleWhileRevalidate: true,
+            priority: 'low',
           })
           .then((res) => {
             if (cancelled || !res?.candles || res.candles.length === 0) return;

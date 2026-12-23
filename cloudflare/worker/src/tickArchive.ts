@@ -569,7 +569,8 @@ function sanitizeFootprintBar(
   }
 
   const levels: CloudFootprintArchiveLevel[] = [];
-  for (let i = 0; i < rawLevels.length; i += 1) {
+  const maxRawLevels = Math.min(rawLevels.length, 250);
+  for (let i = 0; i < maxRawLevels; i += 1) {
     const lv = rawLevels[i] as Record<string, unknown> | null;
     if (!lv || typeof lv !== 'object') continue;
     const priceLevel = Number(lv.priceLevel);

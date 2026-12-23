@@ -3,7 +3,9 @@ import { createPortal } from 'react-dom';
 import {
   ArrowDown,
   ArrowUp,
+  BarChart3,
   Bell,
+  CalendarClock,
   Check,
   ChevronLeft,
   Code2,
@@ -50,7 +52,7 @@ import {
 import { buildQuoteTickerSnapshot } from '../../utils/live-price';
 
 const DOCK_TABS: Array<{
-  id: Exclude<RightDockTab, 'profile' | 'indicators' | 'papertrading'>;
+  id: Exclude<RightDockTab, 'profile' | 'indicators' | 'papertrading' | 'calendar'>;
   label: string;
   title: string;
   Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
@@ -369,6 +371,8 @@ export const RightMarketDock: React.FC = () => {
   const watchlists = useAppStore((s) => s.watchlists);
   const activeWatchlistId = useAppStore((s) => s.activeWatchlistId);
   const rightDockTab = useAppStore((s) => s.rightDockTab);
+  const activeWorkspace = useAppStore((s) => s.activeWorkspace);
+  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const workspaceLayout = useAppStore((s) => s.workspaceLayout);
   const currentUser = useAppStore((s) => s.currentUser);
   const appTheme = useAppStore((s) => s.appTheme);
@@ -709,6 +713,34 @@ export const RightMarketDock: React.FC = () => {
       setRightDockTab('watchlist');
     }
   }, [rightDockTab, setRightDockTab]);
+
+  // Open ForexFactory Economic Calendar in a dedicated full-width top tab when triggered from chart countdown badge
+  useEffect(() => {
+    const onOpenCalendar = () => {
+      if (useAppStore.getState().isPythonStudioOpen) {
+        useAppStore.getState().setPythonStudioOpen(false);
+      }
+      if (useAppStore.getState().isAiAssistantOpen) {
+        useAppStore.getState().setAiAssistantOpen(false);
+      }
+      setActiveWorkspace('calendar');
+    };
+    const onOpenCot = () => {
+      if (useAppStore.getState().isPythonStudioOpen) {
+        useAppStore.getState().setPythonStudioOpen(false);
+      }
+      if (useAppStore.getState().isAiAssistantOpen) {
+        useAppStore.getState().setAiAssistantOpen(false);
+      }
+      setActiveWorkspace('cot');
+    };
+    window.addEventListener('insiderview:open-economic-calendar', onOpenCalendar);
+    window.addEventListener('insiderview:open-cot-report', onOpenCot);
+    return () => {
+      window.removeEventListener('insiderview:open-economic-calendar', onOpenCalendar);
+      window.removeEventListener('insiderview:open-cot-report', onOpenCot);
+    };
+  }, [setActiveWorkspace]);
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef<{
     source: 'pointer' | 'mouse';
@@ -2016,9 +2048,53 @@ export const RightMarketDock: React.FC = () => {
                   <span className="right-rail-label">{label}</span>
                 </button>
 
-                {/* Chart Layers Button right below Alerts */}
+                {/* Economic Calendar Tab Launcher right below Alerts */}
                 {id === 'alerts' && (
                   <>
+                    <button
+                      type="button"
+                      data-testid="right-dock-tab-calendar"
+                      className={`right-rail-btn ${activeWorkspace === 'calendar' ? 'active' : ''}`}
+                      title="Economic Calendar (Opens in New Tab)"
+                      aria-label="Economic Calendar"
+                      aria-pressed={activeWorkspace === 'calendar'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (useAppStore.getState().isPythonStudioOpen) {
+                          useAppStore.getState().setPythonStudioOpen(false);
+                        }
+                        if (useAppStore.getState().isAiAssistantOpen) {
+                          useAppStore.getState().setAiAssistantOpen(false);
+                        }
+                        setActiveWorkspace(activeWorkspace === 'calendar' ? 'chart' : 'calendar');
+                      }}
+                    >
+                      <CalendarClock size={22} strokeWidth={1.35} />
+                      <span className="right-rail-label">News</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="right-dock-tab-cot"
+                      className={`right-rail-btn ${activeWorkspace === 'cot' ? 'active' : ''}`}
+                      title="CFTC COT Report (Opens in New Tab)"
+                      aria-label="CFTC COT Report"
+                      aria-pressed={activeWorkspace === 'cot'}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (useAppStore.getState().isPythonStudioOpen) {
+                          useAppStore.getState().setPythonStudioOpen(false);
+                        }
+                        if (useAppStore.getState().isAiAssistantOpen) {
+                          useAppStore.getState().setAiAssistantOpen(false);
+                        }
+                        setActiveWorkspace(activeWorkspace === 'cot' ? 'chart' : 'cot');
+                      }}
+                    >
+                      <BarChart3 size={22} strokeWidth={1.35} />
+                      <span className="right-rail-label">COT</span>
+                    </button>
+
                     <div ref={layersWrapRef} style={{ position: 'relative' }}>
                       <button
                         ref={layersBtnRef}
@@ -2253,9 +2329,11 @@ export const RightMarketDock: React.FC = () => {
                               data-testid="layer-toggle-economic-news"
                               style={{ flex: 1 }}
                               onClick={() => {
+                                const nextOn = !chartSettings.eventsShowEconomic;
                                 updateChartSettings({
-                                  eventsShowEconomic: !chartSettings.eventsShowEconomic,
+                                  eventsShowEconomic: nextOn,
                                   economicNewsHidden: false,
+                                  ...(nextOn ? { eventsMarkersVisible: true } : {}),
                                 });
                                 void backendClient.saveChartSettings();
                               }}
@@ -2296,6 +2374,61 @@ export const RightMarketDock: React.FC = () => {
                               }}
                             >
                               <Settings size={14} />
+                            </button>
+                          </div>
+
+                          {/* CFTC COT Report Sub-Pane Toggle */}
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${chartSettings.showCotSubPane ? 'active' : ''}`}
+                              data-testid="layer-toggle-cot-subpane"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                const nextOn = !chartSettings.showCotSubPane;
+                                updateChartSettings({
+                                  showCotSubPane: nextOn,
+                                  cotSubPaneHidden: false,
+                                });
+                                void backendClient.saveChartSettings();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: chartSettings.showCotSubPane ? '#2962FF' : '#505664',
+                                    boxShadow: chartSettings.showCotSubPane ? '0 0 6px rgba(41, 98, 255, 0.7)' : 'none',
+                                  }}
+                                />
+                                <span>COT Report Pane</span>
+                              </div>
+                              <span className={`layer-status-badge ${chartSettings.showCotSubPane ? 'on' : 'off'}`}>
+                                {chartSettings.showCotSubPane ? 'ON' : 'OFF'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-cot-open-tab-btn"
+                              title="Open Full CFTC COT Report Tab"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setLayersOpen(false);
+                                setActiveLayerFlyout(null);
+                                setActiveWorkspace('cot');
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <BarChart3 size={14} />
                             </button>
                           </div>
                         </div>

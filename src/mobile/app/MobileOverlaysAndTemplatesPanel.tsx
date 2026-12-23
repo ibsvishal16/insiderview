@@ -4,9 +4,14 @@ import {
   CalendarClock,
   CandlestickChart,
   Check,
+  ChevronDown,
+  ChevronUp,
+  CircleDot,
   Cloud,
   Columns3,
   Plus,
+  RotateCcw,
+  SlidersHorizontal,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -16,12 +21,27 @@ import {
   parseCustomHtfTimeframes,
   type HtfCandleTimeframe,
 } from '../../chart-engine';
-import type { ChartSettings, IndicatorTemplate } from '../../types/market';
+import { resolveEffectiveBubbleMode } from '../../chart-engine/institutional-volume-bubbles';
+import {
+  DEFAULT_VOLUME_BUBBLE_SETTINGS,
+  VOLUME_BUBBLE_MODE_PRESETS,
+  type ChartSettings,
+  type IndicatorTemplate,
+  type InstitutionalVolumeBubbleSettings,
+  type Timeframe,
+  type VolumeBubbleMode,
+} from '../../types/market';
+import type { MobileSymbolEntry } from '../mobileMarketFeed';
 import type { MobileAppViewContext } from './mobileAppViewTypes';
 
 export interface MobileOverlaysPanelProps {
   chartSettings: ChartSettings;
   onUpdateChartSettings: (partial: Partial<ChartSettings>) => void;
+  volumeBubbleSettings?: InstitutionalVolumeBubbleSettings;
+  onUpdateVolumeBubbleSettings?: (partial: Partial<InstitutionalVolumeBubbleSettings>) => void;
+  onResetVolumeBubbleSettings?: () => void;
+  activeTimeframe?: Timeframe;
+  activeSymbol?: MobileSymbolEntry;
   P: MobileAppViewContext['P'];
   isLight: boolean;
 }
@@ -29,9 +49,15 @@ export interface MobileOverlaysPanelProps {
 export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
   chartSettings,
   onUpdateChartSettings,
+  volumeBubbleSettings = DEFAULT_VOLUME_BUBBLE_SETTINGS,
+  onUpdateVolumeBubbleSettings,
+  onResetVolumeBubbleSettings,
+  activeTimeframe = '15m',
+  activeSymbol,
   P,
   isLight,
 }) => {
+  const [vbSettingsExpanded, setVbSettingsExpanded] = useState(false);
   const htfMode = chartSettings.htfCandlesMode || 'single';
   const selectedHtfList = useMemo(
     () => parseCustomHtfTimeframes(chartSettings.htfCandlesCustomTimeframes || '4h'),
@@ -87,6 +113,32 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
   );
   const htfActive = Boolean(chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden);
   const newsActive = Boolean(chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden);
+  const vbActive = Boolean(volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden);
+  const vbResolvedMode = resolveEffectiveBubbleMode(volumeBubbleSettings.mode, activeTimeframe);
+  const vbIsForex =
+    activeSymbol?.provider === 'EXNESS_API' ||
+    activeSymbol?.category === 'FOREX' ||
+    activeSymbol?.category === 'METALS';
+
+  const handleSelectBubbleMode = (mode: VolumeBubbleMode) => {
+    if (!onUpdateVolumeBubbleSettings) return;
+    if (mode === 'auto') {
+      const autoResolved = resolveEffectiveBubbleMode('auto', activeTimeframe);
+      onUpdateVolumeBubbleSettings({
+        enabled: true,
+        hidden: false,
+        mode: 'auto',
+        ...VOLUME_BUBBLE_MODE_PRESETS[autoResolved],
+      });
+      return;
+    }
+    onUpdateVolumeBubbleSettings({
+      enabled: true,
+      hidden: false,
+      mode,
+      ...VOLUME_BUBBLE_MODE_PRESETS[mode],
+    });
+  };
 
   const pillBtnStyle = (active: boolean): React.CSSProperties => ({
     padding: '4px 8px',
@@ -112,6 +164,243 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
 
   return (
     <div data-testid="mobile-overlays-panel" style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+      {/* 0. Big Trade Bubbles (Institutional Volume Bubbles) */}
+      <div style={sectionCardStyle} data-testid="mobile-volume-bubbles-card">
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+            <CircleDot size={14} color="#089981" style={{ flexShrink: 0 }} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: P.textStrong }}>
+                  Big Trade Bubbles
+                </span>
+                {vbActive && (
+                  <span
+                    style={{
+                      fontSize: 9,
+                      fontWeight: 700,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      backgroundColor: P.accentSoft,
+                      color: P.accentText,
+                      textTransform: 'uppercase',
+                    }}
+                  >
+                    {vbResolvedMode}
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: 10, color: P.muted }}>
+                {vbIsForex
+                  ? 'OHLC Effort Climax · Tap bubble to inspect'
+                  : 'Real Orderflow Delta · Tap bubble for Buyer/Seller %'}
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+            <button
+              type="button"
+              data-testid="mobile-vb-settings-toggle"
+              aria-label="Big Trade Bubbles Settings"
+              onClick={() => setVbSettingsExpanded((v) => !v)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 3,
+                padding: '3px 7px',
+                borderRadius: 7,
+                border: `1px solid ${vbSettingsExpanded ? P.accent : P.borderStrong}`,
+                backgroundColor: vbSettingsExpanded ? P.accentSoft : P.surfaceAlt,
+                color: vbSettingsExpanded ? P.accentText : P.muted,
+                fontSize: 10,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              <SlidersHorizontal size={11} />
+              {vbSettingsExpanded ? <ChevronUp size={11} /> : <ChevronDown size={11} />}
+            </button>
+            <button
+              type="button"
+              data-testid="mobile-toggle-volume-bubbles"
+              onClick={() =>
+                onUpdateVolumeBubbleSettings?.({
+                  enabled: !vbActive,
+                  hidden: false,
+                })
+              }
+              style={{
+                padding: '3px 9px',
+                borderRadius: 999,
+                border: `1px solid ${vbActive ? P.accent : P.borderStrong}`,
+                backgroundColor: vbActive ? 'rgba(16,185,129,0.2)' : P.surfaceAlt,
+                color: vbActive ? P.green : P.muted,
+                fontSize: 10.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              {vbActive ? 'ON ✓' : 'OFF'}
+            </button>
+          </div>
+        </div>
+
+        {/* Mode Selector (Auto / Scalp / Day / Swing) */}
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
+          {(
+            [
+              { id: 'auto', label: 'Auto' },
+              { id: 'scalp', label: 'Scalp' },
+              { id: 'day', label: 'Day' },
+              { id: 'swing', label: 'Swing' },
+            ] as const
+          ).map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              data-testid={`mobile-vb-mode-${m.id}`}
+              onClick={() => handleSelectBubbleMode(m.id)}
+              style={pillBtnStyle(vbActive && volumeBubbleSettings.mode === m.id)}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
+
+        {/* Expandable Settings Drawer */}
+        {vbSettingsExpanded && (
+          <div
+            data-testid="mobile-vb-settings-drawer"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 8,
+              paddingTop: 6,
+              borderTop: `1px solid ${P.border}`,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 10.5, color: P.muted, minWidth: 82 }}>
+                Percentile P{volumeBubbleSettings.percentileCutoff}
+              </span>
+              <input
+                type="range"
+                data-testid="mobile-vb-percentile-slider"
+                aria-label="Bubble Percentile Cutoff"
+                min={85}
+                max={99.5}
+                step={0.5}
+                value={volumeBubbleSettings.percentileCutoff}
+                onChange={(e) =>
+                  onUpdateVolumeBubbleSettings?.({ percentileCutoff: Number(e.target.value) })
+                }
+                style={{ flex: 1 }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 10.5, color: P.muted, minWidth: 82 }}>
+                RelVol {volumeBubbleSettings.minRelativeVolume.toFixed(1)}×
+              </span>
+              <input
+                type="range"
+                data-testid="mobile-vb-rvol-slider"
+                aria-label="Bubble Minimum Relative Volume"
+                min={1.0}
+                max={4.5}
+                step={0.1}
+                value={volumeBubbleSettings.minRelativeVolume}
+                onChange={(e) =>
+                  onUpdateVolumeBubbleSettings?.({ minRelativeVolume: Number(e.target.value) })
+                }
+                style={{ flex: 1 }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 10.5, color: P.muted, minWidth: 82 }}>
+                Max {volumeBubbleSettings.maxVisibleBubbles} · Op {Math.round(volumeBubbleSettings.opacity * 100)}%
+              </span>
+              <input
+                type="range"
+                data-testid="mobile-vb-max-slider"
+                aria-label="Max Visible Bubbles"
+                min={8}
+                max={60}
+                step={2}
+                value={volumeBubbleSettings.maxVisibleBubbles}
+                onChange={(e) =>
+                  onUpdateVolumeBubbleSettings?.({ maxVisibleBubbles: Number(e.target.value) })
+                }
+                style={{ flex: 1 }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 10.5, color: P.muted, minWidth: 82 }}>
+                Opacity {Math.round(volumeBubbleSettings.opacity * 100)}%
+              </span>
+              <input
+                type="range"
+                aria-label="Bubble Opacity"
+                min={25}
+                max={100}
+                step={5}
+                value={Math.round(volumeBubbleSettings.opacity * 100)}
+                onChange={(e) =>
+                  onUpdateVolumeBubbleSettings?.({ opacity: Number(e.target.value) / 100 })
+                }
+                style={{ flex: 1 }}
+              />
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+              {(
+                [
+                  { key: 'showDeltaSplit', label: 'Delta Pie' },
+                  { key: 'showTrappedRing', label: 'Trapped Ring' },
+                  { key: 'showInstitutionalRays', label: 'Inst Rays' },
+                  { key: 'contextKeyLevelDimming', label: 'Key-Level Dim' },
+                  { key: 'showVolumeText', label: 'Vol Text' },
+                  { key: 'useNotionalUsd', label: 'USD $' },
+                  { key: 'useTimeOfDayNorm', label: 'ToD Norm' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  data-testid={`mobile-vb-opt-${opt.key}`}
+                  onClick={() =>
+                    onUpdateVolumeBubbleSettings?.({
+                      [opt.key]: !volumeBubbleSettings[opt.key],
+                    })
+                  }
+                  style={pillBtnStyle(Boolean(volumeBubbleSettings[opt.key]))}
+                >
+                  {opt.label}
+                </button>
+              ))}
+              {onResetVolumeBubbleSettings && (
+                <button
+                  type="button"
+                  data-testid="mobile-vb-reset-btn"
+                  onClick={onResetVolumeBubbleSettings}
+                  style={{
+                    ...pillBtnStyle(false),
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                  }}
+                >
+                  <RotateCcw size={10} />
+                  Reset
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* 1. All-in-One Period Separators & Key Levels Matrix */}
       <div style={sectionCardStyle}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
@@ -546,6 +835,7 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
               onUpdateChartSettings({
                 eventsShowEconomic: !newsActive,
                 economicNewsHidden: false,
+                ...(!newsActive ? { eventsMarkersVisible: true } : {}),
               })
             }
             style={{
@@ -585,12 +875,28 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
               onUpdateChartSettings({
                 eventsShowEconomic: true,
                 economicNewsHidden: false,
+                eventsMarkersVisible: true,
                 economicNewsImpactFilter: 'high_medium',
               })
             }
             style={pillBtnStyle(chartSettings.economicNewsImpactFilter === 'high_medium')}
           >
             High + Med
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-news-impact-all-tiers"
+            onClick={() =>
+              onUpdateChartSettings({
+                eventsShowEconomic: true,
+                economicNewsHidden: false,
+                eventsMarkersVisible: true,
+                economicNewsImpactFilter: 'all',
+              })
+            }
+            style={pillBtnStyle(chartSettings.economicNewsImpactFilter === 'all')}
+          >
+            H + M + L
           </button>
           <button
             type="button"
@@ -608,10 +914,10 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
             type="button"
             onClick={() =>
               onUpdateChartSettings({
-                economicNewsShowVerticalLines: !(chartSettings.economicNewsShowVerticalLines ?? true),
+                economicNewsShowVerticalLines: !Boolean(chartSettings.economicNewsShowVerticalLines),
               })
             }
-            style={pillBtnStyle(chartSettings.economicNewsShowVerticalLines ?? true)}
+            style={pillBtnStyle(Boolean(chartSettings.economicNewsShowVerticalLines))}
           >
             V-Lines
           </button>
@@ -654,6 +960,7 @@ function summarizeTemplate(tpl: IndicatorTemplate): string {
   if (ov.pvpEnabled) parts.push('PVP');
   if (ov.vdpEnabled) parts.push('VDP');
   if (ov.marketProfileEnabled) parts.push('TPO');
+  if (ov.volumeBubblesEnabled) parts.push('Bubbles');
   if (ov.htfCandlesEnabled) {
     parts.push(`HTF ${ov.htfCandlesCustomTimeframes || '4H'}`);
   }

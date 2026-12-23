@@ -6,6 +6,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ClipData;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -15,9 +17,12 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.Signature;
 import android.content.pm.SigningInfo;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Debug;
+import android.os.Environment;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
@@ -53,6 +58,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.FileReader;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
@@ -2291,6 +2297,155 @@ public class InsiderviewNativePlugin extends Plugin {
                 JSObject err = new JSObject();
                 err.put("ok", false);
                 err.put("error", t.getMessage() != null ? t.getMessage() : "Failed to prepare chart image.");
+                call.resolve(err);
+            }
+        });
+    }
+
+    /**
+     * Saves a rendered chart PNG snapshot directly into the device Gallery (`Pictures/Insiderview`)
+     * using scoped MediaStore on Android 10+ (zero runtime storage permissions required) and
+     * MediaScannerConnection on legacy Android 9 and below.
+     */
+    @PluginMethod
+    public void saveChartImageToGallery(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", "Android context unavailable.");
+            call.resolve(err);
+            return;
+        }
+        String rawData = call.getString("base64Png", "");
+        String rawFileName = call.getString("fileName", "insiderview-chart.png");
+        if (rawData == null || rawData.trim().isEmpty()) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", "Empty chart image payload.");
+            call.resolve(err);
+            return;
+        }
+
+        final String base64Clean = rawData.contains(",")
+            ? rawData.substring(rawData.indexOf(',') + 1).trim()
+            : rawData.trim();
+
+        String sanitizedName = (rawFileName != null ? rawFileName : "insiderview-chart.png")
+            .replaceAll("[^A-Za-z0-9._-]", "_");
+        if (sanitizedName.isEmpty() || sanitizedName.startsWith(".")) {
+            sanitizedName = "insiderview-chart.png";
+        }
+        if (!sanitizedName.toLowerCase(Locale.US).endsWith(".png")) {
+            sanitizedName = sanitizedName + ".png";
+        }
+        final String safeFileName = sanitizedName;
+
+        updateExecutor.execute(() -> {
+            try {
+                byte[] pngBytes = Base64.decode(base64Clean, Base64.DEFAULT);
+                if (pngBytes == null || pngBytes.length < 64 || pngBytes.length > MAX_SHARED_CHART_BYTES) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("error", "Chart image size is out of valid bounds.");
+                    call.resolve(err);
+                    return;
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = ctx.getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, safeFileName);
+                    values.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                    values.put(
+                        MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + File.separator + "Insiderview"
+                    );
+                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+
+                    Uri collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+                    Uri itemUri = resolver.insert(collection, values);
+                    if (itemUri == null) {
+                        JSObject err = new JSObject();
+                        err.put("ok", false);
+                        err.put("error", "Unable to create MediaStore gallery entry.");
+                        call.resolve(err);
+                        return;
+                    }
+                    try {
+                        try (OutputStream os = resolver.openOutputStream(itemUri)) {
+                            if (os == null) {
+                                throw new IllegalStateException("Could not open MediaStore output stream.");
+                            }
+                            os.write(pngBytes);
+                            os.flush();
+                        }
+                        ContentValues publishValues = new ContentValues();
+                        publishValues.put(MediaStore.Images.Media.IS_PENDING, 0);
+                        resolver.update(itemUri, publishValues, null, null);
+                    } catch (Throwable writeErr) {
+                        try {
+                            resolver.delete(itemUri, null, null);
+                        } catch (Throwable ignored) {
+                            // Ignore cleanup error
+                        }
+                        throw writeErr;
+                    }
+
+                    JSObject ok = new JSObject();
+                    ok.put("ok", true);
+                    ok.put("method", "android_gallery");
+                    ok.put("fileName", safeFileName);
+                    ok.put("album", "Pictures/Insiderview");
+                    call.resolve(ok);
+                    return;
+                }
+
+                // Android 9 (API 28) and below fallback
+                File picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
+                File albumDir = new File(picturesRoot, "Insiderview");
+                if (!albumDir.exists() && !albumDir.mkdirs()) {
+                    File appPics = ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+                    if (appPics == null) {
+                        JSObject err = new JSObject();
+                        err.put("ok", false);
+                        err.put("error", "Pictures storage directory is unavailable.");
+                        call.resolve(err);
+                        return;
+                    }
+                    albumDir = new File(appPics, "Insiderview");
+                    if (!albumDir.exists() && !albumDir.mkdirs()) {
+                        JSObject err = new JSObject();
+                        err.put("ok", false);
+                        err.put("error", "Could not create Insiderview gallery folder.");
+                        call.resolve(err);
+                        return;
+                    }
+                }
+
+                File outFile = new File(albumDir, safeFileName);
+                try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                    fos.write(pngBytes);
+                    fos.flush();
+                }
+
+                MediaScannerConnection.scanFile(
+                    ctx,
+                    new String[] { outFile.getAbsolutePath() },
+                    new String[] { "image/png" },
+                    null
+                );
+
+                JSObject ok = new JSObject();
+                ok.put("ok", true);
+                ok.put("method", "android_gallery");
+                ok.put("fileName", safeFileName);
+                ok.put("album", "Pictures/Insiderview");
+                call.resolve(ok);
+            } catch (Throwable t) {
+                JSObject err = new JSObject();
+                err.put("ok", false);
+                err.put("error", t.getMessage() != null ? t.getMessage() : "Failed to save chart to gallery.");
                 call.resolve(err);
             }
         });

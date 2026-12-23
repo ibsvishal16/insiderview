@@ -1,30 +1,37 @@
 import React, { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  abbreviateEconomicEventTitle,
   attachHtfCountdowns,
   buildEconomicNewsMarkers,
   buildHtfCandleGroups,
   buildOfficialMacroSchedule,
   buildPeriodSeparators,
   buildPeriodicBreaks,
+  compareEconomicActualVsForecast,
   dedupePeriodicBreaksForRender,
   filterEconomicNewsEvents,
   findNextUpcomingEconomicEvent,
   formatPriceLevel,
   getBreakDashArray,
   getEconomicCurrencyBadge,
+  getEconomicImpactColor,
+  mergeEconomicNewsEvents,
   resolveEffectiveHtfTimeframes,
   resolveEffectivePeriodMarketMode,
   type CandlestickChartController,
+  type EconomicNewsEvent,
   type EconomicNewsMarkerCluster,
   type HtfCandleTimeframe,
   type HtfResampledCandle,
 } from '../chart-engine';
 import type { CanonicalCandle, ChartSettings, Timeframe } from '../types/market';
+import { resolveEffectiveIanaTimezone, resolveExchangeIanaTimezone } from '../utils/timezones';
 import { fetchMobileOhlcCandles, type MobileSymbolEntry } from './mobileMarketFeed';
 
 const DAY_MS = 86_400_000;
 const HTF_FETCH_COOLDOWN_MS = 60_000;
 const MAX_MOBILE_HTF_CACHE = 30;
+let mobileLiveNewsCache: { items: EconomicNewsEvent[]; fetchedAtMs: number } | null = null;
 
 function trimMobileHtfMap<K, V>(map: Map<K, V>, maxEntries: number): void {
   while (map.size > maxEntries) {
@@ -45,9 +52,10 @@ export interface MobileChartExtrasOverlayProps {
   isOnline: boolean;
 }
 
-function formatCompactNewsTime(timeMs: number): string {
+function formatCompactNewsTime(timeMs: number, ianaZone?: string): string {
   try {
     return new Date(timeMs).toLocaleString(undefined, {
+      ...(ianaZone ? { timeZone: ianaZone } : {}),
       month: 'short',
       day: 'numeric',
       hour: '2-digit',
@@ -86,6 +94,9 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
     const [selectedHtf, setSelectedHtf] = useState<{ label: string; candle: HtfResampledCandle } | null>(null);
     const [selectedNewsId, setSelectedNewsId] = useState<string | null>(null);
+    const [liveNewsEvents, setLiveNewsEvents] = useState<EconomicNewsEvent[]>(
+      () => mobileLiveNewsCache?.items ?? [],
+    );
 
     const rafIdRef = useRef<number | null>(null);
     const lastViewportSigRef = useRef<string>('');
@@ -112,23 +123,18 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
     const targetHtfKey = targetHtfTfs.join(',');
     const ownerKey = `${activeSymbol.id.toUpperCase()}::${activeSymbol.provider}`;
 
-    // Reset transient popovers when switching symbol
+    // Reset transient popovers when switching symbol, timeframe, or toggling overlays
     useEffect(() => {
       setSelectedHtf(null);
       setSelectedNewsId(null);
-    }, [activeSymbol.id]);
+    }, [activeSymbol.id, timeframe, showHtf, showNews]);
 
-    // Subscribe to chart pan/zoom/scale repaints with signature deduplication (zero wasted renders)
+    // Subscribe to chart pan/zoom/scale repaints with full Y-axis & X-axis signature (never freezes on price-axis zoom)
     useEffect(() => {
       if (!controller || !anyEnabled) return;
       const checkAndBump = () => {
-        const b = controller.getPlotAreaBounds();
-        const r = controller.getVisibleLogicalRange();
-        const latestC = candles[candles.length - 1];
-        const sampleY = latestC ? controller.priceToCoordinate(latestC.close) : null;
-        const firstT = latestC ? controller.timeToCoordinate(Math.floor(latestC.openTimeMs / 1000)) : null;
-        const sig = `${Math.round(b.left)}:${Math.round(b.top)}:${Math.round(b.width)}:${Math.round(b.height)}|${r ? `${r.from.toFixed(2)}:${r.to.toFixed(2)}` : 'n'}|${sampleY !== null ? sampleY.toFixed(1) : 'n'}|${firstT !== null ? firstT.toFixed(1) : 'n'}`;
-        if (sig !== lastViewportSigRef.current) {
+        const sig = controller.getViewportSyncSignature();
+        if (sig && sig !== lastViewportSigRef.current) {
           lastViewportSigRef.current = sig;
           setViewportTick((t) => (t + 1) & 0x3fffffff);
         }
@@ -148,9 +154,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
 
       schedule();
       const unsubPaint = controller.subscribeAfterPaint(schedule);
-      const unsubRange = !controller.hasAfterPaintSupport?.()
-        ? controller.subscribeVisibleRangeChange(schedule)
-        : () => {};
+      const unsubRange = controller.subscribeVisibleRangeChange(schedule);
 
       return () => {
         unsubPaint();
@@ -160,7 +164,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           rafIdRef.current = null;
         }
       };
-    }, [controller, anyEnabled, candles.length]);
+    }, [controller, anyEnabled]);
 
     // Hydrate authentic HTF OHLC candles on mobile when HTF Candles overlay is enabled
     useEffect(() => {
@@ -279,7 +283,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           ? candles[candles.length - 1].openTimeMs
           : now;
       return {
-        fromMs: Math.min(firstMs, now - 14 * DAY_MS),
+        fromMs: Math.min(firstMs, now - 60 * DAY_MS),
         toMs: Math.max(lastMs, now) + 35 * DAY_MS,
       };
     }, [
@@ -287,10 +291,72 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
       candles.length > 0 ? candles[candles.length - 1].openTimeMs : 0,
     ]);
 
+    // Official Macro Schedule + Live TradingView/ForexFactory Calendar Proxy (cached 10m; 20s retry on empty)
+    useEffect(() => {
+      if (!showNews || !isOnline || !cloudWorkerUrl) return;
+      if (mobileLiveNewsCache) {
+        const ttl = mobileLiveNewsCache.items.length > 0 ? 10 * 60_000 : 20_000;
+        if (Date.now() - mobileLiveNewsCache.fetchedAtMs < ttl) {
+          if (mobileLiveNewsCache.items.length > 0) {
+            setLiveNewsEvents(mobileLiveNewsCache.items);
+          }
+          return;
+        }
+      }
+      let cancelled = false;
+      const base = cloudWorkerUrl.trim().replace(/\/+$/, '');
+      if (!base) return;
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timeoutId =
+        ac && typeof window !== 'undefined'
+          ? window.setTimeout(() => ac.abort(), 8_000)
+          : null;
+      void fetch(`${base}/api/scanner/economic-news`, {
+        headers: { Accept: 'application/json' },
+        ...(ac ? { signal: ac.signal } : {}),
+      })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((json: { items?: EconomicNewsEvent[] } | null) => {
+          if (cancelled) return;
+          if (!json || !Array.isArray(json.items) || json.items.length === 0) {
+            // Preserve prior non-empty cached events on transient empty response
+            if (!mobileLiveNewsCache || mobileLiveNewsCache.items.length === 0) {
+              mobileLiveNewsCache = { items: [], fetchedAtMs: Date.now() };
+            }
+            return;
+          }
+          const normalized = json.items.map((ev) => ({
+            ...ev,
+            shortTitle: abbreviateEconomicEventTitle(ev.title, ev.currency),
+          }));
+          mobileLiveNewsCache = { items: normalized, fetchedAtMs: Date.now() };
+          setLiveNewsEvents(normalized);
+        })
+        .catch(() => {
+          // Preserve existing non-empty cache on transient offline/timeout errors
+          if (!mobileLiveNewsCache || mobileLiveNewsCache.items.length === 0) {
+            mobileLiveNewsCache = { items: [], fetchedAtMs: Date.now() };
+          }
+        })
+        .finally(() => {
+          if (timeoutId !== null && typeof window !== 'undefined') {
+            window.clearTimeout(timeoutId);
+          }
+        });
+      return () => {
+        cancelled = true;
+        if (timeoutId !== null && typeof window !== 'undefined') {
+          window.clearTimeout(timeoutId);
+        }
+        ac?.abort();
+      };
+    }, [showNews, isOnline, cloudWorkerUrl]);
+
     const filteredNewsEvents = useMemo(() => {
       if (!showNews) return [];
       const schedule = buildOfficialMacroSchedule(newsRange.fromMs, newsRange.toMs);
-      return filterEconomicNewsEvents(schedule, {
+      const merged = mergeEconomicNewsEvents(liveNewsEvents, schedule);
+      return filterEconomicNewsEvents(merged, {
         symbol: activeSymbol.symbol,
         instrumentId: activeSymbol.id,
         provider: activeSymbol.provider,
@@ -302,6 +368,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
     }, [
       showNews,
       newsRange,
+      liveNewsEvents,
       activeSymbol.symbol,
       activeSymbol.id,
       activeSymbol.provider,
@@ -333,6 +400,18 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
       }, tickMs);
       return () => window.clearInterval(timer);
     }, [needFastTick, needSlowTick]);
+
+    const effectiveNewsTz = useMemo(
+      () =>
+        resolveEffectiveIanaTimezone(
+          chartSettings.timezone,
+          resolveExchangeIanaTimezone({
+            id: activeSymbol.id,
+            dataProvider: activeSymbol.provider,
+          }),
+        ),
+      [chartSettings.timezone, activeSymbol.id, activeSymbol.provider],
+    );
 
     if (!anyEnabled || !controller || candles.length === 0) return null;
 
@@ -372,10 +451,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
             yearBreakColor: chartSettings.yearSeparatorColor,
             yearBreakWidth: chartSettings.monthBreakWidth,
             yearBreakStyle: chartSettings.dayBreakStyle,
-            timeToCoordinate: (timeSec) => {
-              const raw = controller.timeToCoordinate(timeSec);
-              return raw === null ? null : raw - plotLeft;
-            },
+            timeToCoordinate: (timeSec) => controller.timeToCoordinate(timeSec),
           })
         : [];
 
@@ -413,14 +489,8 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           weekDashArray: getBreakDashArray(chartSettings.weekSeparatorStyle),
           monthDashArray: getBreakDashArray(chartSettings.monthSeparatorStyle),
           lineDashArray: getBreakDashArray(chartSettings.daySeparatorStyle),
-          timeToCoordinate: (timeSec) => {
-            const raw = controller.timeToCoordinate(timeSec);
-            return raw === null ? null : raw - plotLeft;
-          },
-          priceToCoordinate: (price) => {
-            const raw = controller.priceToCoordinate(price);
-            return raw === null ? null : raw - plotTop;
-          },
+          timeToCoordinate: (timeSec) => controller.timeToCoordinate(timeSec),
+          priceToCoordinate: (price) => controller.priceToCoordinate(price),
         })
       : { verticalSeparators: [], openLevels: [] };
 
@@ -513,10 +583,10 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           cX += w + candleGap;
           continue;
         }
-        const yO = rawO - plotTop;
-        const yC = rawC - plotTop;
-        const yH = rawH - plotTop;
-        const yL = rawL - plotTop;
+        const yO = rawO;
+        const yC = rawC;
+        const yH = rawH;
+        const yL = rawL;
         const safeTop = 30;
         const safeBot = effH - 12;
         const clampedHigh = Math.max(safeTop, Math.min(safeBot, yH));
@@ -552,9 +622,9 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
       return item;
     });
 
-    // 3. Economic News Markers
+    // 3. Economic News Markers (default: bottom circular icons only, zero static vertical lines)
     const showNewsMarkers = chartSettings.eventsMarkersVisible !== false;
-    const showNewsLines = chartSettings.economicNewsShowVerticalLines ?? true;
+    const showNewsLines = Boolean(chartSettings.economicNewsShowVerticalLines);
     const showNewsLabels = Boolean(chartSettings.eventsLabelsVisible);
     const customNewsColor =
       chartSettings.eventsColor && chartSettings.eventsColor.trim().toUpperCase() !== '#2962FF'
@@ -566,10 +636,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
         ? buildEconomicNewsMarkers({
             events: filteredNewsEvents,
             plotWidth: effW,
-            timeToCoordinate: (timeSec) => {
-              const raw = controller.timeToCoordinate(timeSec);
-              return raw === null ? null : raw - plotLeft;
-            },
+            timeToCoordinate: (timeSec) => controller.timeToCoordinate(timeSec),
             nowMs,
             minClusterGapPx: 26,
           })
@@ -689,14 +756,12 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
             </g>
           ))}
 
-          {/* Economic News Vertical Guidelines */}
-          {showNews && showNewsLines &&
+          {/* Economic News Vertical Guidelines (OFF by default; shown when tapped or explicitly enabled) */}
+          {showNews &&
             newsClusters.map((cl) => {
-              const stroke =
-                customNewsColor ||
-                (cl.maxImpact === 'high'
-                  ? isLight ? '#B91C1C' : '#F23645'
-                  : isLight ? '#B45309' : '#F59E0B');
+              const isSelected = selectedNewsId === cl.id;
+              if (!showNewsLines && !isSelected) return null;
+              const stroke = customNewsColor || getEconomicImpactColor(cl.maxImpact, isLight);
               return (
                 <line
                   key={`news-line-${cl.id}`}
@@ -705,9 +770,9 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                   x2={cl.x}
                   y2={effH - 22}
                   stroke={stroke}
-                  strokeWidth={1}
+                  strokeWidth={isSelected ? 1.25 : 1}
                   strokeDasharray="3 3"
-                  strokeOpacity={isLight ? 0.42 : 0.34}
+                  strokeOpacity={isSelected ? 0.65 : isLight ? 0.35 : 0.28}
                 />
               );
             })}
@@ -814,7 +879,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           )}
         </svg>
 
-        {/* Economic News Bottom Timeline Pills (Tappable on Mobile) */}
+        {/* Economic News Bottom Circular Timeline Icons (Tappable on Mobile) */}
         {showNews && showNewsMarkers && newsClusters.length > 0 && (
           <div
             data-testid="mobile-economic-news-strip"
@@ -828,10 +893,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
             }}
           >
             {newsClusters.map((cl) => {
-              const isHigh = cl.maxImpact === 'high';
-              const accent =
-                customNewsColor ||
-                (isHigh ? (isLight ? '#DC2626' : '#F23645') : (isLight ? '#D97706' : '#F59E0B'));
+              const accent = customNewsColor || getEconomicImpactColor(cl.maxImpact, isLight);
               const active = selectedNewsId === cl.id;
               const primary = cl.events[0];
               const badge = getEconomicCurrencyBadge(primary.currency);
@@ -852,18 +914,20 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                     pointerEvents: 'auto',
                     display: 'inline-flex',
                     alignItems: 'center',
+                    justifyContent: 'center',
                     gap: 3,
-                    height: 18,
-                    padding: showNewsLabels ? '0 6px' : '0 5px',
+                    minWidth: showNewsLabels ? 22 : 20,
+                    height: 20,
+                    padding: showNewsLabels ? '0 6px' : '0 4px',
                     borderRadius: 999,
-                    border: `1.2px solid ${accent}`,
+                    border: `1.4px solid ${accent}`,
                     backgroundColor: active
                       ? accent
                       : isLight
-                        ? 'rgba(255, 255, 255, 0.96)'
-                        : 'rgba(13, 18, 30, 0.94)',
-                    color: active ? '#FFFFFF' : accent,
-                    fontSize: 9,
+                        ? 'rgba(255, 255, 255, 0.98)'
+                        : 'rgba(13, 18, 30, 0.96)',
+                    color: active ? '#FFFFFF' : isLight ? '#0F172A' : '#E2E8F0',
+                    fontSize: 8.5,
                     fontWeight: 800,
                     whiteSpace: 'nowrap',
                     cursor: 'pointer',
@@ -873,21 +937,21 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                   }}
                 >
                   <span>{badge.code}</span>
-                  {showNewsLabels && <span>{primary.shortTitle}</span>}
-                  {cl.events.length > 1 && <span>+{cl.events.length - 1}</span>}
+                  {showNewsLabels && <span style={{ color: active ? '#FFFFFF' : accent }}>{primary.shortTitle}</span>}
+                  {cl.events.length > 1 && <span style={{ color: active ? '#FFFFFF' : accent }}>+{cl.events.length - 1}</span>}
                 </button>
               );
             })}
           </div>
         )}
 
-        {/* Upcoming High-Impact Economic Event Countdown Chip */}
+        {/* Upcoming High-Impact Economic Event Countdown Chip (positioned cleanly below Quick Trade HUD) */}
         {showNews && upcomingNews && (
           <div
             data-testid="mobile-economic-news-countdown"
             style={{
               position: 'absolute',
-              top: 6,
+              top: 56,
               left: '50%',
               transform: 'translateX(-50%)',
               pointerEvents: 'none',
@@ -917,7 +981,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                 width: 6,
                 height: 6,
                 borderRadius: 999,
-                backgroundColor: upcomingNews.event.impact === 'high' ? '#F23645' : '#F59E0B',
+                backgroundColor: getEconomicImpactColor(upcomingNews.event.impact, isLight),
               }}
             />
             <span>{upcomingNews.event.currency}</span>
@@ -983,6 +1047,8 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
               right: 8,
               bottom: 30,
               maxWidth: 320,
+              maxHeight: Math.max(120, effH - 42),
+              overflowY: 'auto',
               margin: '0 auto',
               pointerEvents: 'auto',
               padding: '8px 10px',
@@ -998,28 +1064,57 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
               cursor: 'pointer',
             }}
           >
-            {activeNewsCluster.events.slice(0, 3).map((ev) => (
-              <div key={ev.id} style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                  <span style={{ fontWeight: 800 }}>
-                    {ev.currency} · {ev.title}
-                  </span>
-                  <span
+            {activeNewsCluster.events.slice(0, 4).map((ev) => {
+              const evAccent = getEconomicImpactColor(ev.impact, isLight);
+              const verdict = compareEconomicActualVsForecast(ev.actual, ev.forecast, ev.title);
+              const actColor =
+                verdict === 'better'
+                  ? isLight ? '#059669' : '#10B981'
+                  : verdict === 'worse'
+                    ? isLight ? '#DC2626' : '#F23645'
+                    : isLight ? '#0F172A' : '#F1F5F9';
+              return (
+                <div key={ev.id} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <span style={{ fontWeight: 800 }}>
+                      {ev.currency} · {ev.title}
+                    </span>
+                    <span
+                      style={{
+                        fontSize: 9,
+                        fontWeight: 800,
+                        padding: '1px 5px',
+                        borderRadius: 4,
+                        backgroundColor: `${evAccent}24`,
+                        color: evAccent,
+                      }}
+                    >
+                      {ev.impact.toUpperCase()}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 10, opacity: 0.75 }}>{formatCompactNewsTime(ev.timeMs, effectiveNewsTz)}</div>
+                  <div
                     style={{
-                      fontSize: 9,
-                      fontWeight: 800,
-                      padding: '1px 5px',
-                      borderRadius: 4,
-                      backgroundColor: ev.impact === 'high' ? 'rgba(242,54,69,0.18)' : 'rgba(245,158,11,0.18)',
-                      color: ev.impact === 'high' ? (isLight ? '#B91C1C' : '#FCA5A5') : (isLight ? '#B45309' : '#FCD34D'),
+                      display: 'grid',
+                      gridTemplateColumns: 'repeat(3, 1fr)',
+                      gap: 4,
+                      fontSize: 10,
+                      fontVariantNumeric: 'tabular-nums',
                     }}
                   >
-                    {ev.impact.toUpperCase()}
-                  </span>
+                    <span>
+                      Act: <strong style={{ color: actColor }}>{ev.actual || '--'}</strong>
+                    </span>
+                    <span>
+                      Fcst: <strong>{ev.forecast || '--'}</strong>
+                    </span>
+                    <span>
+                      Prev: <strong style={{ opacity: 0.8 }}>{ev.previous || '--'}</strong>
+                    </span>
+                  </div>
                 </div>
-                <div style={{ fontSize: 10, opacity: 0.75 }}>{formatCompactNewsTime(ev.timeMs)}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

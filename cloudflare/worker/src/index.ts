@@ -93,6 +93,8 @@ import {
   upsertCloudFootprintArchive,
   upsertCloudWhaleArchive,
 } from './tickArchive';
+import { fetchEdgeCotReport } from './cotReport';
+import { fetchEdgeEconomicNews } from './economicNews';
 import {
   fetchEdgeDelivery,
   fetchEdgeEvents,
@@ -214,15 +216,58 @@ function jsonResponse(
 
 function isCentralHubAdmin(env: WorkerEnv, claims: { email?: string }): boolean {
   const configured = String(env.ADMIN_USER_EMAILS || '').trim();
-  if (!configured) return true;
+  // Fail closed when ADMIN_USER_EMAILS is unset/empty so arbitrary users cannot hijack global admin routes
+  if (!configured) return false;
   const allowSet = new Set(
     configured
       .split(',')
       .map((e) => e.trim().toLowerCase())
       .filter(Boolean),
   );
-  if (allowSet.size === 0) return true;
+  if (allowSet.size === 0) return false;
   return allowSet.has(String(claims.email || '').trim().toLowerCase());
+}
+
+const LOGIN_TIMING_DUMMY_HASH =
+  'pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff';
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+  const contentLen = Number(request.headers.get('Content-Length') || '0');
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    return null;
+  }
+  if (!request.body) {
+    const t = await request.text();
+    return t.length <= maxBytes ? t : null;
+  }
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let totalBytes = 0;
+  let out = '';
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        out += decoder.decode();
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          void reader.cancel().catch(() => {});
+          return null;
+        }
+        out += decoder.decode(value, { stream: true });
+      }
+    }
+    return out;
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function extractBearerToken(request: Request): string | null {
@@ -441,7 +486,12 @@ export async function handleWorkerRequest(
       .bind(email)
       .first<{ id: string; email: string; password_hash: string; display_name: string }>();
 
-    if (!user || !(await verifyPassword(password, user.password_hash))) {
+    const isPbkdf2 = Boolean(user && typeof user.password_hash === 'string' && user.password_hash.startsWith('pbkdf2_sha256$'));
+    const passwordOk = await verifyPassword(
+      password,
+      isPbkdf2 ? user!.password_hash : LOGIN_TIMING_DUMMY_HASH,
+    );
+    if (!user || !isPbkdf2 || !passwordOk) {
       return jsonResponse({ ok: false, error: 'Invalid email or password.' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
 
@@ -552,7 +602,7 @@ export async function handleWorkerRequest(
         }
         try {
           const res = await revokeRefreshTokenByPossession(env, rawRefresh);
-          if (res.userId) {
+          if (res.revoked && res.userId) {
             await cleanupDevicePushToken(res.userId);
           }
           return jsonResponse({ ok: true, revoked: 'refresh_token' }, 200, cors);
@@ -1069,6 +1119,9 @@ export async function handleWorkerRequest(
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
+    if (!isCentralHubAdmin(env, claims)) {
+      return jsonResponse({ ok: false, error: 'Forbidden: admin access required.' }, 403, cors);
+    }
     try {
       const report = await pruneExpiredOhlcBuffer(env.DB);
       return jsonResponse({ ok: true, ...report }, 200, cors);
@@ -1417,16 +1470,25 @@ export async function handleWorkerRequest(
             const spent = Date.now() - tickStart;
             const sleepMs = Math.max(120, delayMs - spent);
             await new Promise<void>((resolve) => {
-              const timer = setTimeout(resolve, sleepMs);
+              let settled = false;
+              const onAbort = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+              };
+              const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                request.signal?.removeEventListener('abort', onAbort);
+                resolve();
+              }, sleepMs);
               if (request.signal) {
-                request.signal.addEventListener(
-                  'abort',
-                  () => {
-                    clearTimeout(timer);
-                    resolve();
-                  },
-                  { once: true },
-                );
+                if (request.signal.aborted) {
+                  onAbort();
+                } else {
+                  request.signal.addEventListener('abort', onAbort, { once: true });
+                }
               }
             });
           }
@@ -1549,6 +1611,32 @@ export async function handleWorkerRequest(
     return jsonResponse(data, 200, cors, { 'Cache-Control': 'public, max-age=10' });
   }
 
+  if (pathname === '/api/scanner/economic-news' && request.method === 'GET') {
+    const refresh = url.searchParams.get('refresh') === 'true';
+    const items = await fetchEdgeEconomicNews(fetchFn, { refresh });
+    const payload = {
+      ok: true,
+      items,
+      source: items.length > 0 ? ('LIVE_FEED' as const) : ('UNAVAILABLE' as const),
+      updatedAtMs: Date.now(),
+    };
+    return jsonResponse(payload, 200, cors, {
+      'Cache-Control': refresh
+        ? 'no-cache'
+        : `public, max-age=${items.length > 0 ? 300 : 20}`,
+    });
+  }
+
+  if (pathname === '/api/scanner/cot-report' && request.method === 'GET') {
+    const refresh = url.searchParams.get('refresh') === 'true';
+    const data = await fetchEdgeCotReport(fetchFn, { refresh });
+    return jsonResponse({ ok: true, ...data }, 200, cors, {
+      'Cache-Control': refresh
+        ? 'no-cache'
+        : `public, max-age=${data.markets.length > 0 ? 1800 : 20}`,
+    });
+  }
+
   // 9. Production Crash/Vitals Telemetry & Background Alert Push Token Registry
   if (pathname === '/api/telemetry/report' && request.method === 'POST') {
     const ipHash = await getHashedClientIp(request);
@@ -1564,7 +1652,10 @@ export async function handleWorkerRequest(
       });
     }
     try {
-      const rawText = await request.text();
+      const rawText = await readBoundedText(request, 16_384);
+      if (rawText === null) {
+        return jsonResponse({ ok: false, accepted: 0, error: 'Telemetry payload too large.' }, 413, cors);
+      }
       const res = await ingestTelemetryBatch(env.DB, rawText);
       return jsonResponse(res.body, res.status, cors);
     } catch (err) {
@@ -1580,6 +1671,9 @@ export async function handleWorkerRequest(
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    if (!isCentralHubAdmin(env, session)) {
+      return jsonResponse({ ok: false, error: 'Forbidden: admin access required.' }, 403, cors);
     }
     const windowHours = Number(url.searchParams.get('hours') || '24');
     try {
@@ -2862,10 +2956,17 @@ export default {
       const isLiveBypass =
         url.searchParams.get('live') === '1' || url.searchParams.get('live') === 'true';
       const hasAuthHeader = Boolean(request.headers.get('Authorization'));
+      const providerParam = (url.searchParams.get('provider') || '').trim().toUpperCase();
+      const scopeParam = (url.searchParams.get('scope') || '').trim().toUpperCase();
+      // Only bypass L1 shared edge cache when Authorization actually routes personal Indian broker quotes/tickers
+      const isPersonalBrokerRoute =
+        hasAuthHeader &&
+        ((normPath === '/api/market/quote' && (providerParam === 'FYERS' || providerParam === 'NSE')) ||
+          (normPath === '/api/market/tickers' && (scopeParam === 'NSE' || scopeParam === 'ALL' || !scopeParam)));
       const isCacheableMarketGet =
         request.method === 'GET' &&
         !isLiveBypass &&
-        !hasAuthHeader &&
+        !isPersonalBrokerRoute &&
         (normPath === '/api/market/candles' ||
           normPath === '/api/market/quote' ||
           normPath === '/api/market/depth' ||
@@ -2981,7 +3082,21 @@ export default {
         evaluateBackgroundAlertsAndPush(env),
       );
     }
-    const task = Promise.allSettled(tasks);
+    const task = Promise.allSettled(tasks).then((results) => {
+      for (let idx = 0; idx < results.length; idx += 1) {
+        const r = results[idx];
+        if (r.status === 'rejected') {
+          console.error(
+            JSON.stringify({
+              event: 'cron_task_failed',
+              cron: cronExpr,
+              taskIndex: idx,
+              error: r.reason instanceof Error ? r.reason.message : String(r.reason),
+            }),
+          );
+        }
+      }
+    });
     if (ctx?.waitUntil) {
       ctx.waitUntil(task);
     } else {

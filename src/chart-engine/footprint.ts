@@ -1419,16 +1419,43 @@ export function mergeLiveFootprintUpdate(
 
   // Deduplicate price levels cleanly in case upstream payload contains unsorted or repeated keys.
   // If an incremental delta-only event omits `incoming.levels`, preserve existing levels and apply `event.cluster`.
-  // Also protect full intrabar/OHLCV candles from being wiped by tiny partial live trade slices.
+  // Also protect full intrabar/OHLCV candles from being wiped by tiny partial live trade slices
+  // (e.g. 2 live Swissquote ticks arriving mid-day must NEVER erase the rest of a 12-level 1D candle!).
   const levelsByPrice = new Map<number, FootprintClusterLevel>();
+  let existingSpan = 0;
+  let incomingSpan = 0;
+  if (existing && existing.levels.length >= 2) {
+    let eMin = Infinity;
+    let eMax = -Infinity;
+    for (const lv of existing.levels) {
+      if (lv.priceLevel < eMin) eMin = lv.priceLevel;
+      if (lv.priceLevel > eMax) eMax = lv.priceLevel;
+    }
+    if (Number.isFinite(eMax - eMin)) existingSpan = Math.max(0, eMax - eMin);
+  }
+  if (incoming.levels && incoming.levels.length >= 2) {
+    let iMin = Infinity;
+    let iMax = -Infinity;
+    for (const lv of incoming.levels) {
+      if (lv.priceLevel < iMin) iMin = lv.priceLevel;
+      if (lv.priceLevel > iMax) iMax = lv.priceLevel;
+    }
+    if (Number.isFinite(iMax - iMin)) incomingSpan = Math.max(0, iMax - iMin);
+  }
+  const hasFullSpanCoverage =
+    !existing ||
+    existing.levels.length < 3 ||
+    ((existingSpan <= (existing.tickSize || 0.01) * 2 || incomingSpan >= existingSpan * 0.65) &&
+      (incoming.levels?.length ?? 0) >= Math.max(3, Math.floor(existing.levels.length * 0.5)));
   const isEstimatedToRealUpgrade = Boolean(
     existing &&
       existing.isEstimated &&
       !incoming.isEstimated &&
       incoming.levels &&
       incoming.levels.length > 0 &&
+      hasFullSpanCoverage &&
       (incoming.isComplete ||
-        incoming.levels.length >= 2 ||
+        incoming.levels.length >= Math.max(3, Math.floor(existing.levels.length * 0.5)) ||
         incoming.totalVolume >= existing.totalVolume * 0.25),
   );
   const isLegitimateRebin = Boolean(

@@ -15,6 +15,7 @@ import type {
   ChartType,
   IndicatorConfig,
   IndicatorTemplate,
+  InstitutionalVolumeBubbleSettings,
   PriceAlertItem,
   Timeframe,
   UserWatchlistCollection,
@@ -59,6 +60,7 @@ export interface CloudSyncedIndicatorTemplatesSnapshot {
 
 export interface CloudSyncedChartOverlaysSnapshot {
   overlays: Partial<ChartSettings>;
+  volumeBubbles?: Partial<InstitutionalVolumeBubbleSettings>;
   updatedAtMs: number;
 }
 
@@ -1048,6 +1050,9 @@ export function buildSyncEntitiesFromSnapshot(
       entityKey: 'chart_overlays_v1',
       payload: {
         overlays: extractSyncableChartOverlays(snapshot.chartOverlays.overlays),
+        ...(snapshot.chartOverlays.volumeBubbles
+          ? { volumeBubbles: { ...snapshot.chartOverlays.volumeBubbles } }
+          : {}),
         updatedAtMs: overlaysUpdatedAt,
       },
       deleted: false,
@@ -1132,6 +1137,9 @@ export function mergeRemoteEntitiesIntoSnapshot(
   let chartOverlays = local.chartOverlays
     ? {
         overlays: { ...local.chartOverlays.overlays },
+        ...(local.chartOverlays.volumeBubbles
+          ? { volumeBubbles: { ...local.chartOverlays.volumeBubbles } }
+          : {}),
         updatedAtMs: local.chartOverlays.updatedAtMs,
       }
     : undefined;
@@ -1268,12 +1276,17 @@ export function mergeRemoteEntitiesIntoSnapshot(
       if (rec.updatedAtMs >= localOverlayTs) {
         const remoteObj = rec.payload as Partial<CloudSyncedChartOverlaysSnapshot> | null;
         const remoteOverlays = extractSyncableChartOverlays(remoteObj?.overlays);
-        if (Object.keys(remoteOverlays).length > 0) {
+        const remoteBubbles =
+          remoteObj?.volumeBubbles && typeof remoteObj.volumeBubbles === 'object'
+            ? { ...remoteObj.volumeBubbles }
+            : chartOverlays?.volumeBubbles;
+        if (Object.keys(remoteOverlays).length > 0 || remoteBubbles) {
           chartOverlays = {
             overlays: {
               ...(chartOverlays?.overlays ?? {}),
               ...remoteOverlays,
             },
+            ...(remoteBubbles ? { volumeBubbles: remoteBubbles } : {}),
             updatedAtMs: rec.updatedAtMs,
           };
         }

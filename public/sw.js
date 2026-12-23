@@ -1,5 +1,5 @@
-const CACHE_NAME = 'insiderview-web-shell-v73';
-const ASSET_CACHE_NAME = 'insiderview-web-assets-v73';
+const CACHE_NAME = 'insiderview-web-shell-v74';
+const ASSET_CACHE_NAME = 'insiderview-web-assets-v74';
 const CORE_SHELL_URLS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 const MAX_ASSET_CACHE_ENTRIES = 120;
 

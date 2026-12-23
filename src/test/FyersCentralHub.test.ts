@@ -87,6 +87,7 @@ describe('Centralized FYERS API v3 Auto-Token Cloud Hub', () => {
       JWT_SECRET: jwtSecret,
       JWT_ISSUER: 'insiderview-cloud',
       ALLOWED_ORIGINS: '*',
+      ADMIN_USER_EMAILS: 'trader@insiderview.in',
     };
 
     const userJwt = await signJwt(
@@ -388,6 +389,7 @@ describe('Centralized FYERS API v3 Auto-Token Cloud Hub', () => {
       JWT_SECRET: jwtSecret,
       JWT_ISSUER: 'insiderview-cloud',
       ALLOWED_ORIGINS: '*',
+      ADMIN_USER_EMAILS: 'trader@insiderview.in',
       FYERS_APP_ID: '74TESTAPP-100',
       FYERS_SECRET_KEY: 'ENV_SECRET_XYZ',
       FYERS_ID: 'XN12348',
@@ -468,10 +470,13 @@ describe('Centralized FYERS API v3 Auto-Token Cloud Hub', () => {
     expect(cbHtml).toContain('FYERS Central Hub Connected');
     expect(cbHtml).toContain('window.close()');
 
-    // Encrypted refresh_token row in D1 must NEVER contain plaintext refresh token
+    // Encrypted refresh_token AND access_token rows in D1 must NEVER contain plaintext secrets
     const rawRefreshRow = store.get('fyers_central_refresh_v1') || '';
     expect(rawRefreshRow.length).toBeGreaterThan(20);
     expect(rawRefreshRow).not.toContain('eyJ_15DAY_REFRESH_SECRET');
+    const rawTokenRow = store.get('fyers_central_token_v1') || '';
+    expect(rawTokenRow.length).toBeGreaterThan(20);
+    expect(rawTokenRow).not.toContain('eyJ_DAY1_TOKEN');
 
     // Status shows connected + hasRefreshToken = true
     const st1 = await (await handleWorkerRequest(new Request('https://edge.test/api/fyers/status'), env, mockFetch)).json() as {

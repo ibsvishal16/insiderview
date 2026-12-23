@@ -69,7 +69,8 @@ export function parseFcmServiceAccount(raw?: string): FcmServiceAccount | null {
         client_email: parsed.client_email.trim(),
         private_key: parsed.private_key.replace(/\\n/g, '\n'),
         token_uri:
-          typeof parsed.token_uri === 'string' && parsed.token_uri.startsWith('https://')
+          parsed.token_uri === 'https://oauth2.googleapis.com/token' ||
+          parsed.token_uri === 'https://accounts.google.com/o/oauth2/token'
             ? parsed.token_uri
             : 'https://oauth2.googleapis.com/token',
       };

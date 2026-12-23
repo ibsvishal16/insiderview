@@ -1346,7 +1346,7 @@ export async function verifyPlayIntegrityRequest(
     if (
       !reqDetails ||
       reqDetails.requestPackageName !== expectedPkg ||
-      (appIntegrity?.packageName && appIntegrity.packageName !== expectedPkg) ||
+      appIntegrity?.packageName !== expectedPkg ||
       !reqDetails.nonce ||
       !constantTimeStringsEqual(reqDetails.nonce, nonce) ||
       !tsValid

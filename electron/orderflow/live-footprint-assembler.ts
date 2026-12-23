@@ -12,6 +12,10 @@
 
 import type { TimeSalesTick } from '../storage/types';
 import { alignTimeframeBucketOpenMs, getTimeframeDurationMs } from '../feeds/timeframe-utils';
+import {
+  isForexCrypto247Symbol,
+  isForexMultiHourIntervalMs,
+} from '../feeds/forex-session-utils';
 import type { FootprintCandleDTO, FootprintClusterLevelDTO } from './orderflow-engine';
 
 export interface ActiveFootprintSpec {
@@ -286,7 +290,23 @@ export class LiveFootprintAssembler {
           ? spec.tickSize
           : chooseAdaptiveLiveTickSize(tick.price, 0.01, tfMs));
       const precision = Math.max(spec.pricePrecision ?? 0, inferPrecision(tickSize));
-      const openMs = alignTimeframeBucketOpenMs(tick.timestampMs, tf, tfMs);
+      const isForexNy = productType === 'FOREX' && !isForexCrypto247Symbol(tick.symbol);
+      const isNseIst =
+        instUpper.startsWith('FYERS:') ||
+        instUpper.startsWith('NSE:') ||
+        instUpper.startsWith('BSE:') ||
+        instUpper.startsWith('MCX:');
+      let openMs: number;
+      if (isForexNy && (tfMs === 86_400_000 || isForexMultiHourIntervalMs(tfMs))) {
+        openMs = alignTimeframeBucketOpenMs(tick.timestampMs, tf, tfMs, 0, 'FOREX_NY');
+        if (tfMs === 86_400_000 && new Date(openMs).getUTCDay() === 0) {
+          openMs += 86_400_000;
+        }
+      } else if (isNseIst) {
+        openMs = alignTimeframeBucketOpenMs(tick.timestampMs, tf, tfMs, 19_800_000, 'NSE_IST');
+      } else {
+        openMs = alignTimeframeBucketOpenMs(tick.timestampMs, tf, tfMs, 0, 'UTC');
+      }
 
       let state = this.buckets.get(key);
       if (state && openMs < state.candleOpenMs) {

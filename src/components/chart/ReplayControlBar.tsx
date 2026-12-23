@@ -11,6 +11,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { resolveSubBarTimeframe } from '../../utils/tickReplayEngine';
 
 interface SpeedOption {
   label: string;
@@ -43,6 +44,10 @@ const ReplayControlBarInner: React.FC = () => {
   const replayTickIndex = useAppStore((s) => s.replayTickIndex);
   const replayTicksPerBar = useAppStore((s) => s.replayTicksPerBar);
   const replayCurrentTicks = useAppStore((s) => s.replayCurrentTicks);
+  const replaySubBarTimeframe = useAppStore((s) => s.replaySubBarTimeframe);
+  const replaySubBarLoading = useAppStore((s) => s.replaySubBarLoading);
+  const replaySubBarSource = useAppStore((s) => s.replaySubBarSource);
+  const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const candlesLength = useAppStore((s) => s.candles.length);
 
   const startReplaySelect = useAppStore((s) => s.startReplaySelect);
@@ -183,6 +188,13 @@ const ReplayControlBarInner: React.FC = () => {
   const totalBars = replayFullCandles.length > 0 ? replayFullCandles.length : candlesLength;
   const currentBarIndex = Math.min(totalBars, replayCutIndex + 1);
   const currentCandle = replayFullCandles[replayCutIndex] ?? null;
+  const isIntraBarMode = replayGranularity === 'tick' || replayGranularity === 'subbar';
+  const activeIntraTick =
+    isIntraBarMode && replayCurrentTicks.length > 0
+      ? replayCurrentTicks[Math.min(replayTickIndex, replayCurrentTicks.length - 1)] ?? null
+      : null;
+  const displayedTimestampMs = activeIntraTick?.timestampMs ?? currentCandle?.openTimeMs ?? null;
+  const resolvedSubTf = replaySubBarTimeframe ?? resolveSubBarTimeframe(activeTimeframe);
 
   const formatCandleTime = (ms: number) => {
     const d = new Date(ms);
@@ -204,10 +216,10 @@ const ReplayControlBarInner: React.FC = () => {
   };
 
   const canStepBack =
-    replayCutIndex > 0 || (replayGranularity === 'tick' && replayTickIndex > 0);
+    replayCutIndex > 0 || (isIntraBarMode && replayTickIndex > 0);
   const canStepForward =
     replayCutIndex < totalBars - 1 ||
-    (replayGranularity === 'tick' &&
+    (isIntraBarMode &&
       replayCurrentTicks.length > 0 &&
       replayTickIndex < replayCurrentTicks.length - 1);
 
@@ -360,6 +372,64 @@ const ReplayControlBarInner: React.FC = () => {
 
       <div style={{ width: '1px', height: '18px', background: '#363a45', margin: '0 4px' }} />
 
+      {/* Multi-Timeframe Sub-Bar Smooth Replay Toggle (TradingView Pro Replay) */}
+      <button
+        type="button"
+        className="replay-btn"
+        data-testid="replay-subbar-toggle"
+        title={
+          replayGranularity === 'subbar'
+            ? `Sub-Bar Smooth Replay active (${resolvedSubTf ? `${resolvedSubTf} candles` : 'smooth intra-bar ticks'}${replaySubBarSource === 'real' ? ' · real LTF data' : ''})`
+            : `Enable Sub-Bar Smooth Replay (${resolvedSubTf ? `builds ${activeTimeframe} candles smoothly using real ${resolvedSubTf} bars` : 'smooth intra-bar candle build'})`
+        }
+        onClick={() => setReplayGranularity(replayGranularity === 'subbar' ? 'bar' : 'subbar')}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '4px',
+          padding: '3px 7px',
+          marginRight: '3px',
+          background:
+            replayGranularity === 'subbar'
+              ? 'rgba(8, 153, 129, 0.2)'
+              : 'rgba(255, 255, 255, 0.04)',
+          border:
+            replayGranularity === 'subbar'
+              ? '1px solid rgba(8, 153, 129, 0.55)'
+              : '1px solid #363a45',
+          borderRadius: '4px',
+          color: replayGranularity === 'subbar' ? '#26A69A' : '#b2b5be',
+          cursor: 'pointer',
+          fontSize: '10px',
+          fontWeight: 700,
+          letterSpacing: '0.02em',
+        }}
+      >
+        {replayGranularity === 'subbar' && (
+          <span
+            style={{
+              width: '5px',
+              height: '5px',
+              borderRadius: '50%',
+              background: replaySubBarLoading
+                ? '#F59E0B'
+                : replaySubBarSource === 'real'
+                  ? '#089981'
+                  : '#38BDF8',
+              flexShrink: 0,
+            }}
+          />
+        )}
+        <span>{resolvedSubTf ? `SUB ${resolvedSubTf}` : 'SUB'}</span>
+        {replayGranularity === 'subbar' && activeIntraTick && (
+          <span style={{ fontSize: '9px', opacity: 0.9, fontVariantNumeric: 'tabular-nums' }}>
+            {activeIntraTick.source === 'real' && activeIntraTick.totalSubBars
+              ? `${(activeIntraTick.subBarIndex ?? 0) + 1}/${activeIntraTick.totalSubBars}`
+              : `${replayTickIndex + 1}/${replayCurrentTicks.length}`}
+          </span>
+        )}
+      </button>
+
       {/* Bar vs Tick Granularity Toggle (ATAS Tick-by-Tick Replay) */}
       <button
         type="button"
@@ -489,9 +559,9 @@ const ReplayControlBarInner: React.FC = () => {
           <span style={{ fontSize: '11px', fontWeight: 600, color: '#f0f3fa' }}>
             Bar {currentBarIndex} / {totalBars}
           </span>
-          {currentCandle && (
-            <span style={{ fontSize: '9.5px', color: '#787b86' }}>
-              {formatCandleTime(currentCandle.openTimeMs)}
+          {displayedTimestampMs !== null && (
+            <span style={{ fontSize: '9.5px', color: '#787b86', fontVariantNumeric: 'tabular-nums' }}>
+              {formatCandleTime(displayedTimestampMs)}
             </span>
           )}
         </div>

@@ -234,6 +234,8 @@ export interface TimeScaleOptions {
   secondsVisible?: boolean;
   shiftVisibleRangeOnNewBar?: boolean;
   tickMarkFormatter?: (time: Time, tickMarkType: TickMarkType, locale: string) => string | null;
+  /** Optional UTC offset in seconds for `timeSec` so axis ticks align to round clock multiples in active timezone */
+  timezoneOffsetResolver?: (timeSec: number) => number;
 }
 
 export interface BackgroundOptions {

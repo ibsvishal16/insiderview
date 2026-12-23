@@ -251,7 +251,7 @@ export class HistoricalDataManager {
       instrumentIdOrSymbol.toUpperCase().includes('FOREX');
     const isClosedForex =
       isForex && isForexMarketClosedAt(nowMs, latestCandleMs, instrumentIdOrSymbol);
-    const maxSwrLagMs = Math.min(Math.max(3 * tfMs, 10 * 60_000), 3 * 86_400_000);
+    const maxSwrLagMs = Math.min(Math.max(12 * tfMs, 90 * 60_000), 3 * 86_400_000);
     if (latestCandleMs > 0 && !isClosedForex && nowMs - latestCandleMs > maxSwrLagMs) {
       return null;
     }

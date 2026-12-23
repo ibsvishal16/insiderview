@@ -1,9 +1,11 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   FOOTPRINT_LOOKBACK_MS,
   computeThirtyDayBarBudget,
   historicalDataManager,
 } from '../../../services/historical-data-manager';
+import { backendClient } from '../../../services/backend-client';
+import { useAppStore } from '../../../store/useAppStore';
 import type {
   FootprintAvailability,
   FootprintCandle,
@@ -97,29 +99,6 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     );
     const historyPageSize = Math.max(250, Math.min(3000, profileBudgets.overlayMaxBars * 4));
     const fpIdentity = effectiveInstrumentId || selectedSymbol;
-
-    const existingSeries = historicalDataManager.peekSwrSeriesWindow(fpIdentity, activeTimeframe);
-    if (
-      isFootprintActive &&
-      (!existingSeries || (existingSeries.hasMoreBefore && existingSeries.candles.length < immediateBars))
-    ) {
-      void historicalDataManager
-        .loadInitialWindow({
-          instrumentId: effectiveInstrumentId,
-          symbol: selectedSymbol,
-          timeframe: activeTimeframe,
-          limit: immediateBars,
-          staleWhileRevalidate: true,
-        })
-        .then((res) => {
-          if (cancelled) return;
-          const prevCount = existingSeries?.candles.length ?? 0;
-          if (res.candles.length > prevCount) {
-            setCandlesAndGaps(res.candles, res.gaps, res.coverage ?? null, res.error ?? null);
-          }
-        })
-        .catch(() => {});
-    }
 
     const applyFootprintList = (
       incoming: FootprintCandle[],
@@ -254,6 +233,79 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     hasDeltaProfileTool,
     orderflowMarkersSettings.divergenceMarkersEnabled,
     setCandlesAndGaps,
+  ]);
+
+  // 2d. Tail self-heal: if the candlestick series finishes loading newer right-edge bar(s)
+  // (e.g. today's live forming 1D candle) after initial footprint load, hydrate those missing tail bar(s) cleanly.
+  const latestChartBarOpenMs = useAppStore((s) =>
+    s.candles.length > 0 ? s.candles[s.candles.length - 1]?.openTimeMs ?? 0 : 0,
+  );
+  const lastTailHydrateKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!isFootprintActive || connectionState !== 'CONNECTED' || latestChartBarOpenMs <= 0) return;
+    if (footprintCandlesMapRef.current.has(latestChartBarOpenMs)) return;
+    if (footprintCandlesSortedRef.current.length === 0) return;
+
+    const tailKey = `${(effectiveInstrumentId || selectedSymbol).trim().toUpperCase()}::${activeTimeframe}::${latestChartBarOpenMs}`;
+    if (lastTailHydrateKeyRef.current === tailKey) return;
+    lastTailHydrateKeyRef.current = tailKey;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (cancelled || footprintCandlesMapRef.current.has(latestChartBarOpenMs)) return;
+      void backendClient
+        .fetchFootprintClusters({
+          instrumentId: effectiveInstrumentId,
+          symbol: selectedSymbol,
+          timeframe: activeTimeframe,
+          limit: 6,
+        })
+        .then((resp) => {
+          if (cancelled || !resp?.candles || resp.candles.length === 0) return;
+          const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+          let changed = false;
+          for (const c of resp.candles) {
+            const existing = mergedMap.get(c.candleOpenMs);
+            if (!existing || (c.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
+              mergedMap.set(c.candleOpenMs, c);
+              changed = true;
+            }
+          }
+          if (!changed) return;
+          const sortedMerged = Array.from(mergedMap.values()).sort(
+            (a, b) => a.candleOpenMs - b.candleOpenMs,
+          );
+          footprintCandlesMapRef.current = mergedMap;
+          footprintCandlesSortedRef.current = sortedMerged;
+          if (isOrderflowBarFootprintActiveRef.current) {
+            syncDerivedBarFootprintsRef.current();
+          } else {
+            footprintOverlayRef.current?.setCandles(sortedMerged);
+          }
+          setFootprintMeta((prev) => ({
+            ...prev,
+            loading: false,
+            availability: resp.availability ?? prev.availability,
+            latestCandle: sortedMerged[sortedMerged.length - 1] ?? prev.latestCandle,
+            candleCount: sortedMerged.length,
+          }));
+          setFootprintVersion((v) => (v + 1) % 1_000_000_000);
+          setSvgTick((t) => t + 1);
+        })
+        .catch(() => {});
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    isFootprintActive,
+    connectionState,
+    effectiveInstrumentId,
+    selectedSymbol,
+    activeTimeframe,
+    latestChartBarOpenMs,
   ]);
 
 }

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  CircleDot,
   Cloud,
   Plus,
   RefreshCw,
@@ -23,6 +24,10 @@ export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({
     setIndicatorSearch,
     chartSettings,
     updateChartSettings,
+    volumeBubbleSettings,
+    updateVolumeBubbleSettings,
+    resetVolumeBubbleSettings,
+    timeframe,
     indicatorTemplates,
     activeIndicatorTemplateId,
     handleSaveIndicatorTemplate,
@@ -172,6 +177,11 @@ export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({
                 <MobileOverlaysPanel
                   chartSettings={chartSettings}
                   onUpdateChartSettings={updateChartSettings}
+                  volumeBubbleSettings={volumeBubbleSettings}
+                  onUpdateVolumeBubbleSettings={updateVolumeBubbleSettings}
+                  onResetVolumeBubbleSettings={resetVolumeBubbleSettings}
+                  activeTimeframe={timeframe}
+                  activeSymbol={activeSymbol}
                   P={P}
                   isLight={isLight}
                 />
@@ -188,33 +198,77 @@ export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({
                   isLight={isLight}
                 />
               ) : (
-                filteredIndicatorTemplates.map((tpl) => (
-                  <button
-                    key={tpl.typeId}
-                    type="button"
-                    onClick={() => handleAddIndicator(tpl)}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      padding: '9px 12px',
-                      borderRadius: 8,
-                      border: `1px solid ${P.border}`,
-                      backgroundColor: P.inputBg,
-                      color: P.textStrong,
-                      cursor: 'pointer',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: tpl.color }} />
-                      <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tpl.name}</span>
-                    </div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                      <span style={{ fontSize: 10, color: P.muted }}>{tpl.category}</span>
-                      <Plus size={14} color={P.accentText} />
-                    </div>
-                  </button>
-                ))
+                <>
+                  {(!indicatorSearch.trim() ||
+                    'big trade bubbles volume bubble institutional orderflow delta'.includes(
+                      indicatorSearch.trim().toLowerCase(),
+                    )) && (
+                    <button
+                      type="button"
+                      data-testid="mobile-web-ind-opt-volume-bubbles"
+                      onClick={() =>
+                        updateVolumeBubbleSettings({
+                          enabled: !(volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden),
+                          hidden: false,
+                        })
+                      }
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '9px 12px',
+                        borderRadius: 8,
+                        border: `1px solid ${volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden ? P.accent : P.border}`,
+                        backgroundColor:
+                          volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden ? P.accentSoft : P.inputBg,
+                        color: P.textStrong,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <CircleDot size={14} color="#089981" />
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>Big Trade Bubbles</span>
+                      </div>
+                      <span
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                          color:
+                            volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden ? P.green : P.muted,
+                        }}
+                      >
+                        {volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden ? 'ON ✓' : 'OFF'}
+                      </span>
+                    </button>
+                  )}
+                  {filteredIndicatorTemplates.map((tpl) => (
+                    <button
+                      key={tpl.typeId}
+                      type="button"
+                      onClick={() => handleAddIndicator(tpl)}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: '9px 12px',
+                        borderRadius: 8,
+                        border: `1px solid ${P.border}`,
+                        backgroundColor: P.inputBg,
+                        color: P.textStrong,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ width: 8, height: 8, borderRadius: 999, backgroundColor: tpl.color }} />
+                        <span style={{ fontSize: 12.5, fontWeight: 600 }}>{tpl.name}</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span style={{ fontSize: 10, color: P.muted }}>{tpl.category}</span>
+                        <Plus size={14} color={P.accentText} />
+                      </div>
+                    </button>
+                  ))}
+                </>
               )}
             </div>
           </div>

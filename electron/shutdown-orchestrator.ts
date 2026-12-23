@@ -52,6 +52,7 @@ export interface ShutdownOrchestratorConfig {
     correlationId: string,
     reason: ShutdownReason,
   ) => void;
+  onBeforeExit?: () => Promise<void> | void;
   exitAppFn?: (exitCode: number) => void;
 }
 
@@ -185,6 +186,19 @@ export class ShutdownOrchestrator {
 
     // 3. Destroy Main Window
     this.transitionTo('WINDOW_CLOSING');
+    if (this.config.onBeforeExit) {
+      try {
+        await Promise.race([
+          Promise.resolve(this.config.onBeforeExit()),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 600);
+            t.unref?.();
+          }),
+        ]);
+      } catch {
+        // Cleanup hook failures must never block exit
+      }
+    }
     this.closeMainWindow();
 
     // 4. Final Exit
@@ -249,8 +263,24 @@ export class ShutdownOrchestrator {
     if (!supervisor) {
       return;
     }
+    const timeoutMs = Math.max(500, this.config.backendStopTimeoutMs ?? 3000);
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
     try {
-      await supervisor.stop();
+      await Promise.race([
+        supervisor.stop(),
+        new Promise<void>((resolve) => {
+          timeoutHandle = setTimeout(() => {
+            logDesktopEvent(
+              'shutdown_backend_timeout',
+              `Backend stop exceeded shutdown budget (${timeoutMs}ms); proceeding with exit`,
+              'WARN',
+              { correlationId: this.correlationId, timeoutMs },
+            );
+            resolve();
+          }, timeoutMs);
+          timeoutHandle.unref?.();
+        }),
+      ]);
     } catch (err) {
       logDesktopEvent(
         'shutdown_backend_error',
@@ -261,6 +291,11 @@ export class ShutdownOrchestrator {
           error: String(err),
         },
       );
+    } finally {
+      if (timeoutHandle) {
+        clearTimeout(timeoutHandle);
+        timeoutHandle = null;
+      }
     }
   }
 

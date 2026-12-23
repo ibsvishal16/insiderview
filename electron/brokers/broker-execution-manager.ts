@@ -197,6 +197,39 @@ export class TradingBrokerExecutionManager {
     { clientOrderId: string; finishedAtMs: number; ok: boolean; ambiguous?: boolean }
   >();
   private readonly inFlightCancels = new Set<string>();
+  private readonly pendingDeepLinkStates = new Map<
+    string,
+    { broker: TradingBrokerId; expiresAtMs: number }
+  >();
+
+  private registerPendingOAuthState(broker: TradingBrokerId, state: string, ttlMs = 10 * 60_000): void {
+    const now = Date.now();
+    for (const [k, v] of this.pendingDeepLinkStates.entries()) {
+      if (v.expiresAtMs <= now) {
+        this.pendingDeepLinkStates.delete(k);
+      }
+    }
+    this.pendingDeepLinkStates.set(state, { broker, expiresAtMs: now + ttlMs });
+  }
+
+  private consumePendingOAuthState(broker: TradingBrokerId, state: string | undefined): boolean {
+    if (!state || typeof state !== 'string') return false;
+    const now = Date.now();
+    const stateBuf = Buffer.from(state, 'utf8');
+    for (const [candidate, entry] of this.pendingDeepLinkStates.entries()) {
+      if (entry.expiresAtMs <= now) {
+        this.pendingDeepLinkStates.delete(candidate);
+        continue;
+      }
+      if (entry.broker !== broker) continue;
+      const candBuf = Buffer.from(candidate, 'utf8');
+      if (candBuf.length === stateBuf.length && crypto.timingSafeEqual(candBuf, stateBuf)) {
+        this.pendingDeepLinkStates.delete(candidate);
+        return true;
+      }
+    }
+    return false;
+  }
 
   constructor(customDir?: string, vaultOptions?: TradingBrokerVaultOptions) {
     this.vault = new TradingBrokerVault(customDir, vaultOptions);
@@ -249,10 +282,21 @@ export class TradingBrokerExecutionManager {
   /**
    * Handles incoming deep-link callbacks (`insiderview://broker-auth?...`) from
    * TradingView-style Partner OAuth Cloud Auth Servers.
+   * Requires a matching single-use pending OAuth state nonce initiated by this desktop instance.
    */
   async handleDeepLink(rawUrl: string): Promise<BrokerVerifyResult | null> {
     const parsed = parseBrokerDeepLink(rawUrl);
     if (!parsed) return null;
+    if (!this.consumePendingOAuthState(parsed.broker, parsed.state)) {
+      const msg = `${parsed.broker} deep-link callback rejected: missing or unrecognized OAuth state (CSRF protection).`;
+      this.tryRecordError(parsed.broker, msg);
+      return {
+        ok: false,
+        broker: parsed.broker,
+        message: msg,
+        summary: this.vault.getSafeSummary(parsed.broker),
+      };
+    }
     return this.completeOAuthCallback(parsed);
   }
 
@@ -271,15 +315,31 @@ export class TradingBrokerExecutionManager {
     const rec = this.vault.getRecord(broker);
 
     if (rec.partnerLoginUrl) {
-      if (!/^https?:\/\//i.test(rec.partnerLoginUrl)) {
-        const msg = 'Partner OAuth Login URL must start with http:// or https://';
+      let partnerParsed: URL | null = null;
+      try {
+        partnerParsed = new URL(rec.partnerLoginUrl);
+      } catch {
+        partnerParsed = null;
+      }
+      const isLocalLoopback =
+        partnerParsed !== null &&
+        partnerParsed.protocol === 'http:' &&
+        (partnerParsed.hostname === '127.0.0.1' || partnerParsed.hostname === 'localhost');
+      const isHttps = partnerParsed !== null && partnerParsed.protocol === 'https:';
+      if (!partnerParsed || (!isHttps && !isLocalLoopback) || partnerParsed.username || partnerParsed.password) {
+        const msg = 'Partner OAuth Login URL must use HTTPS (or local 127.0.0.1 in development).';
         this.tryRecordError(broker, msg);
         return { ok: false, broker, message: msg, summary: this.vault.getSafeSummary(broker) };
       }
+      let generatedState: string | null = null;
       try {
         const callbackPayload = await runBrowserOAuthFlow({
           broker,
           preferredRedirectUri: rec.redirectUri,
+          onStateGenerated: (state) => {
+            generatedState = state;
+            this.registerPendingOAuthState(broker, state);
+          },
           buildAuthUrl: (redirectUri, state) => {
             const url = new URL(rec.partnerLoginUrl!);
             url.searchParams.set('broker', broker.toLowerCase());
@@ -288,8 +348,10 @@ export class TradingBrokerExecutionManager {
             return url.toString();
           },
         });
+        if (generatedState) this.pendingDeepLinkStates.delete(generatedState);
         return await this.completeOAuthCallback(callbackPayload);
       } catch (err) {
+        if (generatedState) this.pendingDeepLinkStates.delete(generatedState);
         const msg = err instanceof Error ? err.message : String(err);
         this.tryRecordError(broker, msg);
         return { ok: false, broker, message: msg, summary: this.vault.getSafeSummary(broker) };
@@ -306,10 +368,15 @@ export class TradingBrokerExecutionManager {
         return { ok: false, broker: 'FYERS', message: msg, summary: this.vault.getSafeSummary('FYERS') };
       }
 
+      let generatedState: string | null = null;
       try {
         const callbackPayload = await runBrowserOAuthFlow({
           broker: 'FYERS',
           preferredRedirectUri: rec.redirectUri || 'http://127.0.0.1:41937/callback/fyers',
+          onStateGenerated: (state) => {
+            generatedState = state;
+            this.registerPendingOAuthState('FYERS', state);
+          },
           buildAuthUrl: (redirectUri, state) => {
             const u = new URL('https://api-t1.fyers.in/api/v3/generate-authcode');
             u.searchParams.set('client_id', appId);
@@ -319,8 +386,10 @@ export class TradingBrokerExecutionManager {
             return u.toString();
           },
         });
+        if (generatedState) this.pendingDeepLinkStates.delete(generatedState);
         return await this.completeOAuthCallback(callbackPayload);
       } catch (err) {
+        if (generatedState) this.pendingDeepLinkStates.delete(generatedState);
         const msg = err instanceof Error ? err.message : String(err);
         this.tryRecordError('FYERS', msg);
         return { ok: false, broker: 'FYERS', message: msg, summary: this.vault.getSafeSummary('FYERS') };

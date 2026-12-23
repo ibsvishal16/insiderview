@@ -556,6 +556,27 @@ export class InsiderviewChart implements IChartApi {
         }
       }
 
+      // Mirror primary right scale onto left scale when left price axis is visible without its own dedicated series
+      const leftScale = pane.getOrCreatePriceScale('left');
+      const rightScale = pane.getOrCreatePriceScale('right');
+      if (leftScale.options().visible && !boundsByScale.has(leftScale)) {
+        leftScale.setPriceFormat(rightScale.getPriceFormat());
+        const rb = boundsByScale.get(rightScale);
+        if (rb && rb.baseVal !== null && Number.isFinite(rb.baseVal)) {
+          leftScale.setBaseValue(rb.baseVal);
+        } else {
+          leftScale.setBaseValue(rightScale.getBaseValue());
+        }
+        if (leftScale.isAutoScale() && rb && rb.autoScale) {
+          leftScale.updateAutoRange(rb.min, rb.max);
+        } else {
+          const rr = rightScale.getVisibleRange();
+          if (rr && rr.to > rr.from) {
+            leftScale.setVisibleRange(rr);
+          }
+        }
+      }
+
       // Measure dynamic axis width so large prices (e.g. BTC 98500.00) never clip
       const fontSize = this.opts.layout?.fontSize ?? 11;
       const fontFamily =
@@ -1315,7 +1336,10 @@ export class InsiderviewChart implements IChartApi {
     } else if (this.dragMode === 'timeScale') {
       if (dx !== 0) {
         const factor = Math.exp(dx * 0.006);
-        this.timeScaleModel.zoomAroundCoordinate(factor, this.timeScaleModel.width());
+        this.timeScaleModel.zoomAroundCoordinate(
+          factor,
+          this.resolveZoomAnchorX(this.timeScaleModel.width()),
+        );
       }
     } else if (this.dragMode === 'priceScale' && this.dragInitialRange) {
       const totalDy = e.clientY - this.dragStartY;
@@ -1377,6 +1401,7 @@ export class InsiderviewChart implements IChartApi {
         this.timeScaleModel.resetDefaultRightEdge();
         for (const p of this.panesList) {
           p.getOrCreatePriceScale('right').setAutoScale(true);
+          p.getOrCreatePriceScale('left').setAutoScale(true);
         }
         this.recomputeAutoScales();
         this.requestPaint(true, true, true);
@@ -1387,12 +1412,32 @@ export class InsiderviewChart implements IChartApi {
     if ((rightW > 0 && pt.x >= plotLeft + plotWidth) || (leftW > 0 && pt.x < plotLeft)) {
       if (this.isAxisDblClickResetEnabled('price')) {
         const hit = this.findPaneAtY(pt.y);
-        const side = pt.x < plotLeft ? 'left' : 'right';
-        this.panesList[hit.paneIndex]?.getOrCreatePriceScale(side).setAutoScale(true);
+        const targetPane = this.panesList[hit.paneIndex];
+        targetPane?.getOrCreatePriceScale('right').setAutoScale(true);
+        targetPane?.getOrCreatePriceScale('left').setAutoScale(true);
         this.recomputeAutoScales();
         this.requestPaint(true, true, true);
       }
     }
+  }
+
+  private resolveZoomAnchorX(cursorPlotX: number): number {
+    const plotWidth = this.timeScaleModel.width();
+    const barCount = this.timeScaleModel.barCount();
+    if (plotWidth <= 0 || barCount <= 0) {
+      return Math.max(0, Math.min(plotWidth, cursorPlotX));
+    }
+    const lastCoord = this.timeScaleModel.logicalToCoordinate(barCount - 1);
+    const firstCoord = this.timeScaleModel.logicalToCoordinate(0);
+    const edgeGracePx = Math.max(this.timeScaleModel.options().barSpacing * 2, 18);
+    if (lastCoord !== null && lastCoord >= -edgeGracePx && lastCoord <= plotWidth + edgeGracePx) {
+      return Math.max(0, Math.min(plotWidth, lastCoord));
+    }
+    if (lastCoord !== null && lastCoord < -edgeGracePx) {
+      return 0;
+    }
+    const minDataX = firstCoord !== null ? Math.max(0, Math.min(plotWidth, firstCoord)) : 0;
+    return Math.max(minDataX, Math.min(plotWidth, cursorPlotX));
   }
 
   private handleWheel(e: WheelEvent): void {
@@ -1415,7 +1460,7 @@ export class InsiderviewChart implements IChartApi {
           : dy < 0
             ? Math.pow(1.12, Math.min(2.5, Math.abs(dy) / 100))
             : 1 / Math.pow(1.12, Math.min(2.5, Math.abs(dy) / 100));
-      this.timeScaleModel.zoomAroundCoordinate(factor, plotX);
+      this.timeScaleModel.zoomAroundCoordinate(factor, this.resolveZoomAnchorX(plotX));
     } else if (allowScroll && e.deltaX !== 0) {
       this.timeScaleModel.panByPixels(-e.deltaX);
     }
@@ -1481,7 +1526,10 @@ export class InsiderviewChart implements IChartApi {
         const midX = (e.touches[0].clientX + e.touches[1].clientX) * 0.5;
         const rect = this.rootEl.getBoundingClientRect();
         const { plotLeft } = this.getAxisMetrics();
-        this.timeScaleModel.zoomAroundCoordinate(factor, midX - rect.left - plotLeft);
+        this.timeScaleModel.zoomAroundCoordinate(
+          factor,
+          this.resolveZoomAnchorX(midX - rect.left - plotLeft),
+        );
       }
     } else if (e.touches.length === 1 && this.dragMode === 'pan' && this.isHorzTouchDragEnabled()) {
       let touch = e.touches[0];

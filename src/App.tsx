@@ -33,6 +33,8 @@ const RightMarketDock = lazy(() => import('./components/layout/RightMarketDock')
 const StatusBar = lazy(() => import('./components/layout/StatusBar').then((module) => ({ default: module.StatusBar })));
 const BottomTradingPanel = lazy(() => import('./components/layout/BottomTradingPanel').then((module) => ({ default: module.BottomTradingPanel })));
 const TradingJournalPanel = lazy(() => import('./components/journal/TradingJournalPanel').then((module) => ({ default: module.TradingJournalPanel })));
+const EconomicCalendarPanel = lazy(() => import('./components/layout/EconomicCalendarPanel').then((module) => ({ default: module.EconomicCalendarPanel })));
+const CotReportPanel = lazy(() => import('./components/layout/CotReportPanel').then((module) => ({ default: module.CotReportPanel })));
 const CreateAlertDialog = lazy(() => import('./components/alerts/CreateAlertDialog').then((module) => ({ default: module.CreateAlertDialog })));
 const TriggeredAlertModal = lazy(() => import('./components/alerts/TriggeredAlertModal').then((module) => ({ default: module.TriggeredAlertModal })));
 const FyersSettingsModal = lazy(() => import('./components/settings/FyersSettingsModal').then((module) => ({ default: module.FyersSettingsModal })));
@@ -565,6 +567,10 @@ const AppContent: React.FC = () => {
         useAppStore.getState().setActiveWorkspace('scanner');
       } else if (params.get('view') === 'journal') {
         useAppStore.getState().setActiveWorkspace('journal');
+      } else if (params.get('view') === 'calendar') {
+        useAppStore.getState().setActiveWorkspace('calendar');
+      } else if (params.get('view') === 'cot') {
+        useAppStore.getState().setActiveWorkspace('cot');
       }
     } catch {
       // Ignore query param parsing errors
@@ -1515,7 +1521,75 @@ const AppContent: React.FC = () => {
         <PanelErrorBoundary panelName="Top Toolbar" variant="strip">
           <TopToolbar />
         </PanelErrorBoundary>
-        {activeWorkspace === 'journal' || activeTab?.tabType === 'journal' ? (
+        {activeWorkspace === 'cot' || activeTab?.tabType === 'cot' ? (
+          <div
+            className="workspace-body workspace-body-cot"
+            data-testid="cot-workspace-shell"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              flex: 1,
+              width: '100%',
+              minWidth: 0,
+              minHeight: 0,
+              position: 'relative',
+              overflow: 'hidden',
+            }}
+          >
+            <PanelErrorBoundary
+              panelName="COT Report"
+              resetKey={activeTabId}
+              onDismiss={() => useAppStore.getState().setActiveWorkspace('chart')}
+            >
+              <Suspense
+                fallback={(
+                  <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
+                    Loading CFTC COT Report…
+                  </div>
+                )}
+              >
+                <CotReportPanel />
+              </Suspense>
+            </PanelErrorBoundary>
+            <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
+              <BottomTradingPanel dockInStatusBar />
+            </PanelErrorBoundary>
+          </div>
+        ) : activeWorkspace === 'calendar' || activeTab?.tabType === 'calendar' ? (
+          <div
+            className="workspace-body workspace-body-calendar"
+            data-testid="calendar-workspace-shell"
+            style={{
+              display: 'flex',
+              flexDirection: 'column',
+              flex: 1,
+              width: '100%',
+              minWidth: 0,
+              minHeight: 0,
+              position: 'relative',
+              overflow: 'hidden',
+            }}
+          >
+            <PanelErrorBoundary
+              panelName="Economic Calendar"
+              resetKey={activeTabId}
+              onDismiss={() => useAppStore.getState().setActiveWorkspace('chart')}
+            >
+              <Suspense
+                fallback={(
+                  <div role="status" aria-live="polite" style={{ flex: 1, minWidth: 0, minHeight: 0, display: 'grid', placeItems: 'center' }}>
+                    Loading economic calendar…
+                  </div>
+                )}
+              >
+                <EconomicCalendarPanel />
+              </Suspense>
+            </PanelErrorBoundary>
+            <PanelErrorBoundary panelName="Bottom Trading Panel" variant="strip">
+              <BottomTradingPanel dockInStatusBar />
+            </PanelErrorBoundary>
+          </div>
+        ) : activeWorkspace === 'journal' || activeTab?.tabType === 'journal' ? (
           <div
             className="workspace-body workspace-body-journal"
             data-testid="journal-workspace-shell"

@@ -157,6 +157,16 @@ interface CapacitorWindow extends Window {
           method?: string;
           error?: string;
         }>;
+        saveChartImageToGallery?: (opts: {
+          base64Png: string;
+          fileName?: string;
+        }) => Promise<{
+          ok: boolean;
+          method?: string;
+          fileName?: string;
+          album?: string;
+          error?: string;
+        }>;
       };
       PushNotifications?: {
         requestPermissions?: () => Promise<{ receive?: string }>;
@@ -1570,6 +1580,14 @@ export interface MobileChartShareResult {
   error?: string;
 }
 
+export interface MobileChartGallerySaveResult {
+  ok: boolean;
+  method: 'android_gallery' | 'download' | 'error';
+  album?: string;
+  fileName?: string;
+  error?: string;
+}
+
 function dataUrlToBlob(dataUrl: string): Blob | null {
   try {
     const commaIdx = dataUrl.indexOf(',');
@@ -1681,4 +1699,72 @@ export async function shareMobileChartSnapshot(opts: {
   }
 
   return { ok: false, method: 'error', error: 'Chart sharing is unavailable in this environment.' };
+}
+
+/**
+ * Saves a rendered chart PNG snapshot directly to the device Gallery (`Pictures/Insiderview`)
+ * on Android APK (via MediaStore — zero storage permission prompt needed on Android 10+),
+ * or downloads the PNG cleanly on Mobile Chrome / Safari / Web.
+ */
+export async function saveMobileChartToGallery(opts: {
+  dataUrl: string;
+  fileName: string;
+}): Promise<MobileChartGallerySaveResult> {
+  const { dataUrl, fileName } = opts;
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
+    return { ok: false, method: 'error', error: 'Invalid chart snapshot image.' };
+  }
+
+  // 1. Native Android Capacitor Bridge (MediaStore Pictures/Insiderview)
+  try {
+    const cap = getCap();
+    const nativeSave = cap?.Plugins?.InsiderviewNative?.saveChartImageToGallery;
+    if (cap?.isNativePlatform?.() && typeof nativeSave === 'function') {
+      const res = await nativeSave({
+        base64Png: dataUrl,
+        fileName,
+      });
+      if (res?.ok) {
+        return {
+          ok: true,
+          method: 'android_gallery',
+          album: res.album || 'Pictures/Insiderview',
+          fileName: res.fileName || fileName,
+        };
+      }
+      return {
+        ok: false,
+        method: 'error',
+        error: res?.error || 'Could not save chart image to gallery.',
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      method: 'error',
+      error: err instanceof Error ? err.message : 'Native gallery save failed.',
+    };
+  }
+
+  // 2. Clean Browser / PWA PNG Download Fallback
+  try {
+    if (typeof document !== 'undefined') {
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      a.download = fileName;
+      a.rel = 'noopener';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return { ok: true, method: 'download', fileName };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      method: 'error',
+      error: err instanceof Error ? err.message : 'Could not download chart image.',
+    };
+  }
+
+  return { ok: false, method: 'error', error: 'Saving chart image is unavailable in this environment.' };
 }

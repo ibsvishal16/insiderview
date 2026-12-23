@@ -13,9 +13,11 @@ import {
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { historicalDataManager } from '../../services/historical-data-manager';
 import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
 import type {
+  CanonicalCandle,
   PythonScriptDefinition,
   PythonScriptRunResponse,
 } from '../../types/market';
@@ -84,7 +86,7 @@ export const PythonStudioModal: React.FC<{
   const pythonStudioDraft = useAppStore((s) => s.pythonStudioDraft);
   const setAiAssistantOpen = useAppStore((s) => s.setAiAssistantOpen);
   const appTheme = useAppStore((s) => s.appTheme);
-  const candles = useAppStore((s) => s.candles);
+  const candleCount = useAppStore((s) => (Array.isArray(s.candles) ? s.candles.length : 0));
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
@@ -94,8 +96,50 @@ export const PythonStudioModal: React.FC<{
   const clearActivePythonOverlays = useAppStore((s) => s.clearActivePythonOverlays);
 
   const isLight = appTheme === 'light';
-  const safeCandles = Array.isArray(candles) ? candles : [];
   const safeOverlays = Array.isArray(activePythonOverlays) ? activePythonOverlays : [];
+  const runSeqRef = useRef(0);
+  const runAbortRef = useRef<AbortController | null>(null);
+  const [visibleTradesLimit, setVisibleTradesLimit] = useState(200);
+
+  useEffect(() => {
+    return () => {
+      runSeqRef.current += 1;
+      runAbortRef.current?.abort();
+      runAbortRef.current = null;
+    };
+  }, []);
+
+  const getFreshChartCandles = useCallback((): CanonicalCandle[] => {
+    const st = useAppStore.getState();
+    const targetId = st.selectedInstrumentId || st.selectedSymbol;
+    const hdmWin = targetId
+      ? historicalDataManager.peekSeriesWindow(targetId, st.activeTimeframe)
+      : null;
+    const base =
+      hdmWin && hdmWin.candles.length > 0
+        ? hdmWin.candles
+        : Array.isArray(st.candles)
+          ? st.candles
+          : [];
+    const live = st.latestLiveCandle;
+    if (
+      live &&
+      base.length > 0 &&
+      live.timeframe === st.activeTimeframe &&
+      (!live.instrumentId ||
+        live.instrumentId === st.selectedInstrumentId ||
+        live.symbol === st.selectedSymbol)
+    ) {
+      const last = base[base.length - 1];
+      if (last.openTimeMs === live.openTimeMs) {
+        return [...base.slice(0, -1), live];
+      }
+      if (live.openTimeMs > last.openTimeMs) {
+        return [...base, live];
+      }
+    }
+    return base;
+  }, []);
 
   const [selectedId, setSelectedId] = useState<string>(() => `draft_${Date.now()}`);
   const [scriptName, setScriptName] = useState<string>('Untitled script');
@@ -276,8 +320,19 @@ export const PythonStudioModal: React.FC<{
   };
 
   const handleRun = async (plotOnChart = true) => {
+    const seq = ++runSeqRef.current;
+    runAbortRef.current?.abort();
+    const ac = new AbortController();
+    runAbortRef.current = ac;
+
+    const runInstId = selectedInstrumentId;
+    const runSymbol = selectedSymbol;
+    const runTf = activeTimeframe;
+    const freshCandles = getFreshChartCandles();
+
     setIsRunning(true);
     setStatusMsg(null);
+    setVisibleTradesLimit(200);
     try {
       const cap = Math.max(100, Number(initialCapital) || 100_000);
       const fee = Math.max(0, Number(feeBps) || 0);
@@ -307,18 +362,32 @@ export const PythonStudioModal: React.FC<{
       }
 
       const useChartCandles = rangePreset === 'chart';
-      if (v2Bridge.isActive() && v2Bridge.client && mode === 'backtest') {
-        const instId = toV2CanonicalInstrumentId(selectedInstrumentId || selectedSymbol);
-        const tf = toV2Timeframe(activeTimeframe);
-        const v2Res = await v2Bridge.client.backtestClient.runBacktest({
-          instrument_id: instId,
-          timeframe: tf,
-          code,
-          initial_capital: cap,
-          limit: useChartCandles ? Math.max(50, safeCandles.length) : 1000,
-          ...(startTimeMs !== undefined ? { start_time: new Date(startTimeMs).toISOString() } : {}),
-          ...(endTimeMs !== undefined ? { end_time: new Date(endTimeMs).toISOString() } : {}),
-        });
+      const isV2SupportedTf = ['1m', '5m', '15m', '30m', '1h'].includes(String(runTf).toLowerCase());
+      if (v2Bridge.isActive() && v2Bridge.client && mode === 'backtest' && isV2SupportedTf) {
+        const instId = toV2CanonicalInstrumentId(runInstId || runSymbol);
+        const tf = toV2Timeframe(runTf);
+        const effectiveEndMs = endTimeMs ?? (lookbackDays !== undefined ? Date.now() : undefined);
+        const effectiveStartMs =
+          startTimeMs ??
+          (lookbackDays !== undefined && effectiveEndMs !== undefined
+            ? effectiveEndMs - lookbackDays * 86_400_000
+            : undefined);
+        const v2Res = await v2Bridge.client.backtestClient.runBacktest(
+          {
+            instrument_id: instId,
+            timeframe: tf,
+            code,
+            initial_capital: cap,
+            limit: useChartCandles ? Math.max(50, freshCandles.length) : 1000,
+            ...(effectiveStartMs !== undefined ? { start_time: new Date(effectiveStartMs).toISOString() } : {}),
+            ...(effectiveEndMs !== undefined ? { end_time: new Date(effectiveEndMs).toISOString() } : {}),
+          },
+          ac.signal,
+        );
+        if (seq !== runSeqRef.current || ac.signal.aborted) return;
+        const stNow = useAppStore.getState();
+        if (stNow.selectedInstrumentId !== runInstId || stNow.activeTimeframe !== runTf) return;
+
         let peakEq = Math.max(1e-6, v2Res.metrics.initial_capital);
         const mappedEquityCurve = v2Res.equity_curve.map((pt) => {
           if (pt.equity > peakEq) peakEq = pt.equity;
@@ -336,9 +405,22 @@ export const PythonStudioModal: React.FC<{
           color: m.side === 'BUY' ? '#089981' : '#F23645',
           price: m.price,
         }));
+        let grossProfit = 0;
+        let grossLoss = 0;
+        let winCount = 0;
+        let lossCount = 0;
+        for (const tr of v2Res.trades) {
+          if (tr.pnl >= 0) {
+            grossProfit += tr.pnl;
+            winCount += 1;
+          } else {
+            grossLoss += tr.pnl;
+            lossCount += 1;
+          }
+        }
         const mappedRes: PythonScriptRunResponse = {
           ok: true,
-          symbol: selectedSymbol,
+          symbol: runSymbol,
           timeframe: tf,
           candleCount: v2Res.candles_count,
           elapsedMs: v2Res.metrics.execution_time_ms,
@@ -355,10 +437,8 @@ export const PythonStudioModal: React.FC<{
                   ? (v2Res.metrics.net_pnl / v2Res.metrics.initial_capital) * 100
                   : 0,
               totalTrades: v2Res.metrics.total_trades,
-              winningTrades: Math.round(
-                (v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades,
-              ),
-              losingTrades: Math.max(
+              winningTrades: winCount || Math.round((v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades),
+              losingTrades: lossCount || Math.max(
                 0,
                 v2Res.metrics.total_trades -
                   Math.round((v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades),
@@ -369,14 +449,14 @@ export const PythonStudioModal: React.FC<{
                 v2Res.metrics.total_trades > 0
                   ? v2Res.metrics.net_pnl / v2Res.metrics.total_trades
                   : 0,
-              grossProfit: Math.max(0, v2Res.metrics.net_pnl),
-              grossLoss: Math.min(0, v2Res.metrics.net_pnl),
+              grossProfit: Number(grossProfit.toFixed(2)),
+              grossLoss: Number(grossLoss.toFixed(2)),
               maxDrawdown:
                 (v2Res.metrics.initial_capital * v2Res.metrics.max_drawdown_pct) / 100,
               maxDrawdownPct: v2Res.metrics.max_drawdown_pct,
               sharpeRatio: v2Res.metrics.sharpe_ratio,
-              avgWin: 0,
-              avgLoss: 0,
+              avgWin: winCount > 0 ? Number((grossProfit / winCount).toFixed(2)) : 0,
+              avgLoss: lossCount > 0 ? Number((grossLoss / lossCount).toFixed(2)) : 0,
               avgHoldBars: 0,
             },
             equityCurve: mappedEquityCurve,
@@ -403,7 +483,7 @@ export const PythonStudioModal: React.FC<{
         };
         setRunResult(mappedRes);
         const saved = await persistCompiledOrSavedScript(false);
-        if (plotOnChart) {
+        if (plotOnChart && useAppStore.getState().selectedInstrumentId === runInstId) {
           setActivePythonOverlay(saved.id, saved.name, [], mappedRes.markers);
         }
         setStatusMsg(`Compiled & added to My Strategy`);
@@ -414,7 +494,7 @@ export const PythonStudioModal: React.FC<{
       const res = await backendClient.runPythonScript({
         code,
         candles: useChartCandles
-          ? safeCandles.map((c) => ({
+          ? freshCandles.map((c) => ({
               openTimeMs: c.openTimeMs,
               open: c.open,
               high: c.high,
@@ -425,9 +505,9 @@ export const PythonStudioModal: React.FC<{
               ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
             }))
           : [],
-        symbol: selectedSymbol,
-        timeframe: activeTimeframe,
-        instrumentId: selectedInstrumentId,
+        symbol: runSymbol,
+        timeframe: runTf,
+        instrumentId: runInstId,
         mode,
         initialCapital: cap,
         feeBps: fee,
@@ -436,12 +516,16 @@ export const PythonStudioModal: React.FC<{
         ...(startTimeMs !== undefined ? { startTimeMs } : {}),
         ...(endTimeMs !== undefined ? { endTimeMs } : {}),
       });
+      if (seq !== runSeqRef.current || ac.signal.aborted) return;
+      const stAfter = useAppStore.getState();
+      if (stAfter.selectedInstrumentId !== runInstId || stAfter.activeTimeframe !== runTf) return;
+
       const normalizedRes: PythonScriptRunResponse = {
         ...res,
         ok: Boolean(res?.ok),
-        symbol: res?.symbol || selectedSymbol,
-        timeframe: res?.timeframe || activeTimeframe,
-        candleCount: typeof res?.candleCount === 'number' ? res.candleCount : safeCandles.length,
+        symbol: res?.symbol || runSymbol,
+        timeframe: res?.timeframe || runTf,
+        candleCount: typeof res?.candleCount === 'number' ? res.candleCount : freshCandles.length,
         plots: Array.isArray(res?.plots) ? res.plots : [],
         markers: Array.isArray(res?.markers) ? res.markers : [],
         logs: Array.isArray(res?.logs) ? res.logs : [],
@@ -449,24 +533,51 @@ export const PythonStudioModal: React.FC<{
       };
       setRunResult(normalizedRes);
       if (normalizedRes.ok) {
-        // Automatically save compiled script into My Indicator / My Strategy inside Indicators modal
         const saved = await persistCompiledOrSavedScript(false);
         const targetSection = saved.mode === 'backtest' ? 'My Strategy' : 'My Indicator';
         setStatusMsg(`Compiled & added to ${targetSection}`);
-        if (plotOnChart) {
+        if (plotOnChart && useAppStore.getState().selectedInstrumentId === runInstId) {
           setActivePythonOverlay(saved.id, saved.name, normalizedRes.plots, normalizedRes.markers);
         }
         setResultTab(normalizedRes.backtest ? 'summary' : 'logs');
       } else {
+        // Clear any stale previous plot for this script so broken code never shows outdated lines
+        if (plotOnChart && selectedId) {
+          removeActivePythonOverlay(selectedId);
+        }
         setResultTab('logs');
       }
+    } catch (err) {
+      if (seq !== runSeqRef.current || ac.signal.aborted) return;
+      const message = err instanceof Error ? err.message : String(err || 'Script execution failed');
+      setRunResult({
+        ok: false,
+        error: message,
+        symbol: runSymbol,
+        timeframe: runTf,
+        candleCount: freshCandles.length,
+        plots: [],
+        markers: [],
+        logs: [`Error: ${message}`],
+        backtest: null,
+      });
+      if (plotOnChart && selectedId) {
+        removeActivePythonOverlay(selectedId);
+      }
+      setResultTab('logs');
     } finally {
-      setIsRunning(false);
+      if (seq === runSeqRef.current) {
+        setIsRunning(false);
+      }
     }
   };
 
   const isPlottedOnChart = safeOverlays.some((o) => o.scriptId === selectedId);
   const lineCount = useMemo(() => Math.max(12, code.split('\n').length), [code]);
+  const gutterLineNumbers = useMemo(
+    () => Array.from({ length: lineCount }, (_, idx) => idx + 1),
+    [lineCount],
+  );
 
   const updateCursorFromElement = (el: HTMLTextAreaElement) => {
     const pos = el.selectionStart || 0;
@@ -476,8 +587,34 @@ export const PythonStudioModal: React.FC<{
   };
 
   const equitySvgData = useMemo(() => {
-    const curve = runResult?.backtest?.equityCurve ?? [];
-    if (curve.length < 2) return null;
+    const rawCurve = runResult?.backtest?.equityCurve ?? [];
+    if (rawCurve.length < 2) return null;
+    // Downsample large curves (up to 35k bars) to <= 600 SVG vertices preserving min/max extrema per bucket
+    let curve = rawCurve;
+    if (rawCurve.length > 600) {
+      const buckets = 300;
+      const bucketSize = rawCurve.length / buckets;
+      const sampled: typeof rawCurve = [rawCurve[0]];
+      for (let b = 0; b < buckets; b += 1) {
+        const s = Math.max(1, Math.floor(b * bucketSize));
+        const e = Math.min(rawCurve.length - 1, Math.floor((b + 1) * bucketSize));
+        if (s >= e) continue;
+        let minIdx = s;
+        let maxIdx = s;
+        for (let i = s + 1; i < e; i += 1) {
+          if (rawCurve[i].equity < rawCurve[minIdx].equity) minIdx = i;
+          if (rawCurve[i].equity > rawCurve[maxIdx].equity) maxIdx = i;
+        }
+        if (minIdx <= maxIdx) {
+          sampled.push(rawCurve[minIdx]);
+          if (maxIdx !== minIdx) sampled.push(rawCurve[maxIdx]);
+        } else {
+          sampled.push(rawCurve[maxIdx], rawCurve[minIdx]);
+        }
+      }
+      sampled.push(rawCurve[rawCurve.length - 1]);
+      curve = sampled;
+    }
     const width = 540;
     const height = 128;
     let minEq = Infinity;
@@ -523,6 +660,10 @@ export const PythonStudioModal: React.FC<{
   const handleExportBacktestCsv = useCallback(() => {
     const trades = runResult?.backtest?.trades ?? [];
     if (trades.length === 0) return;
+    const escapeCsv = (val: unknown): string => {
+      const s = String(val ?? '');
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
     const headers = [
       'ID',
       'Side',
@@ -549,7 +690,9 @@ export const PythonStudioModal: React.FC<{
         t.pnlPct,
         t.exitReason,
         t.barsHeld,
-      ].join(','),
+      ]
+        .map(escapeCsv)
+        .join(','),
     );
     const blob = new Blob([[headers.join(','), ...rows].join('\n')], {
       type: 'text/csv;charset=utf-8;',
@@ -559,7 +702,7 @@ export const PythonStudioModal: React.FC<{
     a.href = url;
     a.download = `insiderview-backtest-${(selectedSymbol || 'strategy').toLowerCase()}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   }, [runResult, selectedSymbol]);
 
   if (!isVisible) return null;
@@ -1016,7 +1159,7 @@ export const PythonStudioModal: React.FC<{
                 fontSize: 10.5,
               }}
             >
-              <option value="chart">Chart ({safeCandles.length})</option>
+              <option value="chart">Chart ({candleCount})</option>
               <option value="7d">7D</option>
               <option value="30d">30D</option>
               <option value="3m">3M</option>
@@ -1244,8 +1387,8 @@ export const PythonStudioModal: React.FC<{
             overflow: 'hidden',
           }}
         >
-          {Array.from({ length: lineCount }, (_, idx) => (
-            <div key={idx}>{idx + 1}</div>
+          {gutterLineNumbers.map((lineNum) => (
+            <div key={lineNum}>{lineNum}</div>
           ))}
         </div>
         <textarea
@@ -1604,7 +1747,7 @@ export const PythonStudioModal: React.FC<{
                     </tr>
                   </thead>
                   <tbody>
-                    {safeBtTrades.map((tr) => (
+                    {safeBtTrades.slice(0, visibleTradesLimit).map((tr) => (
                       <tr key={tr.id} style={{ borderBottom: `1px solid ${palette.border}` }}>
                         <td style={{ padding: '5px 6px' }}>{tr.id}</td>
                         <td
@@ -1634,6 +1777,27 @@ export const PythonStudioModal: React.FC<{
                         </td>
                       </tr>
                     ))}
+                    {safeBtTrades.length > visibleTradesLimit && (
+                      <tr>
+                        <td colSpan={6} style={{ padding: '8px 6px', textAlign: 'center' }}>
+                          <button
+                            type="button"
+                            onClick={() => setVisibleTradesLimit((n) => n + 200)}
+                            style={{
+                              padding: '4px 10px',
+                              borderRadius: 5,
+                              border: `1px solid ${palette.border}`,
+                              background: palette.card,
+                              color: palette.text,
+                              fontSize: 11,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Show more trades ({visibleTradesLimit} / {safeBtTrades.length})
+                          </button>
+                        </td>
+                      </tr>
+                    )}
                   </tbody>
                 </table>
               ) : (

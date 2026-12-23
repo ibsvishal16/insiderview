@@ -11,7 +11,7 @@ import {
 } from 'lucide-react';
 import type { MobilePalette } from './MobileScreens';
 import type { MobileSymbolEntry } from './mobileMarketFeed';
-import { triggerMobileHaptic } from './mobileNativeBridge';
+import { registerMobileAppStateChange, triggerMobileHaptic } from './mobileNativeBridge';
 import { isNseMarketOpenIst } from './mobileTimeframeAlign';
 import { MobileOptionStrikeSheet } from './MobileOptionStrikeSheet';
 import { getIndianLotSize } from '../services/trading/DualPaperAccounts';
@@ -767,6 +767,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     let disposed = false;
     let pollTimer: number | null = null;
 
+    let appIsActive = true;
     const scheduleNext = () => {
       if (disposed || typeof window === 'undefined') return;
       const nseOpen = provider !== 'NSE' || isNseMarketOpenIst();
@@ -774,7 +775,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       pollTimer = window.setTimeout(async () => {
         if (disposed) return;
         setMarketStatusTick((n) => n + 1);
-        const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const hidden = !appIsActive || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
         const openNow = provider !== 'NSE' || isNseMarketOpenIst();
         if (!hidden && openNow) {
           await loadChain({ force: true, silent: true });
@@ -783,15 +784,25 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       }, delayMs);
     };
 
+    const handleResume = () => {
+      if (disposed) return;
+      setMarketStatusTick((n) => n + 1);
+      if (provider !== 'NSE' || isNseMarketOpenIst()) {
+        void loadChain({ force: true, silent: true, forceLive: true });
+      }
+    };
+
     const onVisibility = () => {
       if (disposed || typeof document === 'undefined') return;
       if (document.visibilityState === 'visible') {
-        setMarketStatusTick((n) => n + 1);
-        if (provider !== 'NSE' || isNseMarketOpenIst()) {
-          void loadChain({ force: true, silent: true, forceLive: true });
-        }
+        handleResume();
       }
     };
+
+    const unsubAppState = registerMobileAppStateChange((active) => {
+      appIsActive = active;
+      if (active) handleResume();
+    });
 
     scheduleNext();
     if (typeof document !== 'undefined') {
@@ -799,6 +810,7 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
     }
     return () => {
       disposed = true;
+      unsubAppState();
       if (pollTimer !== null && typeof window !== 'undefined') window.clearTimeout(pollTimer);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibility);
@@ -968,9 +980,8 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       }
     };
 
-    const onVisibilityChange = () => {
-      if (closed || typeof document === 'undefined') return;
-      const visible = document.visibilityState !== 'hidden';
+    const handleAppActiveToggle = (visible: boolean) => {
+      if (closed) return;
       appActive = visible;
       if (!visible) {
         if (reconnectTimer !== null && typeof window !== 'undefined') {
@@ -984,16 +995,40 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       }
     };
 
+    const onVisibilityChange = () => {
+      if (closed || typeof document === 'undefined') return;
+      handleAppActiveToggle(document.visibilityState !== 'hidden');
+    };
+
+    const onOnline = () => {
+      if (closed || !appActive) return;
+      if (!ws) {
+        attempt = 0;
+        connectSpotWs();
+      }
+    };
+
+    const unsubAppState = registerMobileAppStateChange((active) => {
+      handleAppActiveToggle(active);
+    });
+
     connectSpotWs();
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline);
+    }
     return () => {
       closed = true;
+      unsubAppState();
       if (reconnectTimer !== null && typeof window !== 'undefined') window.clearTimeout(reconnectTimer);
       cleanupSocket();
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline);
       }
     };
   }, [isOnline, provider, underlying, applyLiveUnderlyingSpot]);

@@ -49,6 +49,7 @@ export interface RuntimeHealthSnapshot {
 export interface RuntimeHealthWatchdogOptions {
   workerScriptPath?: string;
   enableWorker?: boolean;
+  lazySpawnWorker?: boolean;
   sampleIntervalMs?: number;
   mainRssWarnMb?: number;
   rendererRssWarnMb?: number;
@@ -67,6 +68,7 @@ interface PendingWorkerJob {
 export class RuntimeHealthWatchdog {
   private readonly workerScriptPath: string;
   private readonly enableWorker: boolean;
+  private readonly lazySpawnWorker: boolean;
   private readonly sampleIntervalMs: number;
   private readonly mainRssWarnMb: number;
   private readonly rendererRssWarnMb: number;
@@ -108,6 +110,7 @@ export class RuntimeHealthWatchdog {
         ? unpackedCandidate
         : rawWorkerPath;
     this.enableWorker = options.enableWorker ?? true;
+    this.lazySpawnWorker = options.lazySpawnWorker ?? false;
     this.sampleIntervalMs = Math.max(1_000, options.sampleIntervalMs ?? 5_000);
     this.mainRssWarnMb = Math.max(256, options.mainRssWarnMb ?? 1_024);
     this.rendererRssWarnMb = Math.max(256, options.rendererRssWarnMb ?? 1_400);
@@ -132,8 +135,10 @@ export class RuntimeHealthWatchdog {
       this.histogram = null;
     }
 
-    if (this.enableWorker) {
+    if (this.enableWorker && !this.lazySpawnWorker) {
       this.spawnWorker();
+    } else if (this.enableWorker) {
+      this.workerState = 'DISABLED';
     } else {
       this.workerState = 'DISABLED';
     }
@@ -212,6 +217,15 @@ export class RuntimeHealthWatchdog {
     payload?: Record<string, unknown>,
     timeoutMs = 5_000,
   ): Promise<T> {
+    if (
+      this.enableWorker &&
+      this.lazySpawnWorker &&
+      !this.stopped &&
+      !this.worker &&
+      this.workerState === 'DISABLED'
+    ) {
+      this.spawnWorker();
+    }
     if (!this.worker || this.workerState !== 'ONLINE') {
       const result = executeComputeTask(type, payload) as T;
       this.workerTasksCompleted += 1;

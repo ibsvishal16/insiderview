@@ -1,4 +1,4 @@
-import { app, BrowserWindow, session } from 'electron';
+import { app, BrowserWindow, session, shell, type WebContents } from 'electron';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { logDesktopEvent } from './logger';
@@ -59,95 +59,38 @@ function isPinnedWorkerUrl(rawUrl: string, pinnedOrigins: ReadonlySet<string>): 
   }
 }
 
-/**
- * Enforces strict Content Security Policy (CSP), blocks external navigation,
- * denies all permission requests, and blocks popup window creation.
- */
-export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): void {
-  const pinnedWorkerOrigins = getPinnedWorkerOrigins();
-  const pinnedOriginSet = new Set(pinnedWorkerOrigins);
-  const pinnedWorkerCsp = pinnedWorkerOrigins.join(' ');
+const ALLOWED_EXTERNAL_POPUP_HOSTS = new Set<string>([
+  'gemini.google.com',
+]);
 
-  const cspDirectives = isDev
-    ? [
-        "default-src 'self'",
-        "script-src 'self' 'unsafe-inline'",
-        "worker-src 'self' blob:",
-        "style-src 'self' 'unsafe-inline'",
-        "img-src 'self' data: https://lh3.googleusercontent.com",
-        "font-src 'self' data:",
-        `connect-src 'self' ws://127.0.0.1:5173 http://127.0.0.1:5173 http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev`,
-        "object-src 'none'",
-        "base-uri 'self'",
-        "frame-ancestors 'none'",
-      ].join('; ')
-    : [
-        "default-src 'self'",
-        "script-src 'self'",
-        "worker-src 'self' blob:",
-        "style-src 'self' 'unsafe-inline'",
-        "img-src 'self' data: https://lh3.googleusercontent.com",
-        "font-src 'self' data:",
-        `connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev`,
-        "object-src 'none'",
-        "base-uri 'self'",
-        "frame-ancestors 'none'",
-      ].join('; ');
-
-  // Packaged Electron Desktop loads bundled `dist/index.html` over `file://` (`Origin: null`).
-  // Rewrite Origin ONLY for our pinned Worker origin(s) inside the trusted Electron app so
-  // the public Worker keeps strict non-wildcard CORS without ever allowlisting `null` globally.
-  if (!isDev) {
-    const workerUrlFilter = {
-      urls: pinnedWorkerOrigins.map((origin) => `${origin}/*`),
-    };
-    session.defaultSession.webRequest.onBeforeSendHeaders(workerUrlFilter, (details, callback) => {
-      if (!isPinnedWorkerUrl(details.url, pinnedOriginSet)) {
-        callback({ requestHeaders: details.requestHeaders });
-        return;
-      }
-      const reqHeaders = { ...(details.requestHeaders ?? {}) };
-      const existingOriginKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === 'origin');
-      const curOrigin = existingOriginKey ? String(reqHeaders[existingOriginKey] || '') : '';
-      if (!curOrigin || curOrigin === 'null') {
-        if (existingOriginKey) delete reqHeaders[existingOriginKey];
-        reqHeaders['Origin'] = 'https://app.insiderview.in';
-      }
-      callback({ requestHeaders: reqHeaders });
-    });
-  }
-
-  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-    const headers = Object.entries(details.responseHeaders ?? {});
-    const existingCsp = headers
-      .filter(([name]) => name.toLowerCase() === 'content-security-policy')
-      .flatMap(([, values]) => values ?? []);
-    const nextHeaders: Record<string, string[]> = {
-      ...Object.fromEntries(headers.filter(([name]) => name.toLowerCase() !== 'content-security-policy')),
-      'Content-Security-Policy': [...existingCsp, cspDirectives],
-    };
-    if (!isDev && isPinnedWorkerUrl(details.url, pinnedOriginSet)) {
-      const acaoKey = Object.keys(nextHeaders).find((k) => k.toLowerCase() === 'access-control-allow-origin');
-      const acaoVals = acaoKey ? nextHeaders[acaoKey] : [];
-      if (acaoKey && acaoVals?.some((v) => ALLOWED_APP_WEB_ORIGINS.has(v))) {
-        delete nextHeaders[acaoKey];
-        // Map allowlisted app Origin on our pinned Worker response for packaged file:// null-origin renderer
-        nextHeaders['Access-Control-Allow-Origin'] = ['null'];
-      }
+function isAllowedExternalBrowserPopup(rawUrl: string): URL | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === 'https:' &&
+      !parsed.username &&
+      !parsed.password &&
+      ALLOWED_EXTERNAL_POPUP_HOSTS.has(parsed.hostname.toLowerCase())
+    ) {
+      return parsed;
     }
-    callback({ responseHeaders: nextHeaders });
-  });
+  } catch {
+    // Reject malformed URLs
+  }
+  return null;
+}
 
-  // Deny all browser permission requests (camera, microphone, geolocation, notifications, etc.)
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback) => {
-    logDesktopEvent('security_permission_blocked', `Blocked permission request: ${permission}`, 'WARN', {
-      permission,
-    });
-    callback(false);
-  });
+const sessionPolicyApplied = new WeakSet<object>();
+const guardedWebContents = new WeakSet<object>();
+let webContentsCreatedHookAttached = false;
+
+function applyWebContentsGuards(webContents: WebContents, isDev: boolean): void {
+  if (!webContents || guardedWebContents.has(webContents)) return;
+  guardedWebContents.add(webContents);
 
   // Allow authorized internal application pop-out windows (e.g. Option Chain new window)
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  // and delegate explicitly allowlisted external links (e.g. Gemini Web) to the OS browser.
+  webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedApplicationNavigation(url, isDev)) {
       return {
         action: 'allow',
@@ -167,6 +110,11 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
         },
       };
     }
+    const allowedExternal = isAllowedExternalBrowserPopup(url);
+    if (allowedExternal && typeof shell?.openExternal === 'function') {
+      void shell.openExternal(allowedExternal.toString()).catch(() => {});
+      return { action: 'deny' };
+    }
     logDesktopEvent('security_popup_blocked', `Blocked unauthorized popup window to: ${url}`, 'WARN', { url });
     return { action: 'deny' };
   });
@@ -179,6 +127,107 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
       navigationUrl,
     });
   };
-  mainWindow.webContents.on('will-navigate', rejectUntrustedNavigation);
-  mainWindow.webContents.on('will-redirect', rejectUntrustedNavigation);
+  webContents.on('will-navigate', rejectUntrustedNavigation);
+  webContents.on('will-redirect', rejectUntrustedNavigation);
+}
+
+/**
+ * Enforces strict Content Security Policy (CSP), blocks external navigation,
+ * denies all permission requests, and blocks popup window creation.
+ */
+export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): void {
+  const targetSession = mainWindow.webContents?.session ?? session.defaultSession;
+  if (targetSession && !sessionPolicyApplied.has(targetSession)) {
+    sessionPolicyApplied.add(targetSession);
+    const pinnedWorkerOrigins = getPinnedWorkerOrigins();
+    const pinnedOriginSet = new Set(pinnedWorkerOrigins);
+    const pinnedWorkerCsp = pinnedWorkerOrigins.join(' ');
+
+    const cspDirectives = isDev
+      ? [
+          "default-src 'self'",
+          "script-src 'self' 'unsafe-inline'",
+          "worker-src 'self' blob:",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data: https://lh3.googleusercontent.com",
+          "font-src 'self' data:",
+          `connect-src 'self' ws://127.0.0.1:5173 http://127.0.0.1:5173 http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev`,
+          "object-src 'none'",
+          "base-uri 'self'",
+          "frame-ancestors 'none'",
+        ].join('; ')
+      : [
+          "default-src 'self'",
+          "script-src 'self'",
+          "worker-src 'self' blob:",
+          "style-src 'self' 'unsafe-inline'",
+          "img-src 'self' data: https://lh3.googleusercontent.com",
+          "font-src 'self' data:",
+          `connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev`,
+          "object-src 'none'",
+          "base-uri 'self'",
+          "frame-ancestors 'none'",
+        ].join('; ');
+
+    // Packaged Electron Desktop loads bundled `dist/index.html` over `file://` (`Origin: null`).
+    // Rewrite Origin ONLY for our pinned Worker origin(s) inside the trusted Electron app so
+    // the public Worker keeps strict non-wildcard CORS without ever allowlisting `null` globally.
+    if (!isDev) {
+      const workerUrlFilter = {
+        urls: pinnedWorkerOrigins.map((origin) => `${origin}/*`),
+      };
+      targetSession.webRequest.onBeforeSendHeaders(workerUrlFilter, (details, callback) => {
+        if (!isPinnedWorkerUrl(details.url, pinnedOriginSet)) {
+          callback({ requestHeaders: details.requestHeaders });
+          return;
+        }
+        const reqHeaders = { ...(details.requestHeaders ?? {}) };
+        const existingOriginKey = Object.keys(reqHeaders).find((k) => k.toLowerCase() === 'origin');
+        const curOrigin = existingOriginKey ? String(reqHeaders[existingOriginKey] || '') : '';
+        if (!curOrigin || curOrigin === 'null') {
+          if (existingOriginKey) delete reqHeaders[existingOriginKey];
+          reqHeaders['Origin'] = 'https://app.insiderview.in';
+        }
+        callback({ requestHeaders: reqHeaders });
+      });
+    }
+
+    targetSession.webRequest.onHeadersReceived((details, callback) => {
+      const headers = Object.entries(details.responseHeaders ?? {});
+      const existingCsp = headers
+        .filter(([name]) => name.toLowerCase() === 'content-security-policy')
+        .flatMap(([, values]) => values ?? []);
+      const nextHeaders: Record<string, string[]> = {
+        ...Object.fromEntries(headers.filter(([name]) => name.toLowerCase() !== 'content-security-policy')),
+        'Content-Security-Policy': [...existingCsp, cspDirectives],
+      };
+      if (!isDev && isPinnedWorkerUrl(details.url, pinnedOriginSet)) {
+        const acaoKey = Object.keys(nextHeaders).find((k) => k.toLowerCase() === 'access-control-allow-origin');
+        const acaoVals = acaoKey ? nextHeaders[acaoKey] : [];
+        if (acaoKey && acaoVals?.some((v) => ALLOWED_APP_WEB_ORIGINS.has(v))) {
+          delete nextHeaders[acaoKey];
+          // Map allowlisted app Origin on our pinned Worker response for packaged file:// null-origin renderer
+          nextHeaders['Access-Control-Allow-Origin'] = ['null'];
+        }
+      }
+      callback({ responseHeaders: nextHeaders });
+    });
+
+    // Deny all browser permission requests (camera, microphone, geolocation, notifications, etc.)
+    targetSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+      logDesktopEvent('security_permission_blocked', `Blocked permission request: ${permission}`, 'WARN', {
+        permission,
+      });
+      callback(false);
+    });
+  }
+
+  if (!webContentsCreatedHookAttached && typeof app?.on === 'function') {
+    webContentsCreatedHookAttached = true;
+    app.on('web-contents-created', (_event, contents) => {
+      applyWebContentsGuards(contents, isDev);
+    });
+  }
+
+  applyWebContentsGuards(mainWindow.webContents, isDev);
 }

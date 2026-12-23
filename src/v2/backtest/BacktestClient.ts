@@ -63,7 +63,20 @@ export class BacktestClient {
       signal,
     });
 
-    const data = (await resp.json()) as Record<string, unknown>;
+    const rawText = await resp.text();
+    let data: Record<string, unknown> = {};
+    if (rawText.trim()) {
+      try {
+        data = JSON.parse(rawText) as Record<string, unknown>;
+      } catch {
+        data = {
+          error: {
+            code: 'INVALID_RESPONSE',
+            message: `Backtest service returned non-JSON response (HTTP ${resp.status})`,
+          },
+        };
+      }
+    }
     if (!resp.ok) {
       const errObj = (data.error as Record<string, unknown> | undefined) ?? {};
       throw new BacktestClientError(

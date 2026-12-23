@@ -8,7 +8,11 @@ import { ChevronsRight } from 'lucide-react';
 import { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../../chart-engine/chart-settings';
 import type { ChartDrawingObject, DrawingToolTemplate } from '../../chart-engine/drawing-tools';
-import { sanitizeDrawingTemplates, sanitizeIndicatorTemplates } from '../../store/sanitizers';
+import {
+  sanitizeDrawingTemplates,
+  sanitizeIndicatorTemplates,
+  sanitizeVolumeBubbleSettings,
+} from '../../store/sanitizers';
 import { formatMobileCandleCountdown, loadSavedMobileCustomTimeframes } from '../mobileTimeframeAlign';
 import {
   AVPToolIcon,
@@ -31,16 +35,18 @@ import {
   TrendLineToolIcon,
   VLineToolIcon,
 } from '../../components/layout/DrawingToolIcons';
-import type {
-  AlertSourceKind,
-  CanonicalCandle,
-  ChartSettings,
-  ChartType,
-  IndicatorConfig,
-  IndicatorTemplate,
-  IndicatorTypeId,
-  PriceAlertItem,
-  Timeframe,
+import {
+  DEFAULT_VOLUME_BUBBLE_SETTINGS,
+  type AlertSourceKind,
+  type CanonicalCandle,
+  type ChartSettings,
+  type ChartType,
+  type IndicatorConfig,
+  type IndicatorTemplate,
+  type IndicatorTypeId,
+  type InstitutionalVolumeBubbleSettings,
+  type PriceAlertItem,
+  type Timeframe,
 } from '../../types/market';
 import { MOBILE_DEFAULT_SYMBOLS, type MobileSymbolEntry } from '../mobileMarketFeed';
 import {
@@ -272,6 +278,7 @@ export interface LocalMobileWorkspace {
   quickTradeCollapsed?: boolean;
   hapticsEnabled: boolean;
   chartSettings: ChartSettings;
+  volumeBubbleSettings: InstitutionalVolumeBubbleSettings;
 }
 
 export function normalizeAlertSourceKind(rawKind: unknown): AlertSourceKind {
@@ -332,6 +339,7 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
     quickTradeCollapsed: false,
     hapticsEnabled: true,
     chartSettings: { ...DEFAULT_CHART_SETTINGS },
+    volumeBubbleSettings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS },
     indicatorTemplates: [],
     indicatorTemplatesUpdatedAtMs: 0,
     indicatorTemplateDeletedIds: {},
@@ -431,6 +439,7 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       quickTradeCollapsed: Boolean(parsed.quickTradeCollapsed),
       hapticsEnabled: parsed.hapticsEnabled !== false,
       chartSettings: sanitizeChartSettings(parsed.chartSettings, DEFAULT_CHART_SETTINGS),
+      volumeBubbleSettings: sanitizeVolumeBubbleSettings(parsed.volumeBubbleSettings),
       indicatorTemplates: sanitizeIndicatorTemplates(parsed.indicatorTemplates),
       indicatorTemplatesUpdatedAtMs:
         typeof parsed.indicatorTemplatesUpdatedAtMs === 'number' &&

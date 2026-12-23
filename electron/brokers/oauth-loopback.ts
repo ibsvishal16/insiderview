@@ -82,6 +82,7 @@ export function parseBrokerDeepLink(rawUrl: string): OAuthCallbackPayload | null
  * Automatically shuts down once the callback arrives or times out.
  */
 let activeLoopbackServer: http.Server | null = null;
+let activeLoopbackAbort: ((reason: string) => void) | null = null;
 
 function escapeHtml(text: string): string {
   return text
@@ -97,8 +98,17 @@ export async function runBrowserOAuthFlow(params: {
   buildAuthUrl: (redirectUri: string, state: string) => string;
   preferredRedirectUri?: string;
   timeoutMs?: number;
+  onStateGenerated?: (state: string) => void;
 }): Promise<OAuthCallbackPayload> {
-  // Close any stale prior loopback listener before starting a new OAuth attempt (prevents EADDRINUSE)
+  // Abort & close any stale prior loopback listener before starting a new OAuth attempt (prevents EADDRINUSE)
+  if (activeLoopbackAbort) {
+    try {
+      activeLoopbackAbort('Superseded by a newer OAuth login attempt.');
+    } catch {
+      // ignore
+    }
+    activeLoopbackAbort = null;
+  }
   if (activeLoopbackServer) {
     try {
       (activeLoopbackServer as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
@@ -110,6 +120,7 @@ export async function runBrowserOAuthFlow(params: {
   }
 
   const state = crypto.randomBytes(16).toString('hex');
+  params.onStateGenerated?.(state);
   const timeoutMs = params.timeoutMs ?? 180_000;
 
   let listenPort = DEFAULT_LOOPBACK_PORT;
@@ -121,7 +132,12 @@ export async function runBrowserOAuthFlow(params: {
       const u = new URL(params.preferredRedirectUri);
       if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
         redirectHost = u.hostname;
-        if (u.port) listenPort = Number(u.port) || DEFAULT_LOOPBACK_PORT;
+        if (u.port) {
+          const parsedPort = Number(u.port);
+          if (Number.isInteger(parsedPort) && parsedPort >= 1024 && parsedPort <= 65535) {
+            listenPort = parsedPort;
+          }
+        }
         if (u.pathname) callbackPath = u.pathname;
       }
     } catch {
@@ -163,9 +179,24 @@ export async function runBrowserOAuthFlow(params: {
       const returnedState = reqUrl.searchParams.get('state') || undefined;
       const errParam = reqUrl.searchParams.get('error') || undefined;
 
+      const finishAfterResponse = (payload: OAuthCallbackPayload) => {
+        if (settled) return;
+        settled = true;
+        let closed = false;
+        const doClose = () => {
+          if (closed) return;
+          closed = true;
+          cleanup();
+        };
+        res.once('finish', doClose);
+        const fallbackClose = setTimeout(doClose, 250);
+        fallbackClose.unref?.();
+        resolve(payload);
+      };
+
       if (errParam) {
         const safeErr = escapeHtml(errParam);
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
         res.end(
           renderHtmlResult(
             `${params.broker} Login Cancelled`,
@@ -173,13 +204,13 @@ export async function runBrowserOAuthFlow(params: {
             false,
           ),
         );
-        finish({ broker: params.broker, error: errParam });
+        finishAfterResponse({ broker: params.broker, error: errParam });
         return;
       }
 
       // CSRF protection: verify OAuth state is present and matches the nonce we generated
       if (!returnedState || returnedState !== state) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
         res.end(
           renderHtmlResult(
             `${params.broker} Security Check Failed`,
@@ -187,12 +218,12 @@ export async function runBrowserOAuthFlow(params: {
             false,
           ),
         );
-        finish({ broker: params.broker, error: 'OAuth state mismatch (CSRF check failed)' });
+        finishAfterResponse({ broker: params.broker, error: 'OAuth state mismatch (CSRF check failed)' });
         return;
       }
 
       if (!authCode && !accessToken) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
         res.end(
           renderHtmlResult(
             `${params.broker} Auth Code Missing`,
@@ -203,7 +234,7 @@ export async function runBrowserOAuthFlow(params: {
         return;
       }
 
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
       res.end(
         renderHtmlResult(
           `${params.broker} Connected`,
@@ -211,7 +242,7 @@ export async function runBrowserOAuthFlow(params: {
           true,
         ),
       );
-      finish({
+      finishAfterResponse({
         broker: params.broker,
         authCode,
         accessToken,
@@ -227,6 +258,7 @@ export async function runBrowserOAuthFlow(params: {
       }
       if (activeLoopbackServer === server) {
         activeLoopbackServer = null;
+        activeLoopbackAbort = null;
       }
       try {
         (server as http.Server & { closeAllConnections?: () => void }).closeAllConnections?.();
@@ -236,39 +268,33 @@ export async function runBrowserOAuthFlow(params: {
       }
     };
 
-    const finish = (payload: OAuthCallbackPayload) => {
+    const failFlow = (reason: string) => {
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(payload);
+      reject(new Error(reason));
     };
 
     server.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(new Error(`OAuth loopback listener failed on 127.0.0.1:${listenPort}: ${err.message}`));
+      failFlow(`OAuth loopback listener failed on 127.0.0.1:${listenPort}: ${err.message}`);
     });
 
     activeLoopbackServer = server;
+    activeLoopbackAbort = failFlow;
     server.listen(listenPort, '127.0.0.1', () => {
+      server.unref?.();
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : listenPort;
       const redirectUri = `http://${redirectHost}:${actualPort}${callbackPath}`;
       const authUrl = params.buildAuthUrl(redirectUri, state);
 
       timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error(`${params.broker} browser login timed out after ${Math.round(timeoutMs / 1000)}s.`));
+        failFlow(`${params.broker} browser login timed out after ${Math.round(timeoutMs / 1000)}s.`);
       }, timeoutMs);
+      timer.unref?.();
 
       void shell.openExternal(authUrl).catch((err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error(`Failed to launch browser login: ${err instanceof Error ? err.message : String(err)}`));
+        failFlow(`Failed to launch browser login: ${err instanceof Error ? err.message : String(err)}`);
       });
     });
   });

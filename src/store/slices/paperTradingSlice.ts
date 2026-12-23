@@ -295,6 +295,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         }
       }
 
+      if (
+        order.type !== 'MARKET' &&
+        !(typeof order.price === 'number' && Number.isFinite(order.price) && order.price > 0)
+      ) {
+        outcome = { ok: false, reason: 'Limit and Stop orders require a positive price.' };
+        return prev;
+      }
+
       const targetPrice = order.price && order.price > 0 ? order.price : marketPrice;
       const qty = Math.max(spec.minStep, order.qty);
 

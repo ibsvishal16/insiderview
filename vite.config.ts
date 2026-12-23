@@ -48,6 +48,26 @@ export default defineConfig({
         changeOrigin: true,
         rewrite: (p) => p.replace(/^\/__economic_news_proxy/, ''),
       },
+      '/__tv_econ_proxy': {
+        target: 'https://economic-calendar.tradingview.com',
+        changeOrigin: true,
+        headers: {
+          Origin: 'https://www.tradingview.com',
+          Referer: 'https://www.tradingview.com/',
+        },
+        configure: (proxy) => {
+          proxy.on('proxyReq', (proxyReq) => {
+            proxyReq.setHeader('Origin', 'https://www.tradingview.com');
+            proxyReq.setHeader('Referer', 'https://www.tradingview.com/');
+          });
+        },
+        rewrite: (p) => p.replace(/^\/__tv_econ_proxy/, ''),
+      },
+      '/__cftc_proxy': {
+        target: 'https://publicreporting.cftc.gov',
+        changeOrigin: true,
+        rewrite: (p) => p.replace(/^\/__cftc_proxy/, ''),
+      },
     },
     watch: {
       awaitWriteFinish: {

@@ -302,17 +302,32 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
     set((prev) => {
       const activeTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
       const isChartTab = (t?: ChartTabItem) =>
-        Boolean(t && t.tabType !== 'journal' && t.tabType !== 'scanner' && t.tabType !== 'option-chain');
+        Boolean(
+          t &&
+            t.tabType !== 'journal' &&
+            t.tabType !== 'calendar' &&
+            t.tabType !== 'cot' &&
+            t.tabType !== 'scanner' &&
+            t.tabType !== 'option-chain',
+        );
       const sourceChartTab = isChartTab(activeTab)
         ? activeTab
         : prev.chartTabs.find((t) => isChartTab(t));
-      const isNonChartNewTab = partialTab?.tabType === 'journal' || partialTab?.tabType === 'scanner';
+      const isNonChartNewTab =
+        partialTab?.tabType === 'journal' ||
+        partialTab?.tabType === 'calendar' ||
+        partialTab?.tabType === 'cot' ||
+        partialTab?.tabType === 'scanner';
       const symbol =
         partialTab?.symbol ??
         (isNonChartNewTab
           ? partialTab?.tabType === 'journal'
             ? 'JOURNAL'
-            : 'SCANNER'
+            : partialTab?.tabType === 'calendar'
+              ? 'CALENDAR'
+              : partialTab?.tabType === 'cot'
+                ? 'COT'
+                : 'SCANNER'
           : sourceChartTab?.symbol ?? prev.selectedSymbol ?? 'BTCUSDT');
       const instrumentId =
         partialTab?.instrumentId ??
@@ -336,9 +351,13 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           partialTab?.title ??
           (partialTab?.tabType === 'journal'
             ? 'Trading Journal'
-            : partialTab?.tabType === 'scanner'
-              ? 'Scanner'
-              : `${symbol} · ${timeframe}`),
+            : partialTab?.tabType === 'calendar'
+              ? 'Economic Calendar'
+              : partialTab?.tabType === 'cot'
+                ? 'COT Report'
+                : partialTab?.tabType === 'scanner'
+                  ? 'Scanner'
+                  : `${symbol} · ${timeframe}`),
         instrumentId,
         symbol,
         exchange: tabExchange,
@@ -356,8 +375,19 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         return {
           chartTabs: updatedTabs,
           activeTabId: newId,
-          activeWorkspace: partialTab?.tabType === 'journal' ? 'journal' : 'scanner',
-          ...(partialTab?.tabType === 'journal' ? { isPaperBottomPanelOpen: false } : {}),
+          activeWorkspace:
+            partialTab?.tabType === 'journal'
+              ? 'journal'
+              : partialTab?.tabType === 'calendar'
+                ? 'calendar'
+                : partialTab?.tabType === 'cot'
+                  ? 'cot'
+                  : 'scanner',
+          ...(partialTab?.tabType === 'journal' ||
+          partialTab?.tabType === 'calendar' ||
+          partialTab?.tabType === 'cot'
+            ? { isPaperBottomPanelOpen: false }
+            : {}),
         };
       }
 
@@ -515,6 +545,22 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           };
         }
 
+        if (nextActiveTab.tabType === 'calendar') {
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'calendar',
+          };
+        }
+
+        if (nextActiveTab.tabType === 'cot') {
+          return {
+            chartTabs: updatedTabs,
+            activeTabId: nextActiveId,
+            activeWorkspace: 'cot',
+          };
+        }
+
         return {
           chartTabs: updatedTabs,
           activeTabId: nextActiveId,
@@ -555,7 +601,11 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
             ? 'scanner'
             : targetTab.tabType === 'journal'
               ? 'journal'
-              : 'chart';
+              : targetTab.tabType === 'calendar'
+                ? 'calendar'
+                : targetTab.tabType === 'cot'
+                  ? 'cot'
+                  : 'chart';
       if (
         prev.activeTabId === tabId &&
         prev.activeWorkspace === targetWorkspace &&
@@ -591,6 +641,22 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         return {
           activeTabId: tabId,
           activeWorkspace: 'journal',
+          isPaperBottomPanelOpen: false,
+        };
+      }
+
+      if (targetTab.tabType === 'calendar') {
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'calendar',
+          isPaperBottomPanelOpen: false,
+        };
+      }
+
+      if (targetTab.tabType === 'cot') {
+        return {
+          activeTabId: tabId,
+          activeWorkspace: 'cot',
           isPaperBottomPanelOpen: false,
         };
       }
@@ -1191,12 +1257,76 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           isPaperBottomPanelOpen: false,
         };
       }
+      if (activeWorkspace === 'calendar') {
+        const existingCalTab = prev.chartTabs.find((t) => t.tabType === 'calendar');
+        if (existingCalTab) {
+          persistChartTabs(prev.chartTabs, existingCalTab.id);
+          return {
+            activeWorkspace: 'calendar',
+            activeTabId: existingCalTab.id,
+            isPaperBottomPanelOpen: false,
+          };
+        }
+        const newId = `tab-calendar-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newTab: ChartTabItem = {
+          id: newId,
+          title: 'Economic Calendar',
+          instrumentId: 'CALENDAR',
+          symbol: 'CALENDAR',
+          timeframe: '1D',
+          chartType: 'candlestick',
+          tabType: 'calendar',
+        };
+        const nextTabs = [...prev.chartTabs, newTab];
+        persistChartTabs(nextTabs, newId);
+        return {
+          activeWorkspace: 'calendar',
+          chartTabs: nextTabs,
+          activeTabId: newId,
+          isPaperBottomPanelOpen: false,
+        };
+      }
+      if (activeWorkspace === 'cot') {
+        const existingCotTab = prev.chartTabs.find((t) => t.tabType === 'cot');
+        if (existingCotTab) {
+          persistChartTabs(prev.chartTabs, existingCotTab.id);
+          return {
+            activeWorkspace: 'cot',
+            activeTabId: existingCotTab.id,
+            isPaperBottomPanelOpen: false,
+          };
+        }
+        const newId = `tab-cot-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const newTab: ChartTabItem = {
+          id: newId,
+          title: 'COT Report',
+          instrumentId: 'COT',
+          symbol: 'COT',
+          timeframe: '1W',
+          chartType: 'candlestick',
+          tabType: 'cot',
+        };
+        const nextTabs = [...prev.chartTabs, newTab];
+        persistChartTabs(nextTabs, newId);
+        return {
+          activeWorkspace: 'cot',
+          chartTabs: nextTabs,
+          activeTabId: newId,
+          isPaperBottomPanelOpen: false,
+        };
+      }
       if (activeWorkspace === 'chart') {
         const currentTab = prev.chartTabs.find((t) => t.id === prev.activeTabId);
-        if (currentTab?.tabType === 'journal') {
+        if (
+          currentTab?.tabType === 'journal' ||
+          currentTab?.tabType === 'calendar' ||
+          currentTab?.tabType === 'cot'
+        ) {
           const firstChartTab = prev.chartTabs.find(
             (t) =>
               t.tabType !== 'journal' &&
+              t.tabType !== 'calendar' &&
+              t.tabType !== 'cot' &&
               t.tabType !== 'option-chain' &&
               t.tabType !== 'scanner',
           );

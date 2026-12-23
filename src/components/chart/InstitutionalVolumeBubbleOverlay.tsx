@@ -166,9 +166,19 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
     p99Value: 0,
   }));
   const [hoveredBubble, setHoveredBubble] = useState<ScreenVolumeBubble | null>(null);
+  const [pinnedTouch, setPinnedTouch] = useState(false);
+  const pinnedTouchRef = useRef(false);
+  const lastTouchEndMsRef = useRef(0);
 
   const engineResultRef = useRef(engineResult);
   engineResultRef.current = engineResult;
+
+  useEffect(() => {
+    pinnedTouchRef.current = false;
+    setPinnedTouch(false);
+    setHoveredBubble(null);
+    lastPointerPlotRef.current = null;
+  }, [instrument?.id, timeframe]);
 
   // Initialize background Worker (safe fallback to synchronous engine in JSDOM/restricted envs)
   useEffect(() => {
@@ -187,6 +197,11 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       worker.onerror = () => {
         workerRef.current?.terminate();
         workerRef.current = null;
+        // Synchronous fallback so mobile/CSP Worker failures never leave bubbles blank
+        const pending = lastWorkerSyncFallbackRef.current;
+        if (pending && pending.requestId === requestIdRef.current) {
+          setEngineResult(computeInstitutionalVolumeBubbles(pending.input));
+        }
       };
       workerRef.current = worker;
     } catch {
@@ -208,6 +223,10 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
   const engineSettingsKey = `${settings.mode}|${settings.percentileCutoff}|${settings.minRelativeVolume}|${settings.useTimeOfDayNorm ? 1 : 0}|${settings.useNotionalUsd ? 1 : 0}|${settings.showInstitutionalRays ? 1 : 0}|${settings.contextKeyLevelDimming ? 1 : 0}`;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const lastWorkerSyncFallbackRef = useRef<{
+    requestId: number;
+    input: Parameters<typeof computeInstitutionalVolumeBubbles>[0];
+  } | null>(null);
 
   // Run heavy institutional clustering/percentile/seasonality/ray engine in Worker (or sync fallback).
   // Pure visual settings (opacity, colors, radius, maxVisible, mergeRatio) bypass Worker completely (0.2ms)!
@@ -218,6 +237,9 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       liveThrottleTimerRef.current = null;
     }
     if (!isEnabled || isHidden || !candles || candles.length < 5) {
+      // Invalidate any in-flight Worker reply from previous symbol/series so stale bubbles can never resurrect
+      requestIdRef.current += 1;
+      lastWorkerSyncFallbackRef.current = null;
       lastEngineStructKeyRef.current = '';
       setEngineResult({
         resolvedMode: resolveEffectiveBubbleMode(settingsRef.current.mode, timeframe),
@@ -253,9 +275,18 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
         : null;
 
       const reqId = ++requestIdRef.current;
+      const syncInput = {
+        candles,
+        timeframe,
+        settings: curSettings,
+        instrument: compactInst,
+        footprintLevelsByOpenMs: fpLevels,
+        keyLevels: contextKeyLevels,
+      };
       const worker = workerRef.current;
       if (worker) {
         try {
+          lastWorkerSyncFallbackRef.current = { requestId: reqId, input: syncInput };
           const msg: VolumeBubblesWorkerRequest = {
             requestId: reqId,
             payload: {
@@ -273,14 +304,8 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
           // Fall through to synchronous computation
         }
       }
-      const syncRes = computeInstitutionalVolumeBubbles({
-        candles,
-        timeframe,
-        settings: curSettings,
-        instrument: compactInst,
-        footprintLevelsByOpenMs: fpLevels,
-        keyLevels: contextKeyLevels,
-      });
+      lastWorkerSyncFallbackRef.current = null;
+      const syncRes = computeInstitutionalVolumeBubbles(syncInput);
       setEngineResult(syncRes);
     };
 
@@ -333,7 +358,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
 
       const w = plotBounds.width;
       const h = plotBounds.height;
-      const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+      const dpr = typeof window !== 'undefined' ? Math.max(1, Math.min(2, window.devicePixelRatio || 1)) : 1;
       const targetW = Math.max(1, Math.round(w * dpr));
       const targetH = Math.max(1, Math.round(h * dpr));
 
@@ -475,19 +500,28 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
           }
         }
         setHoveredBubble((prev) => {
-          if (!prev && !nextHover) return prev;
+          // If touch-pinned and bubble shifted due to auto-scale/live tick, follow by record id before clearing
+          let resolved = nextHover;
+          if (!resolved && prev && pinnedTouchRef.current) {
+            resolved = screenBubbles.find((b) => b.record.id === prev.record.id) ?? null;
+          }
+          if (!resolved && pinnedTouchRef.current) {
+            pinnedTouchRef.current = false;
+            setPinnedTouch(false);
+          }
+          if (!prev && !resolved) return prev;
           if (
             prev &&
-            nextHover &&
-            prev.record.id === nextHover.record.id &&
-            prev.clusterCount === nextHover.clusterCount &&
-            prev.totalVolume === nextHover.totalVolume &&
-            Math.abs(prev.x - nextHover.x) < 0.75 &&
-            Math.abs(prev.y - nextHover.y) < 0.75
+            resolved &&
+            prev.record.id === resolved.record.id &&
+            prev.clusterCount === resolved.clusterCount &&
+            prev.totalVolume === resolved.totalVolume &&
+            Math.abs(prev.x - resolved.x) < 0.75 &&
+            Math.abs(prev.y - resolved.y) < 0.75
           ) {
             return prev;
           }
-          return nextHover;
+          return resolved;
         });
       }
 
@@ -669,16 +703,32 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
     drawOverlay(true);
   }, [drawOverlay, engineResult, svgTick]);
 
-  // Passive hover inspector bound to parent container (zero pointer-event blocking!)
+  // Passive hover + touch tap-to-inspect bound to parent container (zero pointer-event blocking!)
   useEffect(() => {
     if (!isEnabled || isHidden) {
+      pinnedTouchRef.current = false;
+      setPinnedTouch(false);
       setHoveredBubble(null);
       return;
     }
     const parent = hostRef.current?.parentElement;
     if (!parent) return;
 
+    const findBubbleAt = (px: number, py: number, slop: number): ScreenVolumeBubble | null => {
+      const list = screenBubblesRef.current;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const b = list[i];
+        if (Math.hypot(px - b.x, py - b.y) <= b.radius + slop) {
+          return b;
+        }
+      }
+      return null;
+    };
+
     const onMove = (ev: MouseEvent) => {
+      // Ignore synthetic mousemove fired right after a touch tap on mobile browsers
+      if (Date.now() - lastTouchEndMsRef.current < 600) return;
+      if (pinnedTouchRef.current) return;
       const rect = parent.getBoundingClientRect();
       const px = ev.clientX - rect.left - plotBounds.left;
       const py = ev.clientY - rect.top - plotBounds.top;
@@ -688,15 +738,7 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
         return;
       }
       lastPointerPlotRef.current = { x: px, y: py };
-      const list = screenBubblesRef.current;
-      let match: ScreenVolumeBubble | null = null;
-      for (let i = list.length - 1; i >= 0; i--) {
-        const b = list[i];
-        if (Math.hypot(px - b.x, py - b.y) <= b.radius + 4) {
-          match = b;
-          break;
-        }
-      }
+      const match = findBubbleAt(px, py, 4);
       setHoveredBubble((prev) => {
         if (!prev && !match) return prev;
         if (
@@ -714,15 +756,88 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
       });
     };
     const onLeave = () => {
+      if (pinnedTouchRef.current) return;
       lastPointerPlotRef.current = null;
       setHoveredBubble(null);
     };
 
+    let touchStart: { x: number; y: number; timeMs: number; moved: boolean } | null = null;
+    const dismissTouchTooltip = () => {
+      if (!pinnedTouchRef.current) return;
+      pinnedTouchRef.current = false;
+      lastPointerPlotRef.current = null;
+      setPinnedTouch(false);
+      setHoveredBubble(null);
+    };
+
+    const onTouchStart = (ev: TouchEvent) => {
+      if (ev.touches.length !== 1) {
+        touchStart = null;
+        dismissTouchTooltip();
+        return;
+      }
+      const t = ev.touches[0];
+      touchStart = { x: t.clientX, y: t.clientY, timeMs: Date.now(), moved: false };
+    };
+
+    const onTouchMove = (ev: TouchEvent) => {
+      if (!touchStart || ev.touches.length !== 1) {
+        touchStart = null;
+        dismissTouchTooltip();
+        return;
+      }
+      const t = ev.touches[0];
+      if (Math.hypot(t.clientX - touchStart.x, t.clientY - touchStart.y) > 10) {
+        touchStart.moved = true;
+        dismissTouchTooltip();
+      }
+    };
+
+    const onTouchEnd = (ev: TouchEvent) => {
+      lastTouchEndMsRef.current = Date.now();
+      const start = touchStart;
+      touchStart = null;
+      if (!start || start.moved || Date.now() - start.timeMs > 450) return;
+      const changed = ev.changedTouches[0];
+      if (!changed) return;
+      const targetEl = ev.target as HTMLElement | null;
+      if (
+        targetEl?.closest?.(
+          'button, input, select, textarea, [data-interactive-overlay="true"], [data-testid="volume-bubble-hover-tooltip"], [data-testid="mobile-drawing-overlay"], [data-testid="mobile-chart-extras-overlay"], [data-testid="mobile-order-lines-overlay"]',
+        )
+      ) {
+        return;
+      }
+
+      const rect = parent.getBoundingClientRect();
+      const px = changed.clientX - rect.left - plotBounds.left;
+      const py = changed.clientY - rect.top - plotBounds.top;
+      if (px < 0 || py < 0 || px > plotBounds.width || py > plotBounds.height) {
+        dismissTouchTooltip();
+        return;
+      }
+      const match = findBubbleAt(px, py, 10);
+      if (match) {
+        pinnedTouchRef.current = true;
+        lastPointerPlotRef.current = { x: match.x, y: match.y };
+        setPinnedTouch(true);
+        setHoveredBubble(match);
+      } else {
+        dismissTouchTooltip();
+      }
+    };
+
     parent.addEventListener('mousemove', onMove, { passive: true });
     parent.addEventListener('mouseleave', onLeave, { passive: true });
+    parent.addEventListener('touchstart', onTouchStart, { passive: true });
+    parent.addEventListener('touchmove', onTouchMove, { passive: true });
+    parent.addEventListener('touchend', onTouchEnd, { passive: true });
     return () => {
       parent.removeEventListener('mousemove', onMove);
       parent.removeEventListener('mouseleave', onLeave);
+      parent.removeEventListener('touchstart', onTouchStart);
+      parent.removeEventListener('touchmove', onTouchMove);
+      parent.removeEventListener('touchend', onTouchEnd);
     };
   }, [isEnabled, isHidden, plotBounds.left, plotBounds.top, plotBounds.width, plotBounds.height]);
 
@@ -782,15 +897,18 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
   if (!isEnabled || isHidden) return null;
 
   const prec = instrument?.pricePrecision ?? 2;
-  const tooltipW = 248;
-  // Smart left/right flip so right-edge live candles are never covered by the tooltip
-  const tooltipX = hoveredBubble
+  const tooltipW = Math.min(248, Math.max(180, plotBounds.width - 16));
+  // Smart left/right flip & clamp so mobile portrait & right-edge live candles stay readable
+  const rawTooltipX = hoveredBubble
     ? hoveredBubble.x + hoveredBubble.radius + 10 + tooltipW <= plotBounds.width - 8
       ? hoveredBubble.x + hoveredBubble.radius + 10
-      : Math.max(8, hoveredBubble.x - hoveredBubble.radius - tooltipW - 10)
+      : hoveredBubble.x - hoveredBubble.radius - tooltipW - 10
+    : 0;
+  const tooltipX = hoveredBubble
+    ? Math.max(8, Math.min(Math.max(8, plotBounds.width - tooltipW - 8), rawTooltipX))
     : 0;
   const tooltipY = hoveredBubble
-    ? Math.max(8, Math.min(plotBounds.height - 208, hoveredBubble.y - 54))
+    ? Math.max(8, Math.min(Math.max(8, plotBounds.height - 252), hoveredBubble.y - 54))
     : 0;
 
   return (
@@ -841,6 +959,8 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
             left: tooltipX,
             top: tooltipY,
             width: tooltipW,
+            maxHeight: Math.max(120, plotBounds.height - 16),
+            overflowY: 'auto',
             padding: '9px 11px',
             borderRadius: 7,
             background: isLight ? 'rgba(255, 255, 255, 0.97)' : 'rgba(17, 21, 31, 0.95)',
@@ -852,11 +972,11 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
             fontFamily: 'var(--font-ui)',
             fontSize: 11,
             lineHeight: 1.45,
-            pointerEvents: 'none',
+            pointerEvents: pinnedTouch ? 'auto' : 'none',
             zIndex: 30,
           }}
         >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 6 }}>
             <span
               style={{
                 fontWeight: 700,
@@ -876,20 +996,51 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
                     ? 'Buy Initiative'
                     : 'Sell Initiative'}
             </span>
-            <span
-              style={{
-                fontSize: 9.5,
-                fontWeight: 600,
-                padding: '1px 5px',
-                borderRadius: 4,
-                background: isLight ? '#F0F3FA' : 'rgba(255,255,255,0.08)',
-                color: isLight ? '#555A65' : '#9598A1',
-                textTransform: 'uppercase',
-              }}
-            >
-              {engineResult.resolvedMode}
-              {hoveredBubble.clusterCount > 1 ? ` ×${hoveredBubble.clusterCount}` : ''}
-            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span
+                style={{
+                  fontSize: 9.5,
+                  fontWeight: 600,
+                  padding: '1px 5px',
+                  borderRadius: 4,
+                  background: isLight ? '#F0F3FA' : 'rgba(255,255,255,0.08)',
+                  color: isLight ? '#555A65' : '#9598A1',
+                  textTransform: 'uppercase',
+                }}
+              >
+                {engineResult.resolvedMode}
+                {hoveredBubble.clusterCount > 1 ? ` ×${hoveredBubble.clusterCount}` : ''}
+              </span>
+              {pinnedTouch && (
+                <button
+                  type="button"
+                  data-testid="vb-tooltip-dismiss-btn"
+                  aria-label="Close Bubble Details"
+                  onClick={() => {
+                    pinnedTouchRef.current = false;
+                    lastPointerPlotRef.current = null;
+                    setPinnedTouch(false);
+                    setHoveredBubble(null);
+                  }}
+                  style={{
+                    border: 'none',
+                    background: isLight ? '#E2E8F0' : 'rgba(255,255,255,0.12)',
+                    color: isLight ? '#334155' : '#CBD5E1',
+                    borderRadius: 4,
+                    width: 18,
+                    height: 18,
+                    lineHeight: '18px',
+                    textAlign: 'center',
+                    fontSize: 12,
+                    fontWeight: 700,
+                    padding: 0,
+                    cursor: 'pointer',
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </div>
           </div>
 
           {isRealOrderflow && (

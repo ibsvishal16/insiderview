@@ -9,6 +9,7 @@ import { isCandleMatchingChart, resolveActiveInstrument } from '../../utils/live
 import { isOptionSymbolLike } from '../../services/trading/OptionPricingEngine';
 import type { TimezoneDisplaySelection } from '@v2/index';
 import {
+  type CanonicalCandle,
   type ChartSettings,
   type ChartSettingsTemplate,
   type IndicatorTemplate,
@@ -32,7 +33,14 @@ import {
   DEFAULT_VDP_SETTINGS,
   DEFAULT_MARKET_PROFILE_SETTINGS,
 } from '../../types/market';
-import { buildIntraBarTicks, type ReplayGranularity } from '../../utils/tickReplayEngine';
+import {
+  buildIntraBarTicks,
+  buildSubBarReplayTicks,
+  resolveCandleDurationMs,
+  type ReplayGranularity,
+  type ReplayMicroTick,
+  type ReplaySubBarSource,
+} from '../../utils/tickReplayEngine';
 import { multiChartSyncBus } from '../../utils/multiChartSyncBus';
 import { DEFAULT_HOTKEY_BINDINGS, normalizeComboString, type HotkeyBindingMap } from '../../utils/hotkeyManager';
 import { multiWindowLinkBus } from '../../utils/multiWindowLinkBus';
@@ -123,6 +131,8 @@ export type ChartSessionAuthSlice = Pick<
   | 'setReplaySpeed'
   | 'setReplayGranularity'
   | 'setReplayTicksPerBar'
+  | 'setReplaySubBarData'
+  | 'setReplaySubBarLoading'
   | 'exitReplay'
   | 'setMultiChartSync'
   | 'setWindowLinkGroup'
@@ -407,6 +417,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         chartTabs: updatedTabs,
         ...exchangeTzSync,
         candles: instrumentChanged ? [] : prev.candles,
+        ...(instrumentChanged ? { activePythonOverlays: [], activePythonMarkers: [] } : {}),
         candleLoadError: null,
         crosshairData: null,
         latestLiveCandle: null,
@@ -419,6 +430,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayCutIndex: 0,
         replayTickIndex: 0,
         replayCurrentTicks: [],
+        replaySubBarTimeframe: null,
+        replaySubBarCandles: [],
+        replaySubBarLoading: false,
+        replaySubBarSource: null,
         replayFullCandles: [],
       };
     }),
@@ -470,6 +485,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
               ),
             }
           : {};
+      const symbolChanged = prev.selectedInstrumentId !== nextInstId || prev.selectedSymbol !== nextSymb;
       return {
         selectedInstrumentId: nextInstId,
         selectedSymbol: nextSymb,
@@ -478,6 +494,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         candleLoadError: null,
         crosshairData: null,
         latestLiveCandle: null,
+        ...(symbolChanged ? { candles: [], activePythonOverlays: [], activePythonMarkers: [] } : {}),
         chartVisiblePriceRange: null,
         chartPriceCoordinateSnapshot: null,
         isReplayActive: false,
@@ -487,6 +504,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayFullCandles: [],
         replayTickIndex: 0,
         replayCurrentTicks: [],
+        replaySubBarTimeframe: null,
+        replaySubBarCandles: [],
+        replaySubBarLoading: false,
+        replaySubBarSource: null,
       };
     }),
 
@@ -510,12 +531,14 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           : t,
       );
       persistChartTabs(updatedTabs, prev.activeTabId);
+      const tfChanged = prev.activeTimeframe !== activeTimeframe;
       return {
         activeTimeframe,
         chartTabs: updatedTabs,
         candleLoadError: null,
         crosshairData: null,
         latestLiveCandle: null,
+        ...(tfChanged ? { activePythonOverlays: [], activePythonMarkers: [] } : {}),
         isReplayActive: false,
         isReplaySelecting: false,
         isReplayPlaying: false,
@@ -523,6 +546,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayFullCandles: [],
         replayTickIndex: 0,
         replayCurrentTicks: [],
+        replaySubBarTimeframe: null,
+        replaySubBarCandles: [],
+        replaySubBarLoading: false,
+        replaySubBarSource: null,
       };
     }),
   setActiveChartType: (activeChartType) =>
@@ -635,9 +662,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
       const expectedInstId = prev.selectedInstrumentId;
+      const isIntraBarMode = prev.replayGranularity === 'tick' || prev.replayGranularity === 'subbar';
 
-      if (prev.replayGranularity === 'tick') {
-        // Continue within current bar's micro-tick sequence if ticks remain
+      if (isIntraBarMode) {
+        // Continue within current bar's sub-bar / micro-tick sequence if steps remain
         if (prev.replayCurrentTicks.length > 0 && prev.replayTickIndex < prev.replayCurrentTicks.length - 1) {
           const nextTickIdx = prev.replayTickIndex + 1;
           const tick = prev.replayCurrentTicks[nextTickIdx];
@@ -648,44 +676,73 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
             updatedCandles.push(tick.formingCandle);
           }
           if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+            const stepEvalBar: CanonicalCandle = {
+              ...tick.formingCandle,
+              open: tick.prevPrice,
+              high: tick.stepHigh,
+              low: tick.stepLow,
+              close: tick.price,
+            };
             setTimeout(() => {
               const s = get();
               if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
-              s.evaluatePaperOrdersAndPositions(tick.formingCandle, tick.timestampMs);
+              s.evaluatePaperOrdersAndPositions(stepEvalBar, tick.timestampMs);
             }, 0);
           }
           const isEndOfSeries =
             prev.replayCutIndex >= full.length - 1 && nextTickIdx >= prev.replayCurrentTicks.length - 1;
           return {
             replayTickIndex: nextTickIdx,
+            replaySubBarSource: tick.source ?? prev.replaySubBarSource,
             candles: updatedCandles,
             isReplayPlaying: isEndOfSeries ? false : prev.isReplayPlaying,
           };
         }
 
-        // Advance to next bar and start its micro-tick sequence at tick 0
+        // Advance to next bar and start its real sub-bar or micro-tick sequence at step 0
         const nextIdx = prev.replayCutIndex + 1;
         if (nextIdx >= full.length) {
           return { isReplayPlaying: false };
         }
         const nextBar = full[nextIdx];
-        const prevBar = nextIdx > 0 ? full[nextIdx - 1] : null;
-        const barDurMs = prevBar ? Math.max(1_000, nextBar.openTimeMs - prevBar.openTimeMs) : 60_000;
-        const ticks = buildIntraBarTicks(nextBar, prev.replayTicksPerBar, barDurMs);
+        const barDurMs = resolveCandleDurationMs(nextBar, 60_000);
+        let ticks: ReplayMicroTick[];
+        let source: ReplaySubBarSource;
+        if (prev.replayGranularity === 'subbar') {
+          const built = buildSubBarReplayTicks(
+            nextBar,
+            prev.replaySubBarCandles,
+            barDurMs,
+            prev.replayTicksPerBar,
+          );
+          ticks = built.ticks;
+          source = built.source;
+        } else {
+          ticks = buildIntraBarTicks(nextBar, prev.replayTicksPerBar, barDurMs);
+          source = 'synthetic';
+        }
         const firstTick = ticks[0];
         const sliced = full.slice(0, nextIdx);
         sliced.push(firstTick.formingCandle);
         if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+          const stepEvalBar: CanonicalCandle = {
+            ...firstTick.formingCandle,
+            open: firstTick.prevPrice,
+            high: firstTick.stepHigh,
+            low: firstTick.stepLow,
+            close: firstTick.price,
+          };
           setTimeout(() => {
             const s = get();
             if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
-            s.evaluatePaperOrdersAndPositions(firstTick.formingCandle, firstTick.timestampMs);
+            s.evaluatePaperOrdersAndPositions(stepEvalBar, firstTick.timestampMs);
           }, 0);
         }
         return {
           replayCutIndex: nextIdx,
           replayTickIndex: 0,
           replayCurrentTicks: ticks,
+          replaySubBarSource: source,
           candles: sliced,
         };
       }
@@ -716,25 +773,20 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     set((prev) => {
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
-      const expectedInstId = prev.selectedInstrumentId;
+      const isIntraBarMode = prev.replayGranularity === 'tick' || prev.replayGranularity === 'subbar';
 
-      // In tick mode, step back 1 micro-tick within the current bar before stepping to previous bar
-      if (prev.replayGranularity === 'tick' && prev.replayCurrentTicks.length > 0 && prev.replayTickIndex > 0) {
+      // In tick / subbar mode, step back 1 step within the current bar before stepping to previous bar.
+      // Never trigger forward SL/TP/limit fills when rewinding time backward.
+      if (isIntraBarMode && prev.replayCurrentTicks.length > 0 && prev.replayTickIndex > 0) {
         const prevTickIdx = prev.replayTickIndex - 1;
         const tick = prev.replayCurrentTicks[prevTickIdx];
         const updatedCandles = prev.candles.slice();
         if (updatedCandles.length > 0) {
           updatedCandles[updatedCandles.length - 1] = tick.formingCandle;
         }
-        if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
-          setTimeout(() => {
-            const s = get();
-            if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
-            s.evaluatePaperOrdersAndPositions(tick.formingCandle, tick.timestampMs);
-          }, 0);
-        }
         return {
           replayTickIndex: prevTickIdx,
+          replaySubBarSource: tick.source ?? prev.replaySubBarSource,
           candles: updatedCandles,
         };
       }
@@ -742,12 +794,27 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const prevIdx = prev.replayCutIndex - 1;
       if (prevIdx < 0) return {};
       const prevCandle = full[prevIdx];
-      if (prevCandle && (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN'))) {
-        setTimeout(() => {
-          const s = get();
-          if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
-          s.evaluatePaperOrdersAndPositions(prevCandle, prevCandle.openTimeMs);
-        }, 0);
+      if (isIntraBarMode && prevCandle) {
+        const barDurMs = resolveCandleDurationMs(prevCandle, 60_000);
+        const built =
+          prev.replayGranularity === 'subbar'
+            ? buildSubBarReplayTicks(
+                prevCandle,
+                prev.replaySubBarCandles,
+                barDurMs,
+                prev.replayTicksPerBar,
+              )
+            : {
+                ticks: buildIntraBarTicks(prevCandle, prev.replayTicksPerBar, barDurMs),
+                source: 'synthetic' as ReplaySubBarSource,
+              };
+        return {
+          replayCutIndex: prevIdx,
+          replayTickIndex: Math.max(0, built.ticks.length - 1),
+          replayCurrentTicks: built.ticks,
+          replaySubBarSource: built.source,
+          candles: full.slice(0, prevIdx + 1),
+        };
       }
       return {
         replayCutIndex: prevIdx,
@@ -760,22 +827,34 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   toggleReplayPlay: () =>
     set((prev) => {
       if (!prev.isReplayActive) return {};
+      const isIntraBarMode = prev.replayGranularity === 'tick' || prev.replayGranularity === 'subbar';
       const hasRemainingTicks =
-        prev.replayGranularity === 'tick' &&
+        isIntraBarMode &&
         prev.replayCurrentTicks.length > 0 &&
         prev.replayTickIndex < prev.replayCurrentTicks.length - 1;
       if (!prev.isReplayPlaying && prev.replayCutIndex >= prev.replayFullCandles.length - 1 && !hasRemainingTicks) {
-        if (prev.replayGranularity === 'tick' && prev.replayFullCandles.length > 0) {
+        if (isIntraBarMode && prev.replayFullCandles.length > 0) {
           const firstBar = prev.replayFullCandles[0];
-          const nextBar = prev.replayFullCandles[1];
-          const barDurMs = nextBar ? Math.max(1_000, nextBar.openTimeMs - firstBar.openTimeMs) : 60_000;
-          const ticks = buildIntraBarTicks(firstBar, prev.replayTicksPerBar, barDurMs);
+          const barDurMs = resolveCandleDurationMs(firstBar, 60_000);
+          const built =
+            prev.replayGranularity === 'subbar'
+              ? buildSubBarReplayTicks(
+                  firstBar,
+                  prev.replaySubBarCandles,
+                  barDurMs,
+                  prev.replayTicksPerBar,
+                )
+              : {
+                  ticks: buildIntraBarTicks(firstBar, prev.replayTicksPerBar, barDurMs),
+                  source: 'synthetic' as ReplaySubBarSource,
+                };
           return {
             isReplayPlaying: true,
             replayCutIndex: 0,
             replayTickIndex: 0,
-            replayCurrentTicks: ticks,
-            candles: [ticks[0].formingCandle],
+            replayCurrentTicks: built.ticks,
+            replaySubBarSource: built.source,
+            candles: [built.ticks[0].formingCandle],
           };
         }
         return {
@@ -797,6 +876,12 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       replayGranularity: mode,
       replayTickIndex: 0,
       replayCurrentTicks: [],
+      replaySubBarSource:
+        mode === 'subbar'
+          ? prev.replaySubBarCandles.length > 0
+            ? 'real'
+            : 'synthetic'
+          : null,
       ...(prev.isReplayActive && prev.replayFullCandles.length > 0
         ? { candles: prev.replayFullCandles.slice(0, prev.replayCutIndex + 1) }
         : {}),
@@ -812,6 +897,28 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         : {}),
     })),
 
+  setReplaySubBarData: ({ timeframe, candles: subCandles, loading = false }) =>
+    set((prev) => {
+      const sorted =
+        subCandles.length > 1
+          ? [...subCandles].sort((a, b) => a.openTimeMs - b.openTimeMs)
+          : subCandles.slice();
+      return {
+        replaySubBarTimeframe: timeframe,
+        replaySubBarCandles: sorted,
+        replaySubBarLoading: loading,
+        replaySubBarSource:
+          prev.replayGranularity === 'subbar'
+            ? sorted.length > 0
+              ? 'real'
+              : 'synthetic'
+            : prev.replaySubBarSource,
+      };
+    }),
+
+  setReplaySubBarLoading: (loading: boolean) =>
+    set({ replaySubBarLoading: loading }),
+
   exitReplay: () =>
     set((prev) => {
       const restored = prev.replayFullCandles.length > 0 ? prev.replayFullCandles : prev.candles;
@@ -822,6 +929,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayCutIndex: 0,
         replayTickIndex: 0,
         replayCurrentTicks: [],
+        replaySubBarTimeframe: null,
+        replaySubBarCandles: [],
+        replaySubBarLoading: false,
+        replaySubBarSource: null,
         replayFullCandles: [],
         candles: restored,
       };
@@ -923,6 +1034,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         chartTabs: updatedTabs,
         ...exchangeTzSync,
         candles: instrumentChanged ? [] : prev.candles,
+        ...(instrumentChanged ? { activePythonOverlays: [], activePythonMarkers: [] } : {}),
         candleLoadError: null,
         crosshairData: null,
         latestLiveCandle: null,
@@ -1282,6 +1394,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         ...prev.volumeBubbleSettings,
         ...partial,
       }),
+      chartOverlaysUpdatedAtMs: Date.now(),
     })),
   toggleVolumeBubbles: () =>
     set((prev) => ({
@@ -1289,6 +1402,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         ...prev.volumeBubbleSettings,
         enabled: !prev.volumeBubbleSettings.enabled,
       },
+      chartOverlaysUpdatedAtMs: Date.now(),
     })),
   resetVolumeBubbleSettings: () =>
     set((prev) => ({
@@ -1297,6 +1411,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         enabled: prev.volumeBubbleSettings.enabled,
         hidden: prev.volumeBubbleSettings.hidden,
       },
+      chartOverlaysUpdatedAtMs: Date.now(),
     })),
   setVolumeBubbleSettingsModalOpen: (isVolumeBubbleSettingsModalOpen) =>
     set({ isVolumeBubbleSettingsModalOpen }),
@@ -1773,9 +1888,11 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     set((prev) => {
       const nextList = prev.customScripts.filter((s) => s.id !== id);
       persistStoredCustomScripts(nextList);
+      const nextOverlays = prev.activePythonOverlays.filter((o) => o.scriptId !== id);
       return {
         customScripts: nextList,
-        activePythonOverlays: prev.activePythonOverlays.filter((o) => o.scriptId !== id),
+        activePythonOverlays: nextOverlays,
+        activePythonMarkers: nextOverlays.flatMap((o) => o.markers ?? []),
       };
     }),
   setAiAssistantOpen: (isAiAssistantOpen) =>
@@ -1794,17 +1911,26 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       aiAssistantPanelWidth: Math.max(340, Math.min(780, Math.round(Number(width) || 440))),
     }),
   setActivePythonOverlay: (scriptId, scriptName, plots, markers = []) =>
-    set((prev) => ({
-      activePythonOverlays: [
+    set((prev) => {
+      const existing = prev.activePythonOverlays.find((o) => o.scriptId === scriptId);
+      const nextRevision = (existing?.revision ?? 0) + 1;
+      const nextOverlays = [
         ...prev.activePythonOverlays.filter((o) => o.scriptId !== scriptId),
-        { scriptId, scriptName, plots },
-      ],
-      activePythonMarkers: markers,
-    })),
+        { scriptId, scriptName, plots, markers, revision: nextRevision },
+      ];
+      return {
+        activePythonOverlays: nextOverlays,
+        activePythonMarkers: nextOverlays.flatMap((o) => o.markers ?? []),
+      };
+    }),
   removeActivePythonOverlay: (scriptId) =>
-    set((prev) => ({
-      activePythonOverlays: prev.activePythonOverlays.filter((o) => o.scriptId !== scriptId),
-    })),
+    set((prev) => {
+      const nextOverlays = prev.activePythonOverlays.filter((o) => o.scriptId !== scriptId);
+      return {
+        activePythonOverlays: nextOverlays,
+        activePythonMarkers: nextOverlays.flatMap((o) => o.markers ?? []),
+      };
+    }),
   clearActivePythonOverlays: () => set({ activePythonOverlays: [], activePythonMarkers: [] }),
   bumpProviderConfigVersion: () => set((prev) => ({ providerConfigVersion: prev.providerConfigVersion + 1 })),
   setSymbolSearchModalOpen: (isSymbolSearchModalOpen) => set({ isSymbolSearchModalOpen }),

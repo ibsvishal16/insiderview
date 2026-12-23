@@ -744,7 +744,7 @@ export function renderMainLayer(params: {
     const labelY = Math.round((ty + timeAxisHeight * 0.52) * dpr);
     for (const t of timeTicks) {
       const lx = Math.round((plotLeft + t.x) * dpr);
-      const isMajorTimeTick = /^[A-Z][a-z]{2}\b|^\d{4}$/.test(t.label);
+      const isMajorTimeTick = Boolean(t.isMajor) || /^[A-Z][a-z]{2}\b|^\d{4}$/.test(t.label);
       ctx.font = isMajorTimeTick ? boldTimeAxisFont : axisFont;
       ctx.fillText(t.label, lx, labelY);
     }
@@ -1690,24 +1690,62 @@ export function renderTopLayer(params: {
     ctx.stroke();
     ctx.restore();
 
-    // Time axis crosshair badge
+    // Time axis crosshair badge (with crisp rounded pill + edge mask so adjacent tick glyphs never bleed)
     if (chOpts.vertLine?.labelVisible !== false && timeAxisHeight > 0 && crosshair.timeSec !== null) {
       const formattedTime = chartOptions.localization?.timeFormatter
         ? chartOptions.localization.timeFormatter(crosshair.timeSec)
         : new Date(crosshair.timeSec * 1000).toISOString().slice(0, 16).replace('T', ' ');
       ctx.save();
+      ctx.beginPath();
+      ctx.rect(
+        Math.round(plotLeft * dpr),
+        Math.round(totalPanesH * dpr),
+        Math.round(plotWidth * dpr),
+        Math.round(timeAxisHeight * dpr),
+      );
+      ctx.clip();
       ctx.font = axisFont;
       const textW = ctx.measureText(formattedTime).width / dpr;
-      const badgeW = Math.max(64, textW + 14);
+      const badgeW = Math.max(72, textW + 20);
       const badgeX = Math.max(plotLeft, Math.min(plotLeft + plotWidth - badgeW, cxAbs - badgeW * 0.5));
       const bg = chOpts.vertLine?.labelBackgroundColor ?? '#2962FF';
+      const canvasBg =
+        layout.background?.type === ColorType.VerticalGradient
+          ? (layout.background.bottomColor ?? layout.background.color ?? '#131722')
+          : (layout.background?.color ?? '#131722');
       const ty = totalPanesH + timeAxisHeight * 0.5;
-      const h = Math.round((timeAxisHeight - 4) * dpr);
+      const h = Math.round((timeAxisHeight - 2) * dpr);
       const w = Math.round(badgeW * dpr);
       const px = Math.round(badgeX * dpr);
       const py = Math.round(ty * dpr - h / 2);
+      const maskPad = Math.round(6 * dpr);
+
+      // Mask 6px left/right inside the time-axis strip so underlying tick characters never appear half-sliced
+      const maskLeft = Math.max(Math.round(plotLeft * dpr), px - maskPad);
+      const maskRight = Math.min(Math.round((plotLeft + plotWidth) * dpr), px + w + maskPad);
+      ctx.fillStyle = canvasBg;
+      ctx.fillRect(
+        maskLeft,
+        Math.round((totalPanesH + 1) * dpr),
+        Math.max(0, maskRight - maskLeft),
+        Math.max(0, Math.round((timeAxisHeight - 1) * dpr)),
+      );
+
       ctx.fillStyle = bg;
-      ctx.fillRect(px, py, w, h);
+      const r = Math.min(Math.round(3 * dpr), Math.floor(h / 2));
+      ctx.beginPath();
+      ctx.moveTo(px + r, py);
+      ctx.lineTo(px + w - r, py);
+      ctx.quadraticCurveTo(px + w, py, px + w, py + r);
+      ctx.lineTo(px + w, py + h - r);
+      ctx.quadraticCurveTo(px + w, py + h, px + w - r, py + h);
+      ctx.lineTo(px + r, py + h);
+      ctx.quadraticCurveTo(px, py + h, px, py + h - r);
+      ctx.lineTo(px, py + r);
+      ctx.quadraticCurveTo(px, py, px + r, py);
+      ctx.closePath();
+      ctx.fill();
+
       ctx.fillStyle = getContrastTextColor(bg);
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
@@ -1740,7 +1778,7 @@ export function renderTopLayer(params: {
     if (chOpts.horzLine?.labelVisible !== false && crosshair.price !== null) {
       const bg = chOpts.horzLine?.labelBackgroundColor ?? '#2962FF';
       const fg = getContrastTextColor(bg);
-      const pillH = Math.max(18, fontSize + 7);
+      const pillH = Math.max(20, fontSize + 8);
       if (rightAxisWidth > 0) {
         const rScale = activePane.getOrCreatePriceScale('right');
         const pVal = rScale.coordinateToPrice(crosshair.y);

@@ -33,7 +33,7 @@ import type {
 } from './types';
 
 export const WATCHLIST_MIN_WIDTH = 190;
-export const WATCHLIST_MAX_WIDTH = 520;
+export const WATCHLIST_MAX_WIDTH = 720;
 export const WATCHLIST_DEFAULT_WIDTH = 310;
 export const WATCHLIST_COLLAPSED_WIDTH = 44;
 
@@ -103,15 +103,29 @@ export function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId
         const isOpt = viewParam === 'option-chain';
         const isScanner = viewParam === 'scanner';
         const isJournal = viewParam === 'journal';
+        const isCalendar = viewParam === 'calendar';
+        const isCot = viewParam === 'cot';
         const instId = searchParams.get('instrumentId') || '';
         const sym = isJournal
           ? 'JOURNAL'
-          : isScanner
-            ? 'SCANNER'
-            : searchParams.get('symbol') ||
-              (instId.includes(':') ? instId.split(':').pop()! : instId) ||
-              'BTCUSDT';
-        const finalInstId = isJournal ? 'JOURNAL' : isScanner ? 'SCANNER' : instId || sym;
+          : isCalendar
+            ? 'CALENDAR'
+            : isCot
+              ? 'COT'
+              : isScanner
+                ? 'SCANNER'
+                : searchParams.get('symbol') ||
+                  (instId.includes(':') ? instId.split(':').pop()! : instId) ||
+                  'BTCUSDT';
+        const finalInstId = isJournal
+          ? 'JOURNAL'
+          : isCalendar
+            ? 'CALENDAR'
+            : isCot
+              ? 'COT'
+              : isScanner
+                ? 'SCANNER'
+                : instId || sym;
         const exchangeParam =
           searchParams.get('exchange') ||
           deriveExchangeFromInstrumentId(finalInstId, sym);
@@ -122,17 +136,31 @@ export function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId
           id: `tab-popout-${Date.now()}`,
           title: isJournal
             ? 'Trading Journal'
-            : isScanner
-              ? 'Scanner'
-              : isOpt
-                ? `Option Chain · ${sym}`
-                : `${sym} · ${tf}`,
+            : isCalendar
+              ? 'Economic Calendar'
+              : isCot
+                ? 'COT Report'
+                : isScanner
+                  ? 'Scanner'
+                  : isOpt
+                    ? `Option Chain · ${sym}`
+                    : `${sym} · ${tf}`,
           instrumentId: finalInstId,
           symbol: sym,
           exchange: exchangeParam as ExchangeFilter,
           timeframe: tf,
           chartType: ct,
-          tabType: isJournal ? 'journal' : isScanner ? 'scanner' : isOpt ? 'option-chain' : 'chart',
+          tabType: isJournal
+            ? 'journal'
+            : isCalendar
+              ? 'calendar'
+              : isCot
+                ? 'cot'
+                : isScanner
+                  ? 'scanner'
+                  : isOpt
+                    ? 'option-chain'
+                    : 'chart',
           optionChainUnderlying: searchParams.get('underlying') || sym,
           optionChainProvider: normalizeStoredOptionProvider(searchParams.get('provider')),
         };

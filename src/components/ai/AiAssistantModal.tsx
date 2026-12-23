@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import { historicalDataManager } from '../../services/historical-data-manager';
 import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
 import {
@@ -129,8 +130,26 @@ function persistAiMessages(msgs: ChatMessage[]): void {
       window.localStorage.setItem(AI_CHAT_HISTORY_STORAGE_KEY, JSON.stringify(compacted));
     }
   } catch {
-    // Ignore storage quota errors
+    // QuotaExceededError retry: strip base64 chart images so text history never locks permanently
+    try {
+      const textOnly = compacted.map((m) => (m.imageDataUrl ? { ...m, imageDataUrl: null } : m));
+      if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+        window.localStorage.setItem(AI_CHAT_HISTORY_STORAGE_KEY, JSON.stringify(textOnly));
+      }
+    } catch {
+      // Ignore storage unavailable
+    }
   }
+}
+
+function isValidChatMessage(m: unknown): m is ChatMessage {
+  return (
+    Boolean(m) &&
+    typeof m === 'object' &&
+    typeof (m as ChatMessage).id === 'string' &&
+    ((m as ChatMessage).role === 'user' || (m as ChatMessage).role === 'assistant') &&
+    typeof (m as ChatMessage).text === 'string'
+  );
 }
 
 function loadPersistedSessions(): StoredChatSession[] {
@@ -140,13 +159,25 @@ function loadPersistedSessions(): StoredChatSession[] {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed)) {
-          const valid = parsed.filter(
-            (s): s is StoredChatSession =>
-              Boolean(s) &&
+          const valid: StoredChatSession[] = [];
+          for (const s of parsed) {
+            if (
+              s &&
               typeof s.id === 'string' &&
               typeof s.title === 'string' &&
-              Array.isArray(s.messages),
-          );
+              Array.isArray(s.messages)
+            ) {
+              const cleanMsgs = s.messages.filter(isValidChatMessage);
+              if (cleanMsgs.length > 0) {
+                valid.push({
+                  id: s.id,
+                  title: s.title,
+                  updatedAtMs: typeof s.updatedAtMs === 'number' ? s.updatedAtMs : Date.now(),
+                  messages: cleanMsgs,
+                });
+              }
+            }
+          }
           return valid.slice(0, 12);
         }
       }
@@ -173,8 +204,9 @@ function persistSessions(sessions: StoredChatSession[]): void {
 }
 
 /** Lightweight inline formatter for **bold** and `code` inside assistant bubbles */
-function renderFormattedChatText(text: string): React.ReactNode {
-  const parts = text.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
+function renderFormattedChatText(text = ''): React.ReactNode {
+  const safeText = typeof text === 'string' ? text : '';
+  const parts = safeText.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
@@ -249,14 +281,65 @@ export const AiAssistantModal: React.FC<{
 
   const appTheme = useAppStore((s) => s.appTheme);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
-  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
-  const activeChartType = useAppStore((s) => s.activeChartType);
-  const candles = useAppStore((s) => s.candles);
-  const indicators = useAppStore((s) => s.indicators);
-  const paperPositions = useAppStore((s) => s.paperPositions);
-  const liveOrders = useAppStore((s) => s.liveOrders);
-  const journalEntries = useAppStore((s) => s.journalEntries);
+  const requestSeqRef = useRef(0);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const getFreshChartSnapshot = useCallback(() => {
+    const st = useAppStore.getState();
+    const targetId = st.selectedInstrumentId || st.selectedSymbol;
+    const hdmWin = targetId
+      ? historicalDataManager.peekSeriesWindow(targetId, st.activeTimeframe)
+      : null;
+    const base =
+      hdmWin && hdmWin.candles.length > 0
+        ? hdmWin.candles
+        : Array.isArray(st.candles)
+          ? st.candles
+          : [];
+    const live = st.latestLiveCandle;
+    let freshCandles = base;
+    if (
+      live &&
+      base.length > 0 &&
+      live.timeframe === st.activeTimeframe &&
+      (!live.instrumentId ||
+        live.instrumentId === st.selectedInstrumentId ||
+        live.symbol === st.selectedSymbol)
+    ) {
+      const last = base[base.length - 1];
+      if (last.openTimeMs === live.openTimeMs) {
+        freshCandles = [...base.slice(0, -1), live];
+      } else if (live.openTimeMs > last.openTimeMs) {
+        freshCandles = [...base, live];
+      }
+    }
+    const activeIndicatorNames = (st.indicators || [])
+      .filter((ind) => ind.enabled)
+      .map((ind) => ind.name);
+    return {
+      candles: freshCandles,
+      activeChartType: st.activeChartType,
+      activeIndicatorNames,
+      paperPositions: st.paperPositions,
+      liveOrders: st.liveOrders,
+      journalEntries: st.journalEntries,
+      selectedSymbol: st.selectedSymbol,
+      selectedInstrumentId: st.selectedInstrumentId,
+      activeTimeframe: st.activeTimeframe,
+    };
+  }, []);
+
+  // Cancel in-flight streams and clear timers on unmount
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      v2Bridge.client?.copilotClient.cancelActiveRequest();
+      if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const [mode, setMode] = useState<'normal' | 'api'>('normal');
   const [hasApiKey, setHasApiKey] = useState(false);
@@ -300,8 +383,10 @@ export const AiAssistantModal: React.FC<{
   }, [messages]);
 
   useEffect(() => {
+    // Avoid synchronous localStorage JSON.stringify thrashing on every SSE streaming chunk
+    if (sending) return;
     persistAiMessages(messages);
-  }, [messages]);
+  }, [messages, sending]);
 
   // Close popovers on outside click
   useEffect(() => {
@@ -341,7 +426,9 @@ export const AiAssistantModal: React.FC<{
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
       setToastMsg((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
@@ -364,33 +451,42 @@ export const AiAssistantModal: React.FC<{
     [activeSessionId, activeTimeframe, selectedSymbol],
   );
 
+  const cancelActiveChatRequest = useCallback(() => {
+    requestSeqRef.current += 1;
+    v2Bridge.client?.copilotClient.cancelActiveRequest();
+    setSending(false);
+  }, []);
+
   const handleStartNewChat = useCallback(() => {
+    cancelActiveChatRequest();
     archiveCurrentSession(messages);
     setActiveSessionId(`chat_${Date.now()}`);
     setMessages([DEFAULT_WELCOME_MESSAGE]);
     persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
     setChatMenuOpen(false);
-  }, [archiveCurrentSession, messages]);
+  }, [archiveCurrentSession, cancelActiveChatRequest, messages]);
 
   const handleSelectSession = useCallback(
     (session: StoredChatSession) => {
       if (session.id !== activeSessionId) {
+        cancelActiveChatRequest();
         archiveCurrentSession(messages);
         setActiveSessionId(session.id);
         setMessages(session.messages.length > 0 ? session.messages : [DEFAULT_WELCOME_MESSAGE]);
       }
       setChatMenuOpen(false);
     },
-    [activeSessionId, archiveCurrentSession, messages],
+    [activeSessionId, archiveCurrentSession, cancelActiveChatRequest, messages],
   );
 
   const handleClearChat = useCallback(() => {
+    cancelActiveChatRequest();
     setActiveSessionId(`chat_${Date.now()}`);
     setMessages([DEFAULT_WELCOME_MESSAGE]);
     persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
     setChatMenuOpen(false);
     showToast('Chat history cleared.');
-  }, [showToast]);
+  }, [cancelActiveChatRequest, showToast]);
 
   const isLight = appTheme === 'light';
   const palette = useMemo(() => {
@@ -452,11 +548,6 @@ export const AiAssistantModal: React.FC<{
     }
   }, [messages, sending]);
 
-  const activeIndicatorNames = useMemo(
-    () => (indicators || []).filter((ind) => ind.enabled).map((ind) => ind.name),
-    [indicators],
-  );
-
   const handleSaveConfig = async (clearKey = false) => {
     setSavingConfig(true);
     try {
@@ -467,6 +558,10 @@ export const AiAssistantModal: React.FC<{
         model,
         defaultMode: nextDefaultMode,
       });
+      if (resp && resp.ok === false) {
+        showToast('Failed to save Gemini AI configuration. Please try again.');
+        return;
+      }
       setHasApiKey(Boolean(resp.hasApiKey));
       setMaskedKey(resp.maskedKey || '');
       if (resp.model) setModel(resp.model);
@@ -481,19 +576,22 @@ export const AiAssistantModal: React.FC<{
         }
         showToast('Gemini AI configuration saved.');
       }
+    } catch {
+      showToast('Failed to save Gemini AI configuration.');
     } finally {
       setSavingConfig(false);
     }
   };
 
   const handleOpenGeminiWeb = async () => {
+    const snap = getFreshChartSnapshot();
     const userDraft =
       inputText.trim() ||
       lastUserPromptRef.current ||
-      `Analyze ${selectedSymbol} (${activeTimeframe}) or write a Custom Script strategy.`;
+      `Analyze ${snap.selectedSymbol} (${snap.activeTimeframe}) or write a Custom Script strategy.`;
     const fullPrompt = [
       'You are helping me inside Insiderview Desktop (Trading & Orderflow Platform).',
-      `Chart Context: Symbol=${selectedSymbol}, Timeframe=${activeTimeframe}, ChartType=${activeChartType}, Candles=${candles.length}, ActiveIndicators=${activeIndicatorNames.join(', ') || 'None'}.`,
+      `Chart Context: Symbol=${snap.selectedSymbol}, Timeframe=${snap.activeTimeframe}, ChartType=${snap.activeChartType}, Candles=${snap.candles.length}, ActiveIndicators=${snap.activeIndicatorNames.join(', ') || 'None'}.`,
       'Python Sandbox API Available: open, high, low, close, volume, delta, time, ta.sma, ta.ema, ta.rsi, ta.vwap, ta.atr, ta.macd, ta.bollinger, ta.supertrend, ta.crossover, ta.crossunder, plot(name, series, color=..., plot_type="line"|"bar"), signal(kind, index_or_mask, label=...), backtest(entries, exits, stop_loss_pct=..., take_profit_pct=...).',
       `User Question: ${userDraft}`,
     ].join('\n');
@@ -512,7 +610,8 @@ export const AiAssistantModal: React.FC<{
   /** Real chart action: computes Swing High (Resistance), VWAP/Pivot, and Swing Low (Support) and draws them onto the chart */
   const handleMarkKeyLevelsOnChart = useCallback(
     (userPromptText = 'Mark key levels on this chart') => {
-      const levels = computeAiChartLevels(candles);
+      const snap = getFreshChartSnapshot();
+      const levels = computeAiChartLevels(snap.candles);
       const userMsg: ChatMessage = {
         id: `u_${Date.now()}`,
         role: 'user',
@@ -526,13 +625,13 @@ export const AiAssistantModal: React.FC<{
             id: `a_${Date.now()}_nl`,
             role: 'assistant',
             modeUsed: 'normal',
-            text: `No live candles loaded for **${selectedSymbol}** yet — wait for chart data to load, then click **Mark key levels on this chart** again.`,
+            text: `No live candles loaded for **${snap.selectedSymbol}** yet — wait for chart data to load, then click **Mark key levels on this chart** again.`,
           },
         ]);
         return;
       }
 
-      const instKey = (selectedInstrumentId || selectedSymbol || 'CHART').trim();
+      const instKey = (snap.selectedInstrumentId || snap.selectedSymbol || 'CHART').trim();
       const safeKey = instKey.replace(/[^a-zA-Z0-9:_-]/g, '_');
       const nowMs = Date.now();
       const baseStyle = getDefaultDrawingStyleForTool('hline');
@@ -590,7 +689,7 @@ export const AiAssistantModal: React.FC<{
         role: 'assistant',
         modeUsed: 'normal',
         text:
-          `**Marked 3 Key Levels on ${selectedSymbol} (${activeTimeframe}):**\n` +
+          `**Marked 3 Key Levels on ${snap.selectedSymbol} (${snap.activeTimeframe}):**\n` +
           `• **Resistance (20-bar Swing High):** \`${formatAiPrice(levels.swingHigh)}\` (Red dashed)\n` +
           `• **VWAP / Equilibrium:** \`${formatAiPrice(levels.vwap)}\` (Blue dotted — price is ${levels.vwapDistPct >= 0 ? '+' : ''}${levels.vwapDistPct.toFixed(2)}% from VWAP)\n` +
           `• **Support (20-bar Swing Low):** \`${formatAiPrice(levels.swingLow)}\` (Green dashed)\n\n` +
@@ -598,17 +697,18 @@ export const AiAssistantModal: React.FC<{
         followUps: ['Plan entry and exit', 'Rate my current setup', 'How to set Trendline & Telegram Alerts?'],
       };
       setMessages((prev) => [...prev, userMsg, botMsg]);
-      showToast(`Plotted 3 key levels on ${selectedSymbol}`);
+      showToast(`Plotted 3 key levels on ${snap.selectedSymbol}`);
     },
-    [activeTimeframe, addDrawing, candles, removeDrawing, selectedInstrumentId, selectedSymbol, showToast],
+    [addDrawing, getFreshChartSnapshot, removeDrawing, showToast],
   );
 
   const sendPrompt = async (
     promptText: string,
     visionAttachment?: { dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' } | null,
+    fromVisionCapture = false,
   ) => {
     const trimmed = promptText.trim();
-    if (!trimmed || sending) return;
+    if (!trimmed || sending || (!fromVisionCapture && capturingVision)) return;
 
     // Intercept "mark key levels" action directly when no vision snapshot attached
     if (!visionAttachment && /mark\s+key\s+levels|plot\s+key\s+levels|draw\s+support/i.test(trimmed)) {
@@ -623,6 +723,8 @@ export const AiAssistantModal: React.FC<{
       return;
     }
 
+    const seq = ++requestSeqRef.current;
+    const snap = getFreshChartSnapshot();
     lastUserPromptRef.current = trimmed;
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}`,
@@ -637,12 +739,12 @@ export const AiAssistantModal: React.FC<{
       .map((m) => ({ role: m.role, text: m.text }));
 
     const liveContext = buildAiLiveContext({
-      symbol: selectedSymbol,
-      timeframe: activeTimeframe,
-      candles,
-      paperPositions,
-      liveOrders,
-      journalEntries,
+      symbol: snap.selectedSymbol,
+      timeframe: snap.activeTimeframe,
+      candles: snap.candles,
+      paperPositions: snap.paperPositions,
+      liveOrders: snap.liveOrders,
+      journalEntries: snap.journalEntries,
     });
 
     setMessages((prev) => [...prev, userMsg]);
@@ -650,21 +752,30 @@ export const AiAssistantModal: React.FC<{
     setSending(true);
 
     try {
-      if (mode !== 'normal' && v2Bridge.isActive() && v2Bridge.client) {
+      const isV2SupportedTf = ['1m', '5m', '15m', '30m', '1h'].includes(
+        String(snap.activeTimeframe).toLowerCase(),
+      );
+      if (
+        mode !== 'normal' &&
+        !visionAttachment &&
+        isV2SupportedTf &&
+        v2Bridge.isActive() &&
+        v2Bridge.client
+      ) {
         const streamId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         setMessages((prev) => [
           ...prev,
           { id: streamId, role: 'assistant', modeUsed: 'api', text: '' },
         ]);
-        const st = useAppStore.getState();
+        let latestAccumulated = '';
         await v2Bridge.client.copilotClient.streamAnalysis(
           {
-            instrumentId: toV2CanonicalInstrumentId(st.selectedInstrumentId || selectedSymbol),
-            timeframe: toV2Timeframe(activeTimeframe),
+            instrumentId: toV2CanonicalInstrumentId(snap.selectedInstrumentId || snap.selectedSymbol),
+            timeframe: toV2Timeframe(snap.activeTimeframe),
             prompt: trimmed,
-            candles: candles.slice(-120).map((c) => ({
-              instrumentId: toV2CanonicalInstrumentId(c.instrumentId || selectedSymbol),
-              timeframe: activeTimeframe,
+            candles: snap.candles.slice(-120).map((c) => ({
+              instrumentId: toV2CanonicalInstrumentId(c.instrumentId || snap.selectedSymbol),
+              timeframe: snap.activeTimeframe,
               bucketStartMs: c.openTimeMs,
               updatedAtMs: c.openTimeMs,
               open: c.open,
@@ -678,11 +789,36 @@ export const AiAssistantModal: React.FC<{
           },
           {
             onChunk: (_delta, accumulated) => {
+              if (seq !== requestSeqRef.current) return;
+              latestAccumulated = accumulated;
               setMessages((prev) =>
                 prev.map((m) => (m.id === streamId ? { ...m, text: accumulated } : m)),
               );
             },
+            onDone: () => {
+              if (seq !== requestSeqRef.current) return;
+              const codeMatch = /```(?:python|py)?\s*\n([\s\S]*?)```/i.exec(latestAccumulated);
+              if (codeMatch) {
+                const suggestedCode = codeMatch[1].trim();
+                const suggestedMode: 'indicator' | 'backtest' = /backtest\s*\(/i.test(suggestedCode)
+                  ? 'backtest'
+                  : 'indicator';
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === streamId
+                      ? {
+                          ...m,
+                          suggestedCode,
+                          suggestedMode,
+                          suggestedName: inferDraftName(trimmed, suggestedMode),
+                        }
+                      : m,
+                  ),
+                );
+              }
+            },
             onError: (_code, msg) => {
+              if (seq !== requestSeqRef.current) return;
               setMessages((prev) =>
                 prev.map((m) =>
                   m.id === streamId ? { ...m, error: msg, text: m.text || `Error: ${msg}` } : m,
@@ -704,16 +840,17 @@ export const AiAssistantModal: React.FC<{
           ? { imageBase64: visionAttachment.base64, imageMimeType: visionAttachment.mimeType }
           : {}),
         chartContext: {
-          symbol: selectedSymbol,
-          timeframe: activeTimeframe,
-          chartType: activeChartType,
-          candleCount: candles.length,
-          activeIndicators: activeIndicatorNames,
+          symbol: snap.selectedSymbol,
+          timeframe: snap.activeTimeframe,
+          chartType: snap.activeChartType,
+          candleCount: snap.candles.length,
+          activeIndicators: snap.activeIndicatorNames,
           liveSnapshotText: liveContext.liveSnapshotText,
           positionsSummary: liveContext.positionsSummary,
           journalSummary: liveContext.journalSummary,
         },
       });
+      if (seq !== requestSeqRef.current) return;
 
       const botMsg: ChatMessage = {
         id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -729,8 +866,26 @@ export const AiAssistantModal: React.FC<{
         error: resp.error,
       };
       setMessages((prev) => [...prev, botMsg]);
+    } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      if (!isAbort) {
+        const msg = err instanceof Error ? err.message : String(err || 'AI request failed');
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `a_${Date.now()}_err`,
+            role: 'assistant',
+            modeUsed: mode,
+            text: `Error: ${msg}`,
+            error: msg,
+          },
+        ]);
+      }
     } finally {
-      setSending(false);
+      if (seq === requestSeqRef.current) {
+        setSending(false);
+      }
     }
   };
 
@@ -738,16 +893,21 @@ export const AiAssistantModal: React.FC<{
     if (sending || capturingVision) return;
     setCapturingVision(true);
     try {
+      const snapCtx = getFreshChartSnapshot();
+      const draftSnapshot = inputText.trim();
       const snap = await captureActiveChartDataUrl({
-        symbol: selectedSymbol,
-        timeframe: activeTimeframe,
+        symbol: snapCtx.selectedSymbol,
+        timeframe: snapCtx.activeTimeframe,
         maxWidth: 1024,
         quality: 0.78,
       });
       const prompt =
-        inputText.trim() ||
-        `Analyze current chart structure on ${selectedSymbol} (${activeTimeframe}): trend bias, key swing S/R, VWAP/RSI context, and potential traps.`;
-      await sendPrompt(prompt, snap);
+        draftSnapshot ||
+        `Analyze current chart structure on ${snapCtx.selectedSymbol} (${snapCtx.activeTimeframe}): trend bias, key swing S/R, VWAP/RSI context, and potential traps.`;
+      await sendPrompt(prompt, snap, true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Chart snapshot failed';
+      showToast(msg);
     } finally {
       setCapturingVision(false);
     }
@@ -759,7 +919,11 @@ export const AiAssistantModal: React.FC<{
         await navigator.clipboard.writeText(code);
       }
       setCopiedMsgId(msgId);
-      setTimeout(() => setCopiedMsgId((prev) => (prev === msgId ? null : prev)), 1800);
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedMsgId((prev) => (prev === msgId ? null : prev));
+      }, 1800);
     } catch {
       // Ignore clipboard failure
     }

@@ -1,16 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X, RotateCcw, CalendarClock, RefreshCw } from 'lucide-react';
 import {
   abbreviateEconomicEventTitle,
   buildOfficialMacroSchedule,
   filterEconomicNewsEvents,
   formatEconomicCountdown,
+  getEconomicImpactColor,
   mergeEconomicNewsEvents,
   resolveRelevantCurrenciesForSymbol,
   type EconomicNewsEvent,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
+import { resolveEffectiveIanaTimezone, resolveExchangeIanaTimezone } from '../../utils/timezones';
 
 interface EconomicNewsSettingsModalProps {
   isOpen: boolean;
@@ -34,6 +36,15 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
   const [liveEvents, setLiveEvents] = useState<EconomicNewsEvent[]>([]);
   const [feedSource, setFeedSource] = useState<'LIVE_FEED' | 'SCHEDULED'>('SCHEDULED');
   const [refreshing, setRefreshing] = useState(false);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const activeInstrument = useMemo(
     () =>
@@ -42,31 +53,52 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
     [instruments, selectedInstrumentId, selectedSymbol],
   );
 
-  const loadFeed = async (forceRefresh = false) => {
+  const effectiveIanaTz = useMemo(
+    () =>
+      resolveEffectiveIanaTimezone(
+        chartSettings.timezone,
+        resolveExchangeIanaTimezone(activeInstrument),
+      ),
+    [chartSettings.timezone, activeInstrument],
+  );
+
+  const loadFeed = useCallback(async (forceRefresh = false) => {
     setRefreshing(true);
     try {
       const res = await backendClient.fetchEconomicNews({ refresh: forceRefresh });
+      if (!mountedRef.current) return;
       if (res && Array.isArray(res.items) && res.items.length > 0) {
         setLiveEvents(
-          res.items.map((ev) => ({ ...ev, shortTitle: abbreviateEconomicEventTitle(ev.title) })),
+          res.items.map((ev) => ({
+            ...ev,
+            shortTitle: abbreviateEconomicEventTitle(ev.title, ev.currency),
+          })),
         );
         setFeedSource('LIVE_FEED');
       } else {
         setFeedSource('SCHEDULED');
       }
     } finally {
-      setRefreshing(false);
+      if (mountedRef.current) {
+        setRefreshing(false);
+      }
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!isOpen) return;
+    setNowMs(Date.now());
     void loadFeed(false);
-  }, [isOpen]);
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, loadFeed]);
 
   const impactFilter = chartSettings.economicNewsImpactFilter || 'high';
   const currencyScope = chartSettings.economicNewsCurrencyScope || 'auto';
-  const showVerticalLines = chartSettings.economicNewsShowVerticalLines ?? true;
+  const showVerticalLines = Boolean(chartSettings.economicNewsShowVerticalLines);
   const showCountdown = chartSettings.economicNewsShowCountdown ?? true;
   const showPast = chartSettings.economicNewsShowPast ?? true;
 
@@ -119,9 +151,10 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
       economicNewsHidden: false,
       economicNewsImpactFilter: 'high',
       economicNewsCurrencyScope: 'auto',
-      economicNewsShowVerticalLines: true,
+      economicNewsShowVerticalLines: false,
       economicNewsShowCountdown: true,
       economicNewsShowPast: true,
+      eventsMarkersVisible: true,
     });
   };
 
@@ -130,7 +163,6 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
   const borderCol = isDark ? '#2A2E39' : '#D1D4DC';
   const textPrimary = isDark ? '#E0E3EB' : '#131722';
   const textMuted = isDark ? '#868993' : '#64748B';
-  const nowMs = Date.now();
 
   return (
     <div
@@ -228,7 +260,7 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
+                gridTemplateColumns: '1fr 1fr 1fr',
                 gap: '6px',
                 padding: '3px',
                 borderRadius: '7px',
@@ -237,8 +269,9 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
               }}
             >
               {([
-                { id: 'high', label: 'High Only (Red)' },
-                { id: 'high_medium', label: 'High + Medium' },
+                { id: 'high', label: 'High Only' },
+                { id: 'high_medium', label: 'High + Med' },
+                { id: 'all', label: 'High/Med/Low' },
               ] as const).map((opt) => (
                 <button
                   key={opt.id}
@@ -397,67 +430,105 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
                 </div>
               ) : (
                 upcomingPreview.map((ev) => {
-                  const accent = ev.impact === 'high' ? '#F23645' : '#F59E0B';
-                  const dtLabel = new Date(ev.timeMs).toLocaleString(undefined, {
-                    month: 'short',
-                    day: 'numeric',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    hour12: false,
-                  });
+                  const accent = getEconomicImpactColor(ev.impact, !isDark);
+                  let dtLabel: string;
+                  try {
+                    dtLabel = new Date(ev.timeMs).toLocaleString(undefined, {
+                      timeZone: effectiveIanaTz,
+                      month: 'short',
+                      day: 'numeric',
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      hour12: false,
+                    });
+                  } catch {
+                    dtLabel = new Date(ev.timeMs).toISOString().slice(5, 16).replace('T', ' ');
+                  }
                   return (
                     <div
                       key={ev.id}
                       style={{
                         display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '8px',
-                        padding: '4px 6px',
+                        flexDirection: 'column',
+                        gap: '2px',
+                        padding: '5px 7px',
                         borderRadius: '5px',
                         backgroundColor: surfaceBg,
                         border: `1px solid ${borderCol}`,
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
-                        <span
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: '50%',
-                            backgroundColor: accent,
-                            flexShrink: 0,
-                          }}
-                        />
-                        <span style={{ fontWeight: 700, fontSize: '10.5px', color: accent, flexShrink: 0 }}>
-                          {ev.currency}
-                        </span>
-                        <span
-                          style={{
-                            fontWeight: 600,
-                            fontSize: '11px',
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                          title={ev.title}
-                        >
-                          {ev.title}
-                        </span>
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: '8px',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                          <span
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: '50%',
+                              backgroundColor: accent,
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span style={{ fontWeight: 700, fontSize: '10.5px', color: accent, flexShrink: 0 }}>
+                            {ev.currency}
+                          </span>
+                          <span
+                            style={{
+                              fontWeight: 600,
+                              fontSize: '11px',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                            title={ev.title}
+                          >
+                            {ev.title}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                          <span style={{ fontSize: '10px', color: textMuted }}>{dtLabel}</span>
+                          <span
+                            style={{
+                              fontSize: '10px',
+                              fontWeight: 700,
+                              color: accent,
+                              fontFamily: 'var(--font-mono, var(--font-ui))',
+                              fontVariantNumeric: 'tabular-nums',
+                            }}
+                          >
+                            {formatEconomicCountdown(Math.max(0, ev.timeMs - nowMs))}
+                          </span>
+                        </div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
-                        <span style={{ fontSize: '10px', color: textMuted }}>{dtLabel}</span>
-                        <span
+                      {(ev.forecast || ev.previous) && (
+                        <div
                           style={{
+                            display: 'flex',
+                            gap: '10px',
+                            paddingLeft: '12px',
                             fontSize: '10px',
-                            fontWeight: 700,
-                            color: accent,
-                            fontFamily: 'var(--font-mono, var(--font-ui))',
+                            color: textMuted,
+                            fontVariantNumeric: 'tabular-nums',
                           }}
                         >
-                          {formatEconomicCountdown(Math.max(0, ev.timeMs - nowMs))}
-                        </span>
-                      </div>
+                          {ev.forecast && (
+                            <span>
+                              Fcst: <strong style={{ color: textPrimary }}>{ev.forecast}</strong>
+                            </span>
+                          )}
+                          {ev.previous && (
+                            <span>
+                              Prev: <strong style={{ color: textPrimary }}>{ev.previous}</strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })

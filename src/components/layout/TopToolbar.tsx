@@ -602,13 +602,17 @@ export const TopToolbar: React.FC = () => {
             if (
               currentTab?.tabType === 'option-chain' ||
               currentTab?.tabType === 'scanner' ||
-              currentTab?.tabType === 'journal'
+              currentTab?.tabType === 'journal' ||
+              currentTab?.tabType === 'calendar' ||
+              currentTab?.tabType === 'cot'
             ) {
               const firstChartTab = state.chartTabs.find(
                 (t) =>
                   t.tabType !== 'option-chain' &&
                   t.tabType !== 'scanner' &&
-                  t.tabType !== 'journal',
+                  t.tabType !== 'journal' &&
+                  t.tabType !== 'calendar' &&
+                  t.tabType !== 'cot',
               );
               if (firstChartTab) {
                 state.setActiveChartTab(firstChartTab.id);

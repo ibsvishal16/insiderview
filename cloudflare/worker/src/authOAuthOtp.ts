@@ -248,8 +248,21 @@ interface CachedOtpRecord {
 }
 
 const memoryOtpStore = new Map<string, CachedOtpRecord>();
+const MAX_MEMORY_OTP_ENTRIES = 300;
 
 async function putOtpCache(email: string, row: CachedOtpRecord): Promise<void> {
+  const nowMs = Date.now();
+  // Sweep expired entries and bound isolate Map size to prevent OOM
+  if (memoryOtpStore.size >= MAX_MEMORY_OTP_ENTRIES) {
+    for (const [k, v] of memoryOtpStore.entries()) {
+      if (v.expires_at_ms <= nowMs) memoryOtpStore.delete(k);
+    }
+    while (memoryOtpStore.size >= MAX_MEMORY_OTP_ENTRIES) {
+      const oldest = memoryOtpStore.keys().next().value;
+      if (!oldest) break;
+      memoryOtpStore.delete(oldest);
+    }
+  }
   memoryOtpStore.set(email, row);
   const cache = getWorkerEdgeCache();
   if (!cache) return;
@@ -695,19 +708,32 @@ export async function handleEmailOtpVerify(
     };
   }
 
-  const candidateHash = await hashOtpCode(email, code, row.salt);
-  if (!timingSafeEqualStrings(candidateHash, row.code_hash)) {
-    const nextAttempts = attempts + 1;
-    await putOtpCache(email, { ...row, attempts: nextAttempts });
+  // Atomically reserve an attempt slot in D1 BEFORE checking candidateHash (blocks parallel burst brute-force TOCTOU)
+  const nextAttempts = attempts + 1;
+  await putOtpCache(email, { ...row, attempts: nextAttempts });
+  if (row.fromDb) {
     try {
-      await env.DB.prepare(
+      const claim = await env.DB.prepare(
         'UPDATE email_otps SET attempts = attempts + 1 WHERE id = ? AND attempts < max_attempts AND consumed_at_ms IS NULL',
       )
         .bind(row.id)
         .run();
+      if (typeof claim?.meta?.changes === 'number' && claim.meta.changes === 0) {
+        return {
+          status: 429,
+          payload: {
+            ok: false,
+            error: 'Too many incorrect attempts or code already used. Please request a fresh 6-digit code.',
+          },
+        };
+      }
     } catch {
-      // Edge cache updated
+      // Edge cache already incremented
     }
+  }
+
+  const candidateHash = await hashOtpCode(email, code, row.salt);
+  if (!timingSafeEqualStrings(candidateHash, row.code_hash)) {
     const remaining = Math.max(0, maxAttempts - nextAttempts);
     return {
       status: 401,
@@ -888,19 +914,29 @@ export async function handlePasswordResetWithOtp(
     };
   }
 
-  const candidateHash = await hashOtpCode(email, code, row.salt);
-  if (!timingSafeEqualStrings(candidateHash, row.code_hash)) {
-    const nextAttempts = attempts + 1;
-    await putOtpCache(email, { ...row, attempts: nextAttempts });
+  // Atomically reserve attempt slot in D1 BEFORE checking candidateHash
+  const nextAttempts = attempts + 1;
+  await putOtpCache(email, { ...row, attempts: nextAttempts });
+  if (row.fromDb) {
     try {
-      await env.DB.prepare(
+      const claim = await env.DB.prepare(
         'UPDATE email_otps SET attempts = attempts + 1 WHERE id = ? AND attempts < max_attempts AND consumed_at_ms IS NULL',
       )
         .bind(row.id)
         .run();
+      if (typeof claim?.meta?.changes === 'number' && claim.meta.changes === 0) {
+        return {
+          status: 429,
+          payload: { ok: false, error: 'Too many incorrect attempts or code already used. Please request a fresh 6-digit code.' },
+        };
+      }
     } catch {
       // Cache already incremented
     }
+  }
+
+  const candidateHash = await hashOtpCode(email, code, row.salt);
+  if (!timingSafeEqualStrings(candidateHash, row.code_hash)) {
     const remaining = Math.max(0, maxAttempts - nextAttempts);
     return {
       status: 401,

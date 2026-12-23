@@ -99,29 +99,53 @@ export class GeminiCopilotClient {
     const controller = new AbortController();
     this.activeAbortController = controller;
 
+    const onExternalAbort = () => controller.abort();
     if (externalSignal) {
       if (externalSignal.aborted) {
         controller.abort();
       } else {
-        externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
       }
     }
 
     const payload = this.buildAnalyzePayload(input);
-    const resp = await this.fetchFn(`${this.baseUrl}/api/v2/ai/analyze`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-      signal: controller.signal,
-    });
+    let resp: Response;
+    try {
+      resp = await this.fetchFn(`${this.baseUrl}/api/v2/ai/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
+      throw err;
+    }
 
     if (!resp.ok) {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
       const textErr = await resp.text();
       callbacks.onError?.('HTTP_ERROR', `HTTP ${resp.status}: ${textErr}`);
       throw new Error(`AI analyze failed (${resp.status}): ${textErr}`);
     }
 
     if (!resp.body) {
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
       throw new Error('AI analyze response missing SSE ReadableStream body');
     }
 
@@ -130,44 +154,55 @@ export class GeminiCopilotClient {
     let buffer = '';
     let accumulated = '';
 
+    const processEventBlock = (rawEvent: string) => {
+      for (const line of rawEvent.split(/\r?\n/)) {
+        if (!line.startsWith('data:')) continue;
+        const jsonText = line.slice(5).trim();
+        if (!jsonText) continue;
+        let evt: AiSseEvent;
+        try {
+          evt = JSON.parse(jsonText) as AiSseEvent;
+        } catch {
+          continue;
+        }
+
+        if (evt.type === 'context') {
+          callbacks.onContext?.(evt);
+        } else if (evt.type === 'chunk') {
+          accumulated += evt.text;
+          callbacks.onChunk?.(evt.text, accumulated);
+        } else if (evt.type === 'error') {
+          callbacks.onError?.(evt.code, evt.message);
+        } else if (evt.type === 'done') {
+          callbacks.onDone?.();
+        }
+      }
+    };
+
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) {
+          buffer += decoder.decode();
+          break;
+        }
         buffer += decoder.decode(value, { stream: true });
 
-        let sepIdx = buffer.indexOf('\n\n');
-        while (sepIdx !== -1) {
-          const rawEvent = buffer.slice(0, sepIdx);
-          buffer = buffer.slice(sepIdx + 2);
-          sepIdx = buffer.indexOf('\n\n');
-
-          for (const line of rawEvent.split(/\r?\n/)) {
-            if (!line.startsWith('data:')) continue;
-            const jsonText = line.slice(5).trim();
-            if (!jsonText) continue;
-            let evt: AiSseEvent;
-            try {
-              evt = JSON.parse(jsonText) as AiSseEvent;
-            } catch {
-              continue;
-            }
-
-            if (evt.type === 'context') {
-              callbacks.onContext?.(evt);
-            } else if (evt.type === 'chunk') {
-              accumulated += evt.text;
-              callbacks.onChunk?.(evt.text, accumulated);
-            } else if (evt.type === 'error') {
-              callbacks.onError?.(evt.code, evt.message);
-            } else if (evt.type === 'done') {
-              callbacks.onDone?.();
-            }
-          }
+        // Handle both LF (\n\n) and CRLF (\r\n\r\n) SSE event delimiters
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() ?? '';
+        for (const rawEvent of parts) {
+          if (rawEvent.trim()) processEventBlock(rawEvent);
         }
+      }
+      if (buffer.trim()) {
+        processEventBlock(buffer);
       }
     } finally {
       reader.releaseLock();
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
       if (this.activeAbortController === controller) {
         this.activeAbortController = null;
       }

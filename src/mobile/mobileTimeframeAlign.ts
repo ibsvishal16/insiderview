@@ -794,14 +794,27 @@ export function sanitizeAndAlignMobileCandles(
         existing.close = c;
         // Sum volumes when collapsing distinct sub-bars into a higher TF bucket (e.g. 12 x 1M -> 12M);
         // keep Math.max when merging duplicate updates for the exact same openTimeMs.
+        const rawHasSplit =
+          typeof raw.buyVolume === 'number' &&
+          typeof raw.sellVolume === 'number' &&
+          Number.isFinite(raw.buyVolume) &&
+          Number.isFinite(raw.sellVolume);
         if (raw.openTimeMs !== existingTyped._lastSubOpenTimeMs) {
           existing.volume = (Number.isFinite(existing.volume) ? existing.volume : 0) + (Number.isFinite(raw.volume) ? raw.volume : 0);
+          if (rawHasSplit) {
+            existing.buyVolume = (Number.isFinite(existing.buyVolume) ? existing.buyVolume! : 0) + raw.buyVolume!;
+            existing.sellVolume = (Number.isFinite(existing.sellVolume) ? existing.sellVolume! : 0) + raw.sellVolume!;
+          }
           existingTyped._lastSubOpenTimeMs = raw.openTimeMs;
           existingTyped._subBarCount = (existingTyped._subBarCount ?? 1) + 1;
         } else {
           const prevVol = Number.isFinite(existing.volume) ? existing.volume : 0;
           const nextVol = Number.isFinite(raw.volume) ? raw.volume : 0;
           existing.volume = Math.max(prevVol, nextVol);
+          if (rawHasSplit) {
+            existing.buyVolume = Math.max(Number.isFinite(existing.buyVolume) ? existing.buyVolume! : 0, raw.buyVolume!);
+            existing.sellVolume = Math.max(Number.isFinite(existing.sellVolume) ? existing.sellVolume! : 0, raw.sellVolume!);
+          }
         }
         existing.isComplete = existing.isComplete && raw.isComplete;
         existing.ingestedAt = raw.ingestedAt > existing.ingestedAt ? raw.ingestedAt : existing.ingestedAt;
@@ -818,7 +831,101 @@ export function sanitizeAndAlignMobileCandles(
     })
     .sort((a, b) => a.openTimeMs - b.openTimeMs);
 
-  return normalizeMobileCandleContinuity(aligned, entry, timeframe);
+  const alignTfMs = timeframeToMobileMs(timeframe);
+  const cleaned =
+    kind === 'FOREX_NY' && alignTfMs > 0 && alignTfMs <= 4 * 3_600_000
+      ? repairMobileForexRolloverSpikes(aligned, alignTfMs)
+      : aligned;
+
+  return normalizeMobileCandleContinuity(cleaned, entry, timeframe);
+}
+
+function isInMobileForexRolloverWindowMs(tsMs: number, tfMs: number): boolean {
+  if (!Number.isFinite(tsMs) || tsMs <= 0 || tfMs <= 0 || tfMs > 4 * 3_600_000) return false;
+  const rolloverHour = getForexNyRolloverUtcHour(tsMs);
+  const dt = new Date(tsMs);
+  const dayUtcMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  const rolloverMs = dayUtcMs + rolloverHour * 3_600_000;
+  const barEndMs = tsMs + tfMs;
+  if (barEndMs >= rolloverMs - 60 * 60_000 && tsMs <= rolloverMs + 75 * 60_000) return true;
+  const prevRolloverMs = rolloverMs - 86_400_000;
+  return tsMs <= prevRolloverMs + 75 * 60_000;
+}
+
+/**
+ * Surgically clamps artificial Dukascopy `offer_side=B` (raw BID) downward spread blowouts
+ * occurring strictly during the NY 17:00 bank rollover window when price snaps straight back
+ * post-rollover, giving TradingView-clean Forex charts across Web & Mobile.
+ */
+export function repairMobileForexRolloverSpikes(
+  candles: readonly CanonicalCandle[],
+  tfMs: number,
+): CanonicalCandle[] {
+  if (candles.length < 5 || tfMs <= 0 || tfMs > 4 * 3_600_000) {
+    return candles.slice();
+  }
+  const out = candles.map((c) => ({ ...c }));
+  const inRollover = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i += 1) {
+    if (isInMobileForexRolloverWindowMs(out[i].openTimeMs, tfMs)) {
+      inRollover[i] = 1;
+    }
+  }
+  const maxAnchorLook = Math.max(4, Math.min(24, Math.ceil((270 * 60_000) / tfMs)));
+
+  for (let i = 1; i < out.length - 1; i += 1) {
+    if (!inRollover[i]) continue;
+    let prevIdx = -1;
+    for (let k = i - 1; k >= Math.max(0, i - maxAnchorLook); k -= 1) {
+      if (!inRollover[k]) {
+        prevIdx = k;
+        break;
+      }
+    }
+    let nextIdx = -1;
+    for (let k = i + 1; k <= Math.min(out.length - 1, i + maxAnchorLook); k += 1) {
+      if (!inRollover[k]) {
+        nextIdx = k;
+        break;
+      }
+    }
+    if (prevIdx < 0 || nextIdx < 0) continue;
+
+    const localRanges: number[] = [];
+    for (let k = Math.max(0, i - 16); k <= Math.min(out.length - 1, i + 16); k += 1) {
+      if (inRollover[k]) continue;
+      const r = out[k].high - out[k].low;
+      if (Number.isFinite(r) && r > 0) localRanges.push(r);
+    }
+    if (localRanges.length < 3) continue;
+    localRanges.sort((a, b) => a - b);
+    const medRange = localRanges[Math.floor(localRanges.length * 0.5)];
+    if (!Number.isFinite(medRange) || medRange <= 0) continue;
+
+    const prevBar = out[prevIdx];
+    const nextBar = out[nextIdx];
+    const bar = out[i];
+    const bridgeRefLow = Math.min(prevBar.close, nextBar.open, nextBar.close);
+    const bridgeMid = (prevBar.close + nextBar.close) * 0.5;
+    if (!(bridgeMid > 0)) continue;
+
+    const downExcursion = bridgeRefLow - bar.low;
+    const minSpikeThreshold = Math.max(medRange * 2.8, bridgeMid * 0.001);
+    if (downExcursion <= minSpikeThreshold) continue;
+
+    const netDirectionalMove = Math.abs(nextBar.close - prevBar.close);
+    if (netDirectionalMove > downExcursion * 0.45) continue;
+
+    const floorLow = Math.min(prevBar.low, nextBar.low) - medRange * 0.45;
+    const clampedLow = Math.max(bar.low, floorLow);
+    const clampedOpen = bar.open < floorLow ? Math.max(bar.open, bridgeRefLow - medRange * 0.25) : bar.open;
+    const clampedClose = bar.close < floorLow ? Math.max(bar.close, bridgeRefLow - medRange * 0.25) : bar.close;
+    bar.open = clampedOpen;
+    bar.close = clampedClose;
+    bar.low = Math.min(clampedLow, clampedOpen, clampedClose);
+    bar.high = Math.max(bar.high, clampedOpen, clampedClose);
+  }
+  return out;
 }
 
 /**
@@ -874,6 +981,15 @@ export function resampleMobileCandles(
       existing.volume =
         (Number.isFinite(existing.volume) ? existing.volume : 0) +
         (Number.isFinite(bar.volume) && bar.volume >= 0 ? bar.volume : 0);
+      if (
+        typeof bar.buyVolume === 'number' &&
+        typeof bar.sellVolume === 'number' &&
+        Number.isFinite(bar.buyVolume) &&
+        Number.isFinite(bar.sellVolume)
+      ) {
+        existing.buyVolume = (Number.isFinite(existing.buyVolume) ? existing.buyVolume! : 0) + bar.buyVolume;
+        existing.sellVolume = (Number.isFinite(existing.sellVolume) ? existing.sellVolume! : 0) + bar.sellVolume;
+      }
       existing.isComplete = closeBoundary <= nowMs && existing.isComplete && bar.isComplete !== false;
       if (bar.ingestedAt > existing.ingestedAt) {
         existing.ingestedAt = bar.ingestedAt;

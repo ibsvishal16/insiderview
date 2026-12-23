@@ -112,7 +112,7 @@ export interface ChartTabItem {
   visibleLogicalRange?: { from: number; to: number } | null;
   priceScaleMode?: PriceScaleModeId;
   autoScale?: boolean;
-  tabType?: 'chart' | 'option-chain' | 'scanner' | 'journal';
+  tabType?: 'chart' | 'option-chain' | 'scanner' | 'journal' | 'calendar' | 'cot';
   optionChainUnderlying?: string;
   optionChainProvider?: string;
 }
@@ -1441,7 +1441,7 @@ export interface ChartSettings {
   // Section 7: Events
   eventsShowEconomic: boolean;
   economicNewsHidden: boolean;
-  economicNewsImpactFilter: 'high' | 'high_medium';
+  economicNewsImpactFilter: 'high' | 'high_medium' | 'all';
   economicNewsCurrencyScope: 'auto' | 'all_major';
   economicNewsShowVerticalLines: boolean;
   economicNewsShowCountdown: boolean;
@@ -1453,6 +1453,14 @@ export interface ChartSettings {
   eventsMarkersVisible: boolean;
   eventsLabelsVisible: boolean;
   eventsColor: string;
+
+  // COT (Commitments of Traders) Chart Indicator Sub-Pane
+  showCotSubPane: boolean;
+  cotSubPaneHidden: boolean;
+  cotReportMode: 'legacy' | 'institutional';
+  cotDisplayMetric: 'net' | 'cot_index';
+  cotLookbackWeeks: 26 | 52 | 156;
+  cotSubPaneHeight: number;
 }
 
 export interface ChartSettingsTemplate {
@@ -1509,6 +1517,7 @@ export type AppThemeId = 'dark' | 'light' | 'midnight';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
+  | 'calendar'
   | 'objects'
   | 'indicators'
   | 'papertrading'
@@ -2019,7 +2028,7 @@ export interface UserWorkspacePreferences {
   v2TimezoneSelection?: { mode: string; label?: string; offsetMinutes?: number };
   chartVisibleLogicalRange?: { from: number; to: number } | null;
   savedLogicalRanges?: Record<string, { from: number; to: number }>;
-  activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
+  activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal' | 'calendar' | 'cot';
   scannerPreferences?: ScannerWorkspacePrefs;
   indicatorTemplates?: IndicatorTemplate[];
   compareOverlayConfig?: CompareOverlayConfig;
@@ -3229,8 +3238,9 @@ export interface InsiderviewBridge {
         title: string;
         shortTitle: string;
         currency: string;
-        impact: 'high' | 'medium' | 'low';
+        impact: 'high' | 'medium' | 'low' | 'holiday';
         timeMs: number;
+        isAllDay?: boolean;
         forecast?: string;
         previous?: string;
         actual?: string;
@@ -3239,6 +3249,9 @@ export interface InsiderviewBridge {
       source: 'LIVE_FEED' | 'UNAVAILABLE';
       updatedAtMs: number;
     }>;
+    cotReport?: (params?: {
+      refresh?: boolean;
+    }) => Promise<import('../chart-engine/cot-report').CotReportFeedResponse>;
     orderflow?: (params?: {
       market?: 'CRYPTO' | 'NSE' | string;
       signalFilter?: string;
@@ -3284,6 +3297,8 @@ export interface InsiderviewBridge {
       mode?: 'auto' | 'api' | 'normal';
       apiKey?: string;
       model?: string;
+      imageBase64?: string;
+      imageMimeType?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
       chartContext?: {
         symbol?: string;
@@ -3291,6 +3306,9 @@ export interface InsiderviewBridge {
         chartType?: string;
         candleCount?: number;
         activeIndicators?: string[];
+        liveSnapshotText?: string;
+        positionsSummary?: string;
+        journalSummary?: string;
       };
     }) => Promise<AiChatResponse>;
   };

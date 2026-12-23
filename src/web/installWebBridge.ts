@@ -13,9 +13,16 @@
  */
 
 import {
+  mergeLiveEconomicCalendarFeeds,
   parseForexFactoryFeedItems,
+  parseTradingViewEconomicEvents,
   type EconomicNewsEvent,
 } from '../chart-engine/economic-news';
+import {
+  buildCftcSocrataQueryPaths,
+  mergeCftcRawDatasets,
+  type CotReportFeedResponse,
+} from '../chart-engine/cot-report';
 import {
   DEFAULT_CLOUD_SYNC_URL,
   sharedCloudSyncClient,
@@ -2451,37 +2458,47 @@ export function createWebBridge(): InsiderviewBridge {
         };
       },
 
-      economicNews: async () => {
-        const collected: EconomicNewsEvent[] = [];
-        const seen = new Set<string>();
+      economicNews: async (params?: { refresh?: boolean }) => {
         const isLocalDev =
           typeof window !== 'undefined' &&
           (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
 
         if (isLocalDev) {
-          for (const path of [
-            '/__economic_news_proxy/ff_calendar_thisweek.json',
-            '/__economic_news_proxy/ff_calendar_nextweek.json',
-          ]) {
-            const raw = await fetchJsonWithTimeout<unknown>(path, 4500);
-            for (const ev of parseForexFactoryFeedItems(raw)) {
-              if (!seen.has(ev.id)) {
-                seen.add(ev.id);
-                collected.push(ev);
-              }
-            }
-          }
-        } else {
-          const workerBase = getWorkerUrl().replace(/\/+$/, '');
-          const parsed = await fetchJsonWithTimeout<{
-            items?: EconomicNewsEvent[];
-          }>(`${workerBase}/api/scanner/economic-news`, 4500);
-          if (parsed && Array.isArray(parsed.items)) {
-            for (const ev of parsed.items) {
-              if (ev && !seen.has(ev.id)) {
-                seen.add(ev.id);
-                collected.push(ev);
-              }
+          const now = Date.now();
+          const DAY_MS = 86_400_000;
+          const fromIso = encodeURIComponent(new Date(now - 60 * DAY_MS).toISOString());
+          const toIso = encodeURIComponent(new Date(now + 35 * DAY_MS).toISOString());
+          const tvPath = `/__tv_econ_proxy/events?from=${fromIso}&to=${toIso}&countries=US,EU,GB,JP,IN,AU,CA,CH,NZ,CN`;
+          const [tvRaw, ffThisRaw, ffNextRaw] = await Promise.all([
+            fetchJsonWithTimeout<unknown>(tvPath, 6500),
+            fetchJsonWithTimeout<unknown>('/__economic_news_proxy/ff_calendar_thisweek.json', 4500),
+            fetchJsonWithTimeout<unknown>('/__economic_news_proxy/ff_calendar_nextweek.json', 4500),
+          ]);
+          const tvEvents = parseTradingViewEconomicEvents(tvRaw);
+          const ffEvents = [
+            ...parseForexFactoryFeedItems(ffThisRaw, { includeHolidays: true }),
+            ...parseForexFactoryFeedItems(ffNextRaw, { includeHolidays: true }),
+          ];
+          const merged = mergeLiveEconomicCalendarFeeds(tvEvents, ffEvents);
+          return {
+            items: merged,
+            source: merged.length > 0 ? 'LIVE_FEED' : 'UNAVAILABLE',
+            updatedAtMs: Date.now(),
+          };
+        }
+
+        const collected: EconomicNewsEvent[] = [];
+        const seen = new Set<string>();
+        const workerBase = getWorkerUrl().replace(/\/+$/, '');
+        const qs = params?.refresh ? '?refresh=true' : '';
+        const parsed = await fetchJsonWithTimeout<{
+          items?: EconomicNewsEvent[];
+        }>(`${workerBase}/api/scanner/economic-news${qs}`, 6500);
+        if (parsed && Array.isArray(parsed.items)) {
+          for (const ev of parsed.items) {
+            if (ev && !seen.has(ev.id)) {
+              seen.add(ev.id);
+              collected.push(ev);
             }
           }
         }
@@ -2490,6 +2507,43 @@ export function createWebBridge(): InsiderviewBridge {
         return {
           items: collected,
           source: collected.length > 0 ? 'LIVE_FEED' : 'UNAVAILABLE',
+          updatedAtMs: Date.now(),
+        };
+      },
+
+      cotReport: async (params?: { refresh?: boolean }): Promise<CotReportFeedResponse> => {
+        const isLocalDev =
+          typeof window !== 'undefined' &&
+          (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost');
+
+        if (isLocalDev) {
+          const { legacyPath, disaggPath, tffPath } = buildCftcSocrataQueryPaths(1150);
+          const [legacyRaw, disaggRaw, tffRaw] = await Promise.all([
+            fetchJsonWithTimeout<unknown>(`/__cftc_proxy${legacyPath}`, 9000),
+            fetchJsonWithTimeout<unknown>(`/__cftc_proxy${disaggPath}`, 9000),
+            fetchJsonWithTimeout<unknown>(`/__cftc_proxy${tffPath}`, 9000),
+          ]);
+          return mergeCftcRawDatasets(legacyRaw, disaggRaw, tffRaw);
+        }
+
+        const workerBase = getWorkerUrl().replace(/\/+$/, '');
+        const qs = params?.refresh ? '?refresh=true' : '';
+        const parsed = await fetchJsonWithTimeout<CotReportFeedResponse>(
+          `${workerBase}/api/scanner/cot-report${qs}`,
+          10000,
+        );
+        if (parsed && Array.isArray(parsed.markets)) {
+          return {
+            markets: parsed.markets,
+            latestReportDate: parsed.latestReportDate ?? null,
+            source: parsed.markets.length > 0 ? 'CFTC_LIVE' : 'UNAVAILABLE',
+            updatedAtMs: parsed.updatedAtMs || Date.now(),
+          };
+        }
+        return {
+          markets: [],
+          latestReportDate: null,
+          source: 'UNAVAILABLE',
           updatedAtMs: Date.now(),
         };
       },
@@ -2803,7 +2857,9 @@ export function createWebBridge(): InsiderviewBridge {
     ai: {
       getConfig: async (): Promise<AiConfigStatus> => {
         try {
-          const raw = localStorage.getItem(WEB_AI_CONFIG_KEY);
+          const raw =
+            (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(WEB_AI_CONFIG_KEY) : null) ??
+            localStorage.getItem(WEB_AI_CONFIG_KEY);
           const cfg = raw ? (JSON.parse(raw) as { apiKey?: string; model?: string; defaultMode?: 'api' | 'normal' }) : {};
           const hasKey = Boolean(cfg.apiKey && cfg.apiKey.trim().length > 8);
           return {
@@ -2827,7 +2883,9 @@ export function createWebBridge(): InsiderviewBridge {
         const cur = await bridge.ai!.getConfig!();
         let nextKey = '';
         try {
-          const raw = localStorage.getItem(WEB_AI_CONFIG_KEY);
+          const raw =
+            (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(WEB_AI_CONFIG_KEY) : null) ??
+            localStorage.getItem(WEB_AI_CONFIG_KEY);
           const parsed = raw ? (JSON.parse(raw) as { apiKey?: string }) : {};
           nextKey = parsed.apiKey || '';
         } catch {
@@ -2841,7 +2899,12 @@ export function createWebBridge(): InsiderviewBridge {
           defaultMode: payload.defaultMode || cur.defaultMode,
         };
         try {
-          localStorage.setItem(WEB_AI_CONFIG_KEY, JSON.stringify(nextCfg));
+          // Prefer sessionStorage for API keys in Web mode (avoids persistent plaintext key in localStorage)
+          const store = typeof sessionStorage !== 'undefined' ? sessionStorage : localStorage;
+          store.setItem(WEB_AI_CONFIG_KEY, JSON.stringify(nextCfg));
+          if (typeof sessionStorage !== 'undefined') {
+            try { localStorage.removeItem(WEB_AI_CONFIG_KEY); } catch {}
+          }
         } catch {
           // Ignore
         }
@@ -2851,7 +2914,9 @@ export function createWebBridge(): InsiderviewBridge {
         const cfg = await bridge.ai!.getConfig!();
         let storedKey = '';
         try {
-          const raw = localStorage.getItem(WEB_AI_CONFIG_KEY);
+          const raw =
+            (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(WEB_AI_CONFIG_KEY) : null) ??
+            localStorage.getItem(WEB_AI_CONFIG_KEY);
           storedKey = raw ? (JSON.parse(raw) as { apiKey?: string }).apiKey || '' : '';
         } catch {
           storedKey = '';
@@ -2861,14 +2926,34 @@ export function createWebBridge(): InsiderviewBridge {
         if (useApi && effectiveKey) {
           try {
             const model = payload.model || cfg.model || 'gemini-2.5-flash';
-            const ctxNote = payload.chartContext
-              ? `Active Chart: ${payload.chartContext.symbol || ''} ${payload.chartContext.timeframe || ''} (${payload.chartContext.chartType || ''}), Indicators: ${(payload.chartContext.activeIndicators || []).join(', ') || 'None'}.`
-              : '';
+            const ctxParts = [
+              payload.chartContext
+                ? `Active Chart: ${payload.chartContext.symbol || ''} ${payload.chartContext.timeframe || ''} (${payload.chartContext.chartType || ''}), Indicators: ${(payload.chartContext.activeIndicators || []).join(', ') || 'None'}.`
+                : '',
+              payload.chartContext?.liveSnapshotText || '',
+              payload.chartContext?.positionsSummary || '',
+              payload.chartContext?.journalSummary || '',
+            ].filter(Boolean);
+            const ctxNote = ctxParts.join('\n');
+            const userParts: Array<Record<string, unknown>> = [
+              { text: `${ctxNote}\n${payload.message}`.trim() },
+            ];
+            if (payload.imageBase64) {
+              userParts.push({
+                inline_data: {
+                  mime_type: payload.imageMimeType || 'image/jpeg',
+                  data: payload.imageBase64,
+                },
+              });
+            }
             const res = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(effectiveKey)}`,
+              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
               {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-goog-api-key': effectiveKey,
+                },
                 body: JSON.stringify({
                   contents: [
                     ...(payload.history || []).slice(-6).map((h) => ({
@@ -2877,27 +2962,63 @@ export function createWebBridge(): InsiderviewBridge {
                     })),
                     {
                       role: 'user',
-                      parts: [{ text: `${ctxNote}\n${payload.message}`.trim() }],
+                      parts: userParts,
                     },
                   ],
                 }),
               },
             );
-            const data = (await res.json()) as {
+            const rawText = await res.text();
+            type GeminiApiResponseBody = {
               candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              error?: { message?: string };
             };
-            const reply = data?.candidates?.[0]?.content?.parts?.map((p) => p.text || '').join('') || '';
-            if (res.ok && reply) {
+            let data: GeminiApiResponseBody | null = null;
+            try {
+              data = rawText ? (JSON.parse(rawText) as GeminiApiResponseBody) : null;
+            } catch {
+              data = null;
+            }
+            if (!res.ok) {
+              if (payload.mode === 'api') {
+                return {
+                  ok: false,
+                  modeUsed: 'api',
+                  reply: '',
+                  error: data?.error?.message || `Gemini API returned HTTP ${res.status}`,
+                  suggestedCode: null,
+                  suggestedMode: 'indicator',
+                };
+              }
+            } else {
+              const reply = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text || '').join('') || '';
+              if (reply) {
+                const codeMatch = /```(?:python|py)?\s*\n([\s\S]*?)```/i.exec(reply);
+                const suggestedCode = codeMatch ? codeMatch[1].trim() : null;
+                const suggestedMode: 'indicator' | 'backtest' =
+                  suggestedCode && /backtest\s*\(/i.test(suggestedCode) ? 'backtest' : 'indicator';
+                return {
+                  ok: true,
+                  modeUsed: 'api',
+                  reply,
+                  suggestedCode,
+                  suggestedMode,
+                };
+              }
+            }
+          } catch (err) {
+            if (payload.mode === 'api') {
+              const msg = err instanceof Error ? err.message : 'Network error calling Gemini API';
               return {
-                ok: true,
+                ok: false,
                 modeUsed: 'api',
-                reply,
+                reply: '',
+                error: msg.replace(/([?&]key=)[^&\s]+/gi, '$1***'),
                 suggestedCode: null,
                 suggestedMode: 'indicator',
               };
             }
-          } catch {
-            // Fall through cleanly to offline Insiderview Assistant
+            // Fall through cleanly to offline Insiderview Assistant in auto/normal mode
           }
         }
         const { answerOfflineInsiderviewQuestion } = await import('../utils/offlineAiKnowledge');
@@ -2906,8 +3027,8 @@ export function createWebBridge(): InsiderviewBridge {
           ok: true,
           modeUsed: 'normal',
           reply: localAns.reply,
-          suggestedCode: null,
-          suggestedMode: 'indicator',
+          suggestedCode: localAns.suggestedCode ?? null,
+          suggestedMode: localAns.suggestedMode ?? 'indicator',
           followUps: localAns.followUps,
         };
       },
@@ -2957,7 +3078,8 @@ export function createWebBridge(): InsiderviewBridge {
       },
       run: async (payload) => ({
         ok: false,
-        error: 'Python Strategy execution runs locally on Insiderview Desktop (Windows App). Your scripts are safely saved here.',
+        status: 'UNAVAILABLE',
+        error: 'Zero-server local mode: execute Python Strategy in browser sandbox.',
         symbol: payload.symbol || 'BTCUSDT',
         timeframe: payload.timeframe || '15m',
         candleCount: payload.candles?.length || 0,

@@ -30,20 +30,34 @@ function clampNumber(val: unknown, min: number, max: number, fallback: number): 
   return Math.round(Math.max(min, Math.min(max, val)));
 }
 
+function findMatchingDisplayWorkArea(
+  rect: { x: number; y: number; width: number; height: number },
+  displays: ReadonlyArray<Pick<Display, 'workArea'>>,
+): Display['workArea'] | null {
+  if (!displays || displays.length === 0) return null;
+  const minVisibleW = Math.min(120, rect.width);
+  const minVisibleH = Math.min(80, rect.height);
+  for (const d of displays) {
+    const wa = d.workArea;
+    if (!wa) continue;
+    const overlapX = Math.min(rect.x + rect.width, wa.x + wa.width) - Math.max(rect.x, wa.x);
+    const overlapY = Math.min(rect.y + rect.height, wa.y + wa.height) - Math.max(rect.y, wa.y);
+    // Ensure titlebar drag strip stays reachable on the display as well
+    const titlebarVisible = rect.y >= wa.y - 8 && rect.y + 40 <= wa.y + wa.height;
+    if (overlapX >= minVisibleW && overlapY >= minVisibleH && titlebarVisible) {
+      return wa;
+    }
+  }
+  return null;
+}
+
 export function isWindowRectVisibleOnDisplays(
   rect: { x: number; y: number; width: number; height: number },
   displays: ReadonlyArray<Pick<Display, 'workArea'>>,
 ): boolean {
   if (!displays || displays.length === 0) return true;
-  const minVisibleW = Math.min(120, rect.width);
-  const minVisibleH = Math.min(80, rect.height);
-  return displays.some((d) => {
-    const wa = d.workArea;
-    if (!wa) return false;
-    const overlapX = Math.min(rect.x + rect.width, wa.x + wa.width) - Math.max(rect.x, wa.x);
-    const overlapY = Math.min(rect.y + rect.height, wa.y + wa.height) - Math.max(rect.y, wa.y);
-    return overlapX >= minVisibleW && overlapY >= minVisibleH;
-  });
+  if (rect.x <= -30_000 || rect.y <= -30_000) return false;
+  return findMatchingDisplayWorkArea(rect, displays) !== null;
 }
 
 export function loadPersistedWindowState(
@@ -63,13 +77,15 @@ export function loadPersistedWindowState(
     const parsed = JSON.parse(raw) as Partial<PersistedWindowState> | null;
     if (!parsed || typeof parsed !== 'object') return defaults;
 
-    const width = clampNumber(parsed.width, MIN_WIDTH, 7680, DEFAULT_WIDTH);
-    const height = clampNumber(parsed.height, MIN_HEIGHT, 4320, DEFAULT_HEIGHT);
+    let width = clampNumber(parsed.width, MIN_WIDTH, 7680, DEFAULT_WIDTH);
+    let height = clampNumber(parsed.height, MIN_HEIGHT, 4320, DEFAULT_HEIGHT);
     const hasCoords =
       typeof parsed.x === 'number' &&
       Number.isFinite(parsed.x) &&
       typeof parsed.y === 'number' &&
-      Number.isFinite(parsed.y);
+      Number.isFinite(parsed.y) &&
+      parsed.x > -30_000 &&
+      parsed.y > -30_000;
 
     const state: PersistedWindowState = {
       width,
@@ -80,9 +96,19 @@ export function loadPersistedWindowState(
 
     if (hasCoords) {
       const candidate = { x: Math.round(parsed.x!), y: Math.round(parsed.y!), width, height };
-      if (isWindowRectVisibleOnDisplays(candidate, displays)) {
+      if (displays.length === 0) {
         state.x = candidate.x;
         state.y = candidate.y;
+      } else {
+        const matchedWa = findMatchingDisplayWorkArea(candidate, displays);
+        if (matchedWa) {
+          width = Math.max(MIN_WIDTH, Math.min(width, Math.max(MIN_WIDTH, matchedWa.width)));
+          height = Math.max(MIN_HEIGHT, Math.min(height, Math.max(MIN_HEIGHT, matchedWa.height)));
+          state.width = width;
+          state.height = height;
+          state.x = candidate.x;
+          state.y = Math.max(matchedWa.y, candidate.y);
+        }
       }
     }
 
@@ -115,10 +141,15 @@ export function attachWindowStatePersistence(
 
   const captureState = (): PersistedWindowState | null => {
     if (win.isDestroyed()) return null;
+    // Never overwrite persisted bounds with Windows minimized sentinel coords (-32000, -32000)
+    if (typeof win.isMinimized === 'function' && win.isMinimized()) return null;
     const isMaximized = win.isMaximized();
     const isFullScreen = win.isFullScreen();
     // Preserve normal (unmaximized) bounds so unmaximizing restores the user's exact size
     const bounds = isMaximized || isFullScreen ? win.getNormalBounds() : win.getBounds();
+    if (!bounds || bounds.x <= -30_000 || bounds.y <= -30_000 || bounds.width < 100 || bounds.height < 100) {
+      return null;
+    }
     return {
       x: Math.round(bounds.x),
       y: Math.round(bounds.y),
@@ -159,7 +190,7 @@ export function attachWindowStatePersistence(
   win.on('leave-full-screen', scheduleSave);
   win.on('close', flushNow);
 
-  return () => {
+  const dispose = () => {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
@@ -174,4 +205,7 @@ export function attachWindowStatePersistence(
       win.removeListener('close', flushNow);
     }
   };
+
+  (dispose as (() => void) & { flushNow?: () => void }).flushNow = flushNow;
+  return dispose;
 }

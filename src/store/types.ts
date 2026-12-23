@@ -84,7 +84,11 @@ import {
   type ChartIcebergMarker,
   type ChartSweepMarker,
 } from '../types/market';
-import type { ReplayGranularity, ReplayMicroTick } from '../utils/tickReplayEngine';
+import type {
+  ReplayGranularity,
+  ReplayMicroTick,
+  ReplaySubBarSource,
+} from '../utils/tickReplayEngine';
 import type { HotkeyActionId, HotkeyBindingMap } from '../utils/hotkeyManager';
 import type { WindowLinkGroup } from '../utils/multiWindowLinkBus';
 import type { PriceCoordinateSnapshot } from '../chart-engine/price-coordinate-contract';
@@ -109,7 +113,7 @@ export const DEFAULT_MULTI_CHART_SYNC: MultiChartSyncConfig = {
 };
 
 export interface UiSessionSnapshot {
-  activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal';
+  activeWorkspace?: 'chart' | 'options' | 'scanner' | 'journal' | 'calendar' | 'cot';
   appTheme?: AppThemeId;
   multiChartLayout?: MultiChartLayoutMode;
   workspaceLayout?: WorkspaceLayoutSettings;
@@ -308,7 +312,13 @@ export interface AppState {
   aiAssistantPanelWidth: number;
   setAiAssistantOpen: (open: boolean) => void;
   setAiAssistantPanelWidth: (width: number) => void;
-  activePythonOverlays: Array<{ scriptId: string; scriptName: string; plots: PythonScriptPlotSeries[] }>;
+  activePythonOverlays: Array<{
+    scriptId: string;
+    scriptName: string;
+    plots: PythonScriptPlotSeries[];
+    markers?: PythonScriptMarker[];
+    revision?: number;
+  }>;
   activePythonMarkers: PythonScriptMarker[];
   setActivePythonOverlay: (
     scriptId: string,
@@ -341,6 +351,10 @@ export interface AppState {
   replayTicksPerBar: number;
   replayTickIndex: number;
   replayCurrentTicks: ReplayMicroTick[];
+  replaySubBarTimeframe: Timeframe | null;
+  replaySubBarCandles: CanonicalCandle[];
+  replaySubBarLoading: boolean;
+  replaySubBarSource: ReplaySubBarSource | null;
 
   startReplaySelect: () => void;
   cancelReplaySelect: () => void;
@@ -351,6 +365,12 @@ export interface AppState {
   setReplaySpeed: (ms: number) => void;
   setReplayGranularity: (mode: ReplayGranularity) => void;
   setReplayTicksPerBar: (ticksPerBar: number) => void;
+  setReplaySubBarData: (payload: {
+    timeframe: Timeframe | null;
+    candles: CanonicalCandle[];
+    loading?: boolean;
+  }) => void;
+  setReplaySubBarLoading: (loading: boolean) => void;
   exitReplay: () => void;
 
   // Paper Trading State & Actions (Dual Isolated Accounts: NSE F&O INR vs Exness/Global USD)
@@ -744,8 +764,8 @@ export interface AppState {
   navigateToAlertChart: (alert: UnifiedAlertEvent) => void;
 
   // Top-Level Workspace Navigation
-  activeWorkspace: 'chart' | 'options' | 'scanner' | 'journal';
-  setActiveWorkspace: (ws: 'chart' | 'options' | 'scanner' | 'journal') => void;
+  activeWorkspace: 'chart' | 'options' | 'scanner' | 'journal' | 'calendar' | 'cot';
+  setActiveWorkspace: (ws: 'chart' | 'options' | 'scanner' | 'journal' | 'calendar' | 'cot') => void;
   scannerPreferences: ScannerWorkspacePrefs;
   updateScannerPreferences: (partial: {
     activeTool?: ScannerToolId;

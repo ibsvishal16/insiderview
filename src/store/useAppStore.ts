@@ -345,6 +345,10 @@ export const useAppStore = create<AppState>((set, get) => {
   replayTicksPerBar: 12,
   replayTickIndex: 0,
   replayCurrentTicks: [],
+  replaySubBarTimeframe: null,
+  replaySubBarCandles: [],
+  replaySubBarLoading: false,
+  replaySubBarSource: null,
   multiChartSync: (() => {
     try {
       const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_multichart_sync_v1') : null;

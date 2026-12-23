@@ -13,6 +13,7 @@ import type {
   IndicatorConfig,
   IndicatorTemplate,
   IndicatorTypeId,
+  InstitutionalVolumeBubbleSettings,
   PriceAlertCondition,
   PriceAlertItem,
   Timeframe,
@@ -56,6 +57,9 @@ export interface MobileAppViewContext {
   setIndicators: React.Dispatch<React.SetStateAction<IndicatorConfig[]>>;
   chartSettings: ChartSettings;
   updateChartSettings: (partial: Partial<ChartSettings>) => void;
+  volumeBubbleSettings: InstitutionalVolumeBubbleSettings;
+  updateVolumeBubbleSettings: (partial: Partial<InstitutionalVolumeBubbleSettings>) => void;
+  resetVolumeBubbleSettings: () => void;
   indicatorTemplates: IndicatorTemplate[];
   activeIndicatorTemplateId: string | null;
   handleSaveIndicatorTemplate: (name: string) => void;

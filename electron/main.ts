@@ -19,24 +19,37 @@ let orchestrator: ShutdownOrchestrator | null = null;
 let healthWatchdog: RuntimeHealthWatchdog | null = null;
 let isQuitting = false;
 
-const isSmokeTestMode = process.argv.includes('--smoke-test');
-const isLayoutAuditMode = process.argv.includes('--layout-audit');
-const isAuthAuditMode = process.argv.includes('--auth-audit');
-const isRedesignAuditMode = process.argv.includes('--redesign-audit');
-const isPerfAuditMode = process.argv.includes('--perf-audit');
-const isSettingsAuditMode = process.argv.includes('--settings-audit');
-const isInnerFpUiCheck = process.argv.includes('--inner-fp-ui-check');
-const isPeriodSeparatorsAudit = process.argv.includes('--period-separators-audit');
-const isPepeFpCheck = process.argv.includes('--pepe-fp-check');
-const isDpapiTestMode = process.argv.includes('--dpapi-test');
+const allowDevCliFlags = !app.isPackaged;
+const isSmokeTestMode = allowDevCliFlags && process.argv.includes('--smoke-test');
+const isLayoutAuditMode = allowDevCliFlags && process.argv.includes('--layout-audit');
+const isAuthAuditMode = allowDevCliFlags && process.argv.includes('--auth-audit');
+const isRedesignAuditMode = allowDevCliFlags && process.argv.includes('--redesign-audit');
+const isPerfAuditMode = allowDevCliFlags && process.argv.includes('--perf-audit');
+const isSettingsAuditMode = allowDevCliFlags && process.argv.includes('--settings-audit');
+const isInnerFpUiCheck = allowDevCliFlags && process.argv.includes('--inner-fp-ui-check');
+const isPeriodSeparatorsAudit = allowDevCliFlags && process.argv.includes('--period-separators-audit');
+const isPepeFpCheck = allowDevCliFlags && process.argv.includes('--pepe-fp-check');
+const isDpapiTestMode = allowDevCliFlags && process.argv.includes('--dpapi-test');
 if (isInnerFpUiCheck || isPeriodSeparatorsAudit || isPepeFpCheck) {
   app.setPath('userData', path.join(require('node:os').tmpdir(), isPeriodSeparatorsAudit ? 'insiderview-period-sep-audit' : isPepeFpCheck ? 'insiderview-pepe-audit' : 'insiderview-inner-fp-ui'));
 }
-const screenshotArg = process.argv.find((arg) => arg.startsWith('--screenshot='));
+const screenshotArg = allowDevCliFlags ? process.argv.find((arg) => arg.startsWith('--screenshot=')) : undefined;
 const screenshotOutputPath = screenshotArg ? screenshotArg.slice('--screenshot='.length) : null;
-const queryArg = process.argv.find((arg) => arg.startsWith('--query='));
+const queryArg = allowDevCliFlags ? process.argv.find((arg) => arg.startsWith('--query=')) : undefined;
 const urlQueryString = queryArg ? queryArg.slice('--query='.length) : '';
-const isDev = process.env.INSIDERVIEW_DEV === '1';
+const isDev = allowDevCliFlags && process.env.INSIDERVIEW_DEV === '1';
+const appWindows = new Set<BrowserWindow>();
+
+function broadcastToAppWindows(channel: string, payload: unknown): void {
+  for (const win of appWindows) {
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) continue;
+    try {
+      win.webContents.send(channel, payload);
+    } catch {
+      // Ignore closing window
+    }
+  }
+}
 
 // Enforce single-instance lock (skip only if running isolated smoke or audit test)
 const gotTheLock =
@@ -53,8 +66,8 @@ if (!gotTheLock) {
     void getTradingBrokerManager()
       .handleDeepLink(rawUrl)
       .then((result) => {
-        if (result && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('trading-broker:auth-updated', result);
+        if (result) {
+          broadcastToAppWindows('trading-broker:auth-updated', result);
         }
       })
       .catch((err) => {
@@ -137,18 +150,14 @@ if (!gotTheLock) {
     supervisor = new BackendSupervisor(
       projectRoot,
       (status) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('system:status-changed', status);
-        }
+        broadcastToAppWindows('system:status-changed', status);
       },
       (streamEvent) => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('stream:event', streamEvent);
-        }
+        broadcastToAppWindows('stream:event', streamEvent);
       },
       (streamBatch) => {
-        if (mainWindow && !mainWindow.isDestroyed() && streamBatch.length > 0) {
-          mainWindow.webContents.send('stream:batch', streamBatch);
+        if (streamBatch.length > 0) {
+          broadcastToAppWindows('stream:batch', streamBatch);
         }
       },
     );
@@ -211,21 +220,41 @@ if (!gotTheLock) {
       },
     });
 
+    appWindows.add(mainWindow);
+    mainWindow.on('closed', () => {
+      if (mainWindow) appWindows.delete(mainWindow);
+    });
+
+    let disposeWindowState: ((() => void) & { flushNow?: () => void }) | null = null;
     if (!isAuditOrSmokeRun) {
       if (savedWindowState.isFullScreen) {
         mainWindow.setFullScreen(true);
       } else if (savedWindowState.isMaximized) {
         mainWindow.maximize();
       }
-      attachWindowStatePersistence(mainWindow, userDataPath);
+      disposeWindowState = attachWindowStatePersistence(mainWindow, userDataPath) as ((() => void) & {
+        flushNow?: () => void;
+      });
     }
 
     applySecurityPolicy(mainWindow, isDev);
     orchestrator = new ShutdownOrchestrator(
       () => mainWindow,
       () => supervisor,
+      {
+        onBeforeExit: async () => {
+          try {
+            disposeWindowState?.flushNow?.();
+            disposeWindowState?.();
+          } catch {
+            // Non-fatal
+          }
+          await healthWatchdog?.stop().catch(() => {});
+        },
+      },
     );
     healthWatchdog = new RuntimeHealthWatchdog({
+      lazySpawnWorker: true,
       getAppMetrics: () =>
         typeof app.getAppMetrics === 'function' ? app.getAppMetrics() : [],
       onMemoryPressure: async () => {
@@ -236,7 +265,19 @@ if (!gotTheLock) {
       },
     });
     healthWatchdog.start();
-    registerIpcHandlers(mainWindow, supervisor, orchestrator, healthWatchdog);
+    registerIpcHandlers(mainWindow, supervisor, orchestrator, healthWatchdog, appWindows);
+
+    // Handle OS termination signals cleanly through ShutdownOrchestrator
+    const handleOsSignal = (signal: 'SIGINT' | 'SIGTERM') => {
+      isQuitting = true;
+      if (orchestrator) {
+        void orchestrator.requestShutdown({ reason: signal });
+      } else {
+        app.quit();
+      }
+    };
+    process.once('SIGINT', () => handleOsSignal('SIGINT'));
+    process.once('SIGTERM', () => handleOsSignal('SIGTERM'));
 
     if (typeof powerMonitor?.on === 'function') {
       powerMonitor.on('resume', () => {
@@ -471,17 +512,19 @@ if (!gotTheLock) {
         isRedesignAuditMode ||
         isPerfAuditMode)
     ) {
-      if (!isSmokeTestMode && !screenshotOutputPath) {
-        mainWindow.maximize();
-      }
       mainWindow.show();
       mainWindow.focus();
     }
 
+    const coldStartDeepLink = process.argv.find((arg) => arg.toLowerCase().startsWith('insiderview://'));
+    if (coldStartDeepLink) {
+      dispatchBrokerDeepLink(coldStartDeepLink);
+    }
+
     const finalBackendStatus = await backendStartPromise;
 
-    if (mainWindow && !mainWindow.isDestroyed() && finalBackendStatus) {
-      mainWindow.webContents.send('system:status-changed', finalBackendStatus);
+    if (finalBackendStatus) {
+      broadcastToAppWindows('system:status-changed', finalBackendStatus);
     }
 
     if (isSmokeTestMode) {

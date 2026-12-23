@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { sharedCloudSyncClient } from '../../services/cloudSyncClient';
 import { mergeCandlePreservingRange } from '../../utils/candle-merge';
 import {
   alignMobileCandleBucketOpenMs,
@@ -325,6 +326,7 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
       },
       {
         authToken: cloudState.token,
+        getAuthToken: () => sharedCloudSyncClient.getState().token,
         onQuoteTick: (tick) => {
           if (cancelled || !Number.isFinite(tick.price) || tick.price <= 0) return;
           const tailClose = candlesRef.current.length > 0 ? candlesRef.current[candlesRef.current.length - 1].close : null;

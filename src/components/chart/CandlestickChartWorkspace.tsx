@@ -85,6 +85,9 @@ import { DeltaProfileQuickToolbar } from './DeltaProfileQuickToolbar';
 import { OhlcHeader } from './OhlcHeader';
 import { ChartBuySellWidget } from './ChartBuySellWidget';
 import { ChartVisualOrderOverlay } from './ChartVisualOrderOverlay';
+import { PriceAxisQuickActionOverlay } from './PriceAxisQuickActionOverlay';
+import { resolveSubBarTimeframe, sliceSubBarsForParent } from '../../utils/tickReplayEngine';
+import { getNominalTimeframeDurationSec } from '../../utils/timeframe';
 import { TradingSessionsOverlay, type TradingSessionsOverlayHandle } from './TradingSessionsOverlay';
 import { ChartViewportSvgHost, type ChartViewportSvgHostHandle } from './ChartViewportSvgHost';
 import {
@@ -111,6 +114,7 @@ import { useFootprintDataLoader } from './workspace/useFootprintDataLoader';
 import { ChartLeftIndicatorStack } from './workspace/ChartLeftIndicatorStack';
 import { HtfCandlesOverlay } from './HtfCandlesOverlay';
 import { EconomicNewsOverlay } from './EconomicNewsOverlay';
+import { CotSubPaneOverlay } from './CotSubPaneOverlay';
 import { ChartAlertsOverlay } from './ChartAlertsOverlay';
 import { ChartEmptyStateAndNav } from './workspace/ChartEmptyStateAndNav';
 import { ChartBottomAxisBar } from './workspace/ChartBottomAxisBar';
@@ -479,49 +483,217 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
   }, [isReplayActive]);
 
-  // Synchronize Footprint overlay candles whenever replay candles change
+  // Synchronize Footprint overlay candles only on bar boundary changes (avoids 28Hz full-array filtering during sub-bar replay)
+  const replayLastOpenMs =
+    isReplayActive && candles.length > 0 ? candles[candles.length - 1]?.openTimeMs ?? 0 : 0;
   useEffect(() => {
-    if (!isReplayActive || candles.length === 0) return;
+    if (!isReplayActive || candles.length === 0 || replayLastOpenMs <= 0) return;
     if (isOrderflowBarFootprintActiveRef.current) {
       syncDerivedBarFootprintsRef.current();
       return;
     }
-    const lastCandle = candles[candles.length - 1];
-    if (!lastCandle) return;
-    const maxOpenMs = lastCandle.openTimeMs;
     const fullList =
       replayFullFootprintsRef.current.length > 0
         ? replayFullFootprintsRef.current
         : Array.from(footprintCandlesMapRef.current.values());
-    const filtered = fullList.filter((fp) => fp.candleOpenMs <= maxOpenMs);
+    const filtered = fullList.filter((fp) => fp.candleOpenMs <= replayLastOpenMs);
     footprintOverlayRef.current?.setCandles(filtered);
-  }, [isReplayActive, candles]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isReplayActive, candles.length, replayLastOpenMs]);
 
   const replayGranularity = useAppStore((s) => s.replayGranularity);
   const replayTicksPerBar = useAppStore((s) => s.replayTicksPerBar);
+  const replayCutIndex = useAppStore((s) => s.replayCutIndex);
+  const replayFullCandlesLength = useAppStore((s) => s.replayFullCandles.length);
+  const replaySubBarFetchKeyRef = useRef<string>('');
+  const prevReplaySyncMetaRef = useRef<{
+    len: number;
+    firstOpenMs: number;
+    lastOpenMs: number;
+    chartType: string;
+    precision: number;
+    pipSize: number;
+    visible: boolean;
+  } | null>(null);
 
-  // Bar / Tick Replay Auto-Playback Timer
+  // Real Multi-Timeframe Sub-Bar History Prefetcher (TradingView Pro Smooth Replay)
+  useEffect(() => {
+    if (!isReplayActive || replayGranularity !== 'subbar') {
+      replaySubBarFetchKeyRef.current = '';
+      if (useAppStore.getState().replaySubBarLoading) {
+        useAppStore.getState().setReplaySubBarLoading(false);
+      }
+      return;
+    }
+    const subTf = resolveSubBarTimeframe(activeTimeframe);
+    const st = useAppStore.getState();
+    const full = st.replayFullCandles.length > 0 ? st.replayFullCandles : st.candles;
+    if (!subTf || full.length === 0) {
+      st.setReplaySubBarData({ timeframe: null, candles: [], loading: false });
+      return;
+    }
+
+    const parentDurSec = Math.max(60, getNominalTimeframeDurationSec(activeTimeframe) ?? 900);
+    const parentDurMs = parentDurSec * 1000;
+    const subDurSec = Math.max(60, getNominalTimeframeDurationSec(subTf) ?? 60);
+    const subRatio = Math.max(1, Math.round(parentDurSec / subDurSec));
+    // Keep requested sub-bars <= 1,400 so monthly/weekly windows never truncate against limit: 1500
+    const barsPerWindow = Math.max(4, Math.min(200, Math.floor(1400 / subRatio)));
+    const startIdx = Math.max(0, Math.min(full.length - 1, replayCutIndex));
+    const endIdx = Math.min(full.length - 1, startIdx + barsPerWindow);
+    const windowStartMs = full[startIdx].openTimeMs;
+    const windowEndMs = full[endIdx].openTimeMs + parentDurMs;
+
+    // Verify actual sub-bar presence at startIdx & lookahead bar (avoids false cache hits over discontinuous scrub holes)
+    const existingSub = st.replaySubBarCandles;
+    const seriesId = selectedInstrumentId || selectedSymbol;
+    const cachePrefix = `${seriesId}|${activeTimeframe}|${subTf}`;
+    const lookaheadIdx = Math.min(full.length - 1, startIdx + Math.min(5, barsPerWindow));
+    const hasStartCoverage =
+      st.replaySubBarTimeframe === subTf &&
+      existingSub.length > 0 &&
+      replaySubBarFetchKeyRef.current.startsWith(cachePrefix) &&
+      sliceSubBarsForParent(windowStartMs, windowStartMs + parentDurMs, existingSub).length > 0 &&
+      sliceSubBarsForParent(
+        full[lookaheadIdx].openTimeMs,
+        full[lookaheadIdx].openTimeMs + parentDurMs,
+        existingSub,
+      ).length > 0;
+    if (hasStartCoverage) {
+      if (st.replaySubBarLoading) {
+        st.setReplaySubBarLoading(false);
+      }
+      return;
+    }
+
+    const fetchKey = `${cachePrefix}|${windowStartMs}|${windowEndMs}`;
+    if (replaySubBarFetchKeyRef.current === fetchKey) return;
+    replaySubBarFetchKeyRef.current = fetchKey;
+
+    let cancelled = false;
+    st.setReplaySubBarLoading(true);
+    void backendClient
+      .fetchCandles({
+        instrumentId: selectedInstrumentId || undefined,
+        symbol: selectedSymbol,
+        timeframe: subTf,
+        startTimeMs: windowStartMs,
+        endTimeMs: windowEndMs,
+        limit: 1500,
+        priority: 'high',
+        ownerId: 'replay-subbar',
+      })
+      .then((res) => {
+        if (cancelled) return;
+        const latest = useAppStore.getState();
+        if (!latest.isReplayActive || latest.replayGranularity !== 'subbar') {
+          latest.setReplaySubBarLoading(false);
+          return;
+        }
+        const incoming = Array.isArray(res?.candles) ? res.candles : [];
+        const mergedMap = new Map<number, CanonicalCandle>();
+        if (latest.replaySubBarTimeframe === subTf) {
+          for (const c of latest.replaySubBarCandles) {
+            mergedMap.set(c.openTimeMs, c);
+          }
+        }
+        for (const c of incoming) {
+          if (c && Number.isFinite(c.openTimeMs)) {
+            mergedMap.set(c.openTimeMs, c);
+          }
+        }
+        // Cap cached sub-bars to 8,000 centered around current replay window to bound memory on repeated scrubs
+        let merged = Array.from(mergedMap.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+        if (merged.length > 8_000) {
+          const anchorPos = merged.findIndex((c) => c.openTimeMs >= windowStartMs);
+          const center = anchorPos >= 0 ? anchorPos : merged.length - 4_000;
+          const sliceStart = Math.max(0, Math.min(merged.length - 8_000, center - 2_000));
+          merged = merged.slice(sliceStart, sliceStart + 8_000);
+        }
+        latest.setReplaySubBarData({
+          timeframe: subTf,
+          candles: merged,
+          loading: false,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        if (replaySubBarFetchKeyRef.current === fetchKey) {
+          replaySubBarFetchKeyRef.current = '';
+        }
+        useAppStore.getState().setReplaySubBarLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+      if (replaySubBarFetchKeyRef.current === fetchKey) {
+        replaySubBarFetchKeyRef.current = '';
+      }
+      if (useAppStore.getState().replaySubBarLoading) {
+        useAppStore.getState().setReplaySubBarLoading(false);
+      }
+      void backendClient.cancelPendingCandleLoads('replay-subbar');
+    };
+  }, [
+    isReplayActive,
+    replayGranularity,
+    replayCutIndex,
+    replayFullCandlesLength,
+    activeTimeframe,
+    selectedInstrumentId,
+    selectedSymbol,
+  ]);
+
+  // Bar / Sub-Bar / Tick Replay Auto-Playback Timer (dynamic pacing for smooth candle build)
   useEffect(() => {
     if (!isReplayActive || !isReplayPlaying) return;
-    const effectiveIntervalMs =
-      replayGranularity === 'tick'
-        ? Math.max(40, Math.round(replaySpeedMs / Math.max(4, Math.min(60, replayTicksPerBar))))
-        : replaySpeedMs;
-    const timer = setInterval(() => {
-      const state = useAppStore.getState();
-      if (!state.isReplayActive || !state.isReplayPlaying) return;
-      const hasRemainingTicks =
-        state.replayGranularity === 'tick' &&
-        state.replayCurrentTicks.length > 0 &&
-        state.replayTickIndex < state.replayCurrentTicks.length - 1;
-      if (state.replayCutIndex >= state.replayFullCandles.length - 1 && !hasRemainingTicks) {
-        state.toggleReplayPlay();
-        return;
-      }
-      state.stepReplayForward();
-    }, effectiveIntervalMs);
+    let cancelled = false;
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
-    return () => clearInterval(timer);
+    const computeNextDelayMs = (): number => {
+      const state = useAppStore.getState();
+      if (state.replayGranularity === 'subbar') {
+        const stepCount =
+          state.replayCurrentTicks.length > 0
+            ? state.replayCurrentTicks.length
+            : Math.max(8, Math.min(30, state.replayTicksPerBar));
+        return Math.max(35, Math.min(450, Math.round(state.replaySpeedMs / Math.max(4, stepCount))));
+      }
+      if (state.replayGranularity === 'tick') {
+        return Math.max(
+          40,
+          Math.round(state.replaySpeedMs / Math.max(4, Math.min(60, state.replayTicksPerBar))),
+        );
+      }
+      return state.replaySpeedMs;
+    };
+
+    const scheduleStep = () => {
+      if (cancelled) return;
+      timerId = setTimeout(() => {
+        if (cancelled) return;
+        const state = useAppStore.getState();
+        if (!state.isReplayActive || !state.isReplayPlaying) return;
+        const isIntraBar =
+          state.replayGranularity === 'tick' || state.replayGranularity === 'subbar';
+        const hasRemainingTicks =
+          isIntraBar &&
+          state.replayCurrentTicks.length > 0 &&
+          state.replayTickIndex < state.replayCurrentTicks.length - 1;
+        if (state.replayCutIndex >= state.replayFullCandles.length - 1 && !hasRemainingTicks) {
+          state.toggleReplayPlay();
+          return;
+        }
+        state.stepReplayForward();
+        scheduleStep();
+      }, computeNextDelayMs());
+    };
+
+    scheduleStep();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) clearTimeout(timerId);
+    };
   }, [isReplayActive, isReplayPlaying, replaySpeedMs, replayGranularity, replayTicksPerBar]);
 
   // Multi-Chart 60Hz Crosshair Sync Listener (mirrors SecondaryChartSlot cursor onto primary chart)
@@ -1564,6 +1736,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   useEffect(() => {
     if (!chartSettings.showPeriodSeparators || isReplayActive) return;
     if (activeTimeframe === '1D') return;
+    if (!latestPeriodSignature) return;
     if (!window.insiderview?.candles || connectionState !== 'CONNECTED') return;
 
     let isCancelled = false;
@@ -1588,6 +1761,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         timeframe: '1D',
         limit: needsYearPeriodAnchors ? 420 : 65,
         autoBackfill: true,
+        staleWhileRevalidate: true,
+        priority: 'low',
       })
       .then((res) => {
         if (!isCancelled && res?.candles && res.candles.length > 0) {
@@ -1926,6 +2101,62 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     if (!controller) {
       return;
     }
+    const prevMeta = prevReplaySyncMetaRef.current;
+    const firstCandle = candles[0];
+    const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+    const isStandardReplaySeries =
+      activeChartType === 'candlestick' ||
+      activeChartType === 'hollow-candles' ||
+      activeChartType === 'volume-candles' ||
+      activeChartType === 'line' ||
+      activeChartType === 'heikin-ashi';
+
+    const canUseTailFastPath = Boolean(
+      isReplayActive &&
+        isStandardReplaySeries &&
+        prevMeta &&
+        firstCandle &&
+        lastCandle &&
+        prevMeta.chartType === activeChartType &&
+        prevMeta.precision === effectivePrecision &&
+        prevMeta.pipSize === pipSize &&
+        prevMeta.visible === isCandleVisible &&
+        prevMeta.firstOpenMs === firstCandle.openTimeMs &&
+        ((candles.length === prevMeta.len && lastCandle.openTimeMs === prevMeta.lastOpenMs) ||
+          (candles.length === prevMeta.len + 1 && lastCandle.openTimeMs > prevMeta.lastOpenMs)),
+    );
+
+    if (canUseTailFastPath && lastCandle) {
+      const isAppendingNewBar = Boolean(prevMeta && candles.length === prevMeta.len + 1);
+      const prevLogicalBeforeAppend = isAppendingNewBar
+        ? controller.getVisibleLogicalRange()
+        : null;
+      controller.updateCandle(lastCandle, { replaceExact: true });
+      // Keep the forming replay candle pinned on screen instead of marching behind the right price axis!
+      if (
+        isAppendingNewBar &&
+        prevMeta &&
+        prevLogicalBeforeAppend &&
+        prevLogicalBeforeAppend.to >= prevMeta.len - 5
+      ) {
+        controller.setVisibleLogicalRange({
+          from: prevLogicalBeforeAppend.from + 1,
+          to: prevLogicalBeforeAppend.to + 1,
+        });
+      }
+      prevReplaySyncMetaRef.current = {
+        len: candles.length,
+        firstOpenMs: firstCandle.openTimeMs,
+        lastOpenMs: lastCandle.openTimeMs,
+        chartType: activeChartType,
+        precision: effectivePrecision,
+        pipSize,
+        visible: isCandleVisible,
+      };
+      chartPricePublisherRef.current();
+      return;
+    }
+
     const sKey = activeSeriesKeyRef.current;
     const savedRange = sKey ? useAppStore.getState().savedLogicalRanges[sKey] : null;
     controller.setCandles(candles, {
@@ -1935,6 +2166,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       initialLogicalRange: savedRange,
     });
     controller.setPrimarySeriesVisible(isCandleVisible);
+    prevReplaySyncMetaRef.current =
+      firstCandle && lastCandle
+        ? {
+            len: candles.length,
+            firstOpenMs: firstCandle.openTimeMs,
+            lastOpenMs: lastCandle.openTimeMs,
+            chartType: activeChartType,
+            precision: effectivePrecision,
+            pipSize,
+            visible: isCandleVisible,
+          }
+        : null;
     chartPricePublisherRef.current();
     const rafId =
       typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
@@ -4076,6 +4319,36 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           svgTick={svgTick}
         />
 
+        <PriceAxisQuickActionOverlay
+          controllerRef={controllerRef}
+          wrapperRef={wrapperRef}
+          plotBounds={plotBounds}
+          appTheme={appTheme}
+          priceScalePosition={chartSettings.priceScalePosition}
+          pricePrecision={effectivePrecision}
+          selectedSymbol={selectedSymbol}
+          effectiveInstrumentId={effectiveInstrumentId}
+          activeInstrument={activeInstrument}
+          isReplayActive={isReplayActive}
+          isDisabled={Boolean(
+            isReplaySelecting ||
+              isDrawingInteractive ||
+              dragAnchor ||
+              dragMove ||
+              dragBoxResize ||
+              activeDrawingTool === 'cursor',
+          )}
+          onAddHorizontalLine={(price) => {
+            const latestCandle = candles[candles.length - 1];
+            const timeSec = latestCandle
+              ? Math.floor(latestCandle.openTimeMs / 1000)
+              : Math.floor(Date.now() / 1000);
+            const newObj = createDrawingForTool('hline', [{ timeSec, price }]);
+            addDrawing(newObj);
+            setSelectedDrawingId(newObj.id);
+          }}
+        />
+
         {chartSettings.watermarkVisible && (
           <div
             className="chart-watermark-layer"
@@ -4950,6 +5223,25 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           );
         })()}
       </div>
+
+      {/* Synchronized CFTC COT Report Lower Sub-Pane (Legacy & TFF/Disaggregated) */}
+      {chartSettings.showCotSubPane && !chartSettings.cotSubPaneHidden && (
+        <CotSubPaneOverlay
+          candles={candles}
+          isReplayActive={isReplayActive}
+          chartSettings={chartSettings}
+          updateChartSettings={updateChartSettings}
+          effectiveInstrumentId={effectiveInstrumentId}
+          selectedSymbol={selectedSymbol}
+          appTheme={appTheme}
+          plotBounds={plotBounds}
+          controllerRef={controllerRef}
+          svgTick={svgTick}
+          onOpenFullCotTab={() => {
+            window.dispatchEvent(new CustomEvent('insiderview:open-cot-report'));
+          }}
+        />
+      )}
 
       {/* Dedicated Chart Bottom Footer Strip BELOW the Time Axis (Zero Date Overlap):
           Left = 1D..2Y Date Range Quick-Jump + Go to Date | Right = %, log, A */}
