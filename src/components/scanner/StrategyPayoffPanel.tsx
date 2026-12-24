@@ -410,6 +410,7 @@ export const StrategyPayoffPanel: React.FC = () => {
   };
 
   const spotPrice = chain?.spotPrice || 0;
+  const clampedDaysForward = Math.max(0, Math.min(dteDays, daysForward));
   const analysis = useMemo(
     () =>
       analyzeStrategyPayoff(
@@ -417,11 +418,11 @@ export const StrategyPayoffPanel: React.FC = () => {
         spotPrice,
         lotSize,
         dteDays,
-        Math.min(dteDays, daysForward),
+        clampedDaysForward,
         market === 'NSE' ? 16 : 50,
         market === 'NSE' ? 0.065 : 0.0,
       ),
-    [legs, spotPrice, lotSize, dteDays, daysForward, market],
+    [legs, spotPrice, lotSize, dteDays, clampedDaysForward, market],
   );
 
   // Build SVG geometry
@@ -434,7 +435,12 @@ export const StrategyPayoffPanel: React.FC = () => {
     const padB = 30;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const pts = analysis.points;
+    const pts = analysis.points.filter(
+      (p) =>
+        Number.isFinite(p.spot) &&
+        Number.isFinite(p.expiryPnl) &&
+        Number.isFinite(p.targetPnl),
+    );
 
     if (pts.length === 0) {
       return {
@@ -458,15 +464,17 @@ export const StrategyPayoffPanel: React.FC = () => {
       };
     }
 
-    const allY: number[] = [0];
+    let minY = 0;
+    let maxY = 0;
     for (const p of pts) {
-      allY.push(p.expiryPnl, p.targetPnl);
+      if (p.expiryPnl < minY) minY = p.expiryPnl;
+      if (p.expiryPnl > maxY) maxY = p.expiryPnl;
+      if (p.targetPnl < minY) minY = p.targetPnl;
+      if (p.targetPnl > maxY) maxY = p.targetPnl;
     }
-    let minY = Math.min(...allY);
-    let maxY = Math.max(...allY);
-    if (Math.abs(maxY - minY) < 1e-6) {
-      minY -= 1000;
-      maxY += 1000;
+    if (!Number.isFinite(minY) || !Number.isFinite(maxY) || Math.abs(maxY - minY) < 1e-6) {
+      minY = -1000;
+      maxY = 1000;
     } else {
       const span = maxY - minY;
       minY -= span * 0.12;
@@ -1118,14 +1126,14 @@ export const StrategyPayoffPanel: React.FC = () => {
                 </span>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, color: '#38BDF8', fontWeight: 600 }}>
                   <span style={{ width: 12, height: 2, borderTop: '2px dashed #38BDF8', display: 'inline-block' }} />
-                  {daysForward === 0 ? 'Today (T+0) MTM' : `Target (T+${daysForward}d)`}
+                  {clampedDaysForward === 0 ? 'Today (T+0) MTM' : `Target (T+${clampedDaysForward}d)`}
                 </span>
               </div>
 
               {/* Target Date Theta Simulator Slider */}
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
                 <span style={{ color: colors.subText, fontWeight: 600 }}>
-                  Simulate Day ({daysForward === 0 ? 'Today' : `+${daysForward}d`} / {dteDays}d):
+                  Simulate Day ({clampedDaysForward === 0 ? 'Today' : `+${clampedDaysForward}d`} / {dteDays}d):
                 </span>
                 <input
                   type="range"
@@ -1134,7 +1142,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                   min={0}
                   max={dteDays}
                   step={dteDays <= 2 ? 0.1 : 0.5}
-                  value={Math.min(dteDays, daysForward)}
+                  value={clampedDaysForward}
                   onChange={(e) => setDaysForward(Number(e.target.value))}
                   style={{ width: 130, cursor: 'pointer' }}
                 />
@@ -1384,7 +1392,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                   </div>
                   <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12 }}>
                     <span style={{ color: '#38BDF8' }}>
-                      {daysForward === 0 ? 'Today MTM:' : `T+${daysForward}d P&L:`}
+                      {clampedDaysForward === 0 ? 'Today MTM:' : `T+${clampedDaysForward}d P&L:`}
                     </span>
                     <strong
                       style={{
@@ -1605,13 +1613,13 @@ export const StrategyPayoffPanel: React.FC = () => {
                           <input
                             type="number"
                             min={1}
-                            max={100}
+                            max={10000}
                             aria-label={`Leg ${idx + 1} lots`}
                             data-testid={`payoff-leg-lots-${idx}`}
                             value={leg.lots}
                             onChange={(e) =>
                               updateLeg(leg.id, {
-                                lots: Math.max(1, Math.round(Number(e.target.value) || 1)),
+                                lots: Math.max(1, Math.min(10_000, Math.round(Number(e.target.value) || 1))),
                               })
                             }
                             style={{
@@ -1642,6 +1650,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                                 <input
                                   type="number"
                                   min={0}
+                                  max={1000000000}
                                   step="0.05"
                                   aria-label={`Leg ${idx + 1} entry price`}
                                   data-testid={`payoff-leg-premium-${idx}`}
@@ -1649,7 +1658,7 @@ export const StrategyPayoffPanel: React.FC = () => {
                                   onChange={(e) => {
                                     const val = Number(e.target.value);
                                     if (Number.isFinite(val) && val >= 0) {
-                                      updateLeg(leg.id, { premium: val });
+                                      updateLeg(leg.id, { premium: Math.min(1e9, val) });
                                     }
                                   }}
                                   style={{

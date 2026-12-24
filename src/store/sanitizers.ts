@@ -267,6 +267,7 @@ export function sanitizeScannerPreferences(
     r.activeTool === 'fo-ban' ||
     r.activeTool === 'event-calendar' ||
     r.activeTool === 'strategy-payoff' ||
+    r.activeTool === 'insider-pulse' ||
     r.activeTool === 'orderflow-scanner' ||
     r.activeTool === 'smart-strike-picker'
       ? r.activeTool
@@ -758,6 +759,7 @@ export const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
 export const VALID_RIGHT_DOCK_TABS = new Set<RightDockTab>([
   'watchlist',
   'alerts',
+  'pulse',
   'calendar',
   'objects',
   'indicators',
@@ -1802,6 +1804,18 @@ export function sanitizeUserWorkspacePreferences(
               ),
           )
           .slice(0, 24)
+          .map((t) => {
+            if (t.tabType === 'cot') {
+              return { ...t, title: 'COT Report', instrumentId: 'COT', symbol: 'COT', timeframe: '1W' as Timeframe };
+            }
+            if (t.tabType === 'calendar') {
+              return { ...t, title: 'Economic Calendar', instrumentId: 'CALENDAR', symbol: 'CALENDAR', timeframe: '1D' as Timeframe };
+            }
+            if (t.tabType === 'journal') {
+              return { ...t, title: 'Trading Journal', instrumentId: 'JOURNAL', symbol: 'JOURNAL', timeframe: '1D' as Timeframe };
+            }
+            return t;
+          })
       : undefined,
     activeTabId:
       typeof raw.activeTabId === 'string' && raw.activeTabId.trim()
@@ -1811,6 +1825,8 @@ export function sanitizeUserWorkspacePreferences(
       raw.multiChartLayout === '1x' ||
       raw.multiChartLayout === '2h' ||
       raw.multiChartLayout === '2v' ||
+      raw.multiChartLayout === '3l' ||
+      raw.multiChartLayout === '3c' ||
       raw.multiChartLayout === '4x'
         ? raw.multiChartLayout
         : undefined,
@@ -1886,7 +1902,7 @@ export function sanitizeWorkspaceLayout(
       typeof raw?.leftPanelCollapsed === 'boolean'
         ? raw.leftPanelCollapsed
         : fallback.leftPanelCollapsed,
-    multiChartLayout: (['1x', '2h', '2v', '4x'].includes(raw?.multiChartLayout as string)
+    multiChartLayout: (['1x', '2h', '2v', '3l', '3c', '4x'].includes(raw?.multiChartLayout as string)
       ? raw?.multiChartLayout
       : fallback.multiChartLayout || '1x') as MultiChartLayoutMode,
     paperBuySellWidgetOpen:

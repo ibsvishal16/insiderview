@@ -543,7 +543,8 @@ textarea {
   align-items: center;
   gap: 8px;
   min-width: 0;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  overflow: hidden;
   white-space: nowrap;
 }
 
@@ -612,6 +613,21 @@ textarea {
 .market-status-pill.closed .market-status-dot {
   background-color: #f23645;
   box-shadow: 0 0 6px rgba(242, 54, 69, 0.85);
+}
+
+@keyframes secondarySlotLivePulse {
+  0%, 100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(8, 153, 129, 0.7);
+  }
+  50% {
+    opacity: 0.55;
+    box-shadow: 0 0 6px 1px rgba(8, 153, 129, 0.85);
+  }
+}
+
+.secondary-slot-live-dot {
+  animation: secondarySlotLivePulse 1.8s ease-in-out infinite;
 }
 
 .symbol-ticker-actions {
@@ -8239,40 +8255,53 @@ body.iv-reordering-watchlist {
   color: #D1D4DC;
 }
 
-/* Floating Favorite Drawing Tools Bar (inside Chart Workspace) */
+/* Floating Favorite Drawing Tools Bar (Slim Translucent Auto-Fade — keeps bottom candles unobstructed) */
 .chart-favorites-floating-bar {
   position: absolute;
   top: auto;
   right: auto;
-  bottom: 34px;
+  bottom: 10px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 24;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 3px 6px;
-  background: var(--bg-glass);
+  gap: 1px;
+  padding: 2px 5px;
+  background: rgba(20, 24, 34, 0.78);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border-radius: 7px;
   box-shadow: var(--shadow-hud);
   color: var(--text-bright);
   user-select: none;
+  opacity: 0.72;
+  transition: opacity 150ms ease, background-color 150ms ease;
+}
+
+.chart-favorites-floating-bar:hover,
+.chart-favorites-floating-bar:focus-within {
+  opacity: 1;
+  background: var(--bg-glass);
 }
 
 [data-theme="light"] .chart-favorites-floating-bar {
-  background: #FFFFFF;
+  background: rgba(255, 255, 255, 0.84);
   border-color: #E0E3EB;
   color: #131722;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
 }
 
+[data-theme="light"] .chart-favorites-floating-bar:hover,
+[data-theme="light"] .chart-favorites-floating-bar:focus-within {
+  background: #FFFFFF;
+}
+
 .fav-float-btn {
-  height: 34px;
-  width: 34px;
-  min-width: 34px;
+  height: 26px;
+  width: 26px;
+  min-width: 26px;
   padding: 0;
   border-radius: 5px;
   border: 1px solid transparent;
@@ -8310,9 +8339,9 @@ body.iv-reordering-watchlist {
 }
 
 .fav-float-btn.close {
-  width: 24px;
-  min-width: 24px;
-  height: 24px;
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
   color: var(--text-muted);
 }
 
@@ -8322,8 +8351,8 @@ body.iv-reordering-watchlist {
 }
 
 .dqt-drag-grip {
-  width: 14px;
-  height: 32px;
+  width: 12px;
+  height: 24px;
   display: inline-flex;
   align-items: center;
   justify-content: center;

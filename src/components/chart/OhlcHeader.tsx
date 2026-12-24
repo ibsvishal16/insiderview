@@ -99,11 +99,13 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
 
   const storeCandles = useAppStore((s) => s.candles);
   const storeLatestLive = useAppStore((s) => s.latestLiveCandle);
+  const storeIsReplayActive = useAppStore((s) => s.isReplayActive);
   const storeCrosshair = useAppStore((s) => s.crosshairData);
   const storeStreamState = useAppStore((s) => s.streamState);
   const storeStreamChannel = useAppStore((s) => s.streamChannel);
   const storeSettings = useAppStore((s) => s.chartSettings);
   const storeSelectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
+  const multiChartLayout = useAppStore((s) => s.multiChartLayout);
   const storeInstruments = useAppStore((s) => s.instruments);
   const activeTickerSnapshot = useAppStore((s) =>
     (storeSelectedInstrumentId ? s.tickerSnapshots[storeSelectedInstrumentId] : undefined) ??
@@ -118,7 +120,11 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
   const storeToggleCandleVisibility = useAppStore((s) => s.toggleCandleVisibility);
 
   const candles = propCandles ?? storeCandles;
-  const latestLiveCandle = propLatestLiveCandle !== undefined ? propLatestLiveCandle : storeLatestLive;
+  const latestLiveCandle = storeIsReplayActive
+    ? null
+    : propLatestLiveCandle !== undefined
+      ? propLatestLiveCandle
+      : storeLatestLive;
   const crosshairData = propCrosshairData !== undefined ? propCrosshairData : storeCrosshair;
   const streamState = propStreamState ?? storeStreamState;
   const streamChannel = propStreamChannel !== undefined ? propStreamChannel : storeStreamChannel;
@@ -378,17 +384,23 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     return '';
   }, [currentInstrument?.productType, currentInstrument?.assetCategory]);
 
-  const subtitleParts = [
-    showDescription ? displayName : '',
-    showTimeframe ? timeframe : '',
-    showMarketType &&
-    marketTypeLabel &&
-    !displayName.toUpperCase().includes(marketTypeLabel) &&
-    !brokerName.toUpperCase().includes(marketTypeLabel)
-      ? marketTypeLabel
-      : '',
-    showExchange ? brokerName : '',
-  ].filter(Boolean);
+  const isCompactMultiChartHeader = Boolean(
+    multiChartLayout !== '1x' && plotBounds && plotBounds.width > 40 && plotBounds.width < 740,
+  );
+
+  const subtitleParts = isCompactMultiChartHeader
+    ? [showTimeframe ? timeframe : ''].filter(Boolean)
+    : [
+        showDescription ? displayName : '',
+        showTimeframe ? timeframe : '',
+        showMarketType &&
+        marketTypeLabel &&
+        !displayName.toUpperCase().includes(marketTypeLabel) &&
+        !brokerName.toUpperCase().includes(marketTypeLabel)
+          ? marketTypeLabel
+          : '',
+        showExchange ? brokerName : '',
+      ].filter(Boolean);
 
   const isForexOtcUnavailable = Boolean(
     volumeUnit && (volumeUnit.includes('Unavailable') || volumeUnit.includes('Forex OTC')),
@@ -535,7 +547,11 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
             </span>
           )}
           {subtitleParts.length > 0 && (
-            <span className="chart-symbol-subtitle" data-testid="chart-header-subtitle">
+            <span
+              className="chart-symbol-subtitle"
+              data-testid="chart-header-subtitle"
+              style={isCompactMultiChartHeader ? { flexShrink: 0 } : undefined}
+            >
               {subtitleParts.join(' · ')}
               {renkoBadge ? (
                 <>
@@ -635,7 +651,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
                   </span>
                 </span>
               )}
-              {(showPriceChange || showPercentChange) && (
+              {!isCompactMultiChartHeader && (showPriceChange || showPercentChange) && (
                 <span className="ohlc-metric-chip" style={{ color: changeColor }} data-testid="ohlc-change">
                   {showPriceChange && `${changePrefix}${fmt(activeReadout.change)}`}
                   {showPriceChange && showPercentChange && ' '}
@@ -679,25 +695,36 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
             </div>
           )
         )}
+        <span
+          id="ohlc-inline-trade-slot"
+          style={{ display: 'inline-flex', alignItems: 'center', marginLeft: 4, pointerEvents: 'auto' }}
+        />
       </div>
 
       {(showLiveStatus || (showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && !isZeroQuoteOnlyVolume)) && (
         <div className="chart-status-volume-group" data-testid="chart-status-volume-group">
-          {showLiveStatus && streamState !== 'DISCONNECTED' && (
+          {showLiveStatus && (storeIsReplayActive || streamState !== 'DISCONNECTED') && (
             <span
               data-testid="chart-stream-badge"
               className="chart-stream-badge"
-              data-state={streamState}
-              title={streamChannel ? `Channel: ${streamChannel}` : undefined}
+              data-state={storeIsReplayActive ? 'REPLAY' : streamState}
+              title={storeIsReplayActive ? 'Historical Bar Replay Active' : streamChannel ? `Channel: ${streamChannel}` : undefined}
+              style={
+                storeIsReplayActive
+                  ? { background: 'rgba(41, 98, 255, 0.2)', color: '#60A5FA' }
+                  : undefined
+              }
             >
-              {streamState === 'CONNECTED'
-                ? typeof window !== 'undefined' &&
-                  Boolean(window.insiderview?.__isWebRuntime) &&
-                  (brokerName.toUpperCase().includes('BINANCE') ||
-                    Boolean(streamChannel && streamChannel.includes('@kline_')))
-                  ? 'LIVE WS'
-                  : 'LIVE REST'
-                : streamState}
+              {storeIsReplayActive
+                ? 'REPLAY'
+                : streamState === 'CONNECTED'
+                  ? typeof window !== 'undefined' &&
+                    Boolean(window.insiderview?.__isWebRuntime) &&
+                    (brokerName.toUpperCase().includes('BINANCE') ||
+                      Boolean(streamChannel && streamChannel.includes('@kline_')))
+                    ? 'LIVE WS'
+                    : 'LIVE REST'
+                  : streamState}
             </span>
           )}
           {showVolume && !isForexOtcUnavailable && !isPerBrickVolumeDisabled && !isZeroQuoteOnlyVolume && (

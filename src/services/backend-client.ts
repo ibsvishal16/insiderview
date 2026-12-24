@@ -3482,30 +3482,44 @@ export class BackendCommunicationClient {
     return { ok: false, deletedId: scriptId, scripts: [] };
   }
 
-  public async runPythonScript(payload: {
-    code: string;
-    candles: Array<{
-      openTimeMs: number;
-      open: number;
-      high: number;
-      low: number;
-      close: number;
-      volume: number;
-      buyVolume?: number;
-      sellVolume?: number;
-    }>;
-    symbol?: string;
-    timeframe?: string;
-    instrumentId?: string;
-    mode?: 'indicator' | 'backtest';
-    initialCapital?: number;
-    feeBps?: number;
-    slippageBps?: number;
-    startTimeMs?: number;
-    endTimeMs?: number;
-    lookbackDays?: number;
-  }): Promise<import('../types/market').PythonScriptRunResponse> {
+  public async runPythonScript(
+    payload: {
+      code: string;
+      candles: Array<{
+        openTimeMs: number;
+        open: number;
+        high: number;
+        low: number;
+        close: number;
+        volume: number;
+        buyVolume?: number;
+        sellVolume?: number;
+      }>;
+      symbol?: string;
+      timeframe?: string;
+      instrumentId?: string;
+      mode?: 'indicator' | 'backtest';
+      initialCapital?: number;
+      feeBps?: number;
+      slippageBps?: number;
+      startTimeMs?: number;
+      endTimeMs?: number;
+      lookbackDays?: number;
+      signal?: AbortSignal;
+    },
+    signalArg?: AbortSignal,
+  ): Promise<import('../types/market').PythonScriptRunResponse> {
+    const { signal: payloadSignal, ...serializablePayload } = payload;
+    const signal = signalArg ?? payloadSignal;
+    const checkAborted = () => {
+      if (signal?.aborted) {
+        const abortErr = new Error('Script run aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      }
+    };
     const runLocally = async (): Promise<import('../types/market').PythonScriptRunResponse> => {
+      checkAborted();
       let effectiveCandles = Array.isArray(payload.candles) ? payload.candles : [];
       if (effectiveCandles.length === 0) {
         const endMs =
@@ -3529,6 +3543,7 @@ export class BackendCommunicationClient {
             startTimeMs: startMs,
             endTimeMs: endMs,
           });
+          checkAborted();
           if (Array.isArray(fetched?.candles) && fetched.candles.length > 0) {
             effectiveCandles = fetched.candles
               .filter((c) => c.openTimeMs >= startMs && c.openTimeMs <= endMs)
@@ -3555,9 +3570,11 @@ export class BackendCommunicationClient {
               }));
             }
           }
-        } catch {
+        } catch (err) {
+          if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) throw err;
           // Fall back to active store candles if history fetch fails
         }
+        checkAborted();
         if (effectiveCandles.length === 0) {
           const storeCandles = useAppStore.getState().candles;
           if (Array.isArray(storeCandles) && storeCandles.length > 0) {
@@ -3575,6 +3592,7 @@ export class BackendCommunicationClient {
         }
       }
 
+      checkAborted();
       return runLocalPythonStrategy({
         code: payload.code,
         candles: effectiveCandles,
@@ -3588,11 +3606,13 @@ export class BackendCommunicationClient {
     };
 
     try {
+      checkAborted();
       if (window.insiderview?.scripts?.run) {
         if ((this as { _pythonSidecarUnavailable?: boolean })._pythonSidecarUnavailable) {
           return await runLocally();
         }
-        const raw = await window.insiderview.scripts.run(payload);
+        const raw = await window.insiderview.scripts.run(serializablePayload);
+        checkAborted();
         const statusStr = String((raw as { status?: string } | null)?.status || '').toUpperCase();
         const isZeroServerDisabled =
           !raw?.ok &&
@@ -3620,13 +3640,18 @@ export class BackendCommunicationClient {
       const res = await fetch(`${this.getBaseApiUrl()}/scripts/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(serializablePayload),
+        signal,
       });
+      checkAborted();
       if (res.ok) {
         return (await res.json()) as import('../types/market').PythonScriptRunResponse;
       }
       return await runLocally();
-    } catch {
+    } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
+        throw err;
+      }
       return await runLocally();
     }
   }

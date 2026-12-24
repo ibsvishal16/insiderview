@@ -1,5 +1,6 @@
 import type { CanonicalCandle } from '../types/market';
 import {
+  getNominalTimeframeDurationSec,
   isForexNyInstrument,
   type CandleCountdownMarketContext,
 } from '../utils/timeframe';
@@ -7,6 +8,35 @@ import {
 export type PeriodMarketMode = 'CRYPTO_UTC' | 'FOREX_NY' | 'INDIA_IST';
 export type PeriodMarketContext = CandleCountdownMarketContext | string | null | undefined;
 export type PeriodAlignmentOverride = 'auto' | 'utc' | 'ny' | 'ist';
+export type PeriodTierKind = 'day' | 'week' | 'month' | 'year';
+
+const PERIOD_TIER_DURATION_SEC: Readonly<Record<PeriodTierKind, number>> = {
+  day: 86_400, // 1D (24h)
+  week: 604_800, // 1W (7D)
+  month: 2_592_000, // 1M (30D)
+  year: 31_104_000, // 12M (1Y)
+};
+
+/**
+ * Returns true ONLY when the active chart timeframe is STRICTLY LOWER than the
+ * requested period tier (never renders lines on the same or higher timeframe):
+ * - Day   (< 1D): visible on 1s..12h; hidden on 1D, 2D, 1W, 1M+
+ * - Week  (< 1W): visible on 1s..1D, 3D; hidden on 1W, 2W, 1M+
+ * - Month (< 1M): visible on 1s..1W, 2W; hidden on 1M, 3M, 12M+
+ * - Year  (< 1Y): visible on 1s..6M; hidden on 12M+
+ */
+export function isPeriodTierAllowedForTimeframe(
+  kind: PeriodTierKind,
+  timeframe?: string | null,
+): boolean {
+  const raw = String(timeframe || '').trim();
+  if (!raw) return true;
+  const tfSec = getNominalTimeframeDurationSec(raw);
+  if (tfSec === null || !Number.isFinite(tfSec) || tfSec <= 0) {
+    return true;
+  }
+  return tfSec < PERIOD_TIER_DURATION_SEC[kind];
+}
 
 export function resolveEffectivePeriodMarketMode(
   alignment: PeriodAlignmentOverride | undefined,
@@ -310,7 +340,12 @@ function formatBoundaryLabels(keys: PeriodKeys): {
 }
 
 function isDailyOrHigherTimeframe(timeframe: string): boolean {
-  return timeframe.endsWith('D') || timeframe.endsWith('W') || timeframe.endsWith('M');
+  const tfSec = getNominalTimeframeDurationSec(timeframe);
+  if (tfSec !== null && Number.isFinite(tfSec)) {
+    return tfSec >= 86_400;
+  }
+  const tf = String(timeframe || '').trim();
+  return tf.endsWith('D') || tf.endsWith('d') || tf.endsWith('W') || tf.endsWith('w') || tf.endsWith('M');
 }
 
 function isNaturalDayStart(timeMs: number, mode: PeriodMarketMode): boolean {
@@ -657,29 +692,33 @@ export function buildPeriodSeparators(params: {
     priceToCoordinate,
   } = params;
 
-  if (!candles.length || plotWidth <= 0 || plotHeight <= 0) {
+  if (!candles.length || !Number.isFinite(plotWidth) || !Number.isFinite(plotHeight) || plotWidth <= 0 || plotHeight <= 0) {
     return { verticalSeparators: [], openLevels: [] };
   }
 
-  // Determine which separator tiers are relevant based on parent timeframe and user toggle
-  const isWeekly = timeframe.endsWith('W');
-  const isMonthly = timeframe.endsWith('M');
+  // Strictly show each period tier ONLY on lower timeframes (never on same or higher timeframe):
+  // Day (< 1D), Week (< 1W), Month (< 1M), Year (< 1Y).
+  const effectiveTf = timeframe || candles[0]?.timeframe || '';
+  const allowYear = isPeriodTierAllowedForTimeframe('year', effectiveTf);
+  const allowMonth = isPeriodTierAllowedForTimeframe('month', effectiveTf);
+  const allowWeek = isPeriodTierAllowedForTimeframe('week', effectiveTf);
+  const allowDay = isPeriodTierAllowedForTimeframe('day', effectiveTf);
 
-  const showYearV = Boolean(showYearVertical);
-  const showYearH = Boolean(showYearHorizontal);
-  const showYearHL = Boolean(showPrevYearHighLow);
+  const showYearV = allowYear && Boolean(showYearVertical);
+  const showYearH = allowYear && Boolean(showYearHorizontal);
+  const showYearHL = allowYear && Boolean(showPrevYearHighLow);
 
-  const showMonthV = !isMonthly && (showMonthVertical ?? showMonthOpen ?? true);
-  const showMonthH = !isMonthly && (showMonthHorizontal ?? showMonthOpen ?? true);
-  const showMonthHL = !isMonthly && Boolean(showPrevMonthHighLow);
+  const showMonthV = allowMonth && (showMonthVertical ?? showMonthOpen ?? true);
+  const showMonthH = allowMonth && (showMonthHorizontal ?? showMonthOpen ?? true);
+  const showMonthHL = allowMonth && Boolean(showPrevMonthHighLow);
 
-  const showWeekV = !isMonthly && (showWeekVertical ?? showWeekOpen ?? true);
-  const showWeekH = !isMonthly && (showWeekHorizontal ?? showWeekOpen ?? true);
-  const showWeekHL = !isMonthly && Boolean(showPrevWeekHighLow);
+  const showWeekV = allowWeek && (showWeekVertical ?? showWeekOpen ?? true);
+  const showWeekH = allowWeek && (showWeekHorizontal ?? showWeekOpen ?? true);
+  const showWeekHL = allowWeek && Boolean(showPrevWeekHighLow);
 
-  const showDayV = !isWeekly && !isMonthly && (showDayVertical ?? showDayOpen ?? true);
-  const showDayH = !isWeekly && !isMonthly && (showDayHorizontal ?? showDayOpen ?? true);
-  const showDayHL = !isWeekly && !isMonthly && Boolean(showPrevDayHighLow);
+  const showDayV = allowDay && (showDayVertical ?? showDayOpen ?? true);
+  const showDayH = allowDay && (showDayHorizontal ?? showDayOpen ?? true);
+  const showDayHL = allowDay && Boolean(showPrevDayHighLow);
 
   if (
     !showYearV && !showYearH && !showYearHL &&

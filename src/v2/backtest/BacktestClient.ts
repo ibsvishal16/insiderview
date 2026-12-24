@@ -64,27 +64,64 @@ export class BacktestClient {
     });
 
     const rawText = await resp.text();
-    let data: Record<string, unknown> = {};
+    let data: Record<string, unknown> | null = null;
+    let parseFailed = false;
     if (rawText.trim()) {
       try {
-        data = JSON.parse(rawText) as Record<string, unknown>;
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          data = parsed as Record<string, unknown>;
+        } else {
+          parseFailed = true;
+        }
       } catch {
-        data = {
-          error: {
-            code: 'INVALID_RESPONSE',
-            message: `Backtest service returned non-JSON response (HTTP ${resp.status})`,
-          },
-        };
+        parseFailed = true;
       }
     }
+
     if (!resp.ok) {
-      const errObj = (data.error as Record<string, unknown> | undefined) ?? {};
+      const rawErr = data?.error;
+      if (typeof rawErr === 'string' && rawErr.trim()) {
+        throw new BacktestClientError('BACKTEST_ERROR', rawErr.trim(), resp.status);
+      }
+      const errObj =
+        rawErr && typeof rawErr === 'object'
+          ? (rawErr as Record<string, unknown>)
+          : {};
       throw new BacktestClientError(
-        String(errObj.code ?? 'BACKTEST_ERROR'),
-        String(errObj.message ?? `Backtest failed with HTTP ${resp.status}`),
+        String(errObj.code ?? (parseFailed ? 'INVALID_RESPONSE' : 'BACKTEST_ERROR')),
+        String(
+          errObj.message ??
+            (parseFailed
+              ? `Backtest service returned non-JSON response (HTTP ${resp.status})`
+              : `Backtest failed with HTTP ${resp.status}`),
+        ),
         resp.status,
       );
     }
+
+    if (parseFailed || !data) {
+      throw new BacktestClientError(
+        'INVALID_RESPONSE',
+        `Backtest service returned invalid or empty JSON response (HTTP ${resp.status})`,
+        resp.status,
+      );
+    }
+
+    const metricsObj = data.metrics;
+    if (
+      !metricsObj ||
+      typeof metricsObj !== 'object' ||
+      !Array.isArray(data.equity_curve) ||
+      !Array.isArray(data.trades)
+    ) {
+      throw new BacktestClientError(
+        'INVALID_RESPONSE',
+        'Backtest response is missing required metrics, equity_curve, or trades fields.',
+        resp.status,
+      );
+    }
+
     return data as unknown as BacktestRunResult;
   }
 }

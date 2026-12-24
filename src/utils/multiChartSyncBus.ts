@@ -1,8 +1,74 @@
+import type { ChartTabItem, MultiChartLayoutMode } from '../types/market';
+
 /**
  * Zero-React-Re-Render 60Hz Multi-Chart Crosshair Sync Bus.
  * Allows primary CandlestickChartWorkspace and SecondaryChartSlot instances to mirror
- * crosshair timestamps across 2h / 2v / 4x layouts without triggering Zustand re-renders.
+ * crosshair timestamps across 2h / 2v / 3l / 3c / 4x layouts without triggering Zustand re-renders.
  */
+
+export function isSpecialMultiChartTab(
+  tab: Pick<ChartTabItem, 'tabType'> | undefined | null,
+): boolean {
+  return (
+    tab?.tabType === 'option-chain' ||
+    tab?.tabType === 'scanner' ||
+    tab?.tabType === 'journal' ||
+    tab?.tabType === 'calendar' ||
+    tab?.tabType === 'cot'
+  );
+}
+
+export function getMultiChartSlotCount(layout: MultiChartLayoutMode | undefined | null): number {
+  if (!layout || layout === '1x') return 1;
+  if (layout === '4x') return 4;
+  if (layout === '3l' || layout === '3c') return 3;
+  return 2;
+}
+
+/**
+ * Deterministic single source of truth for which chart tabs occupy the visible
+ * multi-chart grid slots (matching ChartViewportSlot 1:1 across 1x/2h/2v/3l/3c/4x).
+ * Excludes non-chart workspace tabs (COT/Calendar/Journal/Scanner/Option Chain) and
+ * ensures the active regular chart tab stays inside the visible slots.
+ */
+export function getVisibleMultiChartTabs(
+  chartTabs: readonly ChartTabItem[],
+  activeTabId: string | null | undefined,
+  layout: MultiChartLayoutMode | undefined | null,
+): ChartTabItem[] {
+  const slotCount = getMultiChartSlotCount(layout);
+  const regular = chartTabs.filter((t) => !isSpecialMultiChartTab(t));
+  const visible = regular.slice(0, slotCount);
+  if (activeTabId) {
+    const activeChart = regular.find((t) => t.id === activeTabId);
+    if (activeChart && !visible.some((t) => t.id === activeChart.id) && visible.length > 0) {
+      visible[visible.length - 1] = activeChart;
+    }
+  }
+  return visible;
+}
+
+export function getVisibleMultiChartTabIds(
+  chartTabs: readonly ChartTabItem[],
+  activeTabId: string | null | undefined,
+  layout: MultiChartLayoutMode | undefined | null,
+): Set<string> {
+  return new Set(getVisibleMultiChartTabs(chartTabs, activeTabId, layout).map((t) => t.id));
+}
+
+export const RESET_REPLAY_STATE = {
+  isReplayActive: false,
+  isReplaySelecting: false,
+  isReplayPlaying: false,
+  replayCutIndex: 0,
+  replayTickIndex: 0,
+  replayCurrentTicks: [] as [],
+  replaySubBarTimeframe: null as null,
+  replaySubBarCandles: [] as [],
+  replaySubBarLoading: false,
+  replaySubBarSource: null as null,
+  replayFullCandles: [] as [],
+} as const;
 
 export interface MultiChartCrosshairEvent {
   sourceSlotId: string;

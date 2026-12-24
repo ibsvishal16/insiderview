@@ -7,8 +7,10 @@
 import type { CanonicalCandle, ChartLineStyleId } from '../types/market';
 import {
   getOrBuildPeriodBoundaryIndex,
+  isPeriodTierAllowedForTimeframe,
   type PeriodMarketContext,
   type PeriodMarketMode,
+  type PeriodTierKind,
 } from './period-separators';
 
 export interface PeriodicBreakRenderItem {
@@ -99,14 +101,19 @@ export function buildPeriodicBreaks(params: {
     timeToCoordinate,
   } = params;
 
-  const autoTier = autoMode ? resolveAutoBreakTier(timeframe || '1h') : null;
-  const effDay = showDayBreak || autoTier === 'day';
-  const effWeek = showWeekBreak || autoTier === 'week';
-  const effMonth = showMonthBreak || autoTier === 'month';
-  const effYear = showYearBreak || autoTier === 'year';
+  const effectiveTf = timeframe || candles[0]?.timeframe || '';
+  const autoTier = autoMode ? resolveAutoBreakTier(effectiveTf || '1h') : null;
+  // Strictly suppress All History Breaks on the same or higher timeframe (only show on lower timeframes):
+  // Day Break (< 1D), Week Break (< 1W), Month Break (< 1M), Year Break (< 1Y).
+  const effDay = (showDayBreak || autoTier === 'day') && isPeriodTierAllowedForTimeframe('day', effectiveTf);
+  const effWeek = (showWeekBreak || autoTier === 'week') && isPeriodTierAllowedForTimeframe('week', effectiveTf);
+  const effMonth = (showMonthBreak || autoTier === 'month') && isPeriodTierAllowedForTimeframe('month', effectiveTf);
+  const effYear = (showYearBreak || autoTier === 'year') && isPeriodTierAllowedForTimeframe('year', effectiveTf);
 
   if (
     !candles.length ||
+    !Number.isFinite(plotWidth) ||
+    !Number.isFinite(plotHeight) ||
     plotWidth <= 0 ||
     plotHeight <= 0 ||
     (!effDay && !effWeek && !effMonth && !effYear)
@@ -215,10 +222,17 @@ export function buildPeriodicBreaks(params: {
   return items;
 }
 
+const BREAK_TIER_PRIORITY: Readonly<Record<PeriodTierKind, number>> = {
+  day: 1,
+  week: 2,
+  month: 3,
+  year: 4,
+};
+
 /**
  * Visual render-layer deduplication: collapses coincident pixel-X breaks (keeping highest-priority
- * tier: year > month > week > day) and skips any break already covered by a vertical separator line
- * so semi-transparent SVG lines never double/triple-stack opacity on screen.
+ * tier: year > month > week > day regardless of input order) and skips any break already covered
+ * by a vertical separator line so semi-transparent SVG lines never double/triple-stack opacity.
  */
 export function dedupePeriodicBreaksForRender(
   breaks: readonly PeriodicBreakRenderItem[],
@@ -227,13 +241,18 @@ export function dedupePeriodicBreaksForRender(
   if (!breaks.length) return [];
   const byPixelX = new Map<number, PeriodicBreakRenderItem>();
   for (const b of breaks) {
+    if (!Number.isFinite(b.x)) continue;
     if (
       verticalSeparatorXs &&
-      verticalSeparatorXs.some((sepX) => Math.abs(sepX - b.x) <= 1.2)
+      verticalSeparatorXs.some((sepX) => Number.isFinite(sepX) && Math.abs(sepX - b.x) <= 1.2)
     ) {
       continue;
     }
-    byPixelX.set(Math.round(b.x), b);
+    const pxKey = Math.round(b.x);
+    const existing = byPixelX.get(pxKey);
+    if (!existing || BREAK_TIER_PRIORITY[b.kind] >= BREAK_TIER_PRIORITY[existing.kind]) {
+      byPixelX.set(pxKey, b);
+    }
   }
   return Array.from(byPixelX.values());
 }

@@ -20,6 +20,7 @@ import {
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
 import type { AppThemeId, CanonicalCandle, ChartSettings } from '../../types/market';
+import { useControllerViewportSync } from './workspace/useControllerViewportSync';
 import type { PlotBounds } from './workspace/drawingRenderTypes';
 
 export interface CotSubPaneOverlayProps {
@@ -33,6 +34,7 @@ export interface CotSubPaneOverlayProps {
   plotBounds: PlotBounds;
   controllerRef: React.MutableRefObject<CandlestickChartController | null>;
   svgTick: number;
+  maxHeightPx?: number;
   onOpenFullCotTab?: () => void;
 }
 
@@ -48,6 +50,7 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
     plotBounds,
     controllerRef,
     svgTick,
+    maxHeightPx,
     onOpenFullCotTab,
   }) => {
     const enabled = Boolean(chartSettings.showCotSubPane && !chartSettings.cotSubPaneHidden);
@@ -64,7 +67,11 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
     const containerRef = useRef<HTMLDivElement | null>(null);
     const resizeCleanupRef = useRef<(() => void) | null>(null);
 
-    const paneHeight = dragHeight ?? savedPaneHeight;
+    const rawPaneHeight = dragHeight ?? savedPaneHeight;
+    const paneHeight =
+      typeof maxHeightPx === 'number' && maxHeightPx > 0
+        ? Math.max(76, Math.min(rawPaneHeight, maxHeightPx))
+        : rawPaneHeight;
 
     useEffect(() => {
       return () => {
@@ -220,9 +227,12 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
     const padB = 8;
     const drawH = Math.max(40, svgH - padT - padB);
 
+    const viewportSyncTick = useControllerViewportSync(controllerRef, enabled, selectedSymbol);
+
     // Synchronize weekly COT step-line points onto exact chart X coordinates via candle-snapped timeToCoordinate
     const projected = useMemo(() => {
       void svgTick;
+      void viewportSyncTick;
       if (!enabled || computedSeries.length === 0) return null;
       const ctrl = controllerRef.current;
 
@@ -318,7 +328,7 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
           : [85, 50, 15];
 
       return { pts, syncMode, minY, maxY, yOf, zeroY, primaryPath, secondaryPath, tertiaryPath, ticks };
-    }, [enabled, computedSeries, candles, controllerRef, svgTick, plotLeft, plotW, drawH, metric]);
+    }, [enabled, computedSeries, candles, controllerRef, svgTick, viewportSyncTick, plotLeft, plotW, drawH, metric]);
 
     if (!enabled) return null;
 

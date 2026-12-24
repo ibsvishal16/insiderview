@@ -143,6 +143,9 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
     const pinnedOriginSet = new Set(pinnedWorkerOrigins);
     const pinnedWorkerCsp = pinnedWorkerOrigins.join(' ');
 
+    const binanceMarketWsCsp =
+      'wss://fstream.binance.com wss://data-stream.binance.vision wss://stream.binance.com:9443';
+
     const cspDirectives = isDev
       ? [
           "default-src 'self'",
@@ -151,7 +154,7 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
           "style-src 'self' 'unsafe-inline'",
           "img-src 'self' data: https://lh3.googleusercontent.com",
           "font-src 'self' data:",
-          `connect-src 'self' ws://127.0.0.1:5173 http://127.0.0.1:5173 http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev`,
+          `connect-src 'self' ws://127.0.0.1:5173 http://127.0.0.1:5173 http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev ${binanceMarketWsCsp}`,
           "object-src 'none'",
           "base-uri 'self'",
           "frame-ancestors 'none'",
@@ -163,7 +166,7 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
           "style-src 'self' 'unsafe-inline'",
           "img-src 'self' data: https://lh3.googleusercontent.com",
           "font-src 'self' data:",
-          `connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev`,
+          `connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev ${binanceMarketWsCsp}`,
           "object-src 'none'",
           "base-uri 'self'",
           "frame-ancestors 'none'",

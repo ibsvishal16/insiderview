@@ -445,12 +445,22 @@ describe('Cloud Sync Two-Way Indicator Templates & Overlays + Mobile Parity', ()
       />,
     );
 
-    fireEvent.click(screen.getByTestId('mobile-sep-preset-intraday'));
+    expect(screen.queryByTestId('mobile-sep-preset-intraday')).toBeNull();
+    expect(screen.queryByTestId('mobile-sep-preset-auto')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('mobile-sep-v-do'));
     expect(onUpdateSettings).toHaveBeenCalledWith(
       expect.objectContaining({
         showPeriodSeparators: true,
+        periodSeparatorAutoMode: false,
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId('mobile-sep-break-day'));
+    expect(onUpdateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
         showDayBreak: true,
-        showPrevDayHighLow: true,
+        periodSeparatorAutoMode: false,
       }),
     );
 

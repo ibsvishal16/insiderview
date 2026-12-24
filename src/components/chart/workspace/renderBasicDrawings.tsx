@@ -9,6 +9,31 @@ import { formatPipMovement } from '../../../utils/pip-calculator';
 import { getSmoothPathD } from './chartWorkspaceHelpers';
 import type { DrawingRenderInput, DrawingRenderContext, DrawingRenderFrame } from './drawingRenderTypes';
 
+// Bounded LRU cache for Anchored VWAP series so 60fps pan/zoom never recomputes full history
+const avwapSeriesCache = new Map<string, ReturnType<typeof calculateAnchoredVwapSeries>>();
+const MAX_AVWAP_CACHE_ENTRIES = 16;
+
+function getCachedAnchoredVwap(
+  cacheKey: string,
+  candleList: readonly import('../../../types/market').CanonicalCandle[],
+  anchorTimeSec: number,
+  options: Parameters<typeof calculateAnchoredVwapSeries>[2],
+): ReturnType<typeof calculateAnchoredVwapSeries> {
+  const hit = avwapSeriesCache.get(cacheKey);
+  if (hit) {
+    avwapSeriesCache.delete(cacheKey);
+    avwapSeriesCache.set(cacheKey, hit);
+    return hit;
+  }
+  const computed = calculateAnchoredVwapSeries(candleList, anchorTimeSec, options);
+  if (avwapSeriesCache.size >= MAX_AVWAP_CACHE_ENTRIES) {
+    const oldest = avwapSeriesCache.keys().next().value;
+    if (oldest !== undefined) avwapSeriesCache.delete(oldest);
+  }
+  avwapSeriesCache.set(cacheKey, computed);
+  return computed;
+}
+
 export function renderBasicDrawing(
   drawing: DrawingRenderInput,
   isDraft: boolean,
@@ -472,9 +497,14 @@ export function renderBasicDrawing(
       const band1On = drawing.avwapBand1Enabled ?? true;
       const band2On = drawing.avwapBand2Enabled ?? true;
       const band3On = drawing.avwapBand3Enabled ?? false;
+      const avwapSrc = drawing.avwapSource ?? 'hlc3';
+      const anchorSec = drawing.points[0].timeSec;
+      const firstC = candleList[0];
+      const lastC = candleList[candleList.length - 1];
+      const avwapCacheKey = `${drawing.id}|${anchorSec}|${avwapSrc}|${band1On ? 1 : 0}${band2On ? 1 : 0}${band3On ? 1 : 0}|${candleList.length}|${firstC?.openTimeMs ?? 0}|${lastC?.openTimeMs ?? 0}|${lastC?.close ?? 0}|${lastC?.volume ?? 0}`;
 
-      const avwapRes = calculateAnchoredVwapSeries(candleList, drawing.points[0].timeSec, {
-        source: drawing.avwapSource ?? 'hlc3',
+      const avwapRes = getCachedAnchoredVwap(avwapCacheKey, candleList, anchorSec, {
+        source: avwapSrc,
         bands: {
           band1Enabled: band1On,
           band1Mult: 1,
@@ -485,10 +515,45 @@ export function renderBasicDrawing(
         },
       });
 
+      const visRange =
+        typeof controller.getVisibleLogicalRange === 'function'
+          ? controller.getVisibleLogicalRange()
+          : null;
+      let visMinSec = -Infinity;
+      let visMaxSec = Infinity;
+      if (visRange && candleList.length > 0) {
+        const fIdx = Math.max(0, Math.min(candleList.length - 1, Math.floor(visRange.from) - 6));
+        const tIdx = Math.max(0, Math.min(candleList.length - 1, Math.ceil(visRange.to) + 6));
+        visMinSec = Math.floor(candleList[fIdx].openTimeMs / 1000);
+        visMaxSec = Math.floor(candleList[tIdx].openTimeMs / 1000);
+      }
+
       const toCoords = (pts?: Array<{ time: number; value: number }>) => {
         if (!pts || pts.length === 0) return [];
+        const n = pts.length;
+        let startIdx = 0;
+        let endIdx = n - 1;
+        if (Number.isFinite(visMinSec) && Number.isFinite(visMaxSec) && n > 64) {
+          let lo = 0;
+          let hi = n - 1;
+          while (lo < hi) {
+            const mid = (lo + hi) >> 1;
+            if (pts[mid].time < visMinSec) lo = mid + 1;
+            else hi = mid;
+          }
+          startIdx = Math.max(0, lo - 2);
+          lo = startIdx;
+          hi = n - 1;
+          while (lo < hi) {
+            const mid = (lo + hi + 1) >> 1;
+            if (pts[mid].time > visMaxSec) hi = mid - 1;
+            else lo = mid;
+          }
+          endIdx = Math.min(n - 1, lo + 2);
+        }
         const out: Array<{ x: number; y: number }> = [];
-        for (const pt of pts) {
+        for (let i = startIdx; i <= endIdx; i++) {
+          const pt = pts[i];
           const x = controller.timeToCoordinate(pt.time);
           const y = controller.priceToCoordinate(pt.value);
           if (x !== null && y !== null && Number.isFinite(x) && Number.isFinite(y)) {

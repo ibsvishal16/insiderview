@@ -7,7 +7,6 @@ import {
 } from 'lucide-react';
 import {
   formatHtfTimeframeLabel,
-  resolveAutoBreakTier,
   resolveEffectiveHtfTimeframes,
   type ChartDrawingObject,
 } from '../../../chart-engine';
@@ -113,45 +112,32 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
 }) => {
   const [hiddenPeriodSnapshot, setHiddenPeriodSnapshot] = useState<{
     showPeriodSeparators: boolean;
-    periodSeparatorAutoMode: boolean;
     showDayBreak: boolean;
     showWeekBreak: boolean;
     showMonthBreak: boolean;
-    showYearBreak: boolean;
   } | null>(null);
 
   const hasLivePeriods = Boolean(
     chartSettings.showPeriodSeparators ||
-      chartSettings.periodSeparatorAutoMode ||
       chartSettings.showDayBreak ||
       chartSettings.showWeekBreak ||
-      chartSettings.showMonthBreak ||
-      chartSettings.showYearBreak,
+      chartSettings.showMonthBreak,
   );
   const showPeriodsChip = hasLivePeriods || hiddenPeriodSnapshot !== null;
   const isPeriodsHidden = !hasLivePeriods && hiddenPeriodSnapshot !== null;
 
   const periodTokens: string[] = [];
-  if (chartSettings.periodSeparatorAutoMode || hiddenPeriodSnapshot?.periodSeparatorAutoMode) {
-    periodTokens.push(`AUTO:${resolveAutoBreakTier(activeTimeframe).slice(0, 1).toUpperCase()}`);
-  }
   const sepSource = hasLivePeriods
     ? chartSettings.showPeriodSeparators
     : Boolean(hiddenPeriodSnapshot?.showPeriodSeparators);
   if (sepSource) {
     if (chartSettings.showDayVertical || chartSettings.showDayHorizontal) periodTokens.push('DO');
-    if (chartSettings.showPrevDayHighLow) periodTokens.push('PDH/L');
     if (chartSettings.showWeekVertical || chartSettings.showWeekHorizontal) periodTokens.push('WO');
-    if (chartSettings.showPrevWeekHighLow) periodTokens.push('PWH/L');
     if (chartSettings.showMonthVertical || chartSettings.showMonthHorizontal) periodTokens.push('MO');
-    if (chartSettings.showPrevMonthHighLow) periodTokens.push('PMH/L');
-    if (chartSettings.showYearVertical || chartSettings.showYearHorizontal) periodTokens.push('YO');
-    if (chartSettings.showPrevYearHighLow) periodTokens.push('PYH/L');
   }
   if (chartSettings.showDayBreak || hiddenPeriodSnapshot?.showDayBreak) periodTokens.push('DB');
   if (chartSettings.showWeekBreak || hiddenPeriodSnapshot?.showWeekBreak) periodTokens.push('WB');
   if (chartSettings.showMonthBreak || hiddenPeriodSnapshot?.showMonthBreak) periodTokens.push('MB');
-  if (chartSettings.showYearBreak || hiddenPeriodSnapshot?.showYearBreak) periodTokens.push('YB');
 
   const periodChipSummary =
     periodTokens.length > 0
@@ -165,13 +151,11 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
           style={{
             position: 'absolute',
             top:
-              (chartSettings.tradingShowBuySellButtons ?? true)
-                ? isPaperBuySellWidgetOpen
-                  ? 82
-                  : 68
+              (chartSettings.tradingShowBuySellButtons ?? true) && isPaperBuySellWidgetOpen
+                ? 80
                 : isFootprintActive && isCandleVisible
-                  ? 68
-                  : 36,
+                  ? 62
+                  : 34,
             left: (plotBounds.left || 0) + 10,
             zIndex: 14,
             display: 'flex',
@@ -921,16 +905,18 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                     e.stopPropagation();
                     if (!updateChartSettings) return;
                     if (isPeriodsHidden && hiddenPeriodSnapshot) {
-                      updateChartSettings(hiddenPeriodSnapshot);
+                      updateChartSettings({
+                        ...hiddenPeriodSnapshot,
+                        periodSeparatorAutoMode: false,
+                        showYearBreak: false,
+                      });
                       setHiddenPeriodSnapshot(null);
                     } else {
                       setHiddenPeriodSnapshot({
                         showPeriodSeparators: chartSettings.showPeriodSeparators,
-                        periodSeparatorAutoMode: chartSettings.periodSeparatorAutoMode,
                         showDayBreak: chartSettings.showDayBreak,
                         showWeekBreak: chartSettings.showWeekBreak,
                         showMonthBreak: chartSettings.showMonthBreak,
-                        showYearBreak: chartSettings.showYearBreak,
                       });
                       updateChartSettings({
                         showPeriodSeparators: false,
@@ -951,7 +937,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   type="button"
                   className="ind-action-btn"
                   data-testid="periods-settings-btn"
-                  title="Period Separators & Key Levels Matrix"
+                  title="Period Separators"
                   aria-label="Period Separators Settings"
                   onClick={(e) => {
                     e.stopPropagation();

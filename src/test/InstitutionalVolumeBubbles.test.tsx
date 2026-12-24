@@ -698,4 +698,177 @@ describe('Institutional Volume Bubbles Engine (10/10 Day & Swing)', () => {
     expect(dukaRes.bubbles.some((b) => b.barIndex === 150)).toBe(true);
     expect(dukaRes.bubbles.some((b) => b.barIndex === 210)).toBe(true);
   });
+
+  it('prevents CADJPY 5m zoom/pan disappearing bubbles: cluster-first merging, holiday-depression floor, zoom-in monotonicity, and path-independent determinism', () => {
+    const cadjpyInst: Instrument = {
+      id: 'EXNESS:CADJPY',
+      symbol: 'CADJPY',
+      displayName: 'Canadian Dollar / Japanese Yen',
+      assetCategory: 'FOREX',
+      baseCurrency: 'CAD',
+      quoteCurrency: 'JPY',
+      dataProvider: 'EXNESS',
+      pipSize: 0.01,
+      pricePrecision: 3,
+      isActive: true,
+      feedStatus: 'ONLINE_ACTIVE',
+    };
+
+    const count = 1600;
+    const candles = buildSyntheticCandles(count, 300_000);
+    for (let i = 0; i < count; i++) {
+      candles[i].symbol = 'CADJPY';
+      candles[i].timeframe = '5m';
+      candles[i].open = 112.4 + Math.sin(i / 60) * 0.4;
+      candles[i].close = candles[i].open + (i % 2 === 0 ? 0.03 : -0.025);
+      candles[i].high = Math.max(candles[i].open, candles[i].close) + 0.02;
+      candles[i].low = Math.min(candles[i].open, candles[i].close) - 0.02;
+      candles[i].volume = 900 + (i % 11) * 90; // Normal 5m baseline ~900..1800
+      candles[i].isComplete = true;
+    }
+
+    // 1. Quiet holiday session (bars 420..580 -> tiny 140 volume) followed by 17 modest 820-vol reopen bars
+    for (let i = 420; i < 580; i++) {
+      candles[i].volume = 140 + (i % 5) * 15;
+    }
+    for (let i = 580; i < 597; i++) {
+      candles[i].volume = 820; // Old code let these 17 tiny bars eat 17/45 preMergeCap slots as "14K x17"!
+    }
+
+    // 2. Massive Dec 9-10 institutional climax peak (bars 1020..1025 -> 7K..14K each, 60K+ total)
+    const peakVolumes = [7200, 8400, 14000, 11500, 9600, 7800];
+    for (let k = 0; k < peakVolumes.length; k++) {
+      const idx = 1020 + k;
+      candles[idx].open = 113.1 + k * 0.02;
+      candles[idx].close = 113.18 + k * 0.02;
+      candles[idx].high = 113.35;
+      candles[idx].low = 113.05;
+      candles[idx].volume = peakVolumes[k];
+    }
+
+    // 3. Distinct downstream institutional prints (Dec 10 bottom, Dec 18, Dec 23)
+    const downstreamBars: Array<{ idx: number; price: number; vol: number }> = [
+      { idx: 1090, price: 112.55, vol: 6400 },
+      { idx: 1110, price: 112.6, vol: 5300 },
+      { idx: 1130, price: 112.5, vol: 6500 },
+      { idx: 1380, price: 111.65, vol: 14000 },
+      { idx: 1400, price: 111.6, vol: 18000 },
+      { idx: 1540, price: 112.75, vol: 7000 },
+    ];
+    for (const d of downstreamBars) {
+      candles[d.idx].open = d.price;
+      candles[d.idx].close = d.price + 0.06;
+      candles[d.idx].high = d.price + 0.1;
+      candles[d.idx].low = d.price - 0.04;
+      candles[d.idx].volume = d.vol;
+    }
+
+    // Add 35 other moderate spikes (3K..4.8K) across earlier bars [100..900] so total bubbles >> maxVisible
+    for (let k = 0; k < 35; k++) {
+      const idx = 100 + k * 22;
+      if (idx >= 420 && idx < 610) continue;
+      candles[idx].volume = 3200 + (k % 6) * 280;
+    }
+
+    const settings = {
+      ...DEFAULT_VOLUME_BUBBLE_SETTINGS,
+      enabled: true,
+      mode: 'day' as const,
+      percentileCutoff: 95,
+      minRelativeVolume: 1.3,
+      maxVisibleBubbles: 20,
+      collisionMergeRatio: 0.65,
+    };
+
+    const res = computeInstitutionalVolumeBubbles({
+      candles,
+      timeframe: '5m',
+      settings,
+      instrument: cadjpyInst,
+    });
+
+    // Holiday 820-vol bars MUST be filtered out by the multi-day floor and MUST NOT outrank the 14K peak
+    const peakBar = res.bubbles.find((b) => b.barIndex === 1022);
+    expect(peakBar).toBeDefined();
+    const holidayReopenBubbles = res.bubbles.filter((b) => b.barIndex >= 580 && b.barIndex < 597);
+    expect(holidayReopenBubbles.length).toBe(0);
+
+    const stability: BubbleViewportStabilityState = {
+      visibleIds: new Set<string>(),
+      mergedChildToDom: new Map<string, string>(),
+    };
+
+    const makeProjector = (startIdx: number, endIdx: number) => {
+      const startSec = Math.floor(candles[startIdx].openTimeMs / 1000);
+      const endSec = Math.floor(candles[endIdx].openTimeMs / 1000);
+      const timeToX = (tSec: number) => ((tSec - startSec) / Math.max(1, endSec - startSec)) * 1200;
+      const priceToY = (p: number) => 500 - ((p - 111.4) / 2.2) * 460;
+      return { timeToX, priceToY };
+    };
+
+    // View A (Zoomed OUT: bars 0..1599): 14K/peak cluster + Dec 10 bottom + Dec 18 + Dec 23 MUST ALL be visible!
+    const projOut = makeProjector(0, count - 1);
+    const zoomedOut = buildViewportScreenBubbles(
+      res.bubbles,
+      res.resolvedMode,
+      res.dataTier,
+      settings,
+      1200,
+      500,
+      projOut.timeToX,
+      projOut.priceToY,
+      stability,
+    );
+    expect(zoomedOut.some((b) => b.record.barIndex >= 1020 && b.record.barIndex <= 1025)).toBe(true);
+    expect(zoomedOut.some((b) => b.record.barIndex === 1090)).toBe(true);
+    expect(zoomedOut.some((b) => b.record.barIndex === 1380 || b.record.barIndex === 1400)).toBe(true);
+    expect(zoomedOut.some((b) => b.record.barIndex === 1540)).toBe(true);
+
+    // View B (Zoomed IN: bars 850..1599): BOTH peak AND Dec 10 bottom MUST remain visible (zero disappearing!)
+    const projIn = makeProjector(850, count - 1);
+    const zoomedInFirst = buildViewportScreenBubbles(
+      res.bubbles,
+      res.resolvedMode,
+      res.dataTier,
+      settings,
+      1200,
+      500,
+      projIn.timeToX,
+      projIn.priceToY,
+      stability,
+    );
+    expect(zoomedInFirst.some((b) => b.record.barIndex >= 1020 && b.record.barIndex <= 1025)).toBe(true);
+    expect(zoomedInFirst.some((b) => b.record.barIndex === 1090)).toBe(true);
+    expect(zoomedInFirst.some((b) => b.record.barIndex === 1130)).toBe(true);
+    expect(zoomedInFirst.some((b) => b.record.barIndex === 1540)).toBe(true);
+
+    // Path-independence check: zoom tightly onto the peak alone (bars 990..1050), then return to View B (850..1599)
+    const projPeakOnly = makeProjector(990, 1050);
+    buildViewportScreenBubbles(
+      res.bubbles,
+      res.resolvedMode,
+      res.dataTier,
+      settings,
+      1200,
+      500,
+      projPeakOnly.timeToX,
+      projPeakOnly.priceToY,
+      stability,
+    );
+    const zoomedInAfterPan = buildViewportScreenBubbles(
+      res.bubbles,
+      res.resolvedMode,
+      res.dataTier,
+      settings,
+      1200,
+      500,
+      projIn.timeToX,
+      projIn.priceToY,
+      stability,
+    );
+    // Exact same dominant bubble IDs must render on View B regardless of pan/zoom history!
+    expect(zoomedInAfterPan.map((b) => b.record.id).sort()).toEqual(
+      zoomedInFirst.map((b) => b.record.id).sort(),
+    );
+  });
 });

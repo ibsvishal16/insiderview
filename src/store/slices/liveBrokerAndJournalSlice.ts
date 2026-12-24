@@ -40,6 +40,7 @@ import {
   capPaperOrders,
   persistJournalEntriesSafely,
   capPaperTradeHistory,
+  resolveDesktopPaperAccountId,
   persistPaperTrading,
   PAPER_BUYSELL_WIDGET_STORAGE_KEY,
   PAPER_HISTORICAL_LEVELS_STORAGE_KEY,
@@ -500,8 +501,8 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
     const state: AppState = get();
     const acct: ConnectedTradingAccount = state.connectedTradingAccount;
 
-    // Prop-Firm Risk Manager Pre-Trade Guard
-    if (state.riskManagerConfig.enabled) {
+    // Prop-Firm Risk Manager Pre-Trade Guard (strictly skipped during Bar Replay)
+    if (!state.isReplayActive && state.riskManagerConfig.enabled) {
       const todayUtc = getUtcTradingDayKey();
       const dayRiskState =
         state.riskManagerState.tradingDayUtc === todayUtc
@@ -509,7 +510,9 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
           : createInitialRiskManagerState();
       const acctCurr = state.paperAccount.currency || 'USD';
       const openUnreal = sumPositionsUnrealizedInAccountCurrency(
-        state.paperPositions,
+        state.paperPositions.filter(
+          (p) => !p.isReplay && resolveDesktopPaperAccountId(p) === state.activePaperAccountId,
+        ),
         acctCurr,
         state.tickerSnapshots,
       );
@@ -525,15 +528,31 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
             reason: check.reason,
             lockedAtMs: nowMs,
           };
-          if (check.shouldAutoFlatten && state.paperPositions.length > 0) {
-            let nextBalance = state.paperAccount.balance;
+          const liveOpenPositions = state.paperPositions.filter((fp) => !fp.isReplay);
+          if (check.shouldAutoFlatten && liveOpenPositions.length > 0) {
+            const nextAccountsById = { ...state.paperAccountsById };
             let flattenedPnlAcct = 0;
             let streak = lockedState.consecutiveLosses;
             const flatHistory: PaperTradeRecord[] = [];
-            for (const fp of state.paperPositions) {
-              const posCurr = fp.currency ?? acctCurr;
+            const flattenedIds = new Set<string>();
+            for (const fp of liveOpenPositions) {
+              flattenedIds.add(fp.id);
+              const fpAcctId = resolveDesktopPaperAccountId({
+                accountId: fp.accountId,
+                instrumentId: fp.instrumentId,
+                symbol: fp.symbol,
+                currency: fp.currency,
+                exchange: fp.exchange,
+              });
+              const fpBaseAcct = nextAccountsById[fpAcctId] ?? state.paperAccount;
+              const fpAcctCurr = fpBaseAcct.currency || acctCurr;
+              const posCurr = fp.currency ?? fpAcctCurr;
+              const pnlOwn = convertAmountToAccountCurrency(fp.unrealizedPnl, posCurr, fpAcctCurr, state.tickerSnapshots);
               const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, posCurr, acctCurr, state.tickerSnapshots);
-              nextBalance += pnlAcct;
+              nextAccountsById[fpAcctId] = {
+                ...fpBaseAcct,
+                balance: fpBaseAcct.balance + pnlOwn,
+              };
               flattenedPnlAcct += pnlAcct;
               streak = pnlAcct < 0 ? streak + 1 : 0;
               flatHistory.push({
@@ -550,35 +569,54 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
                 realizedPnlPercent: fp.unrealizedPnlPercent,
                 reason: 'STOP_LOSS',
                 multiplier: fp.multiplier ?? 1,
-                isReplay: fp.isReplay ?? state.isReplayActive,
+                isReplay: false,
                 currency: posCurr,
                 exchange: fp.exchange,
                 feesPaid: fp.feesPaid ?? 0,
+                accountId: fpAcctId,
               });
               smartDomAtmRuntimeMap.delete(fp.id);
             }
+            const keptPositions = state.paperPositions.filter((fp) => !flattenedIds.has(fp.id));
             const cancelledOrders = capPaperOrders(
               state.paperOrders.map((o) =>
-                o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o,
+                o.status === 'OPEN' && !o.isReplay ? { ...o, status: 'CANCELLED' as const } : o,
               ),
             );
             const nextHistory = capPaperTradeHistory([...flatHistory, ...state.paperTradeHistory]);
-            const nextAccount: PaperAccount = {
-              ...state.paperAccount,
-              balance: nextBalance,
-              equity: nextBalance,
-            };
+            for (const accId of Object.keys(nextAccountsById) as Array<keyof typeof nextAccountsById>) {
+              const a = nextAccountsById[accId];
+              if (!a) continue;
+              const remUnreal = sumPositionsUnrealizedInAccountCurrency(
+                keptPositions.filter((p) => resolveDesktopPaperAccountId(p) === accId),
+                a.currency || acctCurr,
+                state.tickerSnapshots,
+              );
+              nextAccountsById[accId] = { ...a, equity: a.balance + remUnreal };
+            }
+            const nextAccount: PaperAccount =
+              nextAccountsById[state.activePaperAccountId] ?? state.paperAccount;
             lockedState = {
               ...lockedState,
               dailyRealizedPnl: Number((lockedState.dailyRealizedPnl + flattenedPnlAcct).toFixed(2)),
               dailyTradeCount: lockedState.dailyTradeCount + flatHistory.length,
               consecutiveLosses: streak,
             };
-            persistPaperTrading(nextAccount, [], cancelledOrders, nextHistory);
+            persistPaperTrading(
+              nextAccount,
+              keptPositions,
+              cancelledOrders,
+              nextHistory,
+              state.activePaperAccountId,
+              nextAccountsById,
+              nowMs,
+            );
             set({
-              paperPositions: [],
+              paperPositions: keptPositions,
               paperOrders: cancelledOrders,
               paperTradeHistory: nextHistory,
+              paperAccountsById: nextAccountsById,
+              paperAccountsUpdatedAtMs: nowMs,
               paperAccount: nextAccount,
               riskManagerState: lockedState,
             });

@@ -601,6 +601,31 @@ export function snapPointToNearestOhlc(
   return { price: snappedPrice, timeSec: snappedTimeSec, snapped: true };
 }
 
+export function isDrawingVisibleAtReplayCutoff(
+  drawing: Pick<ChartDrawingObject, 'tool' | 'points'>,
+  replayCutoffMs: number | null,
+): boolean {
+  if (replayCutoffMs === null || !Number.isFinite(replayCutoffMs)) {
+    return true;
+  }
+  const pts = drawing.points;
+  if (!Array.isArray(pts) || pts.length === 0) {
+    return true;
+  }
+  let earliestMs = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < pts.length; i += 1) {
+    const tSec = pts[i]?.timeSec;
+    if (typeof tSec === 'number' && Number.isFinite(tSec) && tSec > 0) {
+      const tMs = tSec > 1e11 ? tSec : tSec * 1000;
+      if (tMs < earliestMs) earliestMs = tMs;
+    }
+  }
+  if (!Number.isFinite(earliestMs)) {
+    return true;
+  }
+  return earliestMs <= replayCutoffMs;
+}
+
 export function snapPriceToNearestOhlc(
   rawPrice: number,
   timeSec: number,

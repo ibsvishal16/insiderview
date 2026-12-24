@@ -35,7 +35,7 @@ import type {
 export const WATCHLIST_MIN_WIDTH = 190;
 export const WATCHLIST_MAX_WIDTH = 720;
 export const WATCHLIST_DEFAULT_WIDTH = 310;
-export const WATCHLIST_COLLAPSED_WIDTH = 44;
+export const WATCHLIST_COLLAPSED_WIDTH = 38;
 
 export const LEFT_PANEL_MIN_WIDTH = 185;
 export const LEFT_PANEL_MAX_WIDTH = 360;
@@ -180,6 +180,16 @@ export function loadInitialChartTabs(): { chartTabs: ChartTabItem[]; activeTabId
             (t) => t && typeof t === 'object' && typeof t.id === 'string' && typeof t.symbol === 'string',
           )
           .map((t) => {
+            // Auto-heal any legacy special workspace tabs whose title/symbol was previously overwritten
+            if (t.tabType === 'cot') {
+              return { ...t, title: 'COT Report', instrumentId: 'COT', symbol: 'COT', timeframe: '1W' as Timeframe };
+            }
+            if (t.tabType === 'calendar') {
+              return { ...t, title: 'Economic Calendar', instrumentId: 'CALENDAR', symbol: 'CALENDAR', timeframe: '1D' as Timeframe };
+            }
+            if (t.tabType === 'journal') {
+              return { ...t, title: 'Trading Journal', instrumentId: 'JOURNAL', symbol: 'JOURNAL', timeframe: '1D' as Timeframe };
+            }
             const migratedChartType =
               (t.chartType as string) === 'footprint-inner' ? ('footprint' as ChartType) : t.chartType;
             const rawInst = typeof t.instrumentId === 'string' ? t.instrumentId : '';

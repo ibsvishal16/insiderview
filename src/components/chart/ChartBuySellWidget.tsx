@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, Eye, EyeOff, Lock, ShieldCheck, Sliders } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
 import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
@@ -65,6 +66,37 @@ const ChartBuySellWidgetComponent: React.FC = () => {
   const [isQtyPopoverOpen, setIsQtyPopoverOpen] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [routeNotice, setRouteNotice] = useState<string | null>(null);
+  const [inlineTradeSlot, setInlineTradeSlot] = useState<HTMLElement | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useLayoutEffect(() => {
+    if (isPaperBuySellWidgetOpen || typeof document === 'undefined') {
+      setInlineTradeSlot(null);
+      return;
+    }
+    const syncSlot = () => {
+      const el = document.getElementById('ohlc-inline-trade-slot');
+      setInlineTradeSlot((prev) => (prev === el ? prev : el));
+    };
+    syncSlot();
+    const raf =
+      typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame(syncSlot)
+        : 0;
+    return () => {
+      if (raf && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(raf);
+      }
+    };
+  }, [isPaperBuySellWidgetOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const isLiveAccount =
     connectedTradingAccount === 'FYERS' ||
@@ -72,8 +104,12 @@ const ChartBuySellWidgetComponent: React.FC = () => {
     connectedTradingAccount === 'COINDCX';
 
   const flashNotice = (msg: string) => {
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current);
+    }
     setRouteNotice(msg);
-    window.setTimeout(() => {
+    noticeTimerRef.current = setTimeout(() => {
+      noticeTimerRef.current = null;
       setRouteNotice((prev) => (prev === msg ? null : prev));
     }, 3000);
   };
@@ -100,7 +136,7 @@ const ChartBuySellWidgetComponent: React.FC = () => {
   const currentQty = Math.max(spec.minStep, parseFloat(qtyInput) || paperDefaultQty || spec.defaultQty);
 
   const submitV2OrLegacy = (side: 'BUY' | 'SELL', entryRef: number) => {
-    if (v2Bridge.isActive() && v2Bridge.client) {
+    if (!isReplayActive && v2Bridge.isActive() && v2Bridge.client) {
       const store = useAppStore.getState();
       v2Bridge.client.tradingStore.setRequireConfirmation(store.oneClickRequireConfirmation);
       void v2Bridge.client.tradingStore
@@ -159,6 +195,39 @@ const ChartBuySellWidgetComponent: React.FC = () => {
   }
 
   if (!isPaperBuySellWidgetOpen) {
+    if (inlineTradeSlot) {
+      return createPortal(
+        <button
+          type="button"
+          className="paper-widget-toggle-btn"
+          data-testid="paper-widget-toggle-btn"
+          title="Show Instant Paper Buy/Sell Buttons"
+          onClick={(e) => {
+            e.stopPropagation();
+            togglePaperBuySellWidget();
+          }}
+          style={{
+            background: 'var(--bg-glass)',
+            border: '1px solid var(--border-subtle)',
+            borderRadius: '5px',
+            color: 'var(--text-primary)',
+            padding: '1px 7px',
+            height: '19px',
+            fontSize: '10.5px',
+            fontWeight: 600,
+            cursor: 'pointer',
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 4,
+            lineHeight: 1,
+          }}
+        >
+          <Eye size={11} color="var(--text-secondary)" />
+          <span>Trade</span>
+        </button>,
+        inlineTradeSlot,
+      );
+    }
     return (
       <button
         type="button"

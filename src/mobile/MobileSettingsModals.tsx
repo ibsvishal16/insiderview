@@ -1541,11 +1541,16 @@ export const MobileCandleSettingsModal: React.FC<{
             },
             {
               label: 'Period Separators & Key Levels (DO/WO/MO)',
-              checked: Boolean(settings.showPeriodSeparators || settings.periodSeparatorAutoMode),
+              checked: Boolean(
+                settings.showPeriodSeparators ||
+                  settings.showDayBreak ||
+                  settings.showWeekBreak ||
+                  settings.showMonthBreak,
+              ),
               onToggle: (v: boolean) =>
                 onChange(
                   v
-                    ? { showPeriodSeparators: true, periodSeparatorAutoMode: true }
+                    ? { showPeriodSeparators: true, periodSeparatorAutoMode: false }
                     : {
                         showPeriodSeparators: false,
                         periodSeparatorAutoMode: false,

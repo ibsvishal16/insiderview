@@ -109,6 +109,19 @@ export const PythonStudioModal: React.FC<{
     };
   }, []);
 
+  // Cancel in-flight runs and clear stale backtest results when switching instrument or timeframe
+  const prevRunContextRef = useRef<string>(`${selectedInstrumentId}::${activeTimeframe}`);
+  useEffect(() => {
+    const ctxKey = `${selectedInstrumentId}::${activeTimeframe}`;
+    if (prevRunContextRef.current === ctxKey) return;
+    prevRunContextRef.current = ctxKey;
+    runSeqRef.current += 1;
+    runAbortRef.current?.abort();
+    runAbortRef.current = null;
+    setIsRunning(false);
+    setRunResult(null);
+  }, [selectedInstrumentId, activeTimeframe]);
+
   const getFreshChartCandles = useCallback((): CanonicalCandle[] => {
     const st = useAppStore.getState();
     const targetId = st.selectedInstrumentId || st.selectedSymbol;
@@ -372,13 +385,27 @@ export const PythonStudioModal: React.FC<{
           (lookbackDays !== undefined && effectiveEndMs !== undefined
             ? effectiveEndMs - lookbackDays * 86_400_000
             : undefined);
+        const tfBarMsMap: Record<string, number> = {
+          '1m': 60_000,
+          '5m': 300_000,
+          '15m': 900_000,
+          '30m': 1_800_000,
+          '1h': 3_600_000,
+        };
+        const barMs = tfBarMsMap[String(runTf).toLowerCase()] ?? 3_600_000;
+        const dynamicRangeLimit =
+          effectiveStartMs !== undefined && effectiveEndMs !== undefined && effectiveEndMs > effectiveStartMs
+            ? Math.max(50, Math.min(20_000, Math.ceil((effectiveEndMs - effectiveStartMs) / barMs) + 20))
+            : 2000;
         const v2Res = await v2Bridge.client.backtestClient.runBacktest(
           {
             instrument_id: instId,
             timeframe: tf,
             code,
             initial_capital: cap,
-            limit: useChartCandles ? Math.max(50, freshCandles.length) : 1000,
+            fee_bps: fee,
+            slippage_bps: slip,
+            limit: useChartCandles ? Math.max(50, freshCandles.length) : dynamicRangeLimit,
             ...(effectiveStartMs !== undefined ? { start_time: new Date(effectiveStartMs).toISOString() } : {}),
             ...(effectiveEndMs !== undefined ? { end_time: new Date(effectiveEndMs).toISOString() } : {}),
           },
@@ -389,12 +416,15 @@ export const PythonStudioModal: React.FC<{
         if (stNow.selectedInstrumentId !== runInstId || stNow.activeTimeframe !== runTf) return;
 
         let peakEq = Math.max(1e-6, v2Res.metrics.initial_capital);
+        let maxDdAbs = 0;
         const mappedEquityCurve = v2Res.equity_curve.map((pt) => {
           if (pt.equity > peakEq) peakEq = pt.equity;
-          const dd = peakEq > 0 ? ((peakEq - pt.equity) / peakEq) * 100 : 0;
+          const ddAbs = Math.max(0, peakEq - pt.equity);
+          if (ddAbs > maxDdAbs) maxDdAbs = ddAbs;
+          const dd = peakEq > 0 ? (ddAbs / peakEq) * 100 : 0;
           return {
             timeSec: Math.floor(pt.timestamp_ms / 1000),
-            equity: pt.equity,
+            equity: Number(pt.equity.toFixed(2)),
             drawdownPct: Number(dd.toFixed(2)),
           };
         });
@@ -410,14 +440,31 @@ export const PythonStudioModal: React.FC<{
         let winCount = 0;
         let lossCount = 0;
         for (const tr of v2Res.trades) {
-          if (tr.pnl >= 0) {
+          if (tr.pnl > 0) {
             grossProfit += tr.pnl;
             winCount += 1;
-          } else {
-            grossLoss += tr.pnl;
+          } else if (tr.pnl < 0) {
+            grossLoss += Math.abs(tr.pnl);
             lossCount += 1;
           }
         }
+        const hasTradesArr = v2Res.trades.length > 0;
+        const resolvedWins = hasTradesArr
+          ? winCount
+          : Math.round((v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades);
+        const resolvedLosses = hasTradesArr
+          ? lossCount
+          : Math.max(0, v2Res.metrics.total_trades - resolvedWins);
+        const resolvedPf =
+          v2Res.metrics.profit_factor !== null && Number.isFinite(v2Res.metrics.profit_factor)
+            ? Number(v2Res.metrics.profit_factor.toFixed(2))
+            : grossProfit > 0 && grossLoss === 0
+              ? 99.9
+              : 0;
+        const resolvedMaxDd =
+          mappedEquityCurve.length > 0
+            ? Number(maxDdAbs.toFixed(2))
+            : Number(((v2Res.metrics.initial_capital * v2Res.metrics.max_drawdown_pct) / 100).toFixed(2));
         const mappedRes: PythonScriptRunResponse = {
           ok: true,
           symbol: runSymbol,
@@ -429,34 +476,29 @@ export const PythonStudioModal: React.FC<{
           logs: [`Sandbox backtest completed (${v2Res.candles_count} bars)`],
           backtest: {
             metrics: {
-              initialCapital: v2Res.metrics.initial_capital,
-              finalEquity: v2Res.metrics.final_equity,
-              netProfit: v2Res.metrics.net_pnl,
+              initialCapital: Number(v2Res.metrics.initial_capital.toFixed(2)),
+              finalEquity: Number(v2Res.metrics.final_equity.toFixed(2)),
+              netProfit: Number(v2Res.metrics.net_pnl.toFixed(2)),
               netProfitPct:
                 v2Res.metrics.initial_capital > 0
-                  ? (v2Res.metrics.net_pnl / v2Res.metrics.initial_capital) * 100
+                  ? Number(((v2Res.metrics.net_pnl / v2Res.metrics.initial_capital) * 100).toFixed(2))
                   : 0,
               totalTrades: v2Res.metrics.total_trades,
-              winningTrades: winCount || Math.round((v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades),
-              losingTrades: lossCount || Math.max(
-                0,
-                v2Res.metrics.total_trades -
-                  Math.round((v2Res.metrics.win_rate_pct / 100) * v2Res.metrics.total_trades),
-              ),
-              winRatePct: v2Res.metrics.win_rate_pct,
-              profitFactor: v2Res.metrics.profit_factor ?? 0,
+              winningTrades: resolvedWins,
+              losingTrades: resolvedLosses,
+              winRatePct: Number(v2Res.metrics.win_rate_pct.toFixed(2)),
+              profitFactor: resolvedPf,
               expectancy:
                 v2Res.metrics.total_trades > 0
-                  ? v2Res.metrics.net_pnl / v2Res.metrics.total_trades
+                  ? Number((v2Res.metrics.net_pnl / v2Res.metrics.total_trades).toFixed(2))
                   : 0,
               grossProfit: Number(grossProfit.toFixed(2)),
               grossLoss: Number(grossLoss.toFixed(2)),
-              maxDrawdown:
-                (v2Res.metrics.initial_capital * v2Res.metrics.max_drawdown_pct) / 100,
-              maxDrawdownPct: v2Res.metrics.max_drawdown_pct,
-              sharpeRatio: v2Res.metrics.sharpe_ratio,
-              avgWin: winCount > 0 ? Number((grossProfit / winCount).toFixed(2)) : 0,
-              avgLoss: lossCount > 0 ? Number((grossLoss / lossCount).toFixed(2)) : 0,
+              maxDrawdown: resolvedMaxDd,
+              maxDrawdownPct: Number(v2Res.metrics.max_drawdown_pct.toFixed(2)),
+              sharpeRatio: Number(v2Res.metrics.sharpe_ratio.toFixed(2)),
+              avgWin: resolvedWins > 0 ? Number((grossProfit / resolvedWins).toFixed(2)) : 0,
+              avgLoss: resolvedLosses > 0 ? Number((-grossLoss / resolvedLosses).toFixed(2)) : 0,
               avgHoldBars: 0,
             },
             equityCurve: mappedEquityCurve,
@@ -468,12 +510,16 @@ export const PythonStudioModal: React.FC<{
               entryPrice: tr.entry_price,
               exitPrice: tr.exit_price,
               qty: tr.lot_size,
-              pnl: tr.pnl,
+              pnl: Number(tr.pnl.toFixed(2)),
               pnlPct:
                 tr.entry_price > 0
-                  ? ((tr.exit_price - tr.entry_price) / tr.entry_price) *
-                    100 *
-                    (tr.side === 'BUY' ? 1 : -1)
+                  ? Number(
+                      (
+                        ((tr.exit_price - tr.entry_price) / tr.entry_price) *
+                        100 *
+                        (tr.side === 'BUY' ? 1 : -1)
+                      ).toFixed(2),
+                    )
                   : 0,
               exitReason: tr.reason,
               barsHeld: 1,
@@ -483,7 +529,13 @@ export const PythonStudioModal: React.FC<{
         };
         setRunResult(mappedRes);
         const saved = await persistCompiledOrSavedScript(false);
-        if (plotOnChart && useAppStore.getState().selectedInstrumentId === runInstId) {
+        if (seq !== runSeqRef.current || ac.signal.aborted) return;
+        const stPostSave = useAppStore.getState();
+        if (
+          plotOnChart &&
+          stPostSave.selectedInstrumentId === runInstId &&
+          stPostSave.activeTimeframe === runTf
+        ) {
           setActivePythonOverlay(saved.id, saved.name, [], mappedRes.markers);
         }
         setStatusMsg(`Compiled & added to My Strategy`);
@@ -512,6 +564,7 @@ export const PythonStudioModal: React.FC<{
         initialCapital: cap,
         feeBps: fee,
         slippageBps: slip,
+        signal: ac.signal,
         ...(lookbackDays !== undefined ? { lookbackDays } : {}),
         ...(startTimeMs !== undefined ? { startTimeMs } : {}),
         ...(endTimeMs !== undefined ? { endTimeMs } : {}),
@@ -534,9 +587,15 @@ export const PythonStudioModal: React.FC<{
       setRunResult(normalizedRes);
       if (normalizedRes.ok) {
         const saved = await persistCompiledOrSavedScript(false);
+        if (seq !== runSeqRef.current || ac.signal.aborted) return;
         const targetSection = saved.mode === 'backtest' ? 'My Strategy' : 'My Indicator';
         setStatusMsg(`Compiled & added to ${targetSection}`);
-        if (plotOnChart && useAppStore.getState().selectedInstrumentId === runInstId) {
+        const stPostLocalSave = useAppStore.getState();
+        if (
+          plotOnChart &&
+          stPostLocalSave.selectedInstrumentId === runInstId &&
+          stPostLocalSave.activeTimeframe === runTf
+        ) {
           setActivePythonOverlay(saved.id, saved.name, normalizedRes.plots, normalizedRes.markers);
         }
         setResultTab(normalizedRes.backtest ? 'summary' : 'logs');
@@ -587,17 +646,21 @@ export const PythonStudioModal: React.FC<{
   };
 
   const equitySvgData = useMemo(() => {
-    const rawCurve = runResult?.backtest?.equityCurve ?? [];
+    const rawCurve = (runResult?.backtest?.equityCurve ?? []).filter(
+      (pt) => pt && Number.isFinite(pt.equity) && Number.isFinite(pt.drawdownPct),
+    );
     if (rawCurve.length < 2) return null;
-    // Downsample large curves (up to 35k bars) to <= 600 SVG vertices preserving min/max extrema per bucket
-    let curve = rawCurve;
-    if (rawCurve.length > 600) {
+    // Downsample large curves (up to 35k bars) to <= 600 SVG vertices preserving min/max extrema
+    // and exact original index positions so X-axis proportions remain accurate.
+    const totalLen = rawCurve.length;
+    let sampled: Array<{ idx: number; pt: (typeof rawCurve)[number] }>;
+    if (totalLen > 600) {
       const buckets = 300;
-      const bucketSize = rawCurve.length / buckets;
-      const sampled: typeof rawCurve = [rawCurve[0]];
+      const bucketSize = totalLen / buckets;
+      sampled = [{ idx: 0, pt: rawCurve[0] }];
       for (let b = 0; b < buckets; b += 1) {
         const s = Math.max(1, Math.floor(b * bucketSize));
-        const e = Math.min(rawCurve.length - 1, Math.floor((b + 1) * bucketSize));
+        const e = Math.min(totalLen - 1, Math.floor((b + 1) * bucketSize));
         if (s >= e) continue;
         let minIdx = s;
         let maxIdx = s;
@@ -606,41 +669,46 @@ export const PythonStudioModal: React.FC<{
           if (rawCurve[i].equity > rawCurve[maxIdx].equity) maxIdx = i;
         }
         if (minIdx <= maxIdx) {
-          sampled.push(rawCurve[minIdx]);
-          if (maxIdx !== minIdx) sampled.push(rawCurve[maxIdx]);
+          sampled.push({ idx: minIdx, pt: rawCurve[minIdx] });
+          if (maxIdx !== minIdx) sampled.push({ idx: maxIdx, pt: rawCurve[maxIdx] });
         } else {
-          sampled.push(rawCurve[maxIdx], rawCurve[minIdx]);
+          sampled.push({ idx: maxIdx, pt: rawCurve[maxIdx] }, { idx: minIdx, pt: rawCurve[minIdx] });
         }
       }
-      sampled.push(rawCurve[rawCurve.length - 1]);
-      curve = sampled;
+      sampled.push({ idx: totalLen - 1, pt: rawCurve[totalLen - 1] });
+    } else {
+      sampled = rawCurve.map((pt, idx) => ({ idx, pt }));
     }
     const width = 540;
     const height = 128;
     let minEq = Infinity;
     let maxEq = -Infinity;
-    for (const pt of curve) {
+    for (const { pt } of sampled) {
       if (pt.equity < minEq) minEq = pt.equity;
       if (pt.equity > maxEq) maxEq = pt.equity;
     }
+    if (!Number.isFinite(minEq) || !Number.isFinite(maxEq)) return null;
     const span = Math.max(1e-6, maxEq - minEq);
-    const coords = curve.map((pt, idx) => {
-      const x = (idx / Math.max(1, curve.length - 1)) * (width - 16) + 8;
+    const maxIdxDenom = Math.max(1, totalLen - 1);
+    const coords = sampled.map(({ idx, pt }) => {
+      const x = (idx / maxIdxDenom) * (width - 16) + 8;
       const y = height - 12 - ((pt.equity - minEq) / span) * (height - 24);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
-    const initCap = runResult?.backtest?.metrics.initialCapital ?? curve[0].equity;
+    const rawInitCap = runResult?.backtest?.metrics.initialCapital;
+    const initCap = Number.isFinite(rawInitCap) ? rawInitCap! : sampled[0].pt.equity;
     const baseY =
       height - 12 - ((Math.max(minEq, Math.min(maxEq, initCap)) - minEq) / span) * (height - 24);
     const isProfit = (runResult?.backtest?.metrics.netProfit ?? 0) >= 0;
     const ddHeight = 76;
     let maxDdPct = 1;
-    for (const pt of curve) {
-      if (pt.drawdownPct > maxDdPct) maxDdPct = pt.drawdownPct;
+    for (const { pt } of sampled) {
+      const ddVal = Math.max(0, pt.drawdownPct);
+      if (ddVal > maxDdPct) maxDdPct = ddVal;
     }
-    const ddCoords = curve.map((pt, idx) => {
-      const x = (idx / Math.max(1, curve.length - 1)) * (width - 16) + 8;
-      const y = 8 + (pt.drawdownPct / maxDdPct) * (ddHeight - 16);
+    const ddCoords = sampled.map(({ idx, pt }) => {
+      const x = (idx / maxIdxDenom) * (width - 16) + 8;
+      const y = 8 + (Math.max(0, pt.drawdownPct) / maxDdPct) * (ddHeight - 16);
       return `${x.toFixed(1)},${y.toFixed(1)}`;
     });
     const ddAreaPath = `M 8,8 L ${ddCoords.join(' L ')} L ${(width - 8).toFixed(1)},8 Z`;
@@ -664,6 +732,11 @@ export const PythonStudioModal: React.FC<{
       const s = String(val ?? '');
       return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
+    const safeIso = (sec: number): string => {
+      if (!Number.isFinite(sec)) return '';
+      const d = new Date(sec * 1000);
+      return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+    };
     const headers = [
       'ID',
       'Side',
@@ -681,8 +754,8 @@ export const PythonStudioModal: React.FC<{
       [
         t.id,
         t.side,
-        new Date(t.entryTimeSec * 1000).toISOString(),
-        new Date(t.exitTimeSec * 1000).toISOString(),
+        safeIso(t.entryTimeSec),
+        safeIso(t.exitTimeSec),
         t.entryPrice,
         t.exitPrice,
         t.qty,

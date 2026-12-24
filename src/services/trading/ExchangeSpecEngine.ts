@@ -46,8 +46,8 @@ export const INDIAN_INDEX_LOT_SIZES: Record<string, number> = {
   FINNIFTY: 65,
   MIDCPNIFTY: 120,
   NIFTYNXT50: 25,
-  SENSEX: 10,
-  BANKEX: 15,
+  SENSEX: 20,
+  BANKEX: 30,
 };
 
 export const INDIAN_FO_EQUITY_LOT_SIZES: Record<string, number> = {
@@ -225,15 +225,23 @@ export function getExchangeSpecification(
       }
     }
 
-    // Check MCX Commodities
-    for (const [comm, lotSize] of Object.entries(MCX_COMMODITY_LOT_SIZES)) {
-      if (sym.includes(comm)) {
-        contractMultiplier = lotSize;
-        unitLabel = 'Lots';
-        defaultQty = 1;
-        minStep = 1;
-        presets = [1, 2, 5, 10];
-        break;
+    // Check MCX Commodities (longest keys first so SILVERMIC/SILVERM/GOLDM/CRUDEOILM match before base names,
+    // and require derivatives/MCX context so cash equity ETFs like GOLDBEES/SILVERBEES keep 1-share multiplier)
+    const isMcxOrCommodityDeriv =
+      isIndianDerivatives ||
+      rawSym.startsWith('MCX:') ||
+      rawId.startsWith('MCX:') ||
+      sym.startsWith('MCX_');
+    if (contractMultiplier === 1 && isMcxOrCommodityDeriv) {
+      for (const [comm, lotSize] of Object.entries(MCX_COMMODITY_LOT_SIZES).sort((a, b) => b[0].length - a[0].length)) {
+        if (sym.includes(comm)) {
+          contractMultiplier = lotSize;
+          unitLabel = 'Lots';
+          defaultQty = 1;
+          minStep = 1;
+          presets = [1, 2, 5, 10];
+          break;
+        }
       }
     }
 

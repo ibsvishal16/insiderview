@@ -139,7 +139,12 @@ export const IndicatorTemplatesModal: React.FC<IndicatorTemplatesModalProps> = (
       );
     }
     if (chartSettings.eventsShowEconomic) chips.push('Economic News');
-    if (chartSettings.showPeriodSeparators || chartSettings.periodSeparatorAutoMode) {
+    if (
+      chartSettings.showPeriodSeparators ||
+      chartSettings.showDayBreak ||
+      chartSettings.showWeekBreak ||
+      chartSettings.showMonthBreak
+    ) {
       chips.push('Period Separators');
     }
     if (chartSettings.showTradingSessions) chips.push('Trading Sessions');

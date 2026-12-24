@@ -5,12 +5,15 @@ import {
   BarChart2,
   Check,
   ChevronDown,
+  Clock,
   CloudUpload,
   Columns,
+  Crosshair,
   FolderOpen,
   GitCompareArrows,
   Grid2X2,
   LayoutTemplate,
+  Link2,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -244,6 +247,8 @@ export const TopToolbar: React.FC = () => {
 
   const multiChartLayout = useAppStore((s) => s.multiChartLayout);
   const setMultiChartLayout = useAppStore((s) => s.setMultiChartLayout);
+  const multiChartSync = useAppStore((s) => s.multiChartSync);
+  const setMultiChartSync = useAppStore((s) => s.setMultiChartSync);
 
   const instruments = useAppStore((s) => s.instruments);
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
@@ -1766,6 +1771,18 @@ export const TopToolbar: React.FC = () => {
             <Columns size={16} />
           ) : multiChartLayout === '2v' ? (
             <Rows size={16} />
+          ) : multiChartLayout === '3l' ? (
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round">
+              <rect x="2" y="2" width="12" height="12" rx="1.5" />
+              <line x1="8.5" y1="2" x2="8.5" y2="14" />
+              <line x1="8.5" y1="8" x2="14" y2="8" />
+            </svg>
+          ) : multiChartLayout === '3c' ? (
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round">
+              <rect x="2" y="2" width="12" height="12" rx="1.5" />
+              <line x1="6" y1="2" x2="6" y2="14" />
+              <line x1="10" y1="2" x2="10" y2="14" />
+            </svg>
           ) : multiChartLayout === '4x' ? (
             <Grid2X2 size={16} />
           ) : (
@@ -1810,6 +1827,26 @@ export const TopToolbar: React.FC = () => {
                     } as React.CSSProperties,
                   },
                   {
+                    id: '3l',
+                    label: '3 Split (1+2)',
+                    paneCount: 3,
+                    previewStyle: {
+                      display: 'grid',
+                      gridTemplateColumns: '1.25fr 1fr',
+                      gridTemplateRows: '1fr 1fr',
+                      gap: '2px',
+                    } as React.CSSProperties,
+                  },
+                  {
+                    id: '3c',
+                    label: '3 Columns',
+                    paneCount: 3,
+                    previewStyle: {
+                      display: 'flex',
+                      gap: '2px',
+                    } as React.CSSProperties,
+                  },
+                  {
                     id: '4x',
                     label: '4 Grid (2x2)',
                     paneCount: 4,
@@ -1845,7 +1882,13 @@ export const TopToolbar: React.FC = () => {
                           <div
                             key={idx}
                             className="multichart-layout-pane"
-                            style={opt.paneCount === 2 ? { flex: 1, borderRadius: '1px' } : { borderRadius: '1px' }}
+                            style={
+                              opt.id === '3l' && idx === 0
+                                ? { gridRow: '1 / span 2', borderRadius: '1px' }
+                                : opt.id === '2h' || opt.id === '2v' || opt.id === '3c'
+                                  ? { flex: 1, borderRadius: '1px' }
+                                  : { borderRadius: '1px' }
+                            }
                           />
                         ))}
                       </div>
@@ -1854,6 +1897,107 @@ export const TopToolbar: React.FC = () => {
                   </button>
                 );
               })}
+            </div>
+
+            <div
+              style={{
+                borderTop: '1px solid var(--border-subtle)',
+                marginTop: 6,
+                padding: '6px 10px 4px',
+              }}
+            >
+              <div
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  letterSpacing: '0.04em',
+                  textTransform: 'uppercase',
+                  color: 'var(--text-muted)',
+                  marginBottom: 6,
+                }}
+              >
+                Sync in Layout
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  data-testid="multichart-sync-crosshair"
+                  onClick={() => setMultiChartSync({ crosshair: !multiChartSync.crosshair })}
+                  title="Mirror crosshair timestamp & price across all split charts"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '3px 7px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: multiChartSync.crosshair
+                      ? '1px solid rgba(56, 189, 248, 0.5)'
+                      : '1px solid var(--border-subtle)',
+                    background: multiChartSync.crosshair
+                      ? 'rgba(56, 189, 248, 0.16)'
+                      : 'transparent',
+                    color: multiChartSync.crosshair ? '#38BDF8' : 'var(--text-secondary)',
+                  }}
+                >
+                  <Crosshair size={11} />
+                  <span>Crosshair</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="multichart-sync-symbol"
+                  onClick={() => setMultiChartSync({ symbol: !multiChartSync.symbol })}
+                  title="Sync symbol across all split charts"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '3px 7px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: multiChartSync.symbol
+                      ? '1px solid rgba(56, 189, 248, 0.5)'
+                      : '1px solid var(--border-subtle)',
+                    background: multiChartSync.symbol
+                      ? 'rgba(56, 189, 248, 0.16)'
+                      : 'transparent',
+                    color: multiChartSync.symbol ? '#38BDF8' : 'var(--text-secondary)',
+                  }}
+                >
+                  <Link2 size={11} />
+                  <span>Symbol</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="multichart-sync-timeframe"
+                  onClick={() => setMultiChartSync({ timeframe: !multiChartSync.timeframe })}
+                  title="Sync timeframe across all split charts"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
+                    padding: '3px 7px',
+                    borderRadius: 4,
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    border: multiChartSync.timeframe
+                      ? '1px solid rgba(56, 189, 248, 0.5)'
+                      : '1px solid var(--border-subtle)',
+                    background: multiChartSync.timeframe
+                      ? 'rgba(56, 189, 248, 0.16)'
+                      : 'transparent',
+                    color: multiChartSync.timeframe ? '#38BDF8' : 'var(--text-secondary)',
+                  }}
+                >
+                  <Clock size={11} />
+                  <span>Timeframe</span>
+                </button>
+              </div>
             </div>
           </div>
         )}

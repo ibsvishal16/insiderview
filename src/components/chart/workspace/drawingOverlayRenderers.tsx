@@ -798,7 +798,7 @@ export function renderReplayCutGuideline(ctx: DrawingOverlayContext): React.Reac
     const badgeW = 230;
     const badgeH = 26;
     const badgeX = Math.max(10, Math.min((plotBounds.width || 800) - badgeW - 10, cursorX - badgeW / 2));
-    const badgeY = 16;
+    const badgeY = 42;
 
     return (
       <g data-testid="replay-cut-guideline-layer" style={{ pointerEvents: 'none', userSelect: 'none' }}>

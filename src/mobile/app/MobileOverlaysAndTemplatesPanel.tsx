@@ -105,11 +105,9 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
 
   const sepActive = Boolean(
     chartSettings.showPeriodSeparators ||
-      chartSettings.periodSeparatorAutoMode ||
       chartSettings.showDayBreak ||
       chartSettings.showWeekBreak ||
-      chartSettings.showMonthBreak ||
-      chartSettings.showYearBreak,
+      chartSettings.showMonthBreak,
   );
   const htfActive = Boolean(chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden);
   const newsActive = Boolean(chartSettings.eventsShowEconomic && !chartSettings.economicNewsHidden);
@@ -429,7 +427,7 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
                     }
                   : {
                       showPeriodSeparators: true,
-                      periodSeparatorAutoMode: true,
+                      periodSeparatorAutoMode: false,
                     },
               )
             }
@@ -448,148 +446,33 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
           </button>
         </div>
 
-        {/* Presets */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
-          <button
-            type="button"
-            data-testid="mobile-sep-preset-auto"
-            onClick={() =>
-              onUpdateChartSettings({
-                showPeriodSeparators: true,
-                periodSeparatorAutoMode: true,
-                showDayBreak: false,
-                showWeekBreak: false,
-                showMonthBreak: false,
-                showYearBreak: false,
-                showDayVertical: false,
-                showWeekVertical: false,
-                showMonthVertical: false,
-                showYearVertical: false,
-                showDayHorizontal: true,
-                showWeekHorizontal: true,
-                showMonthHorizontal: false,
-                showYearHorizontal: false,
-                showPrevDayHighLow: false,
-                showPrevWeekHighLow: false,
-                showPrevMonthHighLow: false,
-                showPrevYearHighLow: false,
-              })
-            }
-            style={pillBtnStyle(Boolean(chartSettings.periodSeparatorAutoMode && chartSettings.showPeriodSeparators))}
-          >
-            Auto (TV)
-          </button>
-          <button
-            type="button"
-            data-testid="mobile-sep-preset-intraday"
-            onClick={() =>
-              onUpdateChartSettings({
-                showPeriodSeparators: true,
-                periodSeparatorAutoMode: false,
-                showDayBreak: true,
-                showWeekBreak: false,
-                showMonthBreak: false,
-                showYearBreak: false,
-                showDayVertical: true,
-                showDayHorizontal: true,
-                showWeekVertical: false,
-                showWeekHorizontal: true,
-                showMonthVertical: false,
-                showMonthHorizontal: false,
-                showYearVertical: false,
-                showYearHorizontal: false,
-                showPrevDayHighLow: true,
-                showPrevWeekHighLow: false,
-                showPrevMonthHighLow: false,
-                showPrevYearHighLow: false,
-              })
-            }
-            style={pillBtnStyle(Boolean(chartSettings.showPeriodSeparators && chartSettings.showPrevDayHighLow && chartSettings.showDayBreak))}
-          >
-            Intraday
-          </button>
-          <button
-            type="button"
-            data-testid="mobile-sep-preset-swing"
-            onClick={() =>
-              onUpdateChartSettings({
-                showPeriodSeparators: true,
-                periodSeparatorAutoMode: false,
-                showDayBreak: false,
-                showWeekBreak: true,
-                showMonthBreak: true,
-                showYearBreak: false,
-                showDayVertical: false,
-                showDayHorizontal: false,
-                showWeekVertical: true,
-                showWeekHorizontal: true,
-                showMonthVertical: true,
-                showMonthHorizontal: true,
-                showYearVertical: false,
-                showYearHorizontal: false,
-                showPrevDayHighLow: false,
-                showPrevWeekHighLow: true,
-                showPrevMonthHighLow: true,
-                showPrevYearHighLow: false,
-              })
-            }
-            style={pillBtnStyle(Boolean(chartSettings.showPeriodSeparators && chartSettings.showPrevWeekHighLow && chartSettings.showPrevMonthHighLow))}
-          >
-            Swing
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              onUpdateChartSettings({
-                showPeriodSeparators: false,
-                periodSeparatorAutoMode: false,
-                showDayBreak: false,
-                showWeekBreak: false,
-                showMonthBreak: false,
-                showYearBreak: false,
-              })
-            }
-            style={pillBtnStyle(!sepActive)}
-          >
-            Off
-          </button>
-        </div>
-
-        {/* Compact MO / WO / DO / YO Matrix */}
+        {/* Clean Month (MO) / Week (WO) / Day (DO) Vertical & Horizontal Toggles */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
           {(
             [
               {
-                code: 'DO',
-                label: 'Day',
-                vKey: 'showDayVertical',
-                hKey: 'showDayHorizontal',
-                hlKey: 'showPrevDayHighLow',
-                bKey: 'showDayBreak',
+                code: 'MO',
+                label: 'Month (MO)',
+                color: chartSettings.monthSeparatorColor || '#2962FF',
+                vKey: 'showMonthVertical',
+                hKey: 'showMonthHorizontal',
+                oKey: 'showMonthOpen',
               },
               {
                 code: 'WO',
-                label: 'Week',
+                label: 'Week (WO)',
+                color: chartSettings.weekSeparatorColor || '#089981',
                 vKey: 'showWeekVertical',
                 hKey: 'showWeekHorizontal',
-                hlKey: 'showPrevWeekHighLow',
-                bKey: 'showWeekBreak',
+                oKey: 'showWeekOpen',
               },
               {
-                code: 'MO',
-                label: 'Month',
-                vKey: 'showMonthVertical',
-                hKey: 'showMonthHorizontal',
-                hlKey: 'showPrevMonthHighLow',
-                bKey: 'showMonthBreak',
-              },
-              {
-                code: 'YO',
-                label: 'Year',
-                vKey: 'showYearVertical',
-                hKey: 'showYearHorizontal',
-                hlKey: 'showPrevYearHighLow',
-                bKey: 'showYearBreak',
+                code: 'DO',
+                label: 'Day (DO)',
+                color: chartSettings.daySeparatorColor || '#F23645',
+                vKey: 'showDayVertical',
+                hKey: 'showDayHorizontal',
+                oKey: 'showDayOpen',
               },
             ] as const
           ).map((row) => (
@@ -597,101 +480,88 @@ export const MobileOverlaysPanel: React.FC<MobileOverlaysPanelProps> = ({
               key={row.code}
               style={{
                 display: 'grid',
-                gridTemplateColumns: '48px repeat(4, 1fr)',
-                gap: 4,
+                gridTemplateColumns: '1fr 48px 48px',
+                gap: 5,
                 alignItems: 'center',
               }}
             >
-              <span style={{ fontSize: 10.5, fontWeight: 700, color: P.text }}>{row.label}</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700, color: P.text }}>
+                <span style={{ width: 8, height: 8, borderRadius: '50%', backgroundColor: row.color, flexShrink: 0 }} />
+                {row.label}
+              </span>
               <button
                 type="button"
-                onClick={() =>
+                data-testid={`mobile-sep-v-${row.code.toLowerCase()}`}
+                onClick={() => {
+                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings[row.vKey]);
                   onUpdateChartSettings({
-                    showPeriodSeparators: true,
-                    [row.vKey]: !chartSettings[row.vKey],
-                  })
-                }
+                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                    periodSeparatorAutoMode: false,
+                    [row.vKey]: nextVal,
+                  });
+                }}
                 style={pillBtnStyle(Boolean(chartSettings.showPeriodSeparators && chartSettings[row.vKey]))}
               >
                 V
               </button>
               <button
                 type="button"
-                onClick={() =>
+                data-testid={`mobile-sep-h-${row.code.toLowerCase()}`}
+                onClick={() => {
+                  const nextVal = !(chartSettings.showPeriodSeparators && chartSettings[row.hKey]);
                   onUpdateChartSettings({
-                    showPeriodSeparators: true,
-                    [row.hKey]: !chartSettings[row.hKey],
-                  })
-                }
+                    showPeriodSeparators: nextVal ? true : chartSettings.showPeriodSeparators,
+                    periodSeparatorAutoMode: false,
+                    [row.hKey]: nextVal,
+                    [row.oKey]: nextVal,
+                  });
+                }}
                 style={pillBtnStyle(Boolean(chartSettings.showPeriodSeparators && chartSettings[row.hKey]))}
               >
-                {row.code}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateChartSettings({
-                    showPeriodSeparators: true,
-                    [row.hlKey]: !chartSettings[row.hlKey],
-                  })
-                }
-                style={pillBtnStyle(Boolean(chartSettings.showPeriodSeparators && chartSettings[row.hlKey]))}
-              >
-                P-H/L
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateChartSettings({
-                    periodSeparatorAutoMode: false,
-                    [row.bKey]: !chartSettings[row.bKey],
-                  })
-                }
-                style={pillBtnStyle(Boolean(chartSettings[row.bKey]))}
-              >
-                Brk
+                H
               </button>
             </div>
           ))}
         </div>
 
-        {/* Rollover Alignment + Opacity */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-          <span style={{ fontSize: 10.5, color: P.muted }}>Rollover</span>
-          <div style={{ display: 'flex', gap: 4 }}>
+        {/* All History Breaks (strictly lower timeframes only) */}
+        <div
+          style={{
+            borderTop: `1px solid ${P.border}`,
+            paddingTop: 6,
+            marginTop: 2,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 5,
+          }}
+        >
+          <span style={{ fontSize: 10, fontWeight: 700, color: P.muted, textTransform: 'uppercase', letterSpacing: 0.4 }}>
+            All History Breaks
+          </span>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5 }}>
             {(
               [
-                { id: 'auto', label: 'Auto' },
-                { id: 'utc', label: 'UTC' },
-                { id: 'ny', label: 'NY 17' },
-                { id: 'ist', label: 'IST' },
+                { id: 'day', label: 'Day Break', key: 'showDayBreak' },
+                { id: 'week', label: 'Week Break', key: 'showWeekBreak' },
+                { id: 'month', label: 'Month Break', key: 'showMonthBreak' },
               ] as const
-            ).map((m) => (
+            ).map((brk) => (
               <button
-                key={m.id}
+                key={brk.id}
                 type="button"
-                onClick={() => onUpdateChartSettings({ periodSeparatorAlignment: m.id })}
-                style={pillBtnStyle((chartSettings.periodSeparatorAlignment || 'auto') === m.id)}
+                data-testid={`mobile-sep-break-${brk.id}`}
+                onClick={() =>
+                  onUpdateChartSettings({
+                    periodSeparatorAutoMode: false,
+                    [brk.key]: !chartSettings[brk.key],
+                  })
+                }
+                style={pillBtnStyle(Boolean(chartSettings[brk.key]))}
               >
-                {m.label}
+                {brk.label}
               </button>
             ))}
           </div>
-        </div>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span style={{ fontSize: 10.5, color: P.muted, minWidth: 46 }}>
-            Opacity {Math.round((chartSettings.periodSeparatorOpacity ?? 0.85) * 100)}%
-          </span>
-          <input
-            type="range"
-            aria-label="Period Separators Opacity"
-            min={20}
-            max={100}
-            step={5}
-            value={Math.round((chartSettings.periodSeparatorOpacity ?? 0.85) * 100)}
-            onChange={(e) => onUpdateChartSettings({ periodSeparatorOpacity: Number(e.target.value) / 100 })}
-            style={{ flex: 1 }}
-          />
         </div>
       </div>
 

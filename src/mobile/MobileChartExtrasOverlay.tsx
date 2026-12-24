@@ -9,22 +9,27 @@ import {
   buildPeriodicBreaks,
   compareEconomicActualVsForecast,
   dedupePeriodicBreaksForRender,
+  extractPeriodAnchorOpens,
   filterEconomicNewsEvents,
   findNextUpcomingEconomicEvent,
   formatPriceLevel,
   getBreakDashArray,
   getEconomicCurrencyBadge,
   getEconomicImpactColor,
+  getMarketPeriodKeys,
+  isPeriodTierAllowedForTimeframe,
   mergeEconomicNewsEvents,
   resolveEffectiveHtfTimeframes,
-  resolveEffectivePeriodMarketMode,
+  resolvePeriodMarketMode,
   type CandlestickChartController,
   type EconomicNewsEvent,
   type EconomicNewsMarkerCluster,
   type HtfCandleTimeframe,
   type HtfResampledCandle,
+  type PeriodAnchorOpens,
 } from '../chart-engine';
 import type { CanonicalCandle, ChartSettings, Timeframe } from '../types/market';
+import { parseTimeframeInput } from '../utils/timeframe';
 import { resolveEffectiveIanaTimezone, resolveExchangeIanaTimezone } from '../utils/timezones';
 import { fetchMobileOhlcCandles, type MobileSymbolEntry } from './mobileMarketFeed';
 
@@ -79,11 +84,9 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
     isOnline,
   }) => {
     const showBreaks = Boolean(
-      chartSettings.periodSeparatorAutoMode ||
-        chartSettings.showDayBreak ||
+      chartSettings.showDayBreak ||
         chartSettings.showWeekBreak ||
-        chartSettings.showMonthBreak ||
-        chartSettings.showYearBreak,
+        chartSettings.showMonthBreak,
     );
     const showSeparators = Boolean(chartSettings.showPeriodSeparators);
     const showHtf = Boolean(chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden);
@@ -108,6 +111,14 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
       ownerKey: string;
       map: Partial<Record<HtfCandleTimeframe, CanonicalCandle[]>>;
     }>({ ownerKey: '', map: {} });
+
+    // Authentic 1D Period Anchor Opens cache (matches Desktop parity for MO/WO on intraday mobile charts)
+    const periodAnchorCacheRef = useRef<Map<string, PeriodAnchorOpens>>(new Map());
+    const periodAnchorLastTryRef = useRef<Map<string, number>>(new Map());
+    const [periodAnchorState, setPeriodAnchorState] = useState<{
+      ownerKey: string;
+      opens: PeriodAnchorOpens;
+    }>({ ownerKey: '', opens: {} });
 
     const htfMode = chartSettings.htfCandlesMode || 'single';
     const htfCustomCsv = chartSettings.htfCandlesCustomTimeframes || '4h';
@@ -222,13 +233,122 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
 
     const periodMarketMode = useMemo(
       () =>
-        resolveEffectivePeriodMarketMode(chartSettings.periodSeparatorAlignment, {
+        resolvePeriodMarketMode({
           provider: activeSymbol.provider,
           symbol: activeSymbol.symbol,
           instrumentId: activeSymbol.id,
         }),
-      [chartSettings.periodSeparatorAlignment, activeSymbol.provider, activeSymbol.symbol, activeSymbol.id],
+      [activeSymbol.provider, activeSymbol.symbol, activeSymbol.id],
     );
+
+    const hasVisiblePeriodSeparatorTier = useMemo(() => {
+      if (!showSeparators) return false;
+      const monthOn = Boolean(
+        chartSettings.showMonthVertical ||
+          chartSettings.showMonthHorizontal ||
+          chartSettings.showMonthOpen,
+      );
+      const weekOn = Boolean(
+        chartSettings.showWeekVertical ||
+          chartSettings.showWeekHorizontal ||
+          chartSettings.showWeekOpen,
+      );
+      const dayOn = Boolean(
+        chartSettings.showDayVertical ||
+          chartSettings.showDayHorizontal ||
+          chartSettings.showDayOpen,
+      );
+      return (
+        (monthOn && isPeriodTierAllowedForTimeframe('month', timeframe)) ||
+        (weekOn && isPeriodTierAllowedForTimeframe('week', timeframe)) ||
+        (dayOn && isPeriodTierAllowedForTimeframe('day', timeframe))
+      );
+    }, [
+      showSeparators,
+      chartSettings.showMonthVertical,
+      chartSettings.showMonthHorizontal,
+      chartSettings.showMonthOpen,
+      chartSettings.showWeekVertical,
+      chartSettings.showWeekHorizontal,
+      chartSettings.showWeekOpen,
+      chartSettings.showDayVertical,
+      chartSettings.showDayHorizontal,
+      chartSettings.showDayOpen,
+      timeframe,
+    ]);
+
+    const isDailyTimeframe = parseTimeframeInput(timeframe)?.canonical === '1D';
+    const periodAnchorOwnerKey = `${ownerKey}::${periodMarketMode}`;
+    const latestPeriodSignature = useMemo(() => {
+      if (candles.length === 0) return '';
+      const last = candles[candles.length - 1];
+      if (!last || !Number.isFinite(last.openTimeMs)) return '';
+      const keys = getMarketPeriodKeys(last.openTimeMs, periodMarketMode);
+      return `${keys.dayKey}:${keys.weekKey}:${keys.monthKey}:${keys.year}`;
+    }, [candles, periodMarketMode]);
+
+    // Derive 1D period anchor opens locally when viewing 1D candles
+    useEffect(() => {
+      if (!hasVisiblePeriodSeparatorTier || !isDailyTimeframe || candles.length === 0) return;
+      const derived = extractPeriodAnchorOpens(candles, periodMarketMode);
+      const reqKey = `${periodAnchorOwnerKey}::${latestPeriodSignature}`;
+      periodAnchorCacheRef.current.set(reqKey, derived);
+      trimMobileHtfMap(periodAnchorCacheRef.current, MAX_MOBILE_HTF_CACHE);
+      setPeriodAnchorState({ ownerKey: periodAnchorOwnerKey, opens: derived });
+    }, [
+      hasVisiblePeriodSeparatorTier,
+      isDailyTimeframe,
+      candles,
+      periodMarketMode,
+      periodAnchorOwnerKey,
+      latestPeriodSignature,
+    ]);
+
+    // Hydrate 1D period anchor opens for intraday mobile charts (60s cooldown, bounded cache)
+    useEffect(() => {
+      if (!hasVisiblePeriodSeparatorTier || isDailyTimeframe || !isOnline || !latestPeriodSignature) {
+        return;
+      }
+      const reqKey = `${periodAnchorOwnerKey}::${latestPeriodSignature}`;
+      const cached = periodAnchorCacheRef.current.get(reqKey);
+      if (cached) {
+        setPeriodAnchorState({ ownerKey: periodAnchorOwnerKey, opens: cached });
+        return;
+      }
+      const now = Date.now();
+      const lastTry = periodAnchorLastTryRef.current.get(reqKey) ?? 0;
+      if (now - lastTry < HTF_FETCH_COOLDOWN_MS) return;
+      periodAnchorLastTryRef.current.set(reqKey, now);
+      trimMobileHtfMap(periodAnchorLastTryRef.current, MAX_MOBILE_HTF_CACHE);
+
+      let cancelled = false;
+      void fetchMobileOhlcCandles(activeSymbol, '1D', cloudWorkerUrl, 65)
+        .then((res) => {
+          if (cancelled || !res?.candles || res.candles.length === 0) return;
+          const derived = extractPeriodAnchorOpens(res.candles, periodMarketMode);
+          periodAnchorCacheRef.current.set(reqKey, derived);
+          trimMobileHtfMap(periodAnchorCacheRef.current, MAX_MOBILE_HTF_CACHE);
+          setPeriodAnchorState({ ownerKey: periodAnchorOwnerKey, opens: derived });
+        })
+        .catch(() => {
+          // Safe fallback: buildPeriodSeparators falls back to visible intraday candles
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [
+      hasVisiblePeriodSeparatorTier,
+      isDailyTimeframe,
+      isOnline,
+      latestPeriodSignature,
+      periodAnchorOwnerKey,
+      activeSymbol,
+      cloudWorkerUrl,
+      periodMarketMode,
+    ]);
+
+    const activePeriodAnchorOpens =
+      periodAnchorState.ownerKey === periodAnchorOwnerKey ? periodAnchorState.opens : undefined;
 
     const activeBackendHtfMap = backendHtfByTf.ownerKey === ownerKey ? backendHtfByTf.map : undefined;
 
@@ -425,7 +545,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
     const effH = bounds.height;
     if (effW < 60 || effH < 60) return null;
 
-    // 1. Periodic Breaks + Period Separators Matrix
+    // 1. Periodic Breaks + Period Separators
     const periodicBreaks =
       showBreaks && candles.length >= 2
         ? buildPeriodicBreaks({
@@ -434,7 +554,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
             plotHeight: effH,
             marketContext: periodMarketMode,
             timeframe,
-            autoMode: chartSettings.periodSeparatorAutoMode,
+            autoMode: false,
             showDayBreak: chartSettings.showDayBreak,
             dayBreakColor: chartSettings.dayBreakColor,
             dayBreakWidth: chartSettings.dayBreakWidth,
@@ -447,10 +567,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
             monthBreakColor: chartSettings.monthBreakColor,
             monthBreakWidth: chartSettings.monthBreakWidth,
             monthBreakStyle: chartSettings.monthBreakStyle,
-            showYearBreak: chartSettings.showYearBreak,
-            yearBreakColor: chartSettings.yearSeparatorColor,
-            yearBreakWidth: chartSettings.monthBreakWidth,
-            yearBreakStyle: chartSettings.dayBreakStyle,
+            showYearBreak: false,
             timeToCoordinate: (timeSec) => controller.timeToCoordinate(timeSec),
           })
         : [];
@@ -462,6 +579,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           plotWidth: effW,
           plotHeight: effH,
           pricePrecision: activeSymbol.pricePrecision,
+          anchorOpens: activePeriodAnchorOpens,
           marketContext: periodMarketMode,
           showMonthVertical: chartSettings.showMonthVertical,
           showMonthHorizontal: chartSettings.showMonthHorizontal,
@@ -469,19 +587,18 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
           showWeekHorizontal: chartSettings.showWeekHorizontal,
           showDayVertical: chartSettings.showDayVertical,
           showDayHorizontal: chartSettings.showDayHorizontal,
-          showYearVertical: chartSettings.showYearVertical,
-          showYearHorizontal: chartSettings.showYearHorizontal,
+          showYearVertical: false,
+          showYearHorizontal: false,
           showDayOpen: chartSettings.showDayOpen,
           showWeekOpen: chartSettings.showWeekOpen,
           showMonthOpen: chartSettings.showMonthOpen,
-          showPrevDayHighLow: chartSettings.showPrevDayHighLow,
-          showPrevWeekHighLow: chartSettings.showPrevWeekHighLow,
-          showPrevMonthHighLow: chartSettings.showPrevMonthHighLow,
-          showPrevYearHighLow: chartSettings.showPrevYearHighLow,
+          showPrevDayHighLow: false,
+          showPrevWeekHighLow: false,
+          showPrevMonthHighLow: false,
+          showPrevYearHighLow: false,
           dayColor: chartSettings.daySeparatorColor,
           weekColor: chartSettings.weekSeparatorColor,
           monthColor: chartSettings.monthSeparatorColor,
-          yearColor: chartSettings.yearSeparatorColor,
           dayWidth: chartSettings.daySeparatorWidth,
           weekWidth: chartSettings.weekSeparatorWidth,
           monthWidth: chartSettings.monthSeparatorWidth,
@@ -495,7 +612,6 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
       : { verticalSeparators: [], openLevels: [] };
 
     // De-overlap vertical separator labels & right-side level badges
-    const periodOpacity = chartSettings.periodSeparatorOpacity ?? 0.85;
     const badgeBg = isLight ? '#F8FAFC' : '#131722';
 
     const placedVertLabels: Array<{ x: number; y: number }> = [];
@@ -686,7 +802,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
               stroke={b.color}
               strokeWidth={b.strokeWidth}
               strokeDasharray={b.dashArray || undefined}
-              strokeOpacity={periodOpacity}
+              strokeOpacity={0.8}
             />
           ))}
 
@@ -701,7 +817,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                 stroke={sep.color}
                 strokeWidth={sep.strokeWidth}
                 strokeDasharray={sep.dashArray || undefined}
-                strokeOpacity={Math.max(0.15, periodOpacity * 0.88)}
+                strokeOpacity={0.75}
               />
               <text
                 x={flipLeft ? sep.x - 3 : sep.x + 3}
@@ -710,14 +826,14 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                 fill={sep.color}
                 fontSize={9.5}
                 fontWeight={700}
-                opacity={Math.min(1, periodOpacity + 0.1)}
+                opacity={0.95}
               >
                 {sep.kind.toUpperCase()}
               </text>
             </g>
           ))}
 
-          {/* Period Open & Prior High/Low Levels */}
+          {/* Period Open Levels */}
           {levelItems.map(({ lvl, badgeWidth, badgeX, badgeY }) => (
             <g key={lvl.id} data-testid={`mobile-period-level-${lvl.kind}`}>
               <line
@@ -728,7 +844,7 @@ export const MobileChartExtrasOverlay: React.FC<MobileChartExtrasOverlayProps> =
                 stroke={lvl.color}
                 strokeWidth={lvl.strokeWidth}
                 strokeDasharray={lvl.dashArray || undefined}
-                strokeOpacity={lvl.isCurrent ? periodOpacity : Math.max(0.18, periodOpacity * 0.8)}
+                strokeOpacity={lvl.isCurrent ? 0.85 : 0.7}
               />
               <rect
                 x={badgeX}

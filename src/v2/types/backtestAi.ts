@@ -45,6 +45,8 @@ export interface BacktestRunRequest {
   start_time?: string;
   end_time?: string;
   initial_capital?: number;
+  fee_bps?: number;
+  slippage_bps?: number;
   contract_size?: number;
   timeout_sec?: number;
   memory_limit_mb?: number;

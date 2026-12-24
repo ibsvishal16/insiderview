@@ -11,6 +11,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { convertAmountToAccountCurrency } from '../../services/trading/ExchangeSpecEngine';
 import { resolveSubBarTimeframe } from '../../utils/tickReplayEngine';
 
 interface SpeedOption {
@@ -61,6 +62,7 @@ const ReplayControlBarInner: React.FC = () => {
   const exitReplay = useAppStore((s) => s.exitReplay);
 
   const paperPositions = useAppStore((s) => s.paperPositions);
+  const paperAccount = useAppStore((s) => s.paperAccount);
   const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
   const togglePaperBottomPanel = useAppStore((s) => s.togglePaperBottomPanel);
   const setPaperBottomPanelOpen = useAppStore((s) => s.setPaperBottomPanelOpen);
@@ -69,9 +71,16 @@ const ReplayControlBarInner: React.FC = () => {
     () => paperPositions.filter((p) => p.isReplay),
     [paperPositions],
   );
+  const accountCurrency = paperAccount?.currency === 'INR' ? 'INR' : 'USD';
+  const accountCurrencySymbol = accountCurrency === 'INR' ? '₹' : '$';
   const replayTotalPnl = useMemo(
-    () => replayOpenPositions.reduce((acc, p) => acc + p.unrealizedPnl, 0),
-    [replayOpenPositions],
+    () =>
+      replayOpenPositions.reduce((acc, p) => {
+        const raw = Number.isFinite(p.unrealizedPnl) ? p.unrealizedPnl : 0;
+        const posCurr = p.currency === 'INR' ? 'INR' : 'USD';
+        return acc + convertAmountToAccountCurrency(raw, posCurr, accountCurrency);
+      }, 0),
+    [replayOpenPositions, accountCurrency],
   );
 
   const [isSpeedMenuOpen, setIsSpeedMenuOpen] = useState(false);
@@ -149,9 +158,11 @@ const ReplayControlBarInner: React.FC = () => {
   useEffect(() => {
     if (!isReplayActive) return;
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement ||
         (e.target as HTMLElement)?.isContentEditable
       ) {
         return;
@@ -166,6 +177,23 @@ const ReplayControlBarInner: React.FC = () => {
         e.preventDefault();
         stepReplayBackward();
       } else if (e.code === 'Escape') {
+        const st = useAppStore.getState();
+        // Never exit Bar Replay when the user presses Escape to dismiss an open modal/palette
+        if (
+          st.isSettingsModalOpen ||
+          st.isCommandPaletteOpen ||
+          st.isSymbolSearchModalOpen ||
+          st.isIndicatorsModalOpen ||
+          st.isHotkeyModalOpen ||
+          st.isCreateAlertModalOpen ||
+          st.isIndicatorSettingsModalOpen ||
+          st.isFRVPSettingsModalOpen ||
+          st.isDeltaProfileSettingsModalOpen ||
+          st.isVolumeBubbleSettingsModalOpen ||
+          Boolean(st.editingDrawingId)
+        ) {
+          return;
+        }
         if (isReplaySelecting) {
           cancelReplaySelect();
         } else {
@@ -257,7 +285,13 @@ const ReplayControlBarInner: React.FC = () => {
         fontSize: '12px',
         userSelect: 'none',
       }}
-      onMouseDown={handleDragStart}
+      onMouseDown={(e) => {
+        e.stopPropagation();
+        handleDragStart(e);
+      }}
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
     >
       {/* Drag Grip */}
       <div
@@ -328,7 +362,13 @@ const ReplayControlBarInner: React.FC = () => {
         type="button"
         className="replay-btn replay-play-btn"
         data-testid="replay-play-pause-button"
-        title={isReplayPlaying ? 'Pause (Space)' : 'Play (Space)'}
+        title={
+          isReplayPlaying
+            ? 'Pause (Space)'
+            : !canStepForward
+              ? 'Reached live market — click to close Bar Replay and return to live price'
+              : 'Play (Space)'
+        }
         onClick={() => toggleReplayPlay()}
         style={{
           display: 'flex',
@@ -608,7 +648,11 @@ const ReplayControlBarInner: React.FC = () => {
               cursor: 'pointer',
             }}
           >
-            <span>{replayTotalPnl >= 0 ? '+' : ''}${replayTotalPnl.toFixed(2)}</span>
+            <span>
+              {replayTotalPnl >= 0 ? '+' : '-'}
+              {accountCurrencySymbol}
+              {Math.abs(replayTotalPnl).toFixed(2)}
+            </span>
           </div>
         </>
       )}

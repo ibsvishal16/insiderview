@@ -1,20 +1,20 @@
 :root {
-  /* TradingView Pro Obsidian Dark Theme (Calibrated Low-Glare Contrast) */
-  --bg-canvas: #0f131c;
-  --bg-panel: #11151f;
-  --bg-panel-elevated: #191e2b;
-  --bg-hover: #232938;
-  --bg-glass: rgba(25, 30, 43, 0.96);
-  --bg-glass-strong: rgba(25, 30, 43, 0.99);
+  /* TradingView Pro Deep Obsidian Dark Theme (Calibrated Low-Glare Contrast) */
+  --bg-canvas: #090c12;
+  --bg-panel: #0c0f16;
+  --bg-panel-elevated: #121722;
+  --bg-hover: #1a202e;
+  --bg-glass: rgba(18, 23, 34, 0.96);
+  --bg-glass-strong: rgba(18, 23, 34, 0.99);
 
-  --border-subtle: #202534;
-  --border-strong: #2c3345;
+  --border-subtle: #181d29;
+  --border-strong: #232a3b;
   --border-focus: #2962ff;
 
   /* TradingView Calibrated Institutional Palette */
   --accent-primary: #2962ff;
   --accent-primary-hover: #1e53e5;
-  --accent-primary-muted: rgba(41, 98, 255, 0.20);
+  --accent-primary-muted: rgba(41, 98, 255, 0.22);
   --accent-aura: #38bdf8;
   --accent-aura-muted: rgba(56, 189, 248, 0.14);
   --color-bullish: #089981;
@@ -24,10 +24,10 @@
   --color-warning: #f59e0b;
 
   /* Typography (Calm TradingView Silver Ink — Zero Harsh White Glare) */
-  --text-primary: #b2b5be;
-  --text-bright: #e3e6ee;
-  --text-secondary: #7c818f;
-  --text-muted: #5d6270;
+  --text-primary: #b8bcc7;
+  --text-bright: #e8ebf2;
+  --text-secondary: #7d8393;
+  --text-muted: #596070;
 
   --font-ui: -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif;
   --font-sans: var(--font-ui);
@@ -42,17 +42,17 @@
   --radius-pill: 9999px;
   --panel-radius: 6px;
   --shell-gutter: 4px;
-  --shell-gutter-bg: #1c202c;
-  --shadow-aura: 0 6px 24px rgba(0, 0, 0, 0.54);
-  --shadow-hud: 0 4px 16px rgba(0, 0, 0, 0.50);
+  --shell-gutter-bg: #141822;
+  --shadow-aura: 0 8px 26px rgba(0, 0, 0, 0.64);
+  --shadow-hud: 0 4px 18px rgba(0, 0, 0, 0.58);
 
-  /* Layout Dimensions */
-  --titlebar-height: 32px;
-  --top-toolbar-height: 38px;
-  --left-toolbar-width: 52px;
-  --right-rail-width: 48px;
+  /* Layout Dimensions (Compact Pro Density — Maximum Charting Space) */
+  --titlebar-height: 28px;
+  --top-toolbar-height: 34px;
+  --left-toolbar-width: 40px;
+  --right-rail-width: 38px;
   --right-watchlist-width: 290px;
-  --statusbar-height: 30px;
+  --statusbar-height: 28px;
 }
 
 .app-shell[data-theme='midnight'] {

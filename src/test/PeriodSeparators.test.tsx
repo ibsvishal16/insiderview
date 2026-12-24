@@ -4,11 +4,13 @@ import {
   DEFAULT_CHART_SETTINGS,
   buildPeriodSeparators,
   buildPeriodicBreaks,
+  dedupePeriodicBreaksForRender,
   extractPeriodAnchorOpens,
   formatPriceLevel,
   getMarketPeriodKeys,
   getOrBuildPeriodBoundaryIndex,
   getUtcPeriodKeys,
+  isPeriodTierAllowedForTimeframe,
   resolveAutoBreakTier,
   resolveEffectivePeriodMarketMode,
   resolvePeriodMarketMode,
@@ -168,12 +170,12 @@ describe('Period Separators Engine & Settings', () => {
     expect(doLevel?.dashArray).toBe('');
   });
 
-  it('renders Day Open (DO) on Daily timeframe and supports separate MO, WO, DO toggles', () => {
+  it('hides same-or-higher timeframe tiers on 1D/1W/1M while supporting separate MO, WO, DO toggles on lower timeframes', () => {
     const baseMs = Date.UTC(2026, 9, 1, 0, 0, 0);
-    const candles: CanonicalCandle[] = [];
+    const dailyCandles: CanonicalCandle[] = [];
     for (let i = 0; i < 60; i++) {
       const openTimeMs = baseMs + i * 86_400_000;
-      candles.push({
+      dailyCandles.push({
         symbol: 'BTCUSDT',
         timeframe: '1D',
         openTimeMs,
@@ -188,9 +190,9 @@ describe('Period Separators Engine & Settings', () => {
       });
     }
 
-    // By default, on 1D with all toggles ON, all 3 tiers render
-    const resAll = buildPeriodSeparators({
-      candles,
+    // On 1D: Day (DO) MUST be hidden (same timeframe), while Week (WO) and Month (MO) render
+    const resOn1D = buildPeriodSeparators({
+      candles: dailyCandles,
       timeframe: '1D',
       plotWidth: 1200,
       plotHeight: 700,
@@ -202,16 +204,63 @@ describe('Period Separators Engine & Settings', () => {
       priceToCoordinate: () => 300,
     });
 
-    expect(resAll.verticalSeparators.length).toBe(3);
-    expect(resAll.openLevels.length).toBe(3);
-    expect(resAll.openLevels.some((l) => l.kind === 'DO')).toBe(true);
-    expect(resAll.openLevels.some((l) => l.kind === 'WO')).toBe(true);
-    expect(resAll.openLevels.some((l) => l.kind === 'MO')).toBe(true);
+    expect(resOn1D.verticalSeparators.map((v) => v.kind)).toEqual(['month', 'week']);
+    expect(resOn1D.openLevels.map((l) => l.kind)).toEqual(['MO', 'WO']);
+    expect(resOn1D.openLevels.some((l) => l.kind === 'DO')).toBe(false);
 
-    // Turn off Month Open (MO)
+    // On 1W: Day (DO) and Week (WO) MUST be hidden; only Month (MO) renders
+    const resOn1W = buildPeriodSeparators({
+      candles: dailyCandles,
+      timeframe: '1W',
+      plotWidth: 1200,
+      plotHeight: 700,
+      pricePrecision: 2,
+      showDayOpen: true,
+      showWeekOpen: true,
+      showMonthOpen: true,
+      timeToCoordinate: () => 200,
+      priceToCoordinate: () => 300,
+    });
+    expect(resOn1W.verticalSeparators.map((v) => v.kind)).toEqual(['month']);
+    expect(resOn1W.openLevels.map((l) => l.kind)).toEqual(['MO']);
+
+    // On 1M: Day, Week, and Month MUST ALL be hidden
+    const resOn1M = buildPeriodSeparators({
+      candles: dailyCandles,
+      timeframe: '1M',
+      plotWidth: 1200,
+      plotHeight: 700,
+      pricePrecision: 2,
+      showDayOpen: true,
+      showWeekOpen: true,
+      showMonthOpen: true,
+      timeToCoordinate: () => 200,
+      priceToCoordinate: () => 300,
+    });
+    expect(resOn1M.verticalSeparators).toHaveLength(0);
+    expect(resOn1M.openLevels).toHaveLength(0);
+
+    // On 4h (lower than 1D/1W/1M): all 3 tiers render and can be toggled independently
+    const candles4h: CanonicalCandle[] = [];
+    for (let i = 0; i < 240; i++) {
+      candles4h.push({
+        symbol: 'BTCUSDT',
+        timeframe: '4h',
+        openTimeMs: baseMs + i * 4 * 3_600_000,
+        open: 70000 + i * 10,
+        high: 70000 + i * 10 + 50,
+        low: 70000 + i * 10 - 50,
+        close: 70000 + i * 10 + 20,
+        volume: 1000,
+        isComplete: true,
+        source: 'TEST',
+        ingestedAt: new Date().toISOString(),
+      });
+    }
+
     const resNoMonth = buildPeriodSeparators({
-      candles,
-      timeframe: '1D',
+      candles: candles4h,
+      timeframe: '4h',
       plotWidth: 1200,
       plotHeight: 700,
       pricePrecision: 2,
@@ -226,10 +275,9 @@ describe('Period Separators Engine & Settings', () => {
     expect(resNoMonth.openLevels.some((l) => l.kind === 'DO')).toBe(true);
     expect(resNoMonth.verticalSeparators.some((v) => v.kind === 'month')).toBe(false);
 
-    // Turn off Day Open (DO)
     const resNoDay = buildPeriodSeparators({
-      candles,
-      timeframe: '1D',
+      candles: candles4h,
+      timeframe: '4h',
       plotWidth: 1200,
       plotHeight: 700,
       pricePrecision: 2,
@@ -244,14 +292,14 @@ describe('Period Separators Engine & Settings', () => {
     expect(resNoDay.openLevels.some((l) => l.kind === 'MO')).toBe(true);
   });
 
-  it('supports independent V (vertical) and H (horizontal) toggling', () => {
-    const baseMs = Date.UTC(2026, 9, 1, 0, 0, 0);
+  it('supports independent V (vertical) and H (horizontal) toggling on lower timeframes', () => {
+    const baseMs = Date.UTC(2026, 9, 25, 0, 0, 0);
     const candles: CanonicalCandle[] = [];
-    for (let i = 0; i < 30; i++) {
+    for (let i = 0; i < 60; i++) {
       candles.push({
         symbol: 'BTCUSDT',
-        timeframe: '1D',
-        openTimeMs: baseMs + i * 86_400_000,
+        timeframe: '4h',
+        openTimeMs: baseMs + i * 4 * 3_600_000,
         open: 70000 + i * 10,
         high: 70050,
         low: 69950,
@@ -266,7 +314,7 @@ describe('Period Separators Engine & Settings', () => {
     // Only vertical lines enabled, horizontal levels disabled
     const resVerticalOnly = buildPeriodSeparators({
       candles,
-      timeframe: '1D',
+      timeframe: '4h',
       plotWidth: 1000,
       plotHeight: 600,
       pricePrecision: 2,
@@ -285,7 +333,7 @@ describe('Period Separators Engine & Settings', () => {
     // Only horizontal lines enabled, vertical lines disabled
     const resHorizontalOnly = buildPeriodSeparators({
       candles,
-      timeframe: '1D',
+      timeframe: '4h',
       plotWidth: 1000,
       plotHeight: 600,
       pricePrecision: 2,
@@ -1141,7 +1189,7 @@ describe('Period Separators Engine & Settings', () => {
 
       const res = buildPeriodSeparators({
         candles: dailyCandles,
-        timeframe: '1D',
+        timeframe: '4h',
         plotWidth: 1000,
         plotHeight: 600,
         pricePrecision: 2,
@@ -1195,71 +1243,160 @@ describe('Period Separators Engine & Settings', () => {
       expect(autoYearBreaks[0].kind).toBe('year');
     });
 
-    it('RightMarketDock All-in-One Matrix presets, H/L buttons, Year row, style, opacity & alignment update store cleanly', () => {
+    it('strictly hides All History Breaks on same or higher timeframes and shows them only on lower timeframes', () => {
+      // Check helper matrix across standard, lowercase, and equivalent custom timeframes
+      expect(isPeriodTierAllowedForTimeframe('day', '5s')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('day', '100T')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('day', '1m')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('day', '4h')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('day', '12h')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('day', '1D')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('day', '1d')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('day', '24h')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('day', '1440m')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('day', '2D')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('day', '1W')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('day', '1M')).toBe(false);
+
+      expect(isPeriodTierAllowedForTimeframe('week', '1D')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('week', '3D')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('week', '1W')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('week', '1w')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('week', '7D')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('week', '168h')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('week', '2W')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('week', '1M')).toBe(false);
+
+      expect(isPeriodTierAllowedForTimeframe('month', '1D')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('month', '1W')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('month', '2W')).toBe(true);
+      expect(isPeriodTierAllowedForTimeframe('month', '1M')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('month', '3M')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('month', '30D')).toBe(false);
+      expect(isPeriodTierAllowedForTimeframe('month', '12M')).toBe(false);
+
+      // Build 65 daily-spaced candles spanning Oct 1 -> Dec 4, 2026 (crosses days, weeks, and 2 months)
+      const baseMs = Date.UTC(2026, 9, 1, 0, 0, 0);
+      const spanCandles: CanonicalCandle[] = [];
+      for (let i = 0; i < 65; i++) {
+        spanCandles.push(makeCandle(baseMs + i * 86_400_000, 70000 + i * 50));
+      }
+
+      const commonArgs = {
+        candles: spanCandles,
+        plotWidth: 1200,
+        plotHeight: 600,
+        showDayBreak: true,
+        dayBreakColor: '#F23645',
+        dayBreakWidth: 1,
+        dayBreakStyle: 'dashed' as const,
+        showWeekBreak: true,
+        weekBreakColor: '#089981',
+        weekBreakWidth: 1,
+        weekBreakStyle: 'dashed' as const,
+        showMonthBreak: true,
+        monthBreakColor: '#2962FF',
+        monthBreakWidth: 1,
+        monthBreakStyle: 'dashed' as const,
+        timeToCoordinate: (sec: number) => ((sec - baseMs / 1000) / (65 * 86400)) * 1000 + 50,
+      };
+
+      // On 4h (< 1D): Day, Week, and Month breaks ALL render
+      const on4h = buildPeriodicBreaks({ ...commonArgs, timeframe: '4h' });
+      expect(on4h.some((b) => b.kind === 'day')).toBe(true);
+      expect(on4h.some((b) => b.kind === 'week')).toBe(true);
+      expect(on4h.some((b) => b.kind === 'month')).toBe(true);
+
+      // On 1D (same TF as Day): Day break MUST NOT render; Week & Month breaks DO render
+      const on1D = buildPeriodicBreaks({ ...commonArgs, timeframe: '1D' });
+      expect(on1D.some((b) => b.kind === 'day')).toBe(false);
+      expect(on1D.some((b) => b.kind === 'week')).toBe(true);
+      expect(on1D.some((b) => b.kind === 'month')).toBe(true);
+
+      // Equivalent custom timeframes (1d, 24h, 1440m) also hide Day break
+      for (const tf of ['1d', '24h', '1440m', '2D']) {
+        const res = buildPeriodicBreaks({ ...commonArgs, timeframe: tf });
+        expect(res.some((b) => b.kind === 'day')).toBe(false);
+        expect(res.some((b) => b.kind === 'week')).toBe(true);
+        expect(res.some((b) => b.kind === 'month')).toBe(true);
+      }
+
+      // Even if timeframe param is omitted, inferred from candles[0].timeframe ('1D')
+      const inferred1D = buildPeriodicBreaks({ ...commonArgs });
+      expect(inferred1D.some((b) => b.kind === 'day')).toBe(false);
+      expect(inferred1D.some((b) => b.kind === 'week')).toBe(true);
+
+      // On 1W / 1w / 7D / 168h: Day & Week breaks MUST NOT render; Month break DOES render
+      for (const tf of ['1W', '1w', '7D', '168h', '2W']) {
+        const res = buildPeriodicBreaks({ ...commonArgs, timeframe: tf });
+        expect(res.some((b) => b.kind === 'day')).toBe(false);
+        expect(res.some((b) => b.kind === 'week')).toBe(false);
+        expect(res.some((b) => b.kind === 'month')).toBe(true);
+      }
+
+      // On 1M / 3M / 30D: Day, Week, AND Month breaks MUST ALL be hidden
+      for (const tf of ['1M', '3M', '30D']) {
+        const res = buildPeriodicBreaks({ ...commonArgs, timeframe: tf });
+        expect(res).toHaveLength(0);
+      }
+
+      // dedupePeriodicBreaksForRender always preserves highest priority tier regardless of input order
+      const deduped = dedupePeriodicBreaksForRender(
+        [
+          { id: 'd1', kind: 'day', x: 200.5, timeMs: 1000, timeSec: 1, color: '#F23645', strokeWidth: 1, dashArray: '4,4' },
+          { id: 'm1', kind: 'month', x: 200.5, timeMs: 1000, timeSec: 1, color: '#2962FF', strokeWidth: 1, dashArray: '4,4' },
+          { id: 'w1', kind: 'week', x: 200.5, timeMs: 1000, timeSec: 1, color: '#089981', strokeWidth: 1, dashArray: '4,4' },
+          { id: 'w2', kind: 'week', x: 400.5, timeMs: 2000, timeSec: 2, color: '#089981', strokeWidth: 1, dashArray: '4,4' },
+          { id: 'nan', kind: 'day', x: Number.NaN, timeMs: 3000, timeSec: 3, color: '#F23645', strokeWidth: 1, dashArray: '4,4' },
+        ],
+        [400.5],
+      );
+      expect(deduped).toHaveLength(1);
+      expect(deduped[0].kind).toBe('month');
+    });
+
+    it('RightMarketDock renders clean original Period Separators flyout without Matrix presets/Year/H-L clutter and clears stale autoMode', () => {
       useAppStore.setState({
         activeTimeframe: '15m',
-        chartSettings: { ...DEFAULT_CHART_SETTINGS },
+        chartSettings: {
+          ...DEFAULT_CHART_SETTINGS,
+          periodSeparatorAutoMode: true,
+        },
       });
 
       render(<RightMarketDock />);
       fireEvent.click(screen.getByTestId('chart-layers-dropdown-btn'));
       fireEvent.click(screen.getByTestId('layers-section-periods'));
 
-      // 1-click Intraday preset
+      // Clean original controls are present
+      expect(screen.getByTestId('layer-toggle-period-separators')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-v-month')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-h-month')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-v-week')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-h-week')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-v-day')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-h-day')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-day-break')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-week-break')).toBeTruthy();
+      expect(screen.getByTestId('layer-btn-month-break')).toBeTruthy();
+
+      // Removed beta.51 Matrix presets, Year, H/L, Rollover & Opacity clutter must NOT exist
+      expect(screen.queryByTestId('layer-period-preset-auto')).toBeNull();
+      expect(screen.queryByTestId('layer-period-preset-intraday')).toBeNull();
+      expect(screen.queryByTestId('layer-period-preset-swing')).toBeNull();
+      expect(screen.queryByTestId('layer-period-preset-off')).toBeNull();
+      expect(screen.queryByTestId('layer-btn-hl-year')).toBeNull();
+      expect(screen.queryByTestId('layer-btn-year-break')).toBeNull();
+      expect(screen.queryByTestId('layer-period-align-ny')).toBeNull();
+      expect(screen.queryByTestId('layer-period-opacity-slider')).toBeNull();
+
+      // Clicking Day Break turns it ON and clears stale periodSeparatorAutoMode
       act(() => {
-        fireEvent.click(screen.getByTestId('layer-period-preset-intraday'));
+        fireEvent.click(screen.getByTestId('layer-btn-day-break'));
       });
-      let s = useAppStore.getState().chartSettings;
-      expect(s.showPeriodSeparators).toBe(true);
+      const s = useAppStore.getState().chartSettings;
       expect(s.showDayBreak).toBe(true);
-      expect(s.showDayHorizontal).toBe(true);
-      expect(s.showPrevDayHighLow).toBe(true);
-      expect(s.showWeekHorizontal).toBe(true);
-      expect(s.showMonthHorizontal).toBe(false);
-
-      // 1-click Swing preset
-      act(() => {
-        fireEvent.click(screen.getByTestId('layer-period-preset-swing'));
-      });
-      s = useAppStore.getState().chartSettings;
-      expect(s.showWeekBreak).toBe(true);
-      expect(s.showMonthBreak).toBe(true);
-      expect(s.showPrevWeekHighLow).toBe(true);
-      expect(s.showYearHorizontal).toBe(true);
-
-      // Toggle Auto (TV)
-      act(() => {
-        fireEvent.click(screen.getByTestId('layer-period-preset-auto'));
-      });
-      s = useAppStore.getState().chartSettings;
-      expect(s.periodSeparatorAutoMode).toBe(true);
-      expect(s.showWeekBreak).toBe(false);
-      expect(s.showMonthBreak).toBe(false);
-
-      // Toggle Year H/L + Year Break + Rollover NY + Opacity 60% + Dashed style
-      act(() => {
-        fireEvent.click(screen.getByTestId('layer-btn-hl-year'));
-        fireEvent.click(screen.getByTestId('layer-btn-year-break'));
-        fireEvent.click(screen.getByTestId('layer-period-align-ny'));
-        fireEvent.click(screen.getByTestId('layer-period-style-dashed'));
-        fireEvent.change(screen.getByTestId('layer-period-opacity-slider'), { target: { value: '60' } });
-      });
-      s = useAppStore.getState().chartSettings;
-      expect(s.showPrevYearHighLow).toBe(true);
-      expect(s.showYearBreak).toBe(true);
-      expect(s.periodSeparatorAlignment).toBe('ny');
-      expect(s.daySeparatorStyle).toBe('dashed');
-      expect(s.periodSeparatorOpacity).toBe(0.6);
-
-      // 1-click All Off
-      act(() => {
-        fireEvent.click(screen.getByTestId('layer-period-preset-off'));
-      });
-      s = useAppStore.getState().chartSettings;
-      expect(s.showPeriodSeparators).toBe(false);
       expect(s.periodSeparatorAutoMode).toBe(false);
-      expect(s.showYearBreak).toBe(false);
-      expect(s.showPrevYearHighLow).toBe(false);
     });
   });
 });

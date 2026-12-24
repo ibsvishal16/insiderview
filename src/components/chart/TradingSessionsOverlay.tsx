@@ -187,12 +187,12 @@ export const TradingSessionsOverlay = forwardRef<
       data-testid="trading-sessions-overlay"
       style={{
         position: 'absolute',
-        top: 0,
-        left: 0,
+        top: plotBounds.top || 0,
+        left: plotBounds.left || 0,
         width: plotBounds.width || '100%',
         height: plotBounds.height || '100%',
         pointerEvents: 'none',
-        zIndex: 12,
+        zIndex: 3,
         overflow: 'hidden',
       }}
     >

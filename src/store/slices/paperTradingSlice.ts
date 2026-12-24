@@ -100,7 +100,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         idx >= 0
           ? prev.paperOrders.map((o, i) => (i === idx ? order : o))
           : [order, ...prev.paperOrders];
-      persistPaperTrading(prev.paperAccount, prev.paperPositions, nextOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        prev.paperPositions,
+        nextOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+      );
       return { paperOrders: nextOrders };
     }),
   applyV2PaperPosition: (position) =>
@@ -110,35 +117,66 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         idx >= 0
           ? prev.paperPositions.map((p, i) => (i === idx ? position : p))
           : [position, ...prev.paperPositions];
-      persistPaperTrading(prev.paperAccount, nextPositions, prev.paperOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        nextPositions,
+        prev.paperOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+      );
       return { paperPositions: nextPositions };
     }),
 
   placePaperOrder: (order) => {
     let outcome: PaperOrderActionResult = { ok: true };
     set((prev) => {
+      if (typeof order.qty !== 'number' || !Number.isFinite(order.qty) || order.qty <= 0) {
+        outcome = { ok: false, reason: 'Order quantity must be a positive finite number.' };
+        return {};
+      }
+      if (
+        order.price !== undefined &&
+        order.price !== null &&
+        (typeof order.price !== 'number' || !Number.isFinite(order.price) || order.price <= 0)
+      ) {
+        outcome = { ok: false, reason: 'Order price must be a positive finite number.' };
+        return {};
+      }
+      if (
+        order.stopPrice !== undefined &&
+        order.stopPrice !== null &&
+        (typeof order.stopPrice !== 'number' || !Number.isFinite(order.stopPrice) || order.stopPrice <= 0)
+      ) {
+        outcome = { ok: false, reason: 'Stop trigger price must be a positive finite number.' };
+        return {};
+      }
+
       let resolvedOptionDetails = order.optionDetails;
       const targetSymHint = order.symbol || prev.selectedSymbol;
       const targetIdHint = order.instrumentId || prev.selectedInstrumentId;
       if (!resolvedOptionDetails && isOptionSymbolLike(targetSymHint, targetIdHint)) {
         const parsedOpt = parseOptionContract(targetSymHint || targetIdHint);
-        const rawChartLtp =
-          prev.tickerSnapshots[targetIdHint]?.lastPrice ??
-          prev.tickerSnapshots[targetSymHint]?.lastPrice ??
-          prev.candles[prev.candles.length - 1]?.close;
-        const autoSpot = resolveUnderlyingSpotFromSnapshots(
-          prev.tickerSnapshots,
-          prev.instruments,
-          targetIdHint,
-          parsedOpt.underlyingLookupSymbol || parsedOpt.underlying,
-          {
-            strike: parsedOpt.strike,
-            optionType: parsedOpt.optionType,
-            expiryMs: parsedOpt.expiryMs,
-            underlyingSymbol: parsedOpt.underlying,
-            contractSymbol: targetSymHint,
-          },
-        );
+        const rawChartLtp = prev.isReplayActive
+          ? prev.candles[prev.candles.length - 1]?.close
+          : (prev.tickerSnapshots[targetIdHint]?.lastPrice ??
+            prev.tickerSnapshots[targetSymHint]?.lastPrice ??
+            prev.candles[prev.candles.length - 1]?.close);
+        const autoSpot = prev.isReplayActive
+          ? undefined
+          : resolveUnderlyingSpotFromSnapshots(
+              prev.tickerSnapshots,
+              prev.instruments,
+              targetIdHint,
+              parsedOpt.underlyingLookupSymbol || parsedOpt.underlying,
+              {
+                strike: parsedOpt.strike,
+                optionType: parsedOpt.optionType,
+                expiryMs: parsedOpt.expiryMs,
+                underlyingSymbol: parsedOpt.underlying,
+                contractSymbol: targetSymHint,
+              },
+            );
         resolvedOptionDetails = {
           strike: parsedOpt.strike,
           optionType: parsedOpt.optionType,
@@ -148,7 +186,10 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           contractSymbol: targetSymHint.replace(/^(?:FYERS:OPTIONS:|OPTION:|NSE:|BSE:)/i, ''),
           entrySpotPrice: autoSpot && autoSpot > 0 ? autoSpot : undefined,
           lastExchangeQuote: rawChartLtp && rawChartLtp > 0 ? rawChartLtp : undefined,
-          lastExchangeQuoteAtMs: rawChartLtp && rawChartLtp > 0 ? Date.now() : undefined,
+          lastExchangeQuoteAtMs:
+            rawChartLtp && rawChartLtp > 0
+              ? (prev.isReplayActive ? (prev.candles[prev.candles.length - 1]?.openTimeMs ?? Date.now()) : Date.now())
+              : undefined,
           lastExchangeSpot: autoSpot && autoSpot > 0 ? autoSpot : undefined,
         };
       }
@@ -215,29 +256,31 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         lastCandle && !isOptionSymbolLike(prev.selectedSymbol, prev.selectedInstrumentId)
           ? lastCandle.close
           : undefined;
-      const snap = !isOptionSymbolLike(instrumentId)
-        ? findBestTickerSnapshot(prev.tickerSnapshots, instrumentId, symbol, inst?.id)
-        : !isOptionSymbolLike(prev.selectedInstrumentId)
-          ? findBestTickerSnapshot(
-              prev.tickerSnapshots,
-              prev.selectedInstrumentId,
-              prev.selectedSymbol,
-              inst?.id,
-            )
-          : undefined;
-      const resolvedSpot =
-        resolveUnderlyingSpotFromSnapshots(
-          prev.tickerSnapshots,
-          prev.instruments,
-          instrumentId,
-          symbol,
-          resolvedOptionDetails,
-        ) ??
-        snap?.lastPrice ??
-        nonOptionCandleClose;
-      const underlyingSpot = prev.isReplayActive
-        ? (nonOptionCandleClose ?? resolvedSpot ?? 50000)
-        : (resolvedSpot ?? 50000);
+      // Strict Replay isolation: never read live tickerSnapshots when Bar Replay is active
+      const snap = prev.isReplayActive
+        ? undefined
+        : !isOptionSymbolLike(instrumentId)
+          ? findBestTickerSnapshot(prev.tickerSnapshots, instrumentId, symbol, inst?.id)
+          : !isOptionSymbolLike(prev.selectedInstrumentId)
+            ? findBestTickerSnapshot(
+                prev.tickerSnapshots,
+                prev.selectedInstrumentId,
+                prev.selectedSymbol,
+                inst?.id,
+              )
+            : undefined;
+      const resolvedSpot = prev.isReplayActive
+        ? nonOptionCandleClose
+        : (resolveUnderlyingSpotFromSnapshots(
+            prev.tickerSnapshots,
+            prev.instruments,
+            instrumentId,
+            symbol,
+            resolvedOptionDetails,
+          ) ??
+          snap?.lastPrice ??
+          nonOptionCandleClose);
+      const underlyingSpot = resolvedSpot ?? (typeof order.price === 'number' && order.price > 0 ? order.price : 0);
       const explicitNow =
         typeof order.nowMs === 'number' && Number.isFinite(order.nowMs) && order.nowMs > 0
           ? order.nowMs
@@ -271,7 +314,9 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       const resolvedCurrency = order.currency ?? spec.currency;
       const resolvedExchange = order.exchange ?? spec.exchangeType;
       if (resolvedOptionDetails) {
-        const optSnap = resolveOptionQuoteSnapshot(prev.tickerSnapshots, resolvedOptionDetails);
+        const optSnap = prev.isReplayActive
+          ? undefined
+          : resolveOptionQuoteSnapshot(prev.tickerSnapshots, resolvedOptionDetails);
         const effSpot =
           resolvedOptionDetails.entrySpotPrice && resolvedOptionDetails.entrySpotPrice > 0
             ? resolvedOptionDetails.entrySpotPrice
@@ -282,7 +327,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           marketPrice = resolvedOptionDetails.lastExchangeQuote;
         } else if (optSnap?.lastPrice && optSnap.lastPrice > 0) {
           marketPrice = optSnap.lastPrice;
-        } else {
+        } else if (effSpot > 0) {
           marketPrice = evaluateAnchoredOptionPrice(
             {
               ...resolvedOptionDetails,
@@ -303,6 +348,16 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         return prev;
       }
 
+      if (!(marketPrice > 0 && Number.isFinite(marketPrice))) {
+        if (order.type === 'MARKET' && !(order.price && order.price > 0)) {
+          outcome = { ok: false, reason: 'Unable to determine market price for this instrument.' };
+          return {
+            paperOrderNotice: { kind: 'error', text: outcome.reason!, timestampMs: now },
+          };
+        }
+        marketPrice = order.price && order.price > 0 ? order.price : 0;
+      }
+
       const targetPrice = order.price && order.price > 0 ? order.price : marketPrice;
       const qty = Math.max(spec.minStep, order.qty);
 
@@ -310,16 +365,54 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       const isExecutableLimit =
         isSessionOpen &&
         order.type === 'LIMIT' &&
+        marketPrice > 0 &&
         ((order.side === 'BUY' && targetPrice >= marketPrice) ||
           (order.side === 'SELL' && targetPrice <= marketPrice));
 
       if (isSessionOpen && (isMarket || isExecutableLimit)) {
         let fillPrice: number;
-        if (order.price && order.price > 0) {
+        if (isExecutableLimit) {
+          // Marketable limit executes immediately at market (or better), never worse than the limit price
+          if (
+            !prev.isReplayActive &&
+            !resolvedOptionDetails &&
+            order.side === 'BUY' &&
+            snap &&
+            typeof (snap as any).askPrice === 'number' &&
+            (snap as any).askPrice > 0
+          ) {
+            fillPrice = Math.min(targetPrice, (snap as any).askPrice);
+          } else if (
+            !prev.isReplayActive &&
+            !resolvedOptionDetails &&
+            order.side === 'SELL' &&
+            snap &&
+            typeof (snap as any).bidPrice === 'number' &&
+            (snap as any).bidPrice > 0
+          ) {
+            fillPrice = Math.max(targetPrice, (snap as any).bidPrice);
+          } else {
+            fillPrice = marketPrice;
+          }
+        } else if (order.price && order.price > 0) {
           fillPrice = order.price;
-        } else if (!resolvedOptionDetails && order.side === 'BUY' && snap && typeof (snap as any).askPrice === 'number') {
+        } else if (
+          !prev.isReplayActive &&
+          !resolvedOptionDetails &&
+          order.side === 'BUY' &&
+          snap &&
+          typeof (snap as any).askPrice === 'number' &&
+          (snap as any).askPrice > 0
+        ) {
           fillPrice = (snap as any).askPrice;
-        } else if (!resolvedOptionDetails && order.side === 'SELL' && snap && typeof (snap as any).bidPrice === 'number') {
+        } else if (
+          !prev.isReplayActive &&
+          !resolvedOptionDetails &&
+          order.side === 'SELL' &&
+          snap &&
+          typeof (snap as any).bidPrice === 'number' &&
+          (snap as any).bidPrice > 0
+        ) {
           fillPrice = (snap as any).bidPrice;
         } else {
           fillPrice = marketPrice;
@@ -587,19 +680,33 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
 
       let exitPrice: number;
-      if (exitPriceOverride && exitPriceOverride > 0) {
+      if (exitPriceOverride && Number.isFinite(exitPriceOverride) && exitPriceOverride > 0) {
         exitPrice = exitPriceOverride;
       } else if (pos.optionDetails) {
-        const optSnap = resolveOptionQuoteSnapshot(prev.tickerSnapshots, pos.optionDetails);
+        const optSnap = prev.isReplayActive
+          ? undefined
+          : resolveOptionQuoteSnapshot(prev.tickerSnapshots, pos.optionDetails);
         const liveOptFallback =
           optSnap?.lastPrice && optSnap.lastPrice > 0
             ? optSnap.lastPrice
             : pos.currentPrice > 0
               ? pos.currentPrice
               : pos.entryPrice;
-        if (exitSide === 'BUY' && optSnap && typeof (optSnap as any).askPrice === 'number') {
+        if (
+          !prev.isReplayActive &&
+          exitSide === 'BUY' &&
+          optSnap &&
+          typeof (optSnap as any).askPrice === 'number' &&
+          (optSnap as any).askPrice > 0
+        ) {
           exitPrice = (optSnap as any).askPrice;
-        } else if (exitSide === 'SELL' && optSnap && typeof (optSnap as any).bidPrice === 'number') {
+        } else if (
+          !prev.isReplayActive &&
+          exitSide === 'SELL' &&
+          optSnap &&
+          typeof (optSnap as any).bidPrice === 'number' &&
+          (optSnap as any).bidPrice > 0
+        ) {
           exitPrice = (optSnap as any).bidPrice;
         } else {
           exitPrice = liveOptFallback;
@@ -608,22 +715,36 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         const rawExit = prev.isReplayActive
           ? (matchingCandle?.close ?? pos.currentPrice)
           : (snap?.lastPrice ?? matchingCandle?.close ?? pos.currentPrice);
-        if (exitSide === 'BUY' && snap && typeof (snap as any).askPrice === 'number') {
+        if (
+          !prev.isReplayActive &&
+          exitSide === 'BUY' &&
+          snap &&
+          typeof (snap as any).askPrice === 'number' &&
+          (snap as any).askPrice > 0
+        ) {
           exitPrice = (snap as any).askPrice;
-        } else if (exitSide === 'SELL' && snap && typeof (snap as any).bidPrice === 'number') {
+        } else if (
+          !prev.isReplayActive &&
+          exitSide === 'SELL' &&
+          snap &&
+          typeof (snap as any).bidPrice === 'number' &&
+          (snap as any).bidPrice > 0
+        ) {
           exitPrice = (snap as any).bidPrice;
         } else {
           exitPrice = rawExit;
         }
       }
       const underlyingSpotForFee = pos.optionDetails
-        ? resolveUnderlyingSpotFromSnapshots(
-            prev.tickerSnapshots,
-            prev.instruments,
-            pos.instrumentId,
-            pos.symbol,
-            pos.optionDetails,
-          ) ?? pos.optionDetails.lastExchangeSpot ?? pos.optionDetails.entrySpotPrice
+        ? (prev.isReplayActive
+            ? undefined
+            : resolveUnderlyingSpotFromSnapshots(
+                prev.tickerSnapshots,
+                prev.instruments,
+                pos.instrumentId,
+                pos.symbol,
+                pos.optionDetails,
+              )) ?? pos.optionDetails.lastExchangeSpot ?? pos.optionDetails.entrySpotPrice
         : undefined;
       const exitFee = calculateOrderFees(effectiveSpec, exitSide, exitPrice, pos.qty, pos.symbol, underlyingSpotForFee);
       const totalFees = (pos.feesPaid ?? 0) + exitFee;
@@ -724,86 +845,133 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       smartDomAtmRuntimeMap.delete(positionId);
 
       // Update Prop-Firm Risk Manager daily realized PnL, trade count, and loss streak
-      const todayUtc = getUtcTradingDayKey(now);
-      const baseRisk =
-        prev.riskManagerState.tradingDayUtc === todayUtc
-          ? prev.riskManagerState
-          : createInitialRiskManagerState(now);
-      let nextRiskState: RiskManagerState = {
-        ...baseRisk,
-        dailyRealizedPnl: Number((baseRisk.dailyRealizedPnl + realizedInAcctCurr).toFixed(2)),
-        dailyTradeCount: baseRisk.dailyTradeCount + 1,
-        consecutiveLosses: realizedInAcctCurr < 0 ? baseRisk.consecutiveLosses + 1 : 0,
-      };
+      // (Strict isolation: historical Bar Replay closes never mutate live Risk Manager state!)
+      let nextRiskState: RiskManagerState = prev.riskManagerState;
       let finalPositions = nextPositions;
       let finalOrders = prev.paperOrders;
       let finalHistory = nextHistory;
+      let finalAccountsById: Record<PaperAccountId, PaperAccount> = { ...nextAccountsById };
       let finalAccount = nextAccount;
-      if (prev.riskManagerConfig.enabled && !nextRiskState.locked) {
-        const currSym = acctCurr === 'INR' ? '₹' : '$';
-        const riskCheck = evaluateRiskManager(prev.riskManagerConfig, nextRiskState, totalUnrealized, currSym);
-        if (riskCheck.breached) {
-          nextRiskState = {
-            ...nextRiskState,
-            locked: true,
-            breachCode: riskCheck.code,
-            reason: riskCheck.reason,
-            lockedAtMs: now,
-          };
-          if (riskCheck.shouldAutoFlatten && finalPositions.length > 0) {
-            let flatBal = finalAccount.balance;
-            let flatPnlAcct = 0;
-            let streak = nextRiskState.consecutiveLosses;
-            const flatRecords: PaperTradeRecord[] = [];
-            for (const fp of finalPositions) {
-              const fpCurr = fp.currency ?? acctCurr;
-              const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, fpCurr, acctCurr, prev.tickerSnapshots);
-              flatBal += pnlAcct;
-              flatPnlAcct += pnlAcct;
-              streak = pnlAcct < 0 ? streak + 1 : 0;
-              flatRecords.push({
-                id: `trd-risk-${now}-${Math.random().toString(36).slice(2, 7)}`,
-                instrumentId: fp.instrumentId,
-                symbol: fp.symbol,
-                side: fp.side,
-                qty: fp.qty,
-                entryPrice: fp.entryPrice,
-                exitPrice: fp.currentPrice,
-                entryTimeMs: fp.entryTimeMs,
-                exitTimeMs: now,
-                realizedPnl: fp.unrealizedPnl,
-                realizedPnlPercent: fp.unrealizedPnlPercent,
-                reason: 'STOP_LOSS',
-                multiplier: fp.multiplier ?? 1,
-                isReplay: fp.isReplay ?? prev.isReplayActive,
-                currency: fpCurr,
-                exchange: fp.exchange,
-                feesPaid: fp.feesPaid ?? 0,
-              });
-              smartDomAtmRuntimeMap.delete(fp.id);
-            }
-            finalPositions = [];
-            finalOrders = capPaperOrders(
-              finalOrders.map((o) => (o.status === 'OPEN' ? { ...o, status: 'CANCELLED' as const } : o)),
-            );
-            finalHistory = capPaperTradeHistory([...flatRecords, ...finalHistory]);
-            finalAccount = { ...finalAccount, balance: flatBal, equity: flatBal };
+      if (!prev.isReplayActive && !pos.isReplay) {
+        const todayUtc = getUtcTradingDayKey(now);
+        const baseRisk =
+          prev.riskManagerState.tradingDayUtc === todayUtc
+            ? prev.riskManagerState
+            : createInitialRiskManagerState(now);
+        nextRiskState = {
+          ...baseRisk,
+          dailyRealizedPnl: Number((baseRisk.dailyRealizedPnl + realizedInAcctCurr).toFixed(2)),
+          dailyTradeCount: baseRisk.dailyTradeCount + 1,
+          consecutiveLosses: realizedInAcctCurr < 0 ? baseRisk.consecutiveLosses + 1 : 0,
+        };
+        if (prev.riskManagerConfig.enabled && !nextRiskState.locked) {
+          const currSym = acctCurr === 'INR' ? '₹' : '$';
+          const riskCheck = evaluateRiskManager(prev.riskManagerConfig, nextRiskState, totalUnrealized, currSym);
+          if (riskCheck.breached) {
             nextRiskState = {
               ...nextRiskState,
-              dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + flatPnlAcct).toFixed(2)),
-              dailyTradeCount: nextRiskState.dailyTradeCount + flatRecords.length,
-              consecutiveLosses: streak,
+              locked: true,
+              breachCode: riskCheck.code,
+              reason: riskCheck.reason,
+              lockedAtMs: now,
             };
-            persistPaperTrading(finalAccount, finalPositions, finalOrders, finalHistory);
+            const liveOpenPositions = finalPositions.filter((fp) => !fp.isReplay);
+            if (riskCheck.shouldAutoFlatten && liveOpenPositions.length > 0) {
+              let flatPnlAcct = 0;
+              let streak = nextRiskState.consecutiveLosses;
+              const flatRecords: PaperTradeRecord[] = [];
+              const flattenedIds = new Set<string>();
+              for (const fp of liveOpenPositions) {
+                flattenedIds.add(fp.id);
+                const fpAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+                  accountId: fp.accountId,
+                  instrumentId: fp.instrumentId,
+                  symbol: fp.symbol,
+                  currency: fp.currency,
+                  exchange: fp.exchange,
+                });
+                const fpBaseAcct = finalAccountsById[fpAccountId] ?? finalAccount;
+                const fpAcctCurr = fpBaseAcct.currency || getPaperAccountCurrency(fpAccountId);
+                const fpCurr = fp.currency ?? fpAcctCurr;
+                const pnlInOwnAcct = convertAmountToAccountCurrency(
+                  fp.unrealizedPnl,
+                  fpCurr,
+                  fpAcctCurr,
+                  prev.tickerSnapshots,
+                );
+                const pnlInTriggerAcct = convertAmountToAccountCurrency(
+                  fp.unrealizedPnl,
+                  fpCurr,
+                  acctCurr,
+                  prev.tickerSnapshots,
+                );
+                finalAccountsById[fpAccountId] = {
+                  ...fpBaseAcct,
+                  balance: fpBaseAcct.balance + pnlInOwnAcct,
+                };
+                flatPnlAcct += pnlInTriggerAcct;
+                streak = pnlInTriggerAcct < 0 ? streak + 1 : 0;
+                flatRecords.push({
+                  id: `trd-risk-${now}-${Math.random().toString(36).slice(2, 7)}`,
+                  instrumentId: fp.instrumentId,
+                  symbol: fp.symbol,
+                  side: fp.side,
+                  qty: fp.qty,
+                  entryPrice: fp.entryPrice,
+                  exitPrice: fp.currentPrice,
+                  entryTimeMs: fp.entryTimeMs,
+                  exitTimeMs: now,
+                  realizedPnl: fp.unrealizedPnl,
+                  realizedPnlPercent: fp.unrealizedPnlPercent,
+                  reason: 'STOP_LOSS',
+                  multiplier: fp.multiplier ?? 1,
+                  isReplay: false,
+                  currency: fpCurr,
+                  exchange: fp.exchange,
+                  feesPaid: fp.feesPaid ?? 0,
+                  accountId: fpAccountId,
+                });
+                smartDomAtmRuntimeMap.delete(fp.id);
+              }
+              finalPositions = finalPositions.filter((fp) => !flattenedIds.has(fp.id));
+              finalOrders = capPaperOrders(
+                finalOrders.map((o) =>
+                  o.status === 'OPEN' && !o.isReplay ? { ...o, status: 'CANCELLED' as const } : o,
+                ),
+              );
+              finalHistory = capPaperTradeHistory([...flatRecords, ...finalHistory]);
+              for (const accId of Object.keys(finalAccountsById) as PaperAccountId[]) {
+                const a = finalAccountsById[accId];
+                if (!a) continue;
+                const aCurr = a.currency || getPaperAccountCurrency(accId);
+                const remUnreal = sumPositionsUnrealizedInAccountCurrency(
+                  finalPositions.filter((p) => resolveDesktopPaperAccountId(p) === accId),
+                  aCurr,
+                  prev.tickerSnapshots,
+                );
+                finalAccountsById[accId] = { ...a, equity: a.balance + remUnreal };
+              }
+              finalAccount = finalAccountsById[prev.activePaperAccountId] ?? finalAccount;
+              nextRiskState = {
+                ...nextRiskState,
+                dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + flatPnlAcct).toFixed(2)),
+                dailyTradeCount: nextRiskState.dailyTradeCount + flatRecords.length,
+                consecutiveLosses: streak,
+              };
+              persistPaperTrading(
+                finalAccount,
+                finalPositions,
+                finalOrders,
+                finalHistory,
+                prev.activePaperAccountId,
+                finalAccountsById,
+                now,
+              );
+            }
           }
         }
+        tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', nextRiskState);
       }
-      tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', nextRiskState);
-
-      const finalAccountsById: Record<PaperAccountId, PaperAccount> = {
-        ...nextAccountsById,
-        [prev.activePaperAccountId]: finalAccount,
-      };
 
       const autoLoggedFromClose = appendAutoLoggedJournalEntries(
         prev.journalEntries,
@@ -833,17 +1001,34 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       const nextOrders = prev.paperOrders.map((o) =>
         o.id === orderId ? { ...o, status: 'CANCELLED' as const } : o,
       );
-      persistPaperTrading(prev.paperAccount, prev.paperPositions, nextOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        prev.paperPositions,
+        nextOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+      );
       return { paperOrders: nextOrders };
     }),
 
   updatePaperOrderPrice: (orderId, newPrice) =>
     set((prev) => {
-      const clamped = Math.max(0.000001, Number.isFinite(newPrice) ? newPrice : 0);
+      if (typeof newPrice !== 'number' || !Number.isFinite(newPrice) || newPrice <= 0) {
+        return {};
+      }
+      const clamped = Math.max(0.000001, newPrice);
       const nextOrders = prev.paperOrders.map((o) =>
         o.id === orderId ? { ...o, price: clamped } : o,
       );
-      persistPaperTrading(prev.paperAccount, prev.paperPositions, nextOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        prev.paperPositions,
+        nextOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+      );
       return { paperOrders: nextOrders };
     }),
 
@@ -858,7 +1043,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             }
           : o,
       );
-      persistPaperTrading(prev.paperAccount, prev.paperPositions, nextOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        prev.paperPositions,
+        nextOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+      );
       return { paperOrders: nextOrders };
     }),
 
@@ -873,7 +1065,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             }
           : p,
       );
-      persistPaperTrading(prev.paperAccount, nextPositions, prev.paperOrders, prev.paperTradeHistory);
+      persistPaperTrading(
+        prev.paperAccount,
+        nextPositions,
+        prev.paperOrders,
+        prev.paperTradeHistory,
+        prev.activePaperAccountId,
+        prev.paperAccountsById,
+      );
       return { paperPositions: nextPositions };
     }),
 
@@ -991,12 +1190,15 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       if (!hasPaperEvaluationTargetsForTick(prev, targetKey)) {
         return {};
       }
+      let openPrice: number;
+      let hasCandleOpen = false;
       let closePrice: number;
       let highPrice: number;
       let lowPrice: number;
 
       if (typeof priceOrCandle === 'number') {
         if (!priceOrCandle || !Number.isFinite(priceOrCandle) || priceOrCandle <= 0) return {};
+        openPrice = priceOrCandle;
         closePrice = priceOrCandle;
         highPrice = priceOrCandle;
         lowPrice = priceOrCandle;
@@ -1004,6 +1206,12 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         closePrice = priceOrCandle.close;
         highPrice = Number.isFinite(priceOrCandle.high) ? priceOrCandle.high : priceOrCandle.close;
         lowPrice = Number.isFinite(priceOrCandle.low) ? priceOrCandle.low : priceOrCandle.close;
+        if (typeof priceOrCandle.open === 'number' && Number.isFinite(priceOrCandle.open) && priceOrCandle.open > 0) {
+          openPrice = priceOrCandle.open;
+          hasCandleOpen = true;
+        } else {
+          openPrice = closePrice;
+        }
         if (!Number.isFinite(closePrice) || closePrice <= 0) return {};
       } else {
         return {};
@@ -1012,15 +1220,39 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       const now = timeMs ?? Date.now();
       const effectiveTickTarget = targetKey || prev.selectedInstrumentId || prev.selectedSymbol;
       const isDirectOptionTick = Boolean(effectiveTickTarget && isOptionSymbolLike(effectiveTickTarget));
+      const isReplay = Boolean(prev.isReplayActive);
 
       let positionsChanged = false;
       let persistentPaperChanged = false;
       let ordersChanged = false;
       let liveOrdersChanged = false;
       let liveOrdersPersistentChanged = false;
-      let accountBalance = prev.paperAccount.balance;
-      let addedFeesInAcctCurr = 0;
       const acctCurr = prev.paperAccount.currency || 'USD';
+      const balanceDeltaByAcct: Partial<Record<PaperAccountId, number>> = {};
+      const feeDeltaByAcct: Partial<Record<PaperAccountId, number>> = {};
+      const affectedAccountIds = new Set<PaperAccountId>();
+      const creditAccountDelta = (
+        acctId: PaperAccountId,
+        pnlAmount: number,
+        feeAmount: number,
+        itemCurrency: string,
+      ) => {
+        const targetAcct =
+          acctId === prev.activePaperAccountId
+            ? prev.paperAccount
+            : (prev.paperAccountsById[acctId] ?? prev.paperAccount);
+        const targetCurr = targetAcct.currency || getPaperAccountCurrency(acctId);
+        if (pnlAmount !== 0) {
+          const pnlConv = convertAmountToAccountCurrency(pnlAmount, itemCurrency, targetCurr, prev.tickerSnapshots);
+          balanceDeltaByAcct[acctId] = (balanceDeltaByAcct[acctId] ?? 0) + pnlConv;
+        }
+        if (feeAmount !== 0) {
+          const feeConv = convertAmountToAccountCurrency(feeAmount, itemCurrency, targetCurr, prev.tickerSnapshots);
+          feeDeltaByAcct[acctId] = (feeDeltaByAcct[acctId] ?? 0) + feeConv;
+        }
+        affectedAccountIds.add(acctId);
+      };
+
       const newHistory: PaperTradeRecord[] = [];
       const remainingPositions: PaperPosition[] = [];
       let updatedOrders = prev.paperOrders;
@@ -1031,10 +1263,12 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         return updatedOrders;
       };
 
-      // 1. Evaluate open orders
+      // 1. Evaluate open orders (strictly isolated by isReplay flag)
       for (let i = 0; i < updatedOrders.length; i++) {
         const order = updatedOrders[i];
         if (order.status !== 'OPEN') continue;
+        if (Boolean(order.isReplay) !== isReplay) continue;
+        if (isReplay && Number.isFinite(order.createdAtMs) && now < order.createdAtMs) continue;
         if (
           !doesPaperItemMatchTickTarget(
             targetKey,
@@ -1050,7 +1284,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         const orderInst = prev.instruments.find(
           (ins) => ins.id === order.instrumentId || ins.symbol === order.symbol,
         );
-        if (!prev.isReplayActive) {
+        if (!isReplay) {
           const orderSession = getMarketSessionStatus({
             symbol: order.symbol,
             instrumentId: order.instrumentId,
@@ -1064,6 +1298,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           }
         }
 
+        let evalOpen = openPrice;
         let evalClose = closePrice;
         let evalHigh = highPrice;
         let evalLow = lowPrice;
@@ -1095,6 +1330,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
                   order.optionDetails.lastExchangeQuote,
                   order.createdAtMs,
                 ).currentMarkPrice;
+          evalOpen = optAtClose;
           evalClose = optAtClose;
           evalLow = Math.min(optAtClose, optAtLow, optAtHigh);
           evalHigh = Math.max(optAtClose, optAtLow, optAtHigh);
@@ -1102,24 +1338,78 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
 
         let shouldFill = false;
         let stopTriggeredNow = false;
+        let fillPx = order.price;
         if (order.type === 'LIMIT') {
-          if (order.side === 'BUY' && evalLow <= order.price) shouldFill = true;
-          if (order.side === 'SELL' && evalHigh >= order.price) shouldFill = true;
+          if (order.side === 'BUY' && evalLow <= order.price) {
+            shouldFill = true;
+            if (hasCandleOpen && !order.optionDetails) {
+              fillPx = Math.min(evalOpen, order.price);
+            }
+          }
+          if (order.side === 'SELL' && evalHigh >= order.price) {
+            shouldFill = true;
+            if (hasCandleOpen && !order.optionDetails) {
+              fillPx = Math.max(evalOpen, order.price);
+            }
+          }
         } else if (order.type === 'STOP') {
-          if (order.side === 'BUY' && evalHigh >= order.price) shouldFill = true;
-          if (order.side === 'SELL' && evalLow <= order.price) shouldFill = true;
+          if (order.side === 'BUY' && evalHigh >= order.price) {
+            shouldFill = true;
+            if (hasCandleOpen && !order.optionDetails) {
+              fillPx = Math.max(evalOpen, order.price);
+            }
+          }
+          if (order.side === 'SELL' && evalLow <= order.price) {
+            shouldFill = true;
+            if (hasCandleOpen && !order.optionDetails) {
+              fillPx = Math.min(evalOpen, order.price);
+            }
+          }
         } else if (order.type === 'STOP_LIMIT') {
           const triggerPx =
             typeof order.stopPrice === 'number' && Number.isFinite(order.stopPrice) && order.stopPrice > 0
               ? order.stopPrice
               : order.price;
+          const wasTriggered = Boolean(order.stopTriggered);
           const isTriggered =
-            Boolean(order.stopTriggered) ||
+            wasTriggered ||
             (order.side === 'BUY' ? evalHigh >= triggerPx : evalLow <= triggerPx);
           if (isTriggered) {
-            if (!order.stopTriggered) stopTriggeredNow = true;
-            if (order.side === 'BUY' && evalLow <= order.price) shouldFill = true;
-            if (order.side === 'SELL' && evalHigh >= order.price) shouldFill = true;
+            if (!wasTriggered) stopTriggeredNow = true;
+            if (wasTriggered) {
+              // Already armed on an earlier bar — behaves as resting LIMIT order
+              if (order.side === 'BUY' && evalLow <= order.price) {
+                shouldFill = true;
+                if (hasCandleOpen && !order.optionDetails) {
+                  fillPx = Math.min(evalOpen, order.price);
+                }
+              }
+              if (order.side === 'SELL' && evalHigh >= order.price) {
+                shouldFill = true;
+                if (hasCandleOpen && !order.optionDetails) {
+                  fillPx = Math.max(evalOpen, order.price);
+                }
+              }
+            } else {
+              // Triggered on THIS bar: prevent false pre-breakout fills by verifying limit is
+              // reachable from the trigger level toward the close
+              if (order.side === 'BUY' && (order.price >= triggerPx || evalClose <= order.price)) {
+                shouldFill = true;
+                if (hasCandleOpen && !order.optionDetails && evalOpen >= triggerPx && evalOpen <= order.price) {
+                  fillPx = evalOpen;
+                } else {
+                  fillPx = order.price >= triggerPx ? Math.min(order.price, Math.max(triggerPx, evalOpen)) : order.price;
+                }
+              }
+              if (order.side === 'SELL' && (order.price <= triggerPx || evalClose >= order.price)) {
+                shouldFill = true;
+                if (hasCandleOpen && !order.optionDetails && evalOpen <= triggerPx && evalOpen >= order.price) {
+                  fillPx = evalOpen;
+                } else {
+                  fillPx = order.price <= triggerPx ? Math.max(order.price, Math.min(triggerPx, evalOpen)) : order.price;
+                }
+              }
+            }
           }
         }
 
@@ -1136,7 +1426,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             ...order,
             status: 'FILLED',
             filledAtMs: now,
-            fillPrice: order.price,
+            fillPrice: fillPx,
             ...(stopTriggeredNow ? { stopTriggered: true } : {}),
           };
           const inst = orderInst;
@@ -1148,17 +1438,49 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             brokerProfile: order.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
             isOption: Boolean(order.optionDetails),
           });
-          const entryFee = calculateOrderFees(spec, order.side, order.price, order.qty, order.symbol);
+          const knownUndSpot = order.optionDetails
+            ? (isReplay
+                ? undefined
+                : resolveUnderlyingSpotFromSnapshots(
+                    prev.tickerSnapshots,
+                    prev.instruments,
+                    order.instrumentId,
+                    order.symbol,
+                    order.optionDetails,
+                  ))
+            : undefined;
+          const optionFeeSpot = order.optionDetails
+            ? isDirectOptionTick
+              ? (knownUndSpot ?? order.optionDetails.lastExchangeSpot ?? order.optionDetails.entrySpotPrice)
+              : closePrice
+            : undefined;
+          const isMakerOrder = order.type === 'LIMIT' || order.type === 'STOP_LIMIT';
+          const entryFee = calculateOrderFees(
+            spec,
+            order.side,
+            fillPx,
+            order.qty,
+            order.symbol,
+            optionFeeSpot,
+            isMakerOrder,
+          );
           const fillCurrency = order.currency ?? spec.currency;
-          addedFeesInAcctCurr += convertAmountToAccountCurrency(entryFee, fillCurrency, acctCurr, prev.tickerSnapshots);
+          const orderAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+            accountId: order.accountId,
+            instrumentId: order.instrumentId,
+            symbol: order.symbol,
+            currency: fillCurrency,
+            exchange: order.exchange,
+          });
+          creditAccountDelta(orderAccountId, 0, entryFee, fillCurrency);
           let pnl: number;
           let pnlPct: number;
           if (order.optionDetails) {
             pnl =
               order.side === 'BUY'
-                ? (evalClose - order.price) * order.qty * mult - entryFee
-                : (order.price - evalClose) * order.qty * mult - entryFee;
-            pnlPct = order.price > 0 ? (pnl / (order.price * order.qty * mult)) * 100 : 0;
+                ? (evalClose - fillPx) * order.qty * mult - entryFee
+                : (fillPx - evalClose) * order.qty * mult - entryFee;
+            pnlPct = fillPx > 0 ? (pnl / (fillPx * order.qty * mult)) * 100 : 0;
           } else {
             const pnlCalc = computePositionPnLMetrics(
               spec,
@@ -1166,7 +1488,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
               order.side,
               order.qty,
               mult,
-              order.price,
+              fillPx,
               evalClose,
               entryFee,
               prev.tickerSnapshots,
@@ -1174,15 +1496,6 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             pnl = pnlCalc.netPnl;
             pnlPct = pnlCalc.pnlPercent;
           }
-          const knownUndSpot = order.optionDetails
-            ? resolveUnderlyingSpotFromSnapshots(
-                prev.tickerSnapshots,
-                prev.instruments,
-                order.instrumentId,
-                order.symbol,
-                order.optionDetails,
-              )
-            : undefined;
           const enrichedOptionDetails = order.optionDetails
             ? buildCalibratedOptionDetails(
                 order.optionDetails,
@@ -1202,7 +1515,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             symbol: order.symbol,
             side: order.side,
             qty: order.qty,
-            entryPrice: order.price,
+            entryPrice: fillPx,
             entryTimeMs: now,
             stopLoss: order.stopLoss ?? null,
             takeProfit: order.takeProfit ?? null,
@@ -1210,19 +1523,28 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             unrealizedPnl: pnl,
             unrealizedPnlPercent: pnlPct,
             multiplier: mult,
-            isReplay: order.isReplay ?? prev.isReplayActive,
+            isReplay: order.isReplay ?? isReplay,
             currency: fillCurrency,
             exchange: order.exchange ?? spec.exchangeType,
             feesPaid: entryFee,
             optionDetails: enrichedOptionDetails,
             theta: enrichedOptionDetails?.theta,
+            accountId: orderAccountId,
           });
           positionsChanged = true;
         }
       }
 
-      // 2. Evaluate existing positions
+      // 2. Evaluate existing positions (strictly isolated by isReplay flag)
       for (const pos of prev.paperPositions) {
+        if (Boolean(pos.isReplay) !== isReplay) {
+          remainingPositions.push(pos);
+          continue;
+        }
+        if (isReplay && Number.isFinite(pos.entryTimeMs) && now < pos.entryTimeMs) {
+          remainingPositions.push(pos);
+          continue;
+        }
         if (
           !doesPaperItemMatchTickTarget(
             targetKey,
@@ -1238,7 +1560,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
-        if (!prev.isReplayActive) {
+        if (!isReplay) {
           const posSession = getMarketSessionStatus({
             symbol: pos.symbol,
             instrumentId: pos.instrumentId,
@@ -1260,28 +1582,45 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           brokerProfile: pos.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
           isOption: Boolean(pos.optionDetails),
         });
+        const posAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+          accountId: pos.accountId,
+          instrumentId: pos.instrumentId,
+          symbol: pos.symbol,
+          currency: pos.currency ?? spec.currency,
+          exchange: pos.exchange,
+        });
 
         // Check Options Theta Decay & Dynamic Pricing
         if (pos.optionDetails) {
           let currentOptPrice: number;
+          let optLowPrice: number;
+          let optHighPrice: number;
           let nextTheta = pos.theta;
           let isExpired = now >= pos.optionDetails.expiryMs;
           let nextOptDetails = pos.optionDetails;
+          let optionFeeSpot: number | undefined;
 
           if (isDirectOptionTick) {
             currentOptPrice = closePrice;
-            const liveUndSpot = resolveUnderlyingSpotFromSnapshots(
-              prev.tickerSnapshots,
-              prev.instruments,
-              pos.instrumentId,
-              pos.symbol,
-              pos.optionDetails,
-            );
+            optLowPrice = lowPrice;
+            optHighPrice = highPrice;
+            const liveUndSpot = isReplay
+              ? undefined
+              : resolveUnderlyingSpotFromSnapshots(
+                  prev.tickerSnapshots,
+                  prev.instruments,
+                  pos.instrumentId,
+                  pos.symbol,
+                  pos.optionDetails,
+                );
             const effectiveSpot = liveUndSpot ?? pos.optionDetails.lastExchangeSpot ?? pos.optionDetails.entrySpotPrice;
+            optionFeeSpot = effectiveSpot;
             if (isExpired) {
               if (effectiveSpot && effectiveSpot > 0) {
                 const intrinsicRes = evaluateOptionWithDecay(pos.optionDetails, effectiveSpot, now);
                 currentOptPrice = intrinsicRes.currentMarkPrice;
+                optLowPrice = currentOptPrice;
+                optHighPrice = currentOptPrice;
               }
             } else {
               if (effectiveSpot && effectiveSpot > 0) {
@@ -1309,11 +1648,13 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
               };
             }
           } else {
+            optionFeeSpot = closePrice;
+            const optInput = {
+              ...pos.optionDetails,
+              riskFreeRate: pos.optionDetails.riskFreeRate ?? (pos.currency === 'INR' ? 0.07 : 0.045),
+            };
             const optResult = evaluateAnchoredOptionPrice(
-              {
-                ...pos.optionDetails,
-                riskFreeRate: pos.optionDetails.riskFreeRate ?? (pos.currency === 'INR' ? 0.07 : 0.045),
-              },
+              optInput,
               closePrice,
               now,
               pos.entryPrice,
@@ -1322,10 +1663,38 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             currentOptPrice = optResult.currentMarkPrice;
             isExpired = optResult.isExpired;
             nextTheta = optResult.greeks.theta;
+            if (!isExpired && (lowPrice !== closePrice || highPrice !== closePrice)) {
+              const optAtLow = evaluateAnchoredOptionPrice(
+                optInput,
+                lowPrice,
+                now,
+                pos.entryPrice,
+                pos.entryTimeMs,
+              ).currentMarkPrice;
+              const optAtHigh = evaluateAnchoredOptionPrice(
+                optInput,
+                highPrice,
+                now,
+                pos.entryPrice,
+                pos.entryTimeMs,
+              ).currentMarkPrice;
+              optLowPrice = Math.min(currentOptPrice, optAtLow, optAtHigh);
+              optHighPrice = Math.max(currentOptPrice, optAtLow, optAtHigh);
+            } else {
+              optLowPrice = currentOptPrice;
+              optHighPrice = currentOptPrice;
+            }
           }
 
           const optSlTp = !isExpired
-            ? evaluateOptionSlTpTrigger(pos.side, pos.stopLoss, pos.takeProfit, currentOptPrice)
+            ? evaluateOptionSlTpTrigger(
+                pos.side,
+                pos.stopLoss,
+                pos.takeProfit,
+                currentOptPrice,
+                optLowPrice,
+                optHighPrice,
+              )
             : null;
 
           if (isExpired || optSlTp) {
@@ -1334,7 +1703,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
             const exitFee = isExpired && settlePrice <= 0.05
               ? 0
-              : calculateOrderFees(spec, exitSide, settlePrice, pos.qty, pos.symbol);
+              : calculateOrderFees(spec, exitSide, settlePrice, pos.qty, pos.symbol, optionFeeSpot);
             const totalFees = (pos.feesPaid ?? 0) + exitFee;
             const settledPnl =
               pos.side === 'BUY'
@@ -1346,8 +1715,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             positionsChanged = true;
             persistentPaperChanged = true;
             const posCurr = pos.currency ?? spec.currency;
-            accountBalance += convertAmountToAccountCurrency(settledPnl, posCurr, acctCurr, prev.tickerSnapshots);
-            addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
+            creditAccountDelta(posAccountId, settledPnl, exitFee, posCurr);
             newHistory.push({
               id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
               instrumentId: pos.instrumentId,
@@ -1362,11 +1730,12 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
               realizedPnlPercent: settledPnlPct,
               reason: settleReason,
               multiplier: mult,
-              isReplay: pos.isReplay ?? prev.isReplayActive,
-              currency: pos.currency ?? spec.currency,
+              isReplay: pos.isReplay ?? isReplay,
+              currency: posCurr,
               exchange: pos.exchange ?? spec.exchangeType,
               feesPaid: totalFees,
               optionDetails: nextOptDetails,
+              accountId: posAccountId,
             });
             continue;
           }
@@ -1387,6 +1756,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             pos.optionDetails.lastExchangeSpot !== nextOptDetails.lastExchangeSpot
           ) {
             positionsChanged = true;
+            affectedAccountIds.add(posAccountId);
           }
           remainingPositions.push({
             ...pos,
@@ -1396,6 +1766,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             multiplier: mult,
             theta: nextTheta,
             optionDetails: nextOptDetails,
+            accountId: posAccountId,
           });
           continue;
         }
@@ -1404,7 +1775,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         let exitPrice = closePrice;
 
         if (pos.side === 'BUY') {
-          if (pos.stopLoss && lowPrice <= pos.stopLoss) {
+          // Check open-gap SL/TP priority first when full OHLC candle open is provided
+          if (hasCandleOpen && pos.stopLoss && openPrice <= pos.stopLoss) {
+            closedReason = 'STOP_LOSS';
+            exitPrice = openPrice;
+          } else if (hasCandleOpen && pos.takeProfit && openPrice >= pos.takeProfit) {
+            closedReason = 'TAKE_PROFIT';
+            exitPrice = openPrice;
+          } else if (pos.stopLoss && lowPrice <= pos.stopLoss) {
             closedReason = 'STOP_LOSS';
             exitPrice = pos.stopLoss;
           } else if (pos.takeProfit && highPrice >= pos.takeProfit) {
@@ -1412,7 +1790,13 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             exitPrice = pos.takeProfit;
           }
         } else {
-          if (pos.stopLoss && highPrice >= pos.stopLoss) {
+          if (hasCandleOpen && pos.stopLoss && openPrice >= pos.stopLoss) {
+            closedReason = 'STOP_LOSS';
+            exitPrice = openPrice;
+          } else if (hasCandleOpen && pos.takeProfit && openPrice <= pos.takeProfit) {
+            closedReason = 'TAKE_PROFIT';
+            exitPrice = openPrice;
+          } else if (pos.stopLoss && highPrice >= pos.stopLoss) {
             closedReason = 'STOP_LOSS';
             exitPrice = pos.stopLoss;
           } else if (pos.takeProfit && lowPrice <= pos.takeProfit) {
@@ -1440,8 +1824,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             prev.tickerSnapshots,
           );
           const posCurr = pos.currency ?? spec.currency;
-          accountBalance += convertAmountToAccountCurrency(settledMetrics.netPnl, posCurr, acctCurr, prev.tickerSnapshots);
-          addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
+          creditAccountDelta(posAccountId, settledMetrics.netPnl, exitFee, posCurr);
 
           newHistory.push({
             id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1457,12 +1840,13 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             realizedPnlPercent: settledMetrics.pnlPercent,
             reason: closedReason,
             multiplier: mult,
-            isReplay: pos.isReplay ?? prev.isReplayActive,
+            isReplay: pos.isReplay ?? isReplay,
             stopLossPrice: pos.stopLoss ?? null,
-            currency: pos.currency ?? spec.currency,
+            currency: posCurr,
             exchange: pos.exchange ?? spec.exchangeType,
             feesPaid: totalFees,
             optionDetails: pos.optionDetails,
+            accountId: posAccountId,
           });
         } else {
           // Run ATAS Smart DOM ATM Strategy (Auto-Breakeven, Trailing Stop, Partial Take-Profit)
@@ -1485,6 +1869,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
                 entryPrice: pos.entryPrice,
                 qty: pos.qty,
                 stopLoss: pos.stopLoss ?? null,
+                stepSize: spec.minStep,
               },
               closePrice,
               atmPipSize,
@@ -1500,8 +1885,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             }
             if (atmEval.partialCloseQty > 0 && atmEval.partialCloseQty < effectivePos.qty) {
               persistentPaperChanged = true;
+              const prevQty = effectivePos.qty;
+              const closedEntryFee =
+                prevQty > 0
+                  ? Number(((effectivePos.feesPaid ?? 0) * (atmEval.partialCloseQty / prevQty)).toFixed(4))
+                  : 0;
               const exitSide = effectivePos.side === 'BUY' ? 'SELL' : 'BUY';
               const partialFee = calculateOrderFees(spec, exitSide, closePrice, atmEval.partialCloseQty, effectivePos.symbol);
+              const partialTotalFees = closedEntryFee + partialFee;
               const partialMetrics = computePositionPnLMetrics(
                 spec,
                 effectivePos.symbol,
@@ -1510,12 +1901,11 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
                 mult,
                 effectivePos.entryPrice,
                 closePrice,
-                partialFee,
+                partialTotalFees,
                 prev.tickerSnapshots,
               );
               const posCurr = effectivePos.currency ?? spec.currency;
-              accountBalance += convertAmountToAccountCurrency(partialMetrics.netPnl, posCurr, acctCurr, prev.tickerSnapshots);
-              addedFeesInAcctCurr += convertAmountToAccountCurrency(partialFee, posCurr, acctCurr, prev.tickerSnapshots);
+              creditAccountDelta(posAccountId, partialMetrics.netPnl, partialFee, posCurr);
               newHistory.push({
                 id: `trd-ptp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
                 instrumentId: effectivePos.instrumentId,
@@ -1530,19 +1920,18 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
                 realizedPnlPercent: partialMetrics.pnlPercent,
                 reason: 'TAKE_PROFIT',
                 multiplier: mult,
-                isReplay: effectivePos.isReplay ?? prev.isReplayActive,
+                isReplay: effectivePos.isReplay ?? isReplay,
                 currency: posCurr,
                 exchange: effectivePos.exchange ?? spec.exchangeType,
-                feesPaid: partialFee,
+                feesPaid: partialTotalFees,
+                accountId: posAccountId,
               });
-              const prevQty = effectivePos.qty;
               const remainingQty = Number((prevQty - atmEval.partialCloseQty).toFixed(6));
-              const proratedFees =
-                prevQty > 0 ? Number(((effectivePos.feesPaid ?? 0) * (remainingQty / prevQty)).toFixed(4)) : 0;
+              const remainingFees = Number(Math.max(0, (effectivePos.feesPaid ?? 0) - closedEntryFee).toFixed(4));
               effectivePos = {
                 ...effectivePos,
                 qty: remainingQty,
-                feesPaid: proratedFees,
+                feesPaid: remainingFees,
               };
               positionsChanged = true;
             }
@@ -1565,6 +1954,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             effectivePos.multiplier !== mult
           ) {
             positionsChanged = true;
+            affectedAccountIds.add(posAccountId);
           }
           remainingPositions.push({
             ...effectivePos,
@@ -1572,13 +1962,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             unrealizedPnl: openMetrics.netPnl,
             unrealizedPnlPercent: openMetrics.pnlPercent,
             multiplier: mult,
+            accountId: posAccountId,
           });
         }
       }
 
-      // 3. Evaluate Live Broker Orders & Positions (broker-specific multipliers, FX cross rates & fees)
+      // 3. Evaluate Live Broker Orders & Positions (strictly blocked during Bar Replay)
       let nextLiveOrders = prev.liveOrders;
-      if (prev.liveOrders.length > 0 && !isDirectOptionTick) {
+      if (!isReplay && prev.liveOrders.length > 0 && !isDirectOptionTick) {
         const clonedLive: LiveOrderRecord[] = [];
         for (let i = 0; i < prev.liveOrders.length; i++) {
           const lo = prev.liveOrders[i];
@@ -1738,112 +2129,135 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         return { liveOrders: nextLiveOrders };
       }
 
-      let totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
-        remainingPositions,
+      const activeScopedPositions = remainingPositions.filter(
+        (p) => resolveDesktopPaperAccountId(p) === prev.activePaperAccountId,
+      );
+      let activeTotalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+        activeScopedPositions,
         acctCurr,
         prev.tickerSnapshots,
       );
 
-      // Update Prop-Firm Risk Manager on closed trades + live unrealized drawdown (with optional Auto-Flatten)
+      // Update Prop-Firm Risk Manager on closed trades + live unrealized drawdown (strictly skipped in Replay)
       let nextRiskState = prev.riskManagerState;
       let riskStateChanged = false;
-      const todayUtc = getUtcTradingDayKey(now);
-      if (nextRiskState.tradingDayUtc !== todayUtc) {
-        nextRiskState = createInitialRiskManagerState(now);
-        riskStateChanged = true;
-      }
-      if (newHistory.length > 0) {
-        let realizedDelta = 0;
-        let fullCloseCount = 0;
-        let streak = nextRiskState.consecutiveLosses;
-        for (const rec of newHistory) {
-          const pnlAcct = convertAmountToAccountCurrency(
-            rec.realizedPnl,
-            rec.currency ?? acctCurr,
-            acctCurr,
-            prev.tickerSnapshots,
-          );
-          realizedDelta += pnlAcct;
-          const isPartialTp = rec.id.startsWith('trd-ptp-');
-          if (!isPartialTp) {
-            fullCloseCount += 1;
-            streak = pnlAcct < 0 ? streak + 1 : 0;
-          }
+      if (!isReplay) {
+        const todayUtc = getUtcTradingDayKey(now);
+        if (nextRiskState.tradingDayUtc !== todayUtc) {
+          nextRiskState = createInitialRiskManagerState(now);
+          riskStateChanged = true;
         }
-        nextRiskState = {
-          ...nextRiskState,
-          dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + realizedDelta).toFixed(2)),
-          dailyTradeCount: nextRiskState.dailyTradeCount + fullCloseCount,
-          consecutiveLosses: streak,
-        };
-        riskStateChanged = true;
-      }
-      if (prev.riskManagerConfig.enabled && !nextRiskState.locked) {
-        const currSym = acctCurr === 'INR' ? '₹' : '$';
-        const rCheck = evaluateRiskManager(prev.riskManagerConfig, nextRiskState, totalUnrealized, currSym);
-        if (rCheck.breached) {
+        if (newHistory.length > 0) {
+          let realizedDelta = 0;
+          let fullCloseCount = 0;
+          let streak = nextRiskState.consecutiveLosses;
+          for (const rec of newHistory) {
+            if (rec.isReplay) continue;
+            const pnlAcct = convertAmountToAccountCurrency(
+              rec.realizedPnl,
+              rec.currency ?? acctCurr,
+              acctCurr,
+              prev.tickerSnapshots,
+            );
+            realizedDelta += pnlAcct;
+            const isPartialTp = rec.id.startsWith('trd-ptp-');
+            if (!isPartialTp) {
+              fullCloseCount += 1;
+              streak = pnlAcct < 0 ? streak + 1 : 0;
+            }
+          }
           nextRiskState = {
             ...nextRiskState,
-            locked: true,
-            breachCode: rCheck.code,
-            reason: rCheck.reason,
-            lockedAtMs: now,
+            dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + realizedDelta).toFixed(2)),
+            dailyTradeCount: nextRiskState.dailyTradeCount + fullCloseCount,
+            consecutiveLosses: streak,
           };
           riskStateChanged = true;
-          if (rCheck.shouldAutoFlatten && remainingPositions.length > 0) {
-            // Auto-flatten all open paper positions & cancel open orders on daily loss breach
-            let flattenedPnlAcct = 0;
-            let flattenedCount = 0;
-            let flattenedStreak = nextRiskState.consecutiveLosses;
-            for (const fp of remainingPositions) {
-              const posCurr = fp.currency ?? acctCurr;
-              const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, posCurr, acctCurr, prev.tickerSnapshots);
-              accountBalance += pnlAcct;
-              flattenedPnlAcct += pnlAcct;
-              flattenedCount += 1;
-              flattenedStreak = pnlAcct < 0 ? flattenedStreak + 1 : 0;
-              newHistory.push({
-                id: `trd-risk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-                instrumentId: fp.instrumentId,
-                symbol: fp.symbol,
-                side: fp.side,
-                qty: fp.qty,
-                entryPrice: fp.entryPrice,
-                exitPrice: fp.currentPrice,
-                entryTimeMs: fp.entryTimeMs,
-                exitTimeMs: now,
-                realizedPnl: fp.unrealizedPnl,
-                realizedPnlPercent: fp.unrealizedPnlPercent,
-                reason: 'STOP_LOSS',
-                multiplier: fp.multiplier ?? 1,
-                isReplay: fp.isReplay ?? prev.isReplayActive,
-                currency: posCurr,
-                exchange: fp.exchange,
-                feesPaid: fp.feesPaid ?? 0,
-              });
-              smartDomAtmRuntimeMap.delete(fp.id);
-            }
-            remainingPositions.length = 0;
-            for (let oi = 0; oi < updatedOrders.length; oi += 1) {
-              if (updatedOrders[oi].status === 'OPEN') {
-                ensureMutableOrders()[oi] = { ...updatedOrders[oi], status: 'CANCELLED' };
-                ordersChanged = true;
-              }
-            }
-            positionsChanged = true;
-            persistentPaperChanged = true;
-            totalUnrealized = 0;
+        }
+        if (prev.riskManagerConfig.enabled && !nextRiskState.locked) {
+          const currSym = acctCurr === 'INR' ? '₹' : '$';
+          const rCheck = evaluateRiskManager(prev.riskManagerConfig, nextRiskState, activeTotalUnrealized, currSym);
+          if (rCheck.breached) {
             nextRiskState = {
               ...nextRiskState,
-              dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + flattenedPnlAcct).toFixed(2)),
-              dailyTradeCount: nextRiskState.dailyTradeCount + flattenedCount,
-              consecutiveLosses: flattenedStreak,
+              locked: true,
+              breachCode: rCheck.code,
+              reason: rCheck.reason,
+              lockedAtMs: now,
             };
+            riskStateChanged = true;
+            const liveRemaining = remainingPositions.filter((fp) => !fp.isReplay);
+            if (rCheck.shouldAutoFlatten && liveRemaining.length > 0) {
+              // Auto-flatten all live open paper positions & cancel live open orders on daily loss breach
+              let flattenedPnlAcct = 0;
+              let flattenedCount = 0;
+              let flattenedStreak = nextRiskState.consecutiveLosses;
+              const flattenedIds = new Set<string>();
+              for (const fp of liveRemaining) {
+                flattenedIds.add(fp.id);
+                const fpAcctId: PaperAccountId = resolveDesktopPaperAccountId({
+                  accountId: fp.accountId,
+                  instrumentId: fp.instrumentId,
+                  symbol: fp.symbol,
+                  currency: fp.currency,
+                  exchange: fp.exchange,
+                });
+                const posCurr = fp.currency ?? getPaperAccountCurrency(fpAcctId);
+                creditAccountDelta(fpAcctId, fp.unrealizedPnl, 0, posCurr);
+                const pnlAcct = convertAmountToAccountCurrency(fp.unrealizedPnl, posCurr, acctCurr, prev.tickerSnapshots);
+                flattenedPnlAcct += pnlAcct;
+                flattenedCount += 1;
+                flattenedStreak = pnlAcct < 0 ? flattenedStreak + 1 : 0;
+                newHistory.push({
+                  id: `trd-risk-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                  instrumentId: fp.instrumentId,
+                  symbol: fp.symbol,
+                  side: fp.side,
+                  qty: fp.qty,
+                  entryPrice: fp.entryPrice,
+                  exitPrice: fp.currentPrice,
+                  entryTimeMs: fp.entryTimeMs,
+                  exitTimeMs: now,
+                  realizedPnl: fp.unrealizedPnl,
+                  realizedPnlPercent: fp.unrealizedPnlPercent,
+                  reason: 'STOP_LOSS',
+                  multiplier: fp.multiplier ?? 1,
+                  isReplay: false,
+                  currency: posCurr,
+                  exchange: fp.exchange,
+                  feesPaid: fp.feesPaid ?? 0,
+                  accountId: fpAcctId,
+                });
+                smartDomAtmRuntimeMap.delete(fp.id);
+              }
+              const keptReplayPositions = remainingPositions.filter((fp) => !flattenedIds.has(fp.id));
+              remainingPositions.length = 0;
+              remainingPositions.push(...keptReplayPositions);
+              for (let oi = 0; oi < updatedOrders.length; oi += 1) {
+                if (updatedOrders[oi].status === 'OPEN' && !updatedOrders[oi].isReplay) {
+                  ensureMutableOrders()[oi] = { ...updatedOrders[oi], status: 'CANCELLED' };
+                  ordersChanged = true;
+                }
+              }
+              positionsChanged = true;
+              persistentPaperChanged = true;
+              activeTotalUnrealized = sumPositionsUnrealizedInAccountCurrency(
+                remainingPositions.filter((p) => resolveDesktopPaperAccountId(p) === prev.activePaperAccountId),
+                acctCurr,
+                prev.tickerSnapshots,
+              );
+              nextRiskState = {
+                ...nextRiskState,
+                dailyRealizedPnl: Number((nextRiskState.dailyRealizedPnl + flattenedPnlAcct).toFixed(2)),
+                dailyTradeCount: nextRiskState.dailyTradeCount + flattenedCount,
+                consecutiveLosses: flattenedStreak,
+              };
+            }
           }
         }
-      }
-      if (riskStateChanged) {
-        tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', nextRiskState);
+        if (riskStateChanged) {
+          tryWriteLocalStorageJson('insiderview_risk_mgr_state_v1', nextRiskState);
+        }
       }
 
       const finalPositions = positionsChanged ? remainingPositions : prev.paperPositions;
@@ -1852,27 +2266,47 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         newHistory.length > 0
           ? capPaperTradeHistory([...newHistory, ...prev.paperTradeHistory])
           : prev.paperTradeHistory;
-      const nextTotalFees = (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr;
-      const nextEquity = accountBalance + totalUnrealized;
-      const accountObjChanged =
-        accountBalance !== prev.paperAccount.balance ||
-        nextEquity !== prev.paperAccount.equity ||
-        nextTotalFees !== (prev.paperAccount.totalFeesPaid ?? 0);
-      const nextAccount: PaperAccount = accountObjChanged
-        ? {
-            ...prev.paperAccount,
-            balance: accountBalance,
-            equity: nextEquity,
-            totalFeesPaid: nextTotalFees,
-          }
-        : prev.paperAccount;
 
-      const nextAccountsById: Record<PaperAccountId, PaperAccount> = accountObjChanged
-        ? {
-            ...prev.paperAccountsById,
-            [prev.activePaperAccountId]: nextAccount,
-          }
-        : prev.paperAccountsById;
+      // Rebuild per-wallet balances, fees, and scoped equity cleanly across all affected wallets
+      let accountsChanged = false;
+      const nextAccountsById: Record<PaperAccountId, PaperAccount> = { ...prev.paperAccountsById };
+      if (positionsChanged || ordersChanged || newHistory.length > 0) {
+        affectedAccountIds.add(prev.activePaperAccountId);
+      }
+      for (const accId of affectedAccountIds) {
+        const baseAcct =
+          accId === prev.activePaperAccountId
+            ? prev.paperAccount
+            : (prev.paperAccountsById[accId] ?? prev.paperAccount);
+        if (!baseAcct) continue;
+        const aCurr = baseAcct.currency || getPaperAccountCurrency(accId);
+        const balDelta = balanceDeltaByAcct[accId] ?? 0;
+        const feeDelta = feeDeltaByAcct[accId] ?? 0;
+        const nextBal = baseAcct.balance + balDelta;
+        const nextFees = (baseAcct.totalFeesPaid ?? 0) + feeDelta;
+        const scopedUnreal = sumPositionsUnrealizedInAccountCurrency(
+          finalPositions.filter((p) => resolveDesktopPaperAccountId(p) === accId),
+          aCurr,
+          prev.tickerSnapshots,
+        );
+        const nextEq = nextBal + scopedUnreal;
+        if (
+          nextBal !== baseAcct.balance ||
+          nextEq !== baseAcct.equity ||
+          nextFees !== (baseAcct.totalFeesPaid ?? 0)
+        ) {
+          accountsChanged = true;
+          nextAccountsById[accId] = {
+            ...baseAcct,
+            balance: nextBal,
+            equity: nextEq,
+            totalFeesPaid: nextFees,
+          };
+        }
+      }
+      const nextAccount: PaperAccount = accountsChanged
+        ? (nextAccountsById[prev.activePaperAccountId] ?? prev.paperAccount)
+        : prev.paperAccount;
       const hasPersistentPaperMutation = persistentPaperChanged || newHistory.length > 0 || ordersChanged;
       const updatedStamp = hasPersistentPaperMutation ? Date.now() : undefined;
       if (hasPersistentPaperMutation) {
@@ -1882,7 +2316,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           finalOrders,
           nextHistory,
           prev.activePaperAccountId,
-          nextAccountsById,
+          accountsChanged ? nextAccountsById : prev.paperAccountsById,
           updatedStamp,
         );
       }
@@ -1906,7 +2340,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         ...(positionsChanged ? { paperPositions: finalPositions } : {}),
         ...(ordersChanged ? { paperOrders: finalOrders } : {}),
         ...(newHistory.length > 0 ? { paperTradeHistory: nextHistory } : {}),
-        ...(accountObjChanged ? { paperAccountsById: nextAccountsById, paperAccount: nextAccount } : {}),
+        ...(accountsChanged ? { paperAccountsById: nextAccountsById, paperAccount: nextAccount } : {}),
         ...(hasPersistentPaperMutation && updatedStamp !== undefined ? { paperAccountsUpdatedAtMs: updatedStamp } : {}),
         ...(riskStateChanged ? { riskManagerState: nextRiskState } : {}),
         ...(liveOrdersChanged ? { liveOrders: nextLiveOrders } : {}),
@@ -1916,9 +2350,9 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
 
   syncPaperOptionsFromChain: (chain) =>
     set((prev) => {
-      if (!chain?.strikes?.length) return {};
-      const hasOptionOrders = prev.paperOrders.some((o) => o.status === 'OPEN' && o.optionDetails);
-      const hasOptionPositions = prev.paperPositions.some((p) => p.optionDetails);
+      if (prev.isReplayActive || !chain?.strikes?.length) return {};
+      const hasOptionOrders = prev.paperOrders.some((o) => o.status === 'OPEN' && !o.isReplay && o.optionDetails);
+      const hasOptionPositions = prev.paperPositions.some((p) => !p.isReplay && p.optionDetails);
       if (!hasOptionOrders && !hasOptionPositions) return {};
 
       const chainUnd = normalizeOptionUnderlyingKey(chain.underlying);
@@ -1928,17 +2362,14 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         chainProviderUpper === 'NSE' ||
         chainProviderUpper === 'FYERS';
       const chainNow = chain.updatedAtMs || Date.now();
-      const chainSession = prev.isReplayActive
-        ? null
-        : getMarketSessionStatus({
-            symbol: chain.underlying,
-            provider: chainProviderUpper || (isIndianChain ? 'FYERS' : 'COINDCX'),
-            assetCategory: isIndianChain ? 'INDIAN_FNO' : 'CRYPTO_OPTIONS',
-            nowMs: chainNow,
-          });
+      const chainSession = getMarketSessionStatus({
+        symbol: chain.underlying,
+        provider: chainProviderUpper || (isIndianChain ? 'FYERS' : 'COINDCX'),
+        assetCategory: isIndianChain ? 'INDIAN_FNO' : 'CRYPTO_OPTIONS',
+        nowMs: chainNow,
+      });
       const isChainSessionOpen =
-        prev.isReplayActive ||
-        (String(chain.status || '').toUpperCase() !== 'CLOSED' && (chainSession?.isOpen ?? true));
+        String(chain.status || '').toUpperCase() !== 'CLOSED' && (chainSession?.isOpen ?? true);
       const chainExpMs = parseOptionExpiryTimestampMs(chain.selectedExpiry, {
         isIndian: isIndianChain,
         fallbackDteDays: chain.dte,
@@ -1980,16 +2411,41 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
 
       let positionsChanged = false;
       let ordersChanged = false;
-      let accountBalance = prev.paperAccount.balance;
-      let addedFeesInAcctCurr = 0;
       const acctCurr = prev.paperAccount.currency || 'USD';
+      const balanceDeltaByAcct: Partial<Record<PaperAccountId, number>> = {};
+      const feeDeltaByAcct: Partial<Record<PaperAccountId, number>> = {};
+      const affectedAccountIds = new Set<PaperAccountId>();
+      const creditChainAccountDelta = (
+        acctId: PaperAccountId,
+        pnlAmount: number,
+        feeAmount: number,
+        itemCurrency: string,
+      ) => {
+        const targetAcct =
+          acctId === prev.activePaperAccountId
+            ? prev.paperAccount
+            : (prev.paperAccountsById[acctId] ?? prev.paperAccount);
+        const targetCurr = targetAcct.currency || getPaperAccountCurrency(acctId);
+        if (pnlAmount !== 0) {
+          balanceDeltaByAcct[acctId] =
+            (balanceDeltaByAcct[acctId] ?? 0) +
+            convertAmountToAccountCurrency(pnlAmount, itemCurrency, targetCurr, prev.tickerSnapshots);
+        }
+        if (feeAmount !== 0) {
+          feeDeltaByAcct[acctId] =
+            (feeDeltaByAcct[acctId] ?? 0) +
+            convertAmountToAccountCurrency(feeAmount, itemCurrency, targetCurr, prev.tickerSnapshots);
+        }
+        affectedAccountIds.add(acctId);
+      };
+
       const newHistory: PaperTradeRecord[] = [];
       const remainingPositions: PaperPosition[] = [];
       const updatedOrders = [...prev.paperOrders];
 
       for (let i = 0; i < updatedOrders.length; i++) {
         const order = updatedOrders[i];
-        if (order.status !== 'OPEN' || !order.optionDetails) continue;
+        if (order.status !== 'OPEN' || order.isReplay || !order.optionDetails) continue;
         const quote = matchChainQuote(order.optionDetails, order.symbol);
         if (!quote || quote.ltp <= 0) continue;
 
@@ -2050,9 +2506,25 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             brokerProfile: 'AUTO',
             isOption: true,
           });
-          const entryFee = calculateOrderFees(spec, order.side, order.price, order.qty, order.symbol);
+          const spotForFee = chain.spotPrice > 0 ? chain.spotPrice : refreshedDetails.entrySpotPrice;
+          const entryFee = calculateOrderFees(
+            spec,
+            order.side,
+            order.price,
+            order.qty,
+            order.symbol,
+            spotForFee,
+            order.type === 'LIMIT' || order.type === 'STOP_LIMIT',
+          );
           const fillCurr = order.currency ?? spec.currency;
-          addedFeesInAcctCurr += convertAmountToAccountCurrency(entryFee, fillCurr, acctCurr, prev.tickerSnapshots);
+          const orderAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+            accountId: order.accountId,
+            instrumentId: order.instrumentId,
+            symbol: order.symbol,
+            currency: fillCurr,
+            exchange: order.exchange,
+          });
+          creditChainAccountDelta(orderAccountId, 0, entryFee, fillCurr);
           const optPnl =
             order.side === 'BUY'
               ? (quote.ltp - order.price) * order.qty * mult - entryFee
@@ -2074,12 +2546,13 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             unrealizedPnl: optPnl,
             unrealizedPnlPercent: optPnlPct,
             multiplier: mult,
-            isReplay: order.isReplay ?? prev.isReplayActive,
-            currency: order.currency ?? spec.currency,
+            isReplay: false,
+            currency: fillCurr,
             exchange: order.exchange ?? spec.exchangeType,
             feesPaid: entryFee,
             optionDetails: refreshedDetails,
             theta: normalizedQuoteTheta,
+            accountId: orderAccountId,
           });
           positionsChanged = true;
         } else if (order.optionDetails.lastExchangeQuote !== quote.ltp || order.optionDetails.contractSymbol !== quote.symbol) {
@@ -2092,7 +2565,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       }
 
       for (const pos of prev.paperPositions) {
-        if (!pos.optionDetails) {
+        if (!pos.optionDetails || pos.isReplay) {
           remainingPositions.push(pos);
           continue;
         }
@@ -2103,7 +2576,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         }
 
         const inst = prev.instruments.find((ins) => ins.id === pos.instrumentId || ins.symbol === pos.symbol);
-        if (!prev.isReplayActive && !isChainSessionOpen) {
+        if (!isChainSessionOpen) {
           remainingPositions.push(pos);
           continue;
         }
@@ -2115,6 +2588,13 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           brokerProfile: pos.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
           isOption: Boolean(pos.optionDetails),
         });
+        const posAccountId: PaperAccountId = resolveDesktopPaperAccountId({
+          accountId: pos.accountId,
+          instrumentId: pos.instrumentId,
+          symbol: pos.symbol,
+          currency: pos.currency ?? spec.currency,
+          exchange: pos.exchange,
+        });
         const currentOptPrice = quote.ltp;
 
         const slTp = isChainSessionOpen
@@ -2122,7 +2602,8 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           : null;
         if (slTp) {
           const exitSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
-          const exitFee = calculateOrderFees(spec, exitSide, slTp.exitPrice, pos.qty, pos.symbol);
+          const spotForFee = chain.spotPrice > 0 ? chain.spotPrice : pos.optionDetails.entrySpotPrice;
+          const exitFee = calculateOrderFees(spec, exitSide, slTp.exitPrice, pos.qty, pos.symbol, spotForFee);
           const totalFees = (pos.feesPaid ?? 0) + exitFee;
           const settledPnl =
             pos.side === 'BUY'
@@ -2132,8 +2613,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             pos.entryPrice > 0 ? (settledPnl / (pos.entryPrice * pos.qty * mult)) * 100 : 0;
           positionsChanged = true;
           const posCurr = pos.currency ?? spec.currency;
-          accountBalance += convertAmountToAccountCurrency(settledPnl, posCurr, acctCurr, prev.tickerSnapshots);
-          addedFeesInAcctCurr += convertAmountToAccountCurrency(exitFee, posCurr, acctCurr, prev.tickerSnapshots);
+          creditChainAccountDelta(posAccountId, settledPnl, exitFee, posCurr);
           newHistory.push({
             id: `trd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             instrumentId: pos.instrumentId,
@@ -2148,12 +2628,13 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
             realizedPnlPercent: settledPnlPct,
             reason: slTp.reason,
             multiplier: mult,
-            isReplay: pos.isReplay ?? prev.isReplayActive,
+            isReplay: false,
             stopLossPrice: pos.stopLoss ?? null,
-            currency: pos.currency ?? spec.currency,
+            currency: posCurr,
             exchange: pos.exchange ?? spec.exchangeType,
             feesPaid: totalFees,
             optionDetails: pos.optionDetails,
+            accountId: posAccountId,
           });
           continue;
         }
@@ -2188,6 +2669,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           pos.optionDetails.expiryMs !== nextDetails.expiryMs
         ) {
           positionsChanged = true;
+          affectedAccountIds.add(posAccountId);
         }
 
         remainingPositions.push({
@@ -2198,6 +2680,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           multiplier: mult,
           theta: nextTheta,
           optionDetails: nextDetails,
+          accountId: posAccountId,
         });
       }
 
@@ -2205,27 +2688,36 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         return {};
       }
 
-      const totalUnrealized = sumPositionsUnrealizedInAccountCurrency(
-        remainingPositions,
-        acctCurr,
-        prev.tickerSnapshots,
-      );
       const nextOrders = ordersChanged ? capPaperOrders(updatedOrders) : prev.paperOrders;
       const nextHistory =
         newHistory.length > 0
           ? capPaperTradeHistory([...newHistory, ...prev.paperTradeHistory])
           : prev.paperTradeHistory;
-      const nextAccount: PaperAccount = {
-        ...prev.paperAccount,
-        balance: accountBalance,
-        equity: accountBalance + totalUnrealized,
-        totalFeesPaid: (prev.paperAccount.totalFeesPaid ?? 0) + addedFeesInAcctCurr,
-      };
 
-      const nextAccountsById: Record<PaperAccountId, PaperAccount> = {
-        ...prev.paperAccountsById,
-        [prev.activePaperAccountId]: nextAccount,
-      };
+      const nextAccountsById: Record<PaperAccountId, PaperAccount> = { ...prev.paperAccountsById };
+      affectedAccountIds.add(prev.activePaperAccountId);
+      for (const accId of affectedAccountIds) {
+        const baseAcct =
+          accId === prev.activePaperAccountId
+            ? prev.paperAccount
+            : (prev.paperAccountsById[accId] ?? prev.paperAccount);
+        if (!baseAcct) continue;
+        const aCurr = baseAcct.currency || getPaperAccountCurrency(accId);
+        const nextBal = baseAcct.balance + (balanceDeltaByAcct[accId] ?? 0);
+        const nextFees = (baseAcct.totalFeesPaid ?? 0) + (feeDeltaByAcct[accId] ?? 0);
+        const scopedUnreal = sumPositionsUnrealizedInAccountCurrency(
+          remainingPositions.filter((p) => resolveDesktopPaperAccountId(p) === accId),
+          aCurr,
+          prev.tickerSnapshots,
+        );
+        nextAccountsById[accId] = {
+          ...baseAcct,
+          balance: nextBal,
+          equity: nextBal + scopedUnreal,
+          totalFeesPaid: nextFees,
+        };
+      }
+      const nextAccount: PaperAccount = nextAccountsById[prev.activePaperAccountId] ?? prev.paperAccount;
       const hasPersistentOptionMutation = newHistory.length > 0 || ordersChanged;
       const optionUpdatedStamp = hasPersistentOptionMutation ? Date.now() : undefined;
       if (hasPersistentOptionMutation) {

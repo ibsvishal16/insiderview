@@ -167,9 +167,15 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     );
 
     expect(screen.queryByTestId('statusbar-db-size')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-command-palette-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('statusbar-forex-sync-pill')).not.toBeInTheDocument();
+    expect(screen.getByTestId('statusbar-diagnostics-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('statusbar-zen-mode-btn')).toBeInTheDocument();
     expect(screen.queryByTestId('command-palette-modal')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByTestId('statusbar-command-palette-btn'));
+    act(() => {
+      useAppStore.getState().setCommandPaletteOpen(true);
+    });
     expect(screen.getByTestId('command-palette-modal')).toBeInTheDocument();
 
     const input = screen.getByTestId('command-palette-input');

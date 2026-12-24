@@ -1,9 +1,11 @@
 import React from 'react';
 import { Bell, Zap } from 'lucide-react';
 import { formatPriceLevel, getBreakDashArray, type CandlestickChartController } from '../../chart-engine';
+import { isSameInstrumentId } from '../../services/cloudSyncClient';
 import { useAppStore } from '../../store/useAppStore';
 import type { AppThemeId, ChartSettings, PriceAlertItem } from '../../types/market';
 import type { PlotBounds } from './workspace/drawingRenderTypes';
+import { useControllerViewportSync } from './workspace/useControllerViewportSync';
 
 export interface ChartAlertsOverlayProps {
   chartSettings: ChartSettings;
@@ -25,9 +27,17 @@ function alertMatchesActiveChart(
   const instUpper = (effectiveInstrumentId || '').trim().toUpperCase();
   const aSym = (alert.symbol || '').trim().toUpperCase();
   const aInst = (alert.instrumentId || '').trim().toUpperCase();
-  if (instUpper && aInst && aInst === instUpper) return true;
-  if (symUpper && aSym && aSym === symUpper) return true;
-  if (symUpper && aInst && aInst.endsWith(`:${symUpper}`)) return true;
+  // When both sides carry qualified provider IDs, enforce canonical provider/product match
+  // so BINANCE:FUTURES:BTCUSDT or COINDCX alerts never leak onto BINANCE:SPOT:BTCUSDT charts.
+  if (instUpper.includes(':') && aInst.includes(':')) {
+    return isSameInstrumentId(instUpper, aInst);
+  }
+  if (instUpper && aInst && (aInst === instUpper || isSameInstrumentId(instUpper, aInst))) {
+    return true;
+  }
+  if (symUpper && aSym && aSym === symUpper && !aInst.includes(':')) {
+    return true;
+  }
   return false;
 }
 
@@ -53,19 +63,27 @@ export const ChartAlertsOverlay: React.FC<ChartAlertsOverlayProps> = React.memo(
     const showActive = Boolean(chartSettings.alertsShowActive);
     const showExpired = Boolean(chartSettings.alertsShowExpired);
 
-    if (
-      (!showLines && !showMarkers && !showLabels && !showTriggerMarkers) ||
-      (!showActive && !showExpired && !showTriggerMarkers) ||
-      alerts.length === 0 ||
-      plotBounds.width <= 40 ||
-      plotBounds.height <= 40
-    ) {
+    const isOverlayEnabled = Boolean(
+      (showLines || showMarkers || showLabels || showTriggerMarkers) &&
+        (showActive || showExpired || showTriggerMarkers) &&
+        alerts.length > 0 &&
+        plotBounds.width > 40 &&
+        plotBounds.height > 40,
+    );
+    const viewportSyncTick = useControllerViewportSync(
+      controllerRef,
+      isOverlayEnabled,
+      effectiveInstrumentId || selectedSymbol,
+    );
+
+    if (!isOverlayEnabled) {
       return null;
     }
 
     const ctrl = controllerRef.current;
     if (!ctrl) return null;
     void svgTick;
+    void viewportSyncTick;
 
     const matchingAlerts = alerts.filter((a) => {
       if (!alertMatchesActiveChart(a, selectedSymbol, effectiveInstrumentId)) return false;

@@ -66,6 +66,7 @@ export {
   extractDrawingStylePayload,
   getDefaultDrawingStyleForTool,
   isDrawingVisibleOnTimeframe,
+  isDrawingVisibleAtReplayCutoff,
   resolveDrawingFontStack,
   sanitizeDrawingVisibility,
   snapPointToNearestOhlc,
@@ -188,6 +189,7 @@ export {
   getMarketPeriodKeys,
   getOrBuildPeriodBoundaryIndex,
   getUtcPeriodKeys,
+  isPeriodTierAllowedForTimeframe,
   resolveEffectivePeriodMarketMode,
   resolvePeriodMarketMode,
   formatPriceLevel,
@@ -201,6 +203,7 @@ export {
   type PeriodMarketMode,
   type PeriodOpenLevelRenderItem,
   type PeriodSeparatorsRenderData,
+  type PeriodTierKind,
   type VerticalSeparatorRenderItem,
 } from './period-separators';
 

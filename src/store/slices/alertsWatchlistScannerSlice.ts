@@ -12,6 +12,12 @@ import {
   evaluateIndicatorAlertCondition,
   interpolateTrendlinePriceAtTime,
 } from '../../utils/alertEngine';
+import {
+  getMultiChartSlotCount,
+  isSpecialMultiChartTab,
+  multiChartSyncBus,
+  RESET_REPLAY_STATE,
+} from '../../utils/multiChartSyncBus';
 import { multiWindowLinkBus } from '../../utils/multiWindowLinkBus';
 import { sanitizeChartSettings } from '../../chart-engine/chart-settings';
 import { parseTimeframeInput, sortTimeframesAscending } from '../../utils/timeframe';
@@ -456,12 +462,18 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         selectedExchange: tabExchange && tabExchange !== 'ALL' ? tabExchange : prev.selectedExchange,
         activeTimeframe: timeframe,
         activeChartType: chartType,
+        candles: [],
+        activePythonOverlays: [],
+        activePythonMarkers: [],
         candleLoadError: null,
         crosshairData: null,
+        selectedDrawingId: null,
+        editingDrawingId: null,
         latestLiveCandle: null,
         chartVisiblePriceRange: null,
         chartVisibleLogicalRange: null,
         chartPriceCoordinateSnapshot: null,
+        ...RESET_REPLAY_STATE,
       };
     });
   },
@@ -488,6 +500,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         );
         persistChartTabs(updatedExistingTabs, existingTab.id);
         return {
+          activeWorkspace: 'chart',
           chartTabs: updatedExistingTabs,
           activeTabId: existingTab.id,
           selectedSymbol: targetUnderlying,
@@ -514,6 +527,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
       persistChartTabs(updatedTabs, newId);
 
       return {
+        activeWorkspace: 'chart',
         chartTabs: updatedTabs,
         activeTabId: newId,
         selectedSymbol: targetUnderlying,
@@ -535,9 +549,30 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
       didRemoveTab = true;
 
       const updatedTabs = prev.chartTabs.filter((t) => t.id !== tabId);
+      const remainingRegularCount = updatedTabs.filter((t) => !isSpecialMultiChartTab(t)).length;
+      const currentSlotCount = getMultiChartSlotCount(prev.multiChartLayout);
+      const downgradedLayout =
+        prev.multiChartLayout !== '1x' && remainingRegularCount < currentSlotCount
+          ? remainingRegularCount >= 3
+            ? ('3l' as const)
+            : remainingRegularCount === 2
+              ? ('2h' as const)
+              : ('1x' as const)
+          : prev.multiChartLayout;
+      const layoutPatch =
+        downgradedLayout !== prev.multiChartLayout
+          ? {
+              multiChartLayout: downgradedLayout,
+              workspaceLayout: {
+                ...prev.workspaceLayout,
+                multiChartLayout: downgradedLayout,
+              },
+            }
+          : {};
       let nextActiveId = prev.activeTabId;
 
       if (prev.activeTabId === tabId) {
+        multiChartSyncBus.clearAll();
         // Switch to the previous tab or first tab
         const nextActiveTab = updatedTabs[Math.max(0, closeIndex - 1)];
         nextActiveId = nextActiveTab.id;
@@ -548,6 +583,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         if (nextActiveTab.tabType === 'option-chain') {
           const und = nextActiveTab.optionChainUnderlying || nextActiveTab.symbol || 'BTC';
           return {
+            ...layoutPatch,
             chartTabs: updatedTabs,
             activeTabId: nextActiveId,
             activeWorkspace: 'options',
@@ -555,42 +591,52 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
             selectedExchange: nextExchange !== 'ALL' ? nextExchange : prev.selectedExchange,
             optionChainUnderlying: und,
             optionChainProvider: normalizeStoredOptionProvider(nextActiveTab.optionChainProvider || prev.optionChainProvider),
+            ...RESET_REPLAY_STATE,
           };
         }
 
         if (nextActiveTab.tabType === 'scanner') {
           return {
+            ...layoutPatch,
             chartTabs: updatedTabs,
             activeTabId: nextActiveId,
             activeWorkspace: 'scanner',
+            ...RESET_REPLAY_STATE,
           };
         }
 
         if (nextActiveTab.tabType === 'journal') {
           return {
+            ...layoutPatch,
             chartTabs: updatedTabs,
             activeTabId: nextActiveId,
             activeWorkspace: 'journal',
+            ...RESET_REPLAY_STATE,
           };
         }
 
         if (nextActiveTab.tabType === 'calendar') {
           return {
+            ...layoutPatch,
             chartTabs: updatedTabs,
             activeTabId: nextActiveId,
             activeWorkspace: 'calendar',
+            ...RESET_REPLAY_STATE,
           };
         }
 
         if (nextActiveTab.tabType === 'cot') {
           return {
+            ...layoutPatch,
             chartTabs: updatedTabs,
             activeTabId: nextActiveId,
             activeWorkspace: 'cot',
+            ...RESET_REPLAY_STATE,
           };
         }
 
         return {
+          ...layoutPatch,
           chartTabs: updatedTabs,
           activeTabId: nextActiveId,
           activeWorkspace: 'chart',
@@ -599,17 +645,24 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           selectedExchange: nextExchange !== 'ALL' ? nextExchange : prev.selectedExchange,
           activeTimeframe: nextActiveTab.timeframe,
           activeChartType: nextActiveTab.chartType,
+          candles: [],
+          activePythonOverlays: [],
+          activePythonMarkers: [],
           candleLoadError: null,
           crosshairData: null,
+          selectedDrawingId: null,
+          editingDrawingId: null,
           latestLiveCandle: null,
           chartVisiblePriceRange: null,
           chartVisibleLogicalRange: null,
           chartPriceCoordinateSnapshot: null,
+          ...RESET_REPLAY_STATE,
         };
       }
 
       persistChartTabs(updatedTabs, nextActiveId);
       return {
+        ...layoutPatch,
         chartTabs: updatedTabs,
       };
     });
@@ -755,6 +808,12 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
             }
           : {};
 
+      multiChartSyncBus.clearAll();
+      const switchedInstrumentOrTf =
+        prev.selectedInstrumentId !== targetTab.instrumentId ||
+        prev.selectedSymbol !== targetTab.symbol ||
+        prev.activeTimeframe !== targetTab.timeframe;
+
       return {
         instruments: updatedInstruments,
         activeTabId: tabId,
@@ -766,12 +825,18 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         ...restoredScaleSettings,
         activeTimeframe: targetTab.timeframe,
         activeChartType: targetTab.chartType,
+        ...(switchedInstrumentOrTf
+          ? { candles: [], activePythonOverlays: [], activePythonMarkers: [] }
+          : {}),
         candleLoadError: null,
         crosshairData: null,
+        selectedDrawingId: null,
+        editingDrawingId: null,
         latestLiveCandle: null,
         chartVisiblePriceRange: null,
         chartVisibleLogicalRange: null,
         chartPriceCoordinateSnapshot: null,
+        ...RESET_REPLAY_STATE,
       };
     });
   },

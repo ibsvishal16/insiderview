@@ -16,6 +16,7 @@ import {
   parseTimeframeInput,
 } from '../utils/timeframe';
 import { backendClient } from './backend-client';
+import { isSameInstrumentId } from './cloudSyncClient';
 import type { HardwareProfileBudgets } from '../utils/frameRateLimiter';
 import { mergeCandlePreservingRange } from '../utils/candle-merge';
 
@@ -219,7 +220,19 @@ export class HistoricalDataManager {
     timeframe: string,
   ): HistoricalSeriesWindow | null {
     const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
-    return this.seriesMap.get(key) ?? null;
+    const exact = this.seriesMap.get(key);
+    if (exact) return exact;
+    if (instrumentIdOrSymbol.includes(':')) {
+      const tfSuffix = `::${timeframe}`;
+      for (const [k, entry] of this.seriesMap.entries()) {
+        if (!k.endsWith(tfSuffix)) continue;
+        const prefix = k.slice(0, -tfSuffix.length);
+        if (prefix.includes(':') && isSameInstrumentId(prefix, instrumentIdOrSymbol)) {
+          return entry;
+        }
+      }
+    }
+    return null;
   }
 
   /**
@@ -262,8 +275,20 @@ export class HistoricalDataManager {
     instrumentIdOrSymbol: string,
     timeframe: string,
   ): HistoricalSeriesWindow | null {
-    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
-    const entry = this.seriesMap.get(key);
+    let key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
+    let entry = this.seriesMap.get(key);
+    if (!entry && instrumentIdOrSymbol.includes(':')) {
+      const tfSuffix = `::${timeframe}`;
+      for (const [k, candidate] of this.seriesMap.entries()) {
+        if (!k.endsWith(tfSuffix)) continue;
+        const prefix = k.slice(0, -tfSuffix.length);
+        if (prefix.includes(':') && isSameInstrumentId(prefix, instrumentIdOrSymbol)) {
+          key = k;
+          entry = candidate;
+          break;
+        }
+      }
+    }
     if (!entry) return null;
     const tfSec = getNominalTimeframeDurationSec(timeframe) ?? 60;
     const tfMs = tfSec * 1000;
@@ -1173,7 +1198,12 @@ export class HistoricalDataManager {
       (entry.candles.length > 0 ? entry.candles[entry.candles.length - 1] : null);
     const incomingInst = (candle?.instrumentId ?? (instrumentIdOrSymbol.includes(':') ? instrumentIdOrSymbol : '')).trim().toUpperCase();
     const entryInst = (entry.instrumentId.includes(':') ? entry.instrumentId : (sample?.instrumentId ?? '')).trim().toUpperCase();
-    if (incomingInst.includes(':') && entryInst.includes(':') && incomingInst !== entryInst) {
+    if (
+      incomingInst.includes(':') &&
+      entryInst.includes(':') &&
+      incomingInst !== entryInst &&
+      !isSameInstrumentId(incomingInst, entryInst)
+    ) {
       return true;
     }
     const incomingProd = candle?.productType?.trim().toUpperCase();
@@ -1208,11 +1238,21 @@ export class HistoricalDataManager {
       }
     }
 
-    // Qualified ID (e.g. 'BINANCE:SPOT:BTCUSDT') may match a series initially loaded under
-    // its bare symbol ('BTCUSDT::1m') only if provider/product metadata matches without conflict;
-    // it never falls back to another provider's composite key.
+    // Qualified ID (e.g. 'BINANCE:SPOT:BTCUSDT' <-> 'BINANCE_SPOT:BTCUSDT') may match a canonical
+    // alias series entry in seriesMap or a bare symbol ('BTCUSDT::1m') when provider/product agrees;
+    // it never falls back to another provider's or product type's composite key.
     if (instrumentIdOrSymbol.includes(':') || (candleInstId && candleInstId.includes(':'))) {
       const refId = instrumentIdOrSymbol.includes(':') ? instrumentIdOrSymbol : (candleInstId as string);
+      const tfSuffix = `::${timeframe}`;
+      for (const [k, v] of this.seriesMap.entries()) {
+        if (!k.endsWith(tfSuffix)) continue;
+        const prefix = k.slice(0, -tfSuffix.length);
+        if (prefix.includes(':') && isSameInstrumentId(prefix, refId)) {
+          if (!this.hasProviderConflict(instrumentIdOrSymbol, candle, v)) {
+            return v;
+          }
+        }
+      }
       const parts = refId.split(':');
       const bareEntry = this.seriesMap.get(this.makeSeriesKey(parts[parts.length - 1], timeframe));
       if (bareEntry && !this.hasProviderConflict(instrumentIdOrSymbol, candle, bareEntry)) {

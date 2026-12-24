@@ -61,6 +61,18 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
   dockInStatusBar = false,
 }) => {
   const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
+  // Performance guard: when docked inside StatusBar and collapsed, exit BEFORE subscribing to
+  // 28Hz live candles/tickerSnapshots so hidden drawer never causes background re-renders.
+  if (dockInStatusBar && !isPaperBottomPanelOpen) {
+    return null;
+  }
+  return <BottomTradingPanelInner dockInStatusBar={dockInStatusBar} />;
+};
+
+const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
+  dockInStatusBar = false,
+}) => {
+  const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
   const bottomTradingMode = useAppStore((s) => s.bottomTradingMode);
   const paperBottomPanelHeight = useAppStore((s) => s.paperBottomPanelHeight);
   const togglePaperBottomPanel = useAppStore((s) => s.togglePaperBottomPanel);
@@ -190,15 +202,55 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
   // Order Entry State
   const [side, setSide] = useState<PaperOrderSide>('BUY');
   const [orderType, setOrderType] = useState<PaperOrderType>('MARKET');
-  const [qty, setQty] = useState<number>(0.1);
-  const [qtyInputText, setQtyInputText] = useState<string>('0.1');
+  const [qty, setQty] = useState<number>(spec.defaultQty || 0.1);
+  const [qtyInputText, setQtyInputText] = useState<string>(String(spec.defaultQty || 0.1));
   const [customPrice, setCustomPrice] = useState<string>('');
+  const [stopPriceInput, setStopPriceInput] = useState<string>('');
   const [enableSl, setEnableSl] = useState(false);
   const [slPrice, setSlPrice] = useState<string>('');
   const [enableTp, setEnableTp] = useState(false);
   const [tpPrice, setTpPrice] = useState<string>('');
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
   const [orderNoticeKind, setOrderNoticeKind] = useState<'error' | 'info' | 'success'>('success');
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showTimedOrderNotice = useCallback(
+    (kind: 'error' | 'info' | 'success', msg: string, durationMs = 3500) => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+      setOrderNoticeKind(kind);
+      setOrderNotice(msg);
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
+        setOrderNotice(null);
+      }, durationMs);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) {
+        clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Reset instrument-specific order inputs when switching symbols so stale prices/lots never submit
+  const prevOrderInstrumentRef = useRef<string>(`${selectedInstrumentId}::${selectedSymbol}`);
+  useEffect(() => {
+    const key = `${selectedInstrumentId}::${selectedSymbol}`;
+    if (prevOrderInstrumentRef.current === key) return;
+    prevOrderInstrumentRef.current = key;
+    const nextDefault = spec.defaultQty > 0 ? spec.defaultQty : 0.1;
+    setQty(nextDefault);
+    setQtyInputText(String(nextDefault));
+    setCustomPrice('');
+    setStopPriceInput('');
+    setSlPrice('');
+    setTpPrice('');
+  }, [selectedInstrumentId, selectedSymbol, spec.defaultQty]);
 
   // Resize State
   const isDraggingRef = useRef(false);
@@ -354,20 +406,36 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
 
   const handlePlaceOrder = (e: React.FormEvent) => {
     e.preventDefault();
-    if (qty <= 0) return;
+    if (!Number.isFinite(qty) || qty <= 0) {
+      showTimedOrderNotice('error', 'Enter a valid positive quantity.', 3500);
+      return;
+    }
 
     let targetPrice = currentPrice;
+    let parsedStopPrice: number | null = null;
     if (orderType === 'LIMIT' || orderType === 'STOP' || orderType === 'STOP_LIMIT') {
       const parsed = parseFloat(customPrice);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        targetPrice = parsed;
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        showTimedOrderNotice('error', `Enter a valid positive ${orderType.replace('_', ' ')} price.`, 4000);
+        return;
+      }
+      targetPrice = parsed;
+      if (orderType === 'STOP_LIMIT') {
+        const sp = parseFloat(stopPriceInput);
+        if (!Number.isFinite(sp) || sp <= 0) {
+          showTimedOrderNotice('error', 'Enter a valid positive Stop Trigger price for Stop Limit.', 4000);
+          return;
+        }
+        parsedStopPrice = sp;
       }
     }
 
     const slVal = enableSl && slPrice ? parseFloat(slPrice) : null;
     const tpVal = enableTp && tpPrice ? parseFloat(tpPrice) : null;
+    const replayNowMs =
+      isReplayActive && candles.length > 0 ? candles[candles.length - 1]?.openTimeMs : undefined;
 
-    if (v2Bridge.isActive() && v2Bridge.client) {
+    if (!isReplayActive && v2Bridge.isActive() && v2Bridge.client) {
       void v2Bridge.client.tradingStore
         .submitFromUi({
           instrumentId: toV2CanonicalInstrumentId(
@@ -385,9 +453,11 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
           pipSize: spec.pipSize,
         })
         .catch(() => {});
-      setOrderNoticeKind('success');
-      setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
-      setTimeout(() => setOrderNotice(null), 3500);
+      showTimedOrderNotice(
+        'success',
+        `Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`,
+        3500,
+      );
       if (orderType === 'MARKET') {
         setActiveTab('positions');
       } else {
@@ -399,28 +469,28 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
     const res = placePaperOrder({
       side,
       type: orderType,
-      price: targetPrice,
+      price: orderType === 'MARKET' ? undefined : targetPrice,
+      stopPrice: parsedStopPrice,
       qty,
       stopLoss: Number.isFinite(slVal) ? slVal : null,
       takeProfit: Number.isFinite(tpVal) ? tpVal : null,
+      nowMs: replayNowMs,
     });
     if (res && !res.ok) {
-      setOrderNoticeKind('error');
-      setOrderNotice(res.reason || 'Order was rejected.');
-      setTimeout(() => setOrderNotice(null), 4500);
+      showTimedOrderNotice('error', res.reason || 'Order was rejected.', 4500);
       return;
     }
     if (res?.isAmo) {
-      setOrderNoticeKind('info');
-      setOrderNotice(res.message || 'AMO queued — will activate when market opens');
-      setTimeout(() => setOrderNotice(null), 4500);
+      showTimedOrderNotice('info', res.message || 'AMO queued — will activate when market opens', 4500);
       setActiveTab('orders');
       return;
     }
 
-    setOrderNoticeKind('success');
-    setOrderNotice(`Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`);
-    setTimeout(() => setOrderNotice(null), 3500);
+    showTimedOrderNotice(
+      'success',
+      `Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`,
+      3500,
+    );
 
     if (orderType === 'MARKET') {
       setActiveTab('positions');
@@ -1944,7 +2014,7 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
                     }}
                   />
                   <div style={{ display: 'flex', gap: '3px' }}>
-                    {[0.01, 0.1, 0.5, 1, 5].map((amt) => (
+                    {(spec.lotPresets.length > 0 ? spec.lotPresets.slice(0, 5) : [0.01, 0.1, 0.5, 1, 5]).map((amt) => (
                       <button
                         key={amt}
                         type="button"
@@ -1971,25 +2041,51 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
 
               {/* Column 3: Limit / Stop Price (if not market) */}
               {orderType !== 'MARKET' && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '140px' }}>
-                  <label style={{ fontSize: '11px', color: colors.textSecondary }}>{orderType} Price:</label>
-                  <input
-                    type="number"
-                    step="any"
-                    data-testid="bottom-form-price-input"
-                    placeholder={String(currentPrice)}
-                    value={customPrice}
-                    onChange={(e) => setCustomPrice(e.target.value)}
-                    style={{
-                      width: '120px',
-                      padding: '4px 8px',
-                      background: colors.inputBg,
-                      border: `1px solid ${colors.inputBorder}`,
-                      borderRadius: '4px',
-                      color: colors.text,
-                      fontSize: '12px',
-                    }}
-                  />
+                <div style={{ display: 'flex', gap: '10px' }}>
+                  {orderType === 'STOP_LIMIT' && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '125px' }}>
+                      <label style={{ fontSize: '11px', color: colors.textSecondary }}>Stop Trigger:</label>
+                      <input
+                        type="number"
+                        step="any"
+                        data-testid="bottom-form-stop-price-input"
+                        placeholder={String(currentPrice)}
+                        value={stopPriceInput}
+                        onChange={(e) => setStopPriceInput(e.target.value)}
+                        style={{
+                          width: '120px',
+                          padding: '4px 8px',
+                          background: colors.inputBg,
+                          border: `1px solid ${colors.inputBorder}`,
+                          borderRadius: '4px',
+                          color: colors.text,
+                          fontSize: '12px',
+                        }}
+                      />
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', minWidth: '125px' }}>
+                    <label style={{ fontSize: '11px', color: colors.textSecondary }}>
+                      {orderType === 'STOP_LIMIT' ? 'Limit Price:' : `${orderType} Price:`}
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      data-testid="bottom-form-price-input"
+                      placeholder={String(currentPrice)}
+                      value={customPrice}
+                      onChange={(e) => setCustomPrice(e.target.value)}
+                      style={{
+                        width: '120px',
+                        padding: '4px 8px',
+                        background: colors.inputBg,
+                        border: `1px solid ${colors.inputBorder}`,
+                        borderRadius: '4px',
+                        color: colors.text,
+                        fontSize: '12px',
+                      }}
+                    />
+                  </div>
                 </div>
               )}
 
@@ -2146,6 +2242,7 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 6 }}>
                 {[1000, 5000, 10000, 25000, 50000, 100000, 250000, 1000000].map((amt) => {
                   const isSelected = parseFloat(customBalanceInput) === amt;
+                  const acctCurrSym = paperAccount.currency === 'INR' ? '₹' : '$';
                   return (
                     <button
                       key={amt}
@@ -2164,7 +2261,7 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
                         transition: 'all 0.15s ease',
                       }}
                     >
-                      ${amt >= 1000000 ? `${amt / 1000000}M` : `${amt / 1000}K`}
+                      {acctCurrSym}{amt >= 1000000 ? `${amt / 1000000}M` : `${amt / 1000}K`}
                     </button>
                   );
                 })}
@@ -2174,7 +2271,7 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
             {/* Custom Input */}
             <div style={{ marginBottom: 18 }}>
               <label style={{ display: 'block', fontSize: '11px', color: colors.textSecondary, marginBottom: 5 }}>
-                Custom Amount ($ USD):
+                Custom Amount ({paperAccount.currency === 'INR' ? '₹ INR' : '$ USD'}):
               </label>
               <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
                 <span
@@ -2186,7 +2283,7 @@ export const BottomTradingPanel: React.FC<BottomTradingPanelProps> = ({
                     fontSize: '13px',
                   }}
                 >
-                  $
+                  {paperAccount.currency === 'INR' ? '₹' : '$'}
                 </span>
                 <input
                   type="number"

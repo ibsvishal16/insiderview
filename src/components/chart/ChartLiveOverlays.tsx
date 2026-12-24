@@ -100,6 +100,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
   }) {
     const latestLiveCandle = useAppStore((s) => s.latestLiveCandle);
     const activeChartType = useAppStore((s) => s.activeChartType);
+    const isReplayActive = useAppStore((s) => s.isReplayActive);
     const badgeRef = useRef<HTMLDivElement | null>(null);
     const [countdownNowMs, setCountdownNowMs] = useState(() => Date.now());
     const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -135,13 +136,13 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     });
 
     useEffect(() => {
-      if (!hasValidCandles || !isOnline) return;
+      if (!hasValidCandles || !isOnline || isReplayActive) return;
       const syncNow = () => setCountdownNowMs(Date.now());
       syncNow();
       const intervalMs = isMarketOpen ? 1000 : 15000;
       const id = window.setInterval(syncNow, intervalMs);
       return () => window.clearInterval(id);
-    }, [hasValidCandles, isOnline, activeTimeframe, isMarketOpen, selectedSymbol, selectedInstrumentId]);
+    }, [hasValidCandles, isOnline, isReplayActive, activeTimeframe, isMarketOpen, selectedSymbol, selectedInstrumentId]);
 
     const activeLatestCandle = useMemo(() => {
       const lastHist = candles.length > 0 ? candles[candles.length - 1] : null;
@@ -154,7 +155,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     }, [candles, latestLiveCandle]);
 
     const candleCountdownText = useMemo(() => {
-      if (!isOnline || !isMarketOpen) return null;
+      if (!isOnline || !isMarketOpen || isReplayActive) return null;
       if (isTickTimeframe(activeTimeframe)) {
         const progress =
           (selectedInstrumentId
@@ -174,6 +175,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     void svgTick;
     const isCountdownActive =
       isCandleVisible &&
+      !isReplayActive &&
       !usesLogicalOrderflowTimeMap(activeChartType) &&
       Boolean(candleCountdownText) &&
       Boolean(activeLatestCandle) &&

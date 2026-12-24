@@ -390,8 +390,18 @@ export function buildSubBarReplayTicks(
     runningVol = isLast && parentTotalVol > 0 ? parentTotalVol : runningVol + tickVol;
 
     const finalPrice = isLast ? parentCandle.close : clampedPrice;
-    const stepHigh = Math.max(prevPrice, finalPrice, clampedHigh);
-    const stepLow = Math.min(prevPrice, finalPrice, clampedLow);
+    const stepHigh = Math.max(
+      prevPrice,
+      finalPrice,
+      clampedHigh,
+      isLast && parentSafeHigh > runningHigh ? parentSafeHigh : -Infinity,
+    );
+    const stepLow = Math.min(
+      prevPrice,
+      finalPrice,
+      clampedLow,
+      isLast && parentSafeLow < runningLow ? parentSafeLow : Infinity,
+    );
     const monotonicTs = Math.max(lastTimestampMs, step.timestampMs);
     lastTimestampMs = monotonicTs;
 

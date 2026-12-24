@@ -11,6 +11,7 @@ import {
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
 import type { AppThemeId, CanonicalCandle, ChartSettings } from '../../types/market';
+import { useControllerViewportSync } from './workspace/useControllerViewportSync';
 import type { PlotBounds } from './workspace/drawingRenderTypes';
 
 export interface HtfCandlesOverlayProps {
@@ -92,6 +93,7 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
     const clipPathId = `htf-candles-clip-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
     const [nowMs, setNowMs] = useState<number>(() => Date.now());
     const [hovered, setHovered] = useState<HoveredHtfInfo | null>(null);
+    const viewportSyncTick = useControllerViewportSync(controllerRef, enabled, ownerKey);
 
     // Clear stale hover inspector on symbol / timeframe / visibility change
     useEffect(() => {
@@ -236,8 +238,9 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
     const ctrl = controllerRef.current;
     if (!ctrl) return null;
 
-    // Keep svgTick referenced so pan/zoom/scale redraws update Y coordinates synchronously
+    // Keep svgTick & viewportSyncTick referenced so pan/zoom/scale redraws update Y coordinates synchronously
     void svgTick;
+    void viewportSyncTick;
 
     const effW = plotBounds.width;
     const effH = plotBounds.height;
@@ -408,7 +411,7 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
           top: `${plotBounds.top}px`,
           width: `${effW}px`,
           height: `${effH}px`,
-          zIndex: 9,
+          zIndex: 7,
           overflow: 'visible',
           pointerEvents: 'none',
         }}

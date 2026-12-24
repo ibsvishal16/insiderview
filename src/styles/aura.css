@@ -832,15 +832,15 @@ body,
 
 /* Left Docked Tool Bar (Flush Left & Bottom, Subtle Top-Right Curve like TradingView) */
 .left-toolbar {
-  width: var(--left-toolbar-width, 52px);
+  width: var(--left-toolbar-width, 40px);
   height: 100%;
   max-height: 100%;
   min-height: 0;
   background-color: var(--bg-panel);
   border: none;
   border-radius: 0 var(--panel-radius, 6px) 0 0;
-  padding: 5px 0;
-  gap: clamp(1px, 0.35vh, 3px);
+  padding: 4px 0;
+  gap: clamp(1px, 0.3vh, 2px);
   box-shadow: none;
 }
 
@@ -850,8 +850,8 @@ body,
 }
 
 .tool-icon-btn {
-  width: 38px;
-  height: 38px;
+  width: 32px;
+  height: 32px;
   border-radius: 6px;
   border: 1px solid transparent;
   color: var(--text-primary);
@@ -859,19 +859,19 @@ body,
 }
 
 .app-shell .left-toolbar .tool-icon-btn > svg {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
 }
 
-/* Viewport-adaptive vertical fit so all 16 drawing tools stay TradingView-sized without spilling onto StatusBar */
+/* Viewport-adaptive vertical fit so all drawing tools stay crisp inside slim 40px bar */
 .app-shell .left-toolbar .tool-icon-btn {
-  width: clamp(32px, 5vh, 38px);
-  height: clamp(22px, calc((100vh - 146px) / 17.2), 38px);
+  width: clamp(28px, 4.5vh, 32px);
+  height: clamp(20px, calc((100vh - 122px) / 18), 32px);
 }
 
 .app-shell .left-toolbar .tool-icon-btn > svg {
-  width: clamp(18px, calc((100vh - 146px) / 22), 25px);
-  height: clamp(18px, calc((100vh - 146px) / 22), 25px);
+  width: clamp(16px, calc((100vh - 122px) / 24), 21px);
+  height: clamp(16px, calc((100vh - 122px) / 24), 21px);
 }
 
 .app-shell .left-toolbar .tool-sep {
@@ -1148,8 +1148,8 @@ body,
   width: var(--right-rail-width);
   background-color: var(--bg-panel);
   border-left: 1px solid var(--border-subtle);
-  padding: 6px 0;
-  gap: 4px;
+  padding: 4px 0;
+  gap: 3px;
 }
 
 .right-watchlist.collapsed .right-vertical-rail {
@@ -1157,9 +1157,9 @@ body,
 }
 
 .right-rail-btn {
-  width: 36px;
-  min-height: 36px;
-  height: 36px;
+  width: 30px;
+  min-height: 30px;
+  height: 30px;
   padding: 0;
   border-radius: 6px;
   border: 1px solid transparent;
@@ -1942,7 +1942,9 @@ body,
 
 /* Zen / Focus Mode — Clean Full-Screen Chart */
 .app-shell.zen-mode .left-toolbar,
+.app-shell.zen-mode .left-toolbar-collapsed-anchor,
 .app-shell.zen-mode .right-watchlist-shell,
+.app-shell.zen-mode .right-watchlist-collapsed-anchor,
 .app-shell.zen-mode .bottom-trading-dock-shell,
 .app-shell.zen-mode .bottom-trading-strip,
 .app-shell.zen-mode .paper-trading-bottom-panel,
@@ -2600,16 +2602,16 @@ body,
 }
 
 .app-shell[data-theme='dark'] ::-webkit-scrollbar-track {
-  background: #0f131c;
+  background: #090c12;
 }
 
 .app-shell[data-theme='dark'] ::-webkit-scrollbar-thumb {
-  background: #2c3345;
+  background: #232a3b;
   border-radius: 6px;
 }
 
 .app-shell[data-theme='dark'] ::-webkit-scrollbar-thumb:hover {
-  background: #3d465c;
+  background: #333d54;
 }
 
 .app-shell[data-theme='midnight'] ::-webkit-scrollbar-track {

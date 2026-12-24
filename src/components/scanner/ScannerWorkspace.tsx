@@ -8,6 +8,7 @@ import {
   Layers,
   LineChart,
   PackageCheck,
+  Radio,
   Shield,
   TrendingUp,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import { EventCalendarPanel } from './EventCalendarPanel';
 import { FiiDiiFlowPanel } from './FiiDiiFlowPanel';
 import { FoBanMwplPanel } from './FoBanMwplPanel';
 import { FoBuildupPanel } from './FoBuildupPanel';
+import { InsiderPulsePanel } from '../pulse/InsiderPulsePanel';
 import { NseTopMoversPanel } from './NseTopMoversPanel';
 import { OptionWallScannerPanel } from './OptionWallScannerPanel';
 import { SectorRotationPanel } from './SectorRotationPanel';
@@ -785,6 +787,11 @@ export const ScannerWorkspace: React.FC = () => {
         >
           {[
             {
+              id: 'insider-pulse' as const,
+              label: 'Insider Pulse',
+              icon: Radio,
+            },
+            {
               id: 'smart-strike-picker' as const,
               label: 'Smart Strike Picker',
               icon: Crosshair,
@@ -879,7 +886,9 @@ export const ScannerWorkspace: React.FC = () => {
             background: themeColors.outputBg,
           }}
         >
-          {activeTool === 'smart-strike-picker' ? (
+          {activeTool === 'insider-pulse' ? (
+            <InsiderPulsePanel variant="full" />
+          ) : activeTool === 'smart-strike-picker' ? (
             <SmartStrikePicker />
           ) : activeTool === 'strategy-payoff' ? (
             <StrategyPayoffPanel />

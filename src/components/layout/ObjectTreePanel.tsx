@@ -14,16 +14,18 @@ import {
   getDrawingToolLabel,
   type ChartDrawingObject,
 } from '../../chart-engine/drawing-tools';
-import { isSameInstrumentId } from '../../services/cloudSyncClient';
+import { isSameInstrumentId, matchesInstrumentDrawing } from '../../services/cloudSyncClient';
 import { useAppStore } from '../../store/useAppStore';
 
 type ObjectTreeScope = 'chart' | 'all';
 
-export const ObjectTreePanel: React.FC = () => {
+export const ObjectTreePanel: React.FC = React.memo(() => {
   const drawings = useAppStore((s) => s.drawings);
   const selectedDrawingId = useAppStore((s) => s.selectedDrawingId);
   const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
   const setEditingDrawingId = useAppStore((s) => s.setEditingDrawingId);
+  const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
+  const openDeltaProfileSettingsModal = useAppStore((s) => s.openDeltaProfileSettingsModal);
   const removeDrawing = useAppStore((s) => s.removeDrawing);
   const clearDrawings = useAppStore((s) => s.clearDrawings);
   const updateDrawingObject = useAppStore((s) => s.updateDrawingObject);
@@ -36,7 +38,25 @@ export const ObjectTreePanel: React.FC = () => {
   const indicators = useAppStore((s) => s.indicators);
   const toggleIndicator = useAppStore((s) => s.toggleIndicator);
   const removeIndicator = useAppStore((s) => s.removeIndicator);
+  const openIndicatorSettingsModal = useAppStore((s) => s.openIndicatorSettingsModal);
   const setIndicatorsModalOpen = useAppStore((s) => s.setIndicatorsModalOpen);
+  const chartSettings = useAppStore((s) => s.chartSettings);
+  const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
+  const toggleVolumeBubbles = useAppStore((s) => s.toggleVolumeBubbles);
+  const setVolumeBubbleSettingsModalOpen = useAppStore((s) => s.setVolumeBubbleSettingsModalOpen);
+  const volumeProfileSettings = useAppStore((s) => s.volumeProfileSettings);
+  const toggleVolumeProfile = useAppStore((s) => s.toggleVolumeProfile);
+  const svpSettings = useAppStore((s) => s.svpSettings);
+  const toggleSVP = useAppStore((s) => s.toggleSVP);
+  const pvpSettings = useAppStore((s) => s.pvpSettings);
+  const togglePVP = useAppStore((s) => s.togglePVP);
+  const vdpSettings = useAppStore((s) => s.vdpSettings);
+  const toggleVDP = useAppStore((s) => s.toggleVDP);
+  const marketProfileSettings = useAppStore((s) => s.marketProfileSettings);
+  const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
+  const activePythonOverlays = useAppStore((s) => s.activePythonOverlays);
+  const removeActivePythonOverlay = useAppStore((s) => s.removeActivePythonOverlay);
 
   const [scope, setScope] = useState<ObjectTreeScope>('chart');
 
@@ -44,11 +64,8 @@ export const ObjectTreePanel: React.FC = () => {
 
   const chartDrawings = useMemo(
     () =>
-      drawings.filter(
-        (d) =>
-          isSameInstrumentId(d.instrumentId, currentInstrumentKey) ||
-          d.instrumentId === selectedSymbol ||
-          d.instrumentId === `SYM:${selectedSymbol}`,
+      drawings.filter((d) =>
+        matchesInstrumentDrawing(d.instrumentId, currentInstrumentKey, selectedSymbol),
       ),
     [drawings, currentInstrumentKey, selectedSymbol],
   );
@@ -59,22 +76,231 @@ export const ObjectTreePanel: React.FC = () => {
   }, [scope, drawings, chartDrawings]);
 
   const handleSelectDrawing = (d: ChartDrawingObject) => {
-    const belongsToCurrent =
-      isSameInstrumentId(d.instrumentId, currentInstrumentKey) ||
-      d.instrumentId === selectedSymbol ||
-      d.instrumentId === `SYM:${selectedSymbol}`;
+    const belongsToCurrent = matchesInstrumentDrawing(
+      d.instrumentId,
+      currentInstrumentKey,
+      selectedSymbol,
+    );
     if (!belongsToCurrent) {
-      const targetInst = instruments.find(
-        (inst) =>
-          isSameInstrumentId(inst.id, d.instrumentId) ||
-          inst.symbol.toUpperCase() === formatDrawingInstrumentBadge(d.instrumentId).toUpperCase(),
-      );
+      // Two-pass lookup: canonical provider/product match FIRST so Futures never switches to Spot!
+      const badgeSym = formatDrawingInstrumentBadge(d.instrumentId).toUpperCase();
+      const targetInst =
+        instruments.find((inst) => isSameInstrumentId(inst.id, d.instrumentId)) ??
+        instruments.find((inst) => inst.symbol.toUpperCase() === badgeSym);
       if (targetInst) {
         setSelectedInstrument(targetInst);
       }
     }
     setSelectedDrawingId(d.id);
   };
+
+  const handleOpenDrawingSettings = (d: ChartDrawingObject) => {
+    handleSelectDrawing(d);
+    if (d.tool === 'frvp' || d.tool === 'avp') {
+      openFRVPSettingsModal(d.tool);
+    } else if (d.tool === 'frdp' || d.tool === 'adp') {
+      openDeltaProfileSettingsModal(d.tool, d.id);
+    } else {
+      setEditingDrawingId(d.id);
+    }
+  };
+
+  const activeOverlays = useMemo(() => {
+    const list: Array<{
+      id: string;
+      name: string;
+      color: string;
+      visible: boolean;
+      onToggle: () => void;
+      onSettings?: () => void;
+      onRemove: () => void;
+    }> = [];
+    if (volumeBubbleSettings.enabled) {
+      list.push({
+        id: 'overlay-big-trade-bubbles',
+        name: 'Big Trade Bubbles',
+        color: '#22C55E',
+        visible: true,
+        onToggle: () => toggleVolumeBubbles(),
+        onSettings: () => setVolumeBubbleSettingsModalOpen(true),
+        onRemove: () => toggleVolumeBubbles(),
+      });
+    }
+    if (chartSettings.showHtfCandles) {
+      const hidden = Boolean(chartSettings.htfCandlesHidden);
+      list.push({
+        id: 'overlay-htf-candles',
+        name: `HTF Candles (${chartSettings.htfCandlesMode === 'custom' ? chartSettings.htfCandlesCustomTimeframes || 'Custom' : chartSettings.htfCandlesMode === 'single' ? chartSettings.htfCandlesCustomTimeframes || 'Single' : 'Auto'})`,
+        color: '#38BDF8',
+        visible: !hidden,
+        onToggle: () => updateChartSettings({ htfCandlesHidden: !hidden }),
+        onSettings: () => window.dispatchEvent(new CustomEvent('insiderview:open-htf-settings')),
+        onRemove: () => updateChartSettings({ showHtfCandles: false, htfCandlesHidden: false }),
+      });
+    }
+    if (chartSettings.showCotSubPane) {
+      const hidden = Boolean(chartSettings.cotSubPaneHidden);
+      list.push({
+        id: 'overlay-cot-subpane',
+        name: `COT Sub-Pane (${(chartSettings.cotReportMode || 'legacy').toUpperCase()})`,
+        color: '#A855F7',
+        visible: !hidden,
+        onToggle: () => updateChartSettings({ cotSubPaneHidden: !hidden }),
+        onRemove: () => updateChartSettings({ showCotSubPane: false, cotSubPaneHidden: false }),
+      });
+    }
+    if (chartSettings.eventsShowEconomic) {
+      list.push({
+        id: 'overlay-economic-news',
+        name: 'Economic Calendar Events',
+        color: '#F59E0B',
+        visible: true,
+        onToggle: () => updateChartSettings({ eventsShowEconomic: false }),
+        onSettings: () => window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings')),
+        onRemove: () => updateChartSettings({ eventsShowEconomic: false }),
+      });
+    }
+    if (
+      chartSettings.showPeriodSeparators ||
+      chartSettings.showDayBreak ||
+      chartSettings.showWeekBreak ||
+      chartSettings.showMonthBreak
+    ) {
+      list.push({
+        id: 'overlay-period-separators',
+        name: 'Period Separators',
+        color: '#94A3B8',
+        visible: true,
+        onToggle: () =>
+          updateChartSettings({
+            showPeriodSeparators: false,
+            periodSeparatorAutoMode: false,
+            showDayBreak: false,
+            showWeekBreak: false,
+            showMonthBreak: false,
+            showYearBreak: false,
+          }),
+        onSettings: () => window.dispatchEvent(new CustomEvent('insiderview:open-periods-flyout')),
+        onRemove: () =>
+          updateChartSettings({
+            showPeriodSeparators: false,
+            periodSeparatorAutoMode: false,
+            showDayBreak: false,
+            showWeekBreak: false,
+            showMonthBreak: false,
+            showYearBreak: false,
+          }),
+      });
+    }
+    if (chartSettings.showTradingSessions) {
+      list.push({
+        id: 'overlay-trading-sessions',
+        name: 'Trading Sessions (Killzones)',
+        color: '#6366F1',
+        visible: true,
+        onToggle: () => updateChartSettings({ showTradingSessions: false }),
+        onRemove: () => updateChartSettings({ showTradingSessions: false }),
+      });
+    }
+    if (volumeProfileSettings.enabled) {
+      list.push({
+        id: 'overlay-vrvp',
+        name: 'Visible Range Volume Profile (VRVP)',
+        color: '#2962FF',
+        visible: true,
+        onToggle: () => toggleVolumeProfile(),
+        onSettings: () => openFRVPSettingsModal('vrvp'),
+        onRemove: () => toggleVolumeProfile(),
+      });
+    }
+    if (svpSettings.enabled) {
+      list.push({
+        id: 'overlay-svp',
+        name: 'Session Volume Profile (SVP)',
+        color: '#06B6D4',
+        visible: true,
+        onToggle: () => toggleSVP(),
+        onSettings: () => openFRVPSettingsModal('svp'),
+        onRemove: () => toggleSVP(),
+      });
+    }
+    if (pvpSettings.enabled) {
+      list.push({
+        id: 'overlay-pvp',
+        name: 'Periodic Volume Profile (PVP)',
+        color: '#14B8A6',
+        visible: true,
+        onToggle: () => togglePVP(),
+        onSettings: () => openFRVPSettingsModal('pvp'),
+        onRemove: () => togglePVP(),
+      });
+    }
+    if (vdpSettings.enabled) {
+      list.push({
+        id: 'overlay-vdp',
+        name: 'Visible Delta Profile (VDP)',
+        color: '#10B981',
+        visible: true,
+        onToggle: () => toggleVDP(),
+        onSettings: () => openDeltaProfileSettingsModal('vdp'),
+        onRemove: () => toggleVDP(),
+      });
+    }
+    if (marketProfileSettings.enabled) {
+      list.push({
+        id: 'overlay-tpo',
+        name: 'Market Profile (TPO)',
+        color: '#EC4899',
+        visible: true,
+        onToggle: () => toggleMarketProfile(),
+        onRemove: () => toggleMarketProfile(),
+      });
+    }
+    for (const py of activePythonOverlays) {
+      list.push({
+        id: `overlay-py-${py.scriptId}`,
+        name: `Python: ${py.scriptName}`,
+        color: '#FBBF24',
+        visible: true,
+        onToggle: () => removeActivePythonOverlay(py.scriptId),
+        onRemove: () => removeActivePythonOverlay(py.scriptId),
+      });
+    }
+    return list;
+  }, [
+    volumeBubbleSettings.enabled,
+    chartSettings.showHtfCandles,
+    chartSettings.htfCandlesHidden,
+    chartSettings.htfCandlesMode,
+    chartSettings.htfCandlesCustomTimeframes,
+    chartSettings.showCotSubPane,
+    chartSettings.cotSubPaneHidden,
+    chartSettings.cotReportMode,
+    chartSettings.eventsShowEconomic,
+    chartSettings.showPeriodSeparators,
+    chartSettings.showDayBreak,
+    chartSettings.showWeekBreak,
+    chartSettings.showMonthBreak,
+    chartSettings.showYearBreak,
+    chartSettings.showTradingSessions,
+    volumeProfileSettings.enabled,
+    svpSettings.enabled,
+    pvpSettings.enabled,
+    vdpSettings.enabled,
+    marketProfileSettings.enabled,
+    activePythonOverlays,
+    toggleVolumeBubbles,
+    setVolumeBubbleSettingsModalOpen,
+    updateChartSettings,
+    toggleVolumeProfile,
+    toggleSVP,
+    togglePVP,
+    toggleVDP,
+    toggleMarketProfile,
+    openFRVPSettingsModal,
+    openDeltaProfileSettingsModal,
+    removeActivePythonOverlay,
+  ]);
 
   const handleClearScope = () => {
     if (scope === 'all') {
@@ -389,8 +615,7 @@ export const ObjectTreePanel: React.FC = () => {
                       aria-label="Drawing Settings"
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleSelectDrawing(d);
-                        setEditingDrawingId(d.id);
+                        handleOpenDrawingSettings(d);
                       }}
                       style={{
                         border: 'none',
@@ -536,6 +761,22 @@ export const ObjectTreePanel: React.FC = () => {
                   </button>
                   <button
                     type="button"
+                    data-testid={`desktop-object-tree-indicator-settings-${ind.id}`}
+                    title="Indicator Settings"
+                    aria-label="Indicator Settings"
+                    onClick={() => openIndicatorSettingsModal(ind.id)}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--text-secondary, #94a3b8)',
+                      padding: '3px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Settings size={12} />
+                  </button>
+                  <button
+                    type="button"
                     title="Remove Indicator"
                     aria-label="Remove Indicator"
                     onClick={() => removeIndicator(ind.id)}
@@ -555,6 +796,130 @@ export const ObjectTreePanel: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Chart Overlays & Institutional Layers Tree */}
+      <div
+        data-testid="desktop-object-tree-overlays"
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '6px',
+          paddingTop: '10px',
+          borderTop: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+          <span
+            style={{
+              fontSize: '10.5px',
+              fontWeight: 800,
+              letterSpacing: '0.05em',
+              textTransform: 'uppercase',
+              color: 'var(--text-muted, #94a3b8)',
+            }}
+          >
+            Chart Layers ({activeOverlays.length})
+          </span>
+        </div>
+
+        {activeOverlays.length === 0 ? (
+          <div style={{ fontSize: '11px', color: 'var(--text-muted, #94a3b8)' }}>
+            No active chart overlays or institutional layers.
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+            {activeOverlays.map((ov) => (
+              <div
+                key={ov.id}
+                data-testid={`desktop-object-tree-${ov.id}`}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: '6px',
+                  padding: '5px 8px',
+                  borderRadius: '6px',
+                  background: 'var(--bg-elevated, rgba(255,255,255,0.03))',
+                  border: '1px solid var(--border-subtle, rgba(255,255,255,0.08))',
+                  opacity: ov.visible ? 1 : 0.55,
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: 0 }}>
+                  <span
+                    style={{
+                      width: '7px',
+                      height: '7px',
+                      borderRadius: '999px',
+                      backgroundColor: ov.color,
+                      flexShrink: 0,
+                    }}
+                  />
+                  <span
+                    style={{
+                      fontWeight: 600,
+                      color: 'var(--text-primary, #f8fafc)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {ov.name}
+                  </span>
+                </div>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: '2px', flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    title={ov.visible ? 'Hide Layer' : 'Show Layer'}
+                    aria-label={ov.visible ? 'Hide Layer' : 'Show Layer'}
+                    onClick={ov.onToggle}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--text-secondary, #94a3b8)',
+                      padding: '3px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {ov.visible ? <Eye size={12} /> : <EyeOff size={12} />}
+                  </button>
+                  {ov.onSettings && (
+                    <button
+                      type="button"
+                      title="Layer Settings"
+                      aria-label="Layer Settings"
+                      onClick={ov.onSettings}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'var(--text-secondary, #94a3b8)',
+                        padding: '3px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      <Settings size={12} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title="Disable Layer"
+                    aria-label="Disable Layer"
+                    onClick={ov.onRemove}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      color: '#f87171',
+                      padding: '3px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
-};
+});

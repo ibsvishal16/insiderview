@@ -13,7 +13,10 @@ import {
   getDrawingToolLabel,
   type ChartDrawingObject,
 } from '../../chart-engine/drawing-tools';
-import { isSameInstrumentId } from '../../services/cloudSyncClient';
+import {
+  isSameInstrumentId,
+  matchesInstrumentDrawing,
+} from '../../services/cloudSyncClient';
 import type { IndicatorMtfTimeframe } from '../../types/market';
 import { triggerMobileHaptic } from '../mobileNativeBridge';
 import type { MobileAppViewContext } from './mobileAppViewTypes';
@@ -55,15 +58,17 @@ export function renderMobileObjectTreeBody(ctx: MobileAppViewContext): React.Rea
 
     const handleSelectObjectTreeDrawing = (d: ChartDrawingObject) => {
       triggerMobileHaptic('light', hapticsEnabled);
-      if (!isSameInstrumentId(d.instrumentId, activeSymbol.id)) {
+      if (!matchesInstrumentDrawing(d.instrumentId, activeSymbol.id, activeSymbol.symbol)) {
         // Preserve selected drawing across instrument switch so the tapped object stays highlighted
         preserveDrawingSelectionRef.current = true;
+        const badgeSym = formatDrawingInstrumentBadge(d.instrumentId).toUpperCase();
         const targetEntry =
           customOptionSymbols.find((s) => isSameInstrumentId(s.id, d.instrumentId)) ??
-          mobileCatalog.find((s) => isSameInstrumentId(s.id, d.instrumentId));
+          mobileCatalog.find((s) => isSameInstrumentId(s.id, d.instrumentId)) ??
+          mobileCatalog.find((s) => s.symbol.toUpperCase() === badgeSym);
         if (targetEntry) {
           setSelectedInstrumentId(targetEntry.id);
-        } else {
+        } else if (!d.instrumentId.toUpperCase().startsWith('SYM:')) {
           setSelectedInstrumentId(d.instrumentId);
         }
       }

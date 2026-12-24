@@ -4,6 +4,10 @@ import { useAppStore } from '../store/useAppStore';
 import { TopToolbar } from '../components/layout/TopToolbar';
 import { ReplayControlBar } from '../components/chart/ReplayControlBar';
 import { findNearestCandleIndex } from '../components/chart/CandlestickChartWorkspace';
+import {
+  CandlestickChartController,
+  isDrawingVisibleAtReplayCutoff,
+} from '../chart-engine';
 import type { CanonicalCandle, Instrument } from '../types/market';
 
 const mockInstrument: Instrument = {
@@ -238,6 +242,44 @@ describe('Bar Replay (Historical Simulation Engine & UI)', () => {
         useAppStore.getState().toggleReplayPlay();
       });
       expect(useAppStore.getState().isReplayPlaying).toBe(false);
+    });
+
+    it('closes Bar Replay and restores live candles when Play or auto-playback finishes the last bar (TradingView behavior)', () => {
+      const originalCandles = generateMockCandles(5);
+      act(() => {
+        useAppStore.setState({ candles: originalCandles });
+        useAppStore.getState().startReplaySelect();
+        useAppStore.getState().setReplayCutIndex(4); // already on final bar (Bar 5 / 5)
+      });
+
+      // Clicking Play at the last bar MUST exit Bar Replay back to live candles — NEVER wrap back to Bar 1!
+      act(() => {
+        useAppStore.getState().toggleReplayPlay();
+      });
+      let state = useAppStore.getState();
+      expect(state.isReplayActive).toBe(false);
+      expect(state.isReplayPlaying).toBe(false);
+      expect(state.candles.length).toBe(5);
+
+      // Auto-playback stepping past the final bar MUST also close Bar Replay cleanly
+      act(() => {
+        useAppStore.getState().startReplaySelect();
+        useAppStore.getState().setReplayCutIndex(3);
+        useAppStore.getState().toggleReplayPlay();
+      });
+      expect(useAppStore.getState().isReplayPlaying).toBe(true);
+      act(() => {
+        useAppStore.getState().stepReplayForward(); // lands on bar 4 (index 4)
+      });
+      expect(useAppStore.getState().replayCutIndex).toBe(4);
+      expect(useAppStore.getState().isReplayActive).toBe(true);
+      act(() => {
+        useAppStore.getState().stepReplayForward(); // finishes bar 4 -> auto-closes Replay to live!
+      });
+      state = useAppStore.getState();
+      expect(state.isReplayActive).toBe(false);
+      expect(state.isReplayPlaying).toBe(false);
+      expect(state.candles.length).toBe(5);
     });
 
     it('setReplaySpeed clamps interval ms between 50ms and 10000ms', () => {
@@ -545,6 +587,135 @@ describe('Bar Replay (Historical Simulation Engine & UI)', () => {
         fireEvent.click(tradeBtn);
       });
       expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(true);
+    });
+  });
+
+  describe('Replay Stability Regressions: Exact Cut Pinning, Stale Reset Guard, Future Drawings & Click Isolation', () => {
+    it('hides drawings anchored strictly after replayCutoffMs while keeping past and spanning drawings visible', () => {
+      const dec22Sec = Math.floor(Date.UTC(2026, 11, 22, 12, 0, 0) / 1000);
+      const dec23CutMs = Date.UTC(2026, 11, 23, 18, 4, 59);
+      const dec23FutureSec = Math.floor(Date.UTC(2026, 11, 23, 20, 0, 0) / 1000);
+      const dec24FutureSec = Math.floor(Date.UTC(2026, 11, 24, 0, 0, 0) / 1000);
+
+      // Future horizontal rays drawn after Dec 23 18:00 must be hidden at the Dec 23 18:00 cut
+      expect(
+        isDrawingVisibleAtReplayCutoff(
+          { tool: 'hray', points: [{ timeSec: dec24FutureSec, price: 112.785 }] },
+          dec23CutMs,
+        ),
+      ).toBe(false);
+      expect(
+        isDrawingVisibleAtReplayCutoff(
+          { tool: 'hray', points: [{ timeSec: dec23FutureSec, price: 112.455 }] },
+          dec23CutMs,
+        ),
+      ).toBe(false);
+
+      // Rectangle starting on Dec 22 and spanning past the cut remains visible
+      expect(
+        isDrawingVisibleAtReplayCutoff(
+          {
+            tool: 'rectangle',
+            points: [
+              { timeSec: dec22Sec, price: 112.42 },
+              { timeSec: dec24FutureSec, price: 112.28 },
+            ],
+          },
+          dec23CutMs,
+        ),
+      ).toBe(true);
+
+      // When not in Replay (cutoff === null), all drawings are visible
+      expect(
+        isDrawingVisibleAtReplayCutoff(
+          { tool: 'hray', points: [{ timeSec: dec24FutureSec, price: 112.785 }] },
+          null,
+        ),
+      ).toBe(true);
+    });
+
+    it('keeps chart pinned at the exact cut position when cutting Replay (zero horizontal jump)', () => {
+      const container = document.createElement('div');
+      Object.defineProperty(container, 'clientWidth', { value: 900, configurable: true });
+      Object.defineProperty(container, 'clientHeight', { value: 500, configurable: true });
+      document.body.appendChild(container);
+
+      const ctrl = new CandlestickChartController({ container });
+      const fullCandles = generateMockCandles(200, 1700000000000, 300_000);
+      ctrl.setCandles(fullCandles, { pricePrecision: 2, pipSize: 0.01 });
+
+      // Position viewport so bar 120 is right in the middle of the screen
+      ctrl.setVisibleLogicalRange({ from: 60, to: 180 });
+      const beforeCut = ctrl.getVisibleLogicalRange();
+      expect(beforeCut).not.toBeNull();
+
+      // Cut at bar 120 with preserveExactLogicalRange: true
+      ctrl.setCandles(fullCandles.slice(0, 121), {
+        pricePrecision: 2,
+        pipSize: 0.01,
+        preserveExactLogicalRange: true,
+      });
+
+      const afterCut = ctrl.getVisibleLogicalRange();
+      expect(afterCut).not.toBeNull();
+      expect(afterCut!.from).toBeCloseTo(beforeCut!.from, 2);
+      expect(afterCut!.to).toBeCloseTo(beforeCut!.to, 2);
+
+      ctrl.dispose();
+      document.body.removeChild(container);
+    });
+
+    it('cancels an in-flight resetView if setCandles shrinks dataset mid-flight so the chart never goes blank', async () => {
+      const container = document.createElement('div');
+      Object.defineProperty(container, 'clientWidth', { value: 900, configurable: true });
+      Object.defineProperty(container, 'clientHeight', { value: 500, configurable: true });
+      document.body.appendChild(container);
+
+      const ctrl = new CandlestickChartController({ container });
+      const fullCandles = generateMockCandles(500, 1700000000000, 300_000);
+      ctrl.setCandles(fullCandles, { pricePrecision: 2, pipSize: 0.01 });
+
+      // Start an async resetView computed for 500 bars, then immediately shrink dataset to 150 bars
+      const staleResetPromise = ctrl.resetView(undefined, 'replay.exit.stale');
+      ctrl.setCandles(fullCandles.slice(-150), { pricePrecision: 2, pipSize: 0.01 });
+
+      await staleResetPromise;
+      const rangeAfter = ctrl.getVisibleLogicalRange();
+      expect(rangeAfter).not.toBeNull();
+      // Viewport MUST stay over the 150-bar dataset — never teleported to indices > 200 (blank chart)!
+      expect(rangeAfter!.from).toBeLessThan(150);
+
+      ctrl.dispose();
+      document.body.removeChild(container);
+    });
+
+    it('stops mouseDown and click propagation from ReplayControlBar so underlying chart drawings are not accidentally selected', () => {
+      const originalCandles = generateMockCandles(15);
+      act(() => {
+        useAppStore.setState({ candles: originalCandles });
+        useAppStore.getState().startReplaySelect();
+        useAppStore.getState().setReplayCutIndex(8);
+      });
+
+      const parentMouseDown = vi.fn();
+      const parentClick = vi.fn();
+
+      render(
+        <div onMouseDown={parentMouseDown} onClick={parentClick}>
+          <ReplayControlBar />
+        </div>,
+      );
+
+      const bar = screen.getByTestId('replay-control-bar');
+      const playBtn = screen.getByTestId('replay-play-pause-button');
+
+      fireEvent.mouseDown(bar);
+      fireEvent.click(bar);
+      fireEvent.mouseDown(playBtn);
+      fireEvent.click(playBtn);
+
+      expect(parentMouseDown).not.toHaveBeenCalled();
+      expect(parentClick).not.toHaveBeenCalled();
     });
   });
 });

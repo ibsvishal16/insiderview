@@ -527,9 +527,8 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         window.open(`/?${q.toString()}`, '_blank', 'width=1280,height=800');
       }
     } else {
-      // Open as tab in top bar and switch to chart tab view
+      // Open as tab in top bar (sets activeWorkspace='chart' and activates the new Option Chain tab)
       state.openOptionChainTab(optionChainUnderlying, optionChainProvider);
-      state.setActiveWorkspace('chart');
     }
   }, [optionChainUnderlying, optionChainProvider]);
 

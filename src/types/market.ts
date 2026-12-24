@@ -1517,6 +1517,7 @@ export type AppThemeId = 'dark' | 'light' | 'midnight';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
+  | 'pulse'
   | 'calendar'
   | 'objects'
   | 'indicators'
@@ -2048,6 +2049,7 @@ export type ScannerToolId =
   | 'fo-ban'
   | 'event-calendar'
   | 'strategy-payoff'
+  | 'insider-pulse'
   | 'orderflow-scanner';
 
 export type StrategyPayoffTemplateId =
@@ -2270,7 +2272,7 @@ export interface AuthSessionResponse {
   statusCode?: number;
 }
 
-export type MultiChartLayoutMode = '1x' | '2h' | '2v' | '4x';
+export type MultiChartLayoutMode = '1x' | '2h' | '2v' | '3l' | '3c' | '4x';
 
 export interface WorkspaceLayoutSettings {
   watchlistWidth: number;

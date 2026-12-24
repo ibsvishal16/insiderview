@@ -338,7 +338,10 @@ export function analyzeStrategyPayoff(
   const ivVals = activeLegs.map((l) => l.iv).filter((v) => Number.isFinite(v) && v > 0);
   const avgIv = ivVals.length > 0 ? ivVals.reduce((a, b) => a + b, 0) / ivVals.length : fallbackIvPct;
   const sigma = Math.max(0.05, avgIv / 100);
-  const fullT = Math.max(1 / 365, dteDays / 365);
+  const safeDteDays = Math.max(0, Number.isFinite(dteDays) ? dteDays : 0);
+  // Consistent 0DTE time-to-expiry floor (intraday ~4h = 1/6 day) shared across POP, Greeks, and T+0 MTM
+  const effectiveDteDays = safeDteDays > 0 ? safeDteDays : 1 / 6;
+  const fullT = effectiveDteDays / 365;
 
   const cdfAtPrice = (targetS: number): number => {
     if (targetS <= 0) return 0;
@@ -374,7 +377,9 @@ export function analyzeStrategyPayoff(
   const minSpot = Math.max(Math.min(minK * 0.05, safeSpot * 0.05), minK - span);
   const maxSpot = Math.max(minSpot * 1.05, maxK + span);
 
-  const remainingDte = Math.max(0, dteDays - daysForward);
+  const clampedDaysForward = Math.max(0, Math.min(safeDteDays, Number.isFinite(daysForward) ? daysForward : 0));
+  const remainingDte =
+    safeDteDays === 0 ? (clampedDaysForward === 0 ? effectiveDteDays : 0) : Math.max(0, safeDteDays - clampedDaysForward);
   const tRemYears = remainingDte / 365;
   const steps = 100;
 
@@ -432,7 +437,7 @@ export function analyzeStrategyPayoff(
     const g = bsPriceAndGreeks(
       safeSpot,
       leg.strike,
-      Math.max(1 / 365, dteDays / 365),
+      fullT,
       leg.iv > 0 ? leg.iv : avgIv,
       leg.side,
       riskFreeRate,

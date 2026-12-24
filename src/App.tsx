@@ -616,8 +616,10 @@ const AppContent: React.FC = () => {
           },
           onCandleUpdate: (rendered) => {
             if (!isMounted || rendered.length === 0) return;
+            const st = useAppStore.getState();
+            if (st.isReplayActive) return;
             const latest = rendered[rendered.length - 1];
-            useAppStore.getState().recordLiveCandleUpdate(latest);
+            st.recordLiveCandleUpdate(latest);
           },
           onOrderUpdate: (order) => {
             if (!isMounted) return;
@@ -749,6 +751,7 @@ const AppContent: React.FC = () => {
           onCandleUpdate: (rendered) => {
             if (!isMounted || rendered.length === 0) return;
             const st = useAppStore.getState();
+            if (st.isReplayActive) return;
             const latest = rendered[rendered.length - 1];
             st.recordLiveCandleUpdate(latest);
           },

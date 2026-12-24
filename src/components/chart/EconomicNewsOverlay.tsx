@@ -17,6 +17,7 @@ import {
 import { backendClient } from '../../services/backend-client';
 import type { AppThemeId, CanonicalCandle, ChartSettings } from '../../types/market';
 import { resolveEffectiveIanaTimezone, resolveExchangeIanaTimezone } from '../../utils/timezones';
+import { useControllerViewportSync } from './workspace/useControllerViewportSync';
 import type { PlotBounds } from './workspace/drawingRenderTypes';
 
 export interface EconomicNewsOverlayProps {
@@ -209,11 +210,17 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
     }, [enabled, showCountdown, isReplayActive, hasUpcoming, isWithinOneHour]);
 
     const nowMinuteBucket = Math.floor(nowMs / 60_000);
+    const viewportSyncTick = useControllerViewportSync(
+      controllerRef,
+      enabled && plotBounds.width > 120 && plotBounds.height > 80,
+      selectedSymbol,
+    );
     const clusters: EconomicNewsMarkerCluster[] = useMemo(() => {
       if (!enabled || plotBounds.width <= 120 || plotBounds.height <= 80) return [];
       const ctrl = controllerRef.current;
       if (!ctrl) return [];
       void svgTick;
+      void viewportSyncTick;
       return buildEconomicNewsMarkers({
         events: filteredEvents,
         plotWidth: plotBounds.width,
@@ -221,7 +228,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
         nowMs: nowMinuteBucket * 60_000,
         minClusterGapPx: 22,
       });
-    }, [enabled, plotBounds.width, plotBounds.height, controllerRef, svgTick, filteredEvents, nowMinuteBucket]);
+    }, [enabled, plotBounds.width, plotBounds.height, controllerRef, svgTick, viewportSyncTick, filteredEvents, nowMinuteBucket]);
 
     if (!enabled || plotBounds.width <= 120 || plotBounds.height <= 80) {
       return null;

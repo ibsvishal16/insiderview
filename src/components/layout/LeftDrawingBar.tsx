@@ -32,7 +32,9 @@ import {
 } from './DrawingToolIcons';
 import type { DrawingToolId } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
-import { Star } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Star } from 'lucide-react';
+
+const LEFT_BAR_COLLAPSED_KEY = 'insiderview_left_bar_collapsed_v1';
 
 const ICON_SIZE = 24;
 const STROKE_WIDTH = 1.25;
@@ -54,6 +56,44 @@ const TRADING_STICKERS = [
 
 export const LeftDrawingBar: React.FC = () => {
   const barRef = useRef<HTMLElement | null>(null);
+
+  // Collapsible Left Drawing Bar (frees +40px horizontal charting width on demand; Alt+L shortcut)
+  const [isBarCollapsed, setIsBarCollapsed] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem(LEFT_BAR_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleLeftBarCollapsed = () => {
+    setIsBarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(LEFT_BAR_COLLAPSED_KEY, next ? '1' : '0');
+        }
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      if (e.key.toLowerCase() !== 'l') return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      e.preventDefault();
+      toggleLeftBarCollapsed();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   // Active flyout states
   const [crosshairMenuOpen, setCrosshairMenuOpen] = useState(false);
@@ -296,6 +336,51 @@ export const LeftDrawingBar: React.FC = () => {
       );
     })
   );
+
+  if (isBarCollapsed) {
+    return (
+      <div
+        className="left-toolbar-collapsed-anchor"
+        data-testid="left-drawing-toolbar-collapsed"
+        style={{
+          position: 'relative',
+          width: 0,
+          flexShrink: 0,
+          zIndex: 65,
+        }}
+      >
+        <button
+          type="button"
+          data-testid="left-toolbar-expand-btn"
+          aria-label="Show Drawing Toolbar"
+          title="Show Drawing Toolbar (Alt+L)"
+          onClick={toggleLeftBarCollapsed}
+          style={{
+            position: 'absolute',
+            left: 0,
+            bottom: 14,
+            width: 16,
+            height: 34,
+            borderRadius: '0 6px 6px 0',
+            border: '1px solid var(--border-subtle)',
+            borderLeft: 'none',
+            background: 'var(--bg-glass)',
+            color: 'var(--text-secondary)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            cursor: 'pointer',
+            padding: 0,
+            boxShadow: '0 2px 8px rgba(0,0,0,0.3)',
+            opacity: 0.78,
+            transition: 'opacity 140ms ease, color 140ms ease, background 140ms ease',
+          }}
+        >
+          <ChevronRight size={13} strokeWidth={2} />
+        </button>
+      </div>
+    );
+  }
 
   return (
     <aside
@@ -838,8 +923,11 @@ export const LeftDrawingBar: React.FC = () => {
         )}
       </div>
 
-      {/* Visible Favorites Toolbar Toggle so users can always restore it after closing */}
-      <div className="tool-btn-wrap" style={{ marginTop: 'auto', paddingBottom: 4 }}>
+      {/* Visible Favorites Toolbar Toggle + Collapse Drawing Bar button */}
+      <div
+        className="tool-btn-wrap"
+        style={{ marginTop: 'auto', paddingBottom: 2, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 2 }}
+      >
         <button
           type="button"
           className={`tool-icon-btn ${showFavoriteBar ? 'active' : ''}`}
@@ -850,11 +938,22 @@ export const LeftDrawingBar: React.FC = () => {
           aria-label="Toggle Favorites"
         >
           <Star
-            size={16}
+            size={15}
             strokeWidth={1.5}
             fill={showFavoriteBar ? '#F59E0B' : 'none'}
             color={showFavoriteBar ? '#F59E0B' : 'currentColor'}
           />
+        </button>
+        <button
+          type="button"
+          className="tool-icon-btn"
+          data-testid="left-toolbar-collapse-btn"
+          onClick={toggleLeftBarCollapsed}
+          title="Hide Drawing Toolbar (Alt+L)"
+          aria-label="Hide Drawing Toolbar"
+          style={{ height: 22 }}
+        >
+          <ChevronLeft size={14} strokeWidth={1.8} />
         </button>
       </div>
     </aside>

@@ -360,7 +360,6 @@ export const StatusBar: React.FC = () => {
   const updaterState = useAppStore((s) => s.updaterState);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
-  const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
   const appTheme = useAppStore((s) => s.appTheme);
   const currentUser = useAppStore((s) => s.currentUser);
   const isLightTheme = appTheme === 'light';
@@ -743,137 +742,17 @@ export const StatusBar: React.FC = () => {
 
   return (
     <footer className="statusbar" data-testid="app-statusbar">
-      <div className="status-group">
+      <div className="status-group" style={{ gap: 6, minWidth: 0 }}>
+        {/* Unified Bottom Bar Slot: Chart Date Ranges (1D–2Y + Go To Date) merge here in 1x mode (+30px chart height) */}
         <div
-          className="status-indicator"
-          data-testid="backend-connection-status"
-          title={
-            window.insiderview?.__isWebRuntime
-              ? `Cloudflare Edge + Browser IndexedDB (Uptime: ${backendStatus?.uptimeSeconds ?? 0}s)`
-              : backendStatus?.port
-                ? `Backend Core listening on 127.0.0.1:${backendStatus.port} (Uptime: ${backendStatus.uptimeSeconds ?? 0}s)`
-                : `Local 3-Tier Storage + HTTP REST Engine (Uptime: ${backendStatus?.uptimeSeconds ?? 0}s)`
-          }
-        >
-          <span className={`status-dot ${dotClass}`} />
-          <span>{connectionState === 'STARTING' ? 'Backend Starting' : label}</span>
-        </div>
-
-        {backendStatus?.errorMessage && (
-          <span style={{ color: 'var(--color-bearish)' }} data-testid="backend-error-message">
-            ({backendStatus.errorMessage})
-          </span>
-        )}
-
-        <div className="status-separator" />
-
-        <div
-          className="status-indicator"
-          data-testid="live-stream-status"
-          title={
-            streamChannel
-              ? `Real-Time Market Stream: ${streamChannel} (${activeProvider})`
-              : `${activeProvider} Live Stream: ${streamState}`
-          }
-          style={{
-            fontFamily: 'var(--font-ui)',
-            color: streamColor,
-          }}
-        >
-          <span
-            className="status-dot"
-            style={{
-              backgroundColor: streamColor,
-              boxShadow:
-                streamState === 'CONNECTED' || v2ActiveBadge?.status === 'LIVE REST'
-                  ? '0 0 6px rgba(16, 185, 129, 0.45)'
-                  : 'none',
-            }}
-          />
-          <span>{streamLabel}</span>
-        </div>
-
-        <div className="status-separator" />
+          id="statusbar-chart-left-slot"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
+        />
 
         <BottomTradingLeftTabs compact />
       </div>
 
-      <div className="status-group">
-        {forexSyncStatus &&
-          forexSyncStatus.stage !== 'completed' &&
-          (forexSyncStatus.running || forexSyncStatus.paused || forexSyncStatus.percentComplete > 0) && (
-            <button
-              type="button"
-              className="status-chip-btn"
-              data-testid="statusbar-forex-sync-pill"
-              title={`Forex 2Y OHLC + 30D Bid/Ask Sync (${forexSyncStatus.percentComplete}%)\n1D (2Y): ${forexSyncStatus.dailyCompletedSymbols}/${forexSyncStatus.totalSymbols} · 1h (2Y): ${forexSyncStatus.hourlyCompletedSymbols}/${forexSyncStatus.totalSymbols} · 1m Bid/Ask (30D): ${forexSyncStatus.bidAskCompletedSymbols}/${forexSyncStatus.totalSymbols}\nBars saved: ${forexSyncStatus.totalBarsDownloaded.toLocaleString()}${forexSyncStatus.currentSymbol ? `\nActive: ${forexSyncStatus.currentSymbol} (${forexSyncStatus.stage})` : ''}${forexSyncStatus.lastError ? `\nNote: ${forexSyncStatus.lastError}` : ''}\nClick to ${forexSyncStatus.paused ? 'Resume' : 'Pause'}`}
-              onClick={() => {
-                const api = window.insiderview?.forexSync;
-                if (!api) return;
-                const action = forexSyncStatus.paused ? api.resume() : api.pause();
-                void action.then((next) => {
-                  if (next) setForexSyncStatus(next);
-                }).catch(() => {});
-              }}
-              style={{
-                backgroundColor: forexSyncStatus.paused
-                  ? isLightTheme
-                    ? '#FEF3C7'
-                    : 'rgba(245, 158, 11, 0.12)'
-                  : forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError)
-                    ? isLightTheme
-                      ? '#FEF3C7'
-                      : 'rgba(245, 158, 11, 0.1)'
-                    : isLightTheme
-                      ? '#EFF6FF'
-                      : 'rgba(59, 130, 246, 0.14)',
-                borderColor: forexSyncStatus.paused
-                  ? isLightTheme
-                    ? '#F59E0B'
-                    : 'rgba(245, 158, 11, 0.4)'
-                  : forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError)
-                    ? isLightTheme
-                      ? '#F59E0B'
-                      : 'rgba(245, 158, 11, 0.36)'
-                    : isLightTheme
-                      ? '#93C5FD'
-                      : 'rgba(59, 130, 246, 0.45)',
-                color: forexSyncStatus.paused
-                  ? isLightTheme
-                    ? '#B45309'
-                    : '#FBBF24'
-                  : forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError)
-                    ? isLightTheme
-                      ? '#B45309'
-                      : '#FCD34D'
-                    : isLightTheme
-                      ? '#1D4ED8'
-                      : '#93C5FD',
-                fontWeight: 600,
-              }}
-            >
-              <Database
-                size={10}
-                color={
-                  forexSyncStatus.paused || (forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError))
-                    ? isLightTheme
-                      ? '#D97706'
-                      : '#FBBF24'
-                    : isLightTheme
-                      ? '#2563EB'
-                      : '#60A5FA'
-                }
-              />
-              <span>
-                {forexSyncStatus.paused
-                  ? `Forex Sync Paused · ${forexSyncStatus.percentComplete}%`
-                  : forexSyncStatus.stage === 'delta_catchup'
-                    ? `Forex Catch-Up · ${forexSyncStatus.percentComplete}%${forexSyncStatus.currentSymbol ? ` (${forexSyncStatus.currentSymbol})` : ''}`
-                    : `Forex 2Y Sync · ${forexSyncStatus.percentComplete}%${forexSyncStatus.currentSymbol ? ` (${forexSyncStatus.currentSymbol})` : ''}${forexSyncStatus.lastError && /cooldown|429/i.test(forexSyncStatus.lastError) ? ' · Cooldown' : ''}`}
-              </span>
-            </button>
-          )}
-
+      <div className="status-group" style={{ gap: 5, flexShrink: 0 }}>
         {hasAvailableUpdate && updaterState?.candidate?.version && (
           <button
             type="button"
@@ -896,17 +775,6 @@ export const StatusBar: React.FC = () => {
             </span>
           </button>
         )}
-
-        <button
-          type="button"
-          className="status-chip-btn"
-          data-testid="statusbar-command-palette-btn"
-          title="Quick Command & Symbol Palette (Ctrl+K)"
-          onClick={() => setCommandPaletteOpen(true)}
-        >
-          <Search size={10} color="var(--text-secondary)" />
-          <span className="statusbar-chip-label">Ctrl+K</span>
-        </button>
 
         <button
           type="button"
@@ -940,6 +808,51 @@ export const StatusBar: React.FC = () => {
             aria-label="Engine Diagnostics"
           >
             <div className="diag-title">System & Storage Diagnostics</div>
+            <div className="diag-row">
+              <span>Backend Status</span>
+              <span
+                className="diag-val"
+                data-testid="backend-connection-status"
+                style={{ display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 5 }}
+              >
+                <span className={`status-dot ${dotClass}`} />
+                <span>{connectionState === 'STARTING' ? 'Backend Starting' : label}</span>
+              </span>
+            </div>
+            {backendStatus?.errorMessage && (
+              <div className="diag-row">
+                <span>Backend Error</span>
+                <span className="diag-val" style={{ color: 'var(--color-bearish)' }} data-testid="backend-error-message">
+                  ({backendStatus.errorMessage})
+                </span>
+              </div>
+            )}
+            <div className="diag-row">
+              <span>Live Stream</span>
+              <span
+                className="diag-val"
+                data-testid="live-stream-status"
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'flex-end',
+                  gap: 5,
+                  color: streamColor,
+                }}
+              >
+                <span
+                  className="status-dot"
+                  style={{
+                    backgroundColor: streamColor,
+                    boxShadow:
+                      streamState === 'CONNECTED' || v2ActiveBadge?.status === 'LIVE REST'
+                        ? '0 0 6px rgba(16, 185, 129, 0.45)'
+                        : 'none',
+                  }}
+                />
+                <span>{streamLabel}</span>
+              </span>
+            </div>
             {backendStatus?.port && (
               <div className="diag-row">
                 <span>Local IPC Endpoint</span>
@@ -985,6 +898,39 @@ export const StatusBar: React.FC = () => {
               <span>Instruments Catalog</span>
               <span className="diag-val">{catalogCount} Instruments</span>
             </div>
+            {forexSyncStatus &&
+              forexSyncStatus.stage !== 'completed' &&
+              (forexSyncStatus.running || forexSyncStatus.paused || forexSyncStatus.percentComplete > 0) && (
+                <div className="diag-row" data-testid="diag-forex-sync-status">
+                  <span>Forex History Sync</span>
+                  <button
+                    type="button"
+                    className="diag-val"
+                    onClick={() => {
+                      const api = window.insiderview?.forexSync;
+                      if (!api) return;
+                      const action = forexSyncStatus.paused ? api.resume() : api.pause();
+                      void action
+                        .then((next) => {
+                          if (next) setForexSyncStatus(next);
+                        })
+                        .catch(() => {});
+                    }}
+                    style={{
+                      background: 'none',
+                      border: 'none',
+                      padding: 0,
+                      cursor: 'pointer',
+                      color: forexSyncStatus.paused ? 'var(--color-warning)' : '#60A5FA',
+                      fontWeight: 600,
+                    }}
+                    title={`Click to ${forexSyncStatus.paused ? 'Resume' : 'Pause'} Forex History Sync`}
+                  >
+                    {forexSyncStatus.paused ? 'Paused' : `${forexSyncStatus.percentComplete}%`}
+                    {forexSyncStatus.currentSymbol ? ` · ${forexSyncStatus.currentSymbol}` : ''}
+                  </button>
+                </div>
+              )}
             {wsTransportStatus && (
               <div className="diag-row" data-testid="diag-feed-transport">
                 <span>Market Feed Transport</span>
@@ -1350,6 +1296,11 @@ export const StatusBar: React.FC = () => {
         </div>
 
         <StatusBarClock />
+        {/* Unified Bottom Bar Slot: Chart Price Scale toggles (% / log / A) merge here in 1x mode */}
+        <div
+          id="statusbar-chart-right-slot"
+          style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flexShrink: 0 }}
+        />
       </div>
       <DataStorageManagerModal
         open={storageManagerOpen}

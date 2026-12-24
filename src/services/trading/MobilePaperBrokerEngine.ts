@@ -165,6 +165,7 @@ export function resolveMobileBrokerSpec(params: {
   side?: 'LONG' | 'SHORT';
   lots?: number;
   lotSize?: number;
+  multiplier?: number;
   currency?: 'USD' | 'INR';
   optionMeta?: SyncedOptionContractMeta;
 }): ResolvedMobileBrokerSpec {
@@ -192,10 +193,14 @@ export function resolveMobileBrokerSpec(params: {
       params.symbol,
     );
     // Mobile NSE option positions already store total units (`qty = lots * lotSize`), so set engine contractMultiplier = 1
-    // to prevent double-multiplying while keeping exact FYERS ₹20 flat brokerage + NSE Options taxes.
+    // to prevent double-multiplying. Preserve explicit non-option contract multiplier (e.g. synced Futures/MCX lots).
+    const effectiveNonOptMult =
+      !isOption && typeof params.multiplier === 'number' && Number.isFinite(params.multiplier) && params.multiplier > 1
+        ? params.multiplier
+        : 1;
     const spec: ExchangeSpecification = {
       ...baseSpec,
-      contractMultiplier: 1,
+      contractMultiplier: isOption ? 1 : effectiveNonOptMult,
       currency: 'INR',
       currencySymbol: '₹',
     };
@@ -208,7 +213,9 @@ export function resolveMobileBrokerSpec(params: {
       quoteCurrency: 'INR',
       spec,
       engineQty: params.qty,
-      displayMultiplier: isOption ? Math.max(1, params.lotSize || params.optionMeta?.lotSize || 1) : 1,
+      displayMultiplier: isOption
+        ? Math.max(1, params.lotSize || params.optionMeta?.lotSize || 1)
+        : effectiveNonOptMult,
       feeSymbol,
       isOption,
       isForexMetals: false,
@@ -239,13 +246,14 @@ export function resolveMobileBrokerSpec(params: {
   }
 
   if (accountId === 'coindcx_usd') {
-    // Real CoinDCX Spot does not support short-selling; SHORT positions & perpetuals execute on CoinDCX Futures/Margin (0.05% taker / 0.02% maker + 18% GST)
+    // Real CoinDCX Spot does not support short-selling; SHORT positions, perpetuals & CoinDCX options
+    // execute on CoinDCX Derivatives fee schedule (0.05% taker / 0.02% maker + 18% GST = 0.059%)
     const isFutOrOpt =
       isOption ||
       params.side === 'SHORT' ||
       upperId.includes('FUTURES') ||
       upperSym.includes('PERP');
-    // CoinDCX Crypto Options (BTC/ETH/SOL/XRP/DOGE via Deribit/CoinDCX) are USD/USDC-quoted;
+    // CoinDCX Crypto Options (BTC/ETH/SOL/XRP/DOGE) are USD/USDC-quoted;
     // only INR-paired Spot/Futures symbols are INR-quoted (USD-quoted options convert to INR wallet via USDINR FX).
     const isInrQuoted =
       !isOption &&
@@ -457,6 +465,9 @@ export function calculateMobileEntryFeeAndMargin(params: {
       lotSize: safeLotSz,
       isOption: resolved.isOption,
       strike: params.optionMeta?.strike,
+      underlyingPrice: params.optionMeta?.entrySpotPrice,
+      symbol: params.symbol,
+      instrumentId: params.instrumentId,
     });
   } else if (resolved.accountId === 'exness_usd') {
     // Exness standard 1:100 leverage paper margin in USD
@@ -524,6 +535,7 @@ export function evaluateMobilePositionLive(
     side: pos.side,
     lots: pos.lots,
     lotSize: pos.lotSize,
+    multiplier: pos.multiplier,
     currency: pos.currency,
     optionMeta: pos.optionMeta,
   });
@@ -617,17 +629,21 @@ export function evaluateMobilePositionLive(
     // - If expired: settle strictly at Black-Scholes intrinsic value (OTM = 0, ITM = intrinsic)
     // - If live exchange quote is actively moving on the open strike chart: blend live quote;
     //   otherwise (Trade tab / other charts / static feed) apply continuous anchored Black-Scholes Theta + Spot decay!
+    const roundOptMark = (v: number): number => {
+      if (!Number.isFinite(v) || v <= 0) return 0;
+      return v < 1 ? Math.round(v * 10_000) / 10_000 : round2(v);
+    };
     let isModelDecayed = false;
     if (ctx.exitPriceOverride !== undefined && Number.isFinite(ctx.exitPriceOverride)) {
       markPrice = ctx.exitPriceOverride;
     } else if (bsLive.isExpired) {
-      markPrice = round2(bsLive.currentMarkPrice);
+      markPrice = roundOptMark(bsLive.currentMarkPrice);
       isModelDecayed = true;
     } else if (directFeedPrice !== undefined && Math.abs(directFeedPrice - pos.entryPrice) > 1e-6) {
       // Live exchange option quote moved — still incorporate elapsed pure time decay if viewing static mock/candle
       markPrice = directFeedPrice;
     } else {
-      markPrice = round2(bsLive.currentMarkPrice);
+      markPrice = roundOptMark(bsLive.currentMarkPrice);
       isModelDecayed = true;
     }
 
@@ -824,7 +840,15 @@ export function evaluateMobilePendingOrdersAndPositions<
       (ord.orderType === 'SELL_LIMIT' && px >= ord.limitPrice) ||
       (ord.orderType === 'SELL_STOP' && px <= ord.limitPrice);
     if (hit) {
-      triggeredOrders.push({ ord, fillPx: ord.limitPrice });
+      const realisticFillPx =
+        ord.orderType === 'BUY_LIMIT'
+          ? Math.min(px, ord.limitPrice)
+          : ord.orderType === 'SELL_LIMIT'
+            ? Math.max(px, ord.limitPrice)
+            : ord.orderType === 'BUY_STOP'
+              ? Math.max(px, ord.limitPrice)
+              : Math.min(px, ord.limitPrice);
+      triggeredOrders.push({ ord, fillPx: realisticFillPx });
     }
   }
 
@@ -849,15 +873,15 @@ export function evaluateMobilePendingOrdersAndPositions<
 
     if (pos.side === 'LONG') {
       if (hasSl && px <= pos.slPrice!) {
-        triggeredSlTp.push({ pos, reason: 'SL', exitPrice: pos.slPrice! });
+        triggeredSlTp.push({ pos, reason: 'SL', exitPrice: Math.min(px, pos.slPrice!) });
       } else if (hasTp && px >= pos.tpPrice!) {
-        triggeredSlTp.push({ pos, reason: 'TP', exitPrice: pos.tpPrice! });
+        triggeredSlTp.push({ pos, reason: 'TP', exitPrice: Math.max(px, pos.tpPrice!) });
       }
     } else {
       if (hasSl && px >= pos.slPrice!) {
-        triggeredSlTp.push({ pos, reason: 'SL', exitPrice: pos.slPrice! });
+        triggeredSlTp.push({ pos, reason: 'SL', exitPrice: Math.max(px, pos.slPrice!) });
       } else if (hasTp && px <= pos.tpPrice!) {
-        triggeredSlTp.push({ pos, reason: 'TP', exitPrice: pos.tpPrice! });
+        triggeredSlTp.push({ pos, reason: 'TP', exitPrice: Math.min(px, pos.tpPrice!) });
       }
     }
   }

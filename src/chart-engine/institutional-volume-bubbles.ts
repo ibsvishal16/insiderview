@@ -572,7 +572,7 @@ export function computeInstitutionalVolumeBubbles(
   const todHistory = new Map<number, IncrementalSortedWindow>();
   const rollingWindowSize = resolvedMode === 'swing' ? 220 : 120;
   const rollingPctWindow = new IncrementalSortedWindow(rollingWindowSize);
-  const longPctWindow = new IncrementalSortedWindow(600);
+  const longPctWindow = new IncrementalSortedWindow(900);
   const rollingBaseWindow = new IncrementalSortedWindow(50);
   const causalEffortWindow = new IncrementalSortedWindow(300);
   const rawQualified: InstitutionalBubbleRecord[] = [];
@@ -588,16 +588,21 @@ export function computeInstitutionalVolumeBubbles(
       : 0;
 
     // Resolve 100% causal baseline median BEFORE inserting bar `i` (zero look-ahead!)
+    // Floor softly against multi-day longPctWindow median so holiday/dead sessions never collapse rVol baseline.
+    const causalRollingMed =
+      rollingBaseWindow.size >= 5 ? rollingBaseWindow.median() : warmupMedianMetric;
+    const causalLongMed =
+      longPctWindow.size >= 20 ? longPctWindow.median() : causalRollingMed;
     let baselineMedian = warmupMedianMetric;
     if (useTod) {
       const slotWin = todHistory.get(todSlot);
       if (slotWin && slotWin.size >= 3) {
-        baselineMedian = slotWin.median();
-      } else if (rollingBaseWindow.size >= 5) {
-        baselineMedian = rollingBaseWindow.median();
+        baselineMedian = Math.max(slotWin.median(), causalLongMed * 0.45);
+      } else {
+        baselineMedian = Math.max(causalRollingMed, causalLongMed * 0.45);
       }
-    } else if (rollingBaseWindow.size >= 5) {
-      baselineMedian = rollingBaseWindow.median();
+    } else {
+      baselineMedian = Math.max(causalRollingMed, causalLongMed * 0.45);
     }
 
     const causalEffortMedian =
@@ -623,20 +628,24 @@ export function computeInstitutionalVolumeBubbles(
 
     if (metric <= 0) continue;
 
-    // Strictly causal rolling percentile (70% short window + 30% causal 600-bar long window)
+    // Strictly causal rolling percentile blended with 900-bar macro baseline + dead-session floor:
+    // prevents quiet holiday/overnight sessions from collapsing pCutoff and spawning low-volume noise clusters,
+    // while keeping multi-bar institutional climaxes from self-suppressing their own peak bars.
     let pCutoff = warmupCutoffVal;
+    let longCutRef = warmupCutoffVal;
     let p99Local = warmupP99Val;
     if (rollingPctWindow.size >= 20) {
       const rollCut = rollingPctWindow.percentile(effectivePct);
       const longCut = longPctWindow.size >= 20 ? longPctWindow.percentile(effectivePct) : rollCut;
-      pCutoff = rollCut * 0.7 + longCut * 0.3;
+      longCutRef = longCut;
+      pCutoff = Math.max(rollCut * 0.55 + longCut * 0.45, longCut * 0.65);
 
       const rollP99 = rollingPctWindow.percentile(Math.max(98.8, effectivePct));
       const longP99 =
         longPctWindow.size >= 20
           ? longPctWindow.percentile(Math.max(98.8, effectivePct))
           : rollP99;
-      p99Local = Math.max(pCutoff, rollP99 * 0.7 + longP99 * 0.3);
+      p99Local = Math.max(pCutoff, rollP99 * 0.55 + longP99 * 0.45);
     }
     latestPCutoff = pCutoff;
     latestP99 = p99Local;
@@ -767,9 +776,14 @@ export function computeInstitutionalVolumeBubbles(
         : outcome === 'live_absorption'
           ? 1.15
           : 1.0;
+    // Scale-aware importance score: combines multi-day magnitude (metric / stableRef) with local anomaly
+    // so genuine institutional climaxes (e.g. 14K-42K) always outrank low-liquidity post-holiday noise.
+    const stableRef = Math.max(longCutRef, pCutoff * 0.75, 1e-9);
+    const scaleRatio = metric / stableRef;
+    const localRatio = Math.min(4, metric / Math.max(pCutoff, 1e-9));
     const importanceScore =
-      (metric / Math.max(pCutoff, 1e-9)) *
-      Math.min(3, relativeVolume * 0.5 + 0.5) *
+      (scaleRatio * 0.7 + localRatio * 0.3) *
+      Math.min(2.5, relativeVolume * 0.35 + 0.65) *
       outcomeBoost;
 
     rawQualified.push({
@@ -783,7 +797,7 @@ export function computeInstitutionalVolumeBubbles(
       sellVolume: sellVol,
       notionalUsd: notionals[i],
       metricValue: metric,
-      pRefValue: Math.max(pCutoff, 1e-9),
+      pRefValue: Math.max(pCutoff, longCutRef * 0.75, 1e-9),
       relativeVolume,
       effortScore,
       deltaRatio,
@@ -871,12 +885,13 @@ export function computeInstitutionalVolumeBubbles(
 }
 
 /**
- * Viewport Anti-Clutter Pass (< 0.3ms on main thread):
- * 1. Projects bubbles to screen coordinates and culls off-screen items
- * 2. Strict Top-N per viewport LOD with sticky retention hysteresis (prevents 1px flicker)
- * 3. Sqrt (Day/Scalp) or Log (Swing) clamped radius scaling
- * 4. Dominant-Anchor Pixel-Space Collision Merging with overlap deadband & base-radius test
- *    (prevents cascade-swallowing and 1px auto-scale flip-flopping)
+ * Viewport Anti-Clutter Pass (< 0.5ms on main thread):
+ * 1. Projects all visible bubbles to screen coordinates and culls off-screen items
+ * 2. Deterministic importance sort (zero path-dependent pan/zoom rank flipping)
+ * 3. Cluster-First Dominant-Anchor Pixel-Space Merging across visible candidates BEFORE Top-N cut
+ *    (eliminates preMergeCap starvation where one dense x17 cluster dropped major spikes until zoom-in,
+ *    while preserving overlap deadband hysteresis so 1px auto-scale jitter never flip-flops merges)
+ * 4. Strict Top-N completed cluster selection + Sqrt (Day/Scalp) or Log (Swing) clamped radii
  */
 export function buildViewportScreenBubbles(
   bubbles: readonly InstitutionalBubbleRecord[],
@@ -909,8 +924,8 @@ export function buildViewportScreenBubbles(
     y: number;
   }> = [];
 
-  const xPad = rMax * 1.5;
-  const yPad = rMax * 2;
+  const xPad = rMax;
+  const yPad = rMax * 1.5;
   for (let i = 0; i < bubbles.length; i++) {
     const rec = bubbles[i];
     const x = timeToX(rec.timeSec);
@@ -928,11 +943,13 @@ export function buildViewportScreenBubbles(
     return [];
   }
 
-  // Strict Top-N per viewport with +12% sticky hysteresis for bubbles already on screen
-  const rankScore = (rec: InstitutionalBubbleRecord) =>
-    stabilityState?.visibleIds.has(rec.id) ? rec.importanceScore * 1.12 : rec.importanceScore;
-  visibleProjected.sort((a, b) => rankScore(b.rec) - rankScore(a.rec));
-  const preMergeCap = Math.min(visibleProjected.length, Math.ceil(maxVisible * 1.5));
+  // Strictly deterministic ranking (immune to pan/zoom history path-dependency)
+  visibleProjected.sort(
+    (a, b) =>
+      b.rec.importanceScore - a.rec.importanceScore ||
+      b.rec.metricValue - a.rec.metricValue ||
+      b.rec.openTimeMs - a.rec.openTimeMs,
+  );
 
   const computeRadius = (metric: number, pRef: number): number => {
     const ratio = Math.max(0.25, metric / Math.max(pRef, 1e-9));
@@ -943,25 +960,29 @@ export function buildViewportScreenBubbles(
     return Math.max(rMin, Math.min(rMax, raw));
   };
 
-  // Dominant-Anchor Pixel-Space Collision Merging with hysteresis deadband & base-radius check
-  const placed: ScreenVolumeBubble[] = [];
-  const placedBaseRadius: number[] = [];
-  const nextVisibleIds = stabilityState ? new Set<string>() : null;
-  const nextMergedChildToDom = stabilityState ? new Map<string, string>() : null;
+  // Cluster-First Dominant-Anchor Pixel-Space Collision Merging with overlap deadband & base-radius check
+  const scanCap = Math.min(visibleProjected.length, 1_500);
+  const maxRawClusters = Math.max(maxVisible * 4, 160);
+  const clusters: ScreenVolumeBubble[] = [];
+  const clusterBaseRadius: number[] = [];
+  const clusterMembers: string[][] = [];
 
-  for (let i = 0; i < preMergeCap; i++) {
+  for (let i = 0; i < scanCap; i++) {
     const { rec, x, y } = visibleProjected[i];
     const r = computeRadius(rec.metricValue, rec.pRefValue);
 
-    let mergedInto: ScreenVolumeBubble | null = null;
-    for (let j = 0; j < placed.length; j++) {
-      const dom = placed[j];
-      const domBaseR = placedBaseRadius[j];
+    let mergedIdx = -1;
+    for (let j = 0; j < clusters.length; j++) {
+      const dom = clusters[j];
+      const domBaseR = clusterBaseRadius[j];
+      const maxTouch = domBaseR + r;
       const dx = x - dom.x;
+      if (dx > maxTouch || dx < -maxTouch) continue;
       const dy = y - dom.y;
+      if (dy > maxTouch || dy < -maxTouch) continue;
       const dist = Math.hypot(dx, dy);
       const minR = Math.min(domBaseR, r);
-      const overlapFrac = minR > 0 ? (domBaseR + r - dist) / (2 * minR) : 0;
+      const overlapFrac = minR > 0 ? (maxTouch - dist) / (2 * minR) : 0;
       const wasMergedHere = stabilityState?.mergedChildToDom.get(rec.id) === dom.record.id;
       const threshold = stabilityState
         ? wasMergedHere
@@ -969,13 +990,14 @@ export function buildViewportScreenBubbles(
           : Math.min(0.96, mergeRatio + 0.04)
         : mergeRatio;
       if (overlapFrac >= threshold) {
-        mergedInto = dom;
+        mergedIdx = j;
         break;
       }
     }
 
-    if (mergedInto) {
-      nextMergedChildToDom?.set(rec.id, mergedInto.record.id);
+    if (mergedIdx >= 0) {
+      const mergedInto = clusters[mergedIdx];
+      clusterMembers[mergedIdx].push(rec.id);
       // Absorb volume into dominant bubble while keeping dominant X & Y 100% locked!
       mergedInto.totalVolume += rec.totalVolume;
       mergedInto.buyVolume += rec.buyVolume;
@@ -1004,16 +1026,16 @@ export function buildViewportScreenBubbles(
       continue;
     }
 
-    if (placed.length >= maxVisible) break;
+    if (clusters.length >= maxRawClusters) continue;
 
     let effOpacity = settings.opacity * rec.decayAlpha;
     if (settings.contextKeyLevelDimming) {
       effOpacity = rec.nearKeyLevel ? settings.opacity : Math.min(effOpacity, 0.25);
     }
 
-    nextVisibleIds?.add(rec.id);
-    placedBaseRadius.push(r);
-    placed.push({
+    clusterBaseRadius.push(r);
+    clusterMembers.push([]);
+    clusters.push({
       record: rec,
       x,
       y,
@@ -1030,12 +1052,45 @@ export function buildViewportScreenBubbles(
     });
   }
 
+  // Deterministic Top-N cluster selection AFTER merging so every screen slot goes to a real visible cluster
+  const clusterScore = (sb: ScreenVolumeBubble): number => {
+    const clusterMult = sb.clusterCount > 1 ? 1 + 0.22 * Math.log1p(sb.clusterCount - 1) : 1;
+    const inPlotMult = sb.x >= 0 && sb.x <= plotWidth && sb.y >= 0 && sb.y <= plotHeight ? 1 : 0.72;
+    return sb.record.importanceScore * clusterMult * inPlotMult;
+  };
+
+  const rankedIndices = clusters.map((_, idx) => idx);
+  rankedIndices.sort(
+    (ai, bi) =>
+      clusterScore(clusters[bi]) - clusterScore(clusters[ai]) ||
+      clusters[bi].totalVolume - clusters[ai].totalVolume ||
+      clusters[bi].record.openTimeMs - clusters[ai].record.openTimeMs,
+  );
+  const selectedIndices = rankedIndices.slice(0, maxVisible);
+
+  const placed: ScreenVolumeBubble[] = [];
+  const nextVisibleIds = stabilityState ? new Set<string>() : null;
+  const nextMergedChildToDom = stabilityState ? new Map<string, string>() : null;
+
+  for (let k = 0; k < selectedIndices.length; k++) {
+    const idx = selectedIndices[k];
+    const sb = clusters[idx];
+    placed.push(sb);
+    nextVisibleIds?.add(sb.record.id);
+    if (nextMergedChildToDom) {
+      const members = clusterMembers[idx];
+      for (let m = 0; m < members.length; m++) {
+        nextMergedChildToDom.set(members[m], sb.record.id);
+      }
+    }
+  }
+
   if (stabilityState && nextVisibleIds && nextMergedChildToDom) {
     stabilityState.visibleIds = nextVisibleIds;
     stabilityState.mergedChildToDom = nextMergedChildToDom;
   }
 
-  // Sort back chronologically / small-to-large so dominant bubbles paint crisp on top
+  // Sort back small-to-large so dominant bubbles paint crisp on top
   placed.sort((a, b) => a.radius - b.radius);
   return placed;
 }

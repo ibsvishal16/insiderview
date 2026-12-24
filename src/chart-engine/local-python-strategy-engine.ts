@@ -233,7 +233,7 @@ function calcRsi(src: readonly number[], period = 14): number[] {
     if (validDiffs === p) {
       avgGain /= p;
       avgLoss /= p;
-      out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+      out[i] = avgGain === 0 && avgLoss === 0 ? 50 : avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
       seedStart = i + 1;
       break;
     }
@@ -248,7 +248,7 @@ function calcRsi(src: readonly number[], period = 14): number[] {
     const loss = diff < 0 ? -diff : 0;
     avgGain = (avgGain * (p - 1) + gain) / p;
     avgLoss = (avgLoss * (p - 1) + loss) / p;
-    out[i] = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
+    out[i] = avgGain === 0 && avgLoss === 0 ? 50 : avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss);
   }
   return out;
 }
@@ -335,7 +335,7 @@ function calcVwap(
 
 function calcStdev(src: readonly number[], period: number): number[] {
   const n = src.length;
-  const p = Math.max(1, Math.min(Math.max(1, n), 5000, Math.round(period)));
+  const p = Math.max(1, Math.min(5000, Math.round(period)));
   const out = new Array<number>(n).fill(Number.NaN);
   if (n < p) return out;
   // O(N) sliding window with periodic exact resync (prevents catastrophic cancellation & O(N*P) UI hangs)
@@ -421,7 +421,8 @@ function calcSupertrend(
   const finalUpper = new Array<number>(n).fill(Number.NaN);
   const finalLower = new Array<number>(n).fill(Number.NaN);
   const st = new Array<number>(n).fill(Number.NaN);
-  const dir = new Array<number>(n).fill(1);
+  // Warmup bars remain NaN so scripts checking `st_dir == 1` never fire false signals before ATR seeds
+  const dir = new Array<number>(n).fill(Number.NaN);
 
   for (let i = 0; i < n; i += 1) {
     if (!Number.isFinite(atr[i])) continue;
@@ -491,20 +492,25 @@ function calcCrossunder(a: readonly number[], b: readonly number[]): boolean[] {
 
 function calcRollingExtremum(src: readonly number[], period: number, isMax: boolean): number[] {
   const n = src.length;
-  const p = Math.max(1, Math.min(Math.max(1, n), 5000, Math.round(period)));
+  const p = Math.max(1, Math.min(5000, Math.round(period)));
   const out = new Array<number>(n).fill(Number.NaN);
   if (n < p) return out;
-  // O(N) monotonic deque (eliminates O(N*P) UI freeze on 35k-bar charts with large lookbacks)
+  // O(N) monotonic deque with finite-window tracking (no shrunk periods or incomplete NaN windows)
   const deque = new Int32Array(n);
   let head = 0;
   let tail = 0;
+  let finiteInWindow = 0;
   for (let i = 0; i < n; i += 1) {
     const winStart = i - p + 1;
     while (head < tail && deque[head] < winStart) {
       head += 1;
     }
+    if (i >= p && Number.isFinite(src[i - p])) {
+      finiteInWindow -= 1;
+    }
     const v = src[i];
     if (Number.isFinite(v)) {
+      finiteInWindow += 1;
       while (head < tail) {
         const backVal = src[deque[tail - 1]];
         if (isMax ? backVal <= v : backVal >= v) {
@@ -515,7 +521,7 @@ function calcRollingExtremum(src: readonly number[], period: number, isMax: bool
       }
       deque[tail++] = i;
     }
-    if (i >= p - 1 && head < tail) {
+    if (i >= p - 1 && finiteInWindow === p && head < tail) {
       out[i] = src[deque[head]];
     }
   }
@@ -683,9 +689,47 @@ function tokenize(expr: string): Token[] {
 // Backtest Simulator (Long/Short + SL/TP/Trailing + Fees & Slippage + Metrics)
 // ---------------------------------------------------------------------------
 
+function estimateBarsPerYear(timeframe: string | undefined, timesSec: readonly number[]): number {
+  if (timesSec.length >= 3) {
+    const deltas: number[] = [];
+    const sampleStep = Math.max(1, Math.floor(timesSec.length / 200));
+    for (let i = sampleStep; i < timesSec.length; i += sampleStep) {
+      const dt = timesSec[i] - timesSec[i - sampleStep];
+      const perBar = dt / sampleStep;
+      if (Number.isFinite(perBar) && perBar > 0) deltas.push(perBar);
+    }
+    if (deltas.length > 0) {
+      deltas.sort((a, b) => a - b);
+      const medianSec = deltas[Math.floor(deltas.length / 2)];
+      if (medianSec > 0) {
+        const inferred = (365.25 * 86_400) / medianSec;
+        return Math.max(1, Math.min(525_600, inferred));
+      }
+    }
+  }
+  const tf = String(timeframe || '').trim().toLowerCase();
+  const tfMap: Record<string, number> = {
+    '1m': 525_600,
+    '3m': 175_200,
+    '5m': 105_120,
+    '15m': 35_040,
+    '30m': 17_520,
+    '1h': 8_760,
+    '2h': 4_380,
+    '4h': 2_190,
+    '6h': 1_460,
+    '12h': 730,
+    '1d': 365,
+    '1w': 52,
+    '1M': 12,
+  };
+  return tfMap[tf] ?? 252;
+}
+
 function executeBacktest(params: {
   candles: readonly LocalPythonCandleInput[];
   timesSec: readonly number[];
+  timeframe?: string;
   longEntry: readonly boolean[];
   longExit: readonly boolean[];
   shortEntry: readonly boolean[];
@@ -701,6 +745,7 @@ function executeBacktest(params: {
   const {
     candles,
     timesSec,
+    timeframe,
     longEntry,
     longExit,
     shortEntry,
@@ -714,9 +759,15 @@ function executeBacktest(params: {
     positionSizePct,
   } = params;
 
-  const feeRate = Math.max(0, feeBps) / 10_000;
-  const slipRate = Math.max(0, slippageBps) / 10_000;
-  const sizeFrac = Math.max(0.05, Math.min(1, positionSizePct / 100));
+  const feeRate = Math.max(0, Math.min(5000, feeBps)) / 10_000;
+  const slipRate = Math.max(0, Math.min(5000, slippageBps)) / 10_000;
+  const sizeFrac = Math.max(0.001, Math.min(1, positionSizePct / 100));
+
+  const formatPx = (px: number): number => {
+    const abs = Math.abs(px);
+    const dec = abs > 0 && abs < 0.01 ? 8 : 6;
+    return Number(px.toFixed(dec));
+  };
 
   let cash = initialCapital;
   let totalFeesPaid = 0;
@@ -744,8 +795,9 @@ function executeBacktest(params: {
   let prevEquity = initialCapital;
 
   const closePosition = (openPos: OpenBacktestPos, idx: number, rawExitPrice: number, exitReason: string) => {
+    const safeRawExit = Math.max(1e-12, rawExitPrice);
     const fillExit =
-      openPos.side === 'LONG' ? rawExitPrice * (1 - slipRate) : rawExitPrice * (1 + slipRate);
+      openPos.side === 'LONG' ? safeRawExit * (1 - slipRate) : safeRawExit * (1 + slipRate);
     const exitFee = fillExit * openPos.qty * feeRate;
     const grossPnl =
       openPos.side === 'LONG'
@@ -755,15 +807,15 @@ function executeBacktest(params: {
     totalFeesPaid += openPos.entryFee + exitFee;
     const notional = Math.max(1e-9, openPos.entryPrice * openPos.qty);
     const pnlPct = (netPnl / notional) * 100;
-    cash += netPnl;
+    cash = Math.max(0, cash + netPnl);
 
     trades.push({
       id: trades.length + 1,
       side: openPos.side,
       entryTimeSec: openPos.entryTimeSec,
       exitTimeSec: timesSec[idx],
-      entryPrice: Number(openPos.entryPrice.toFixed(6)),
-      exitPrice: Number(fillExit.toFixed(6)),
+      entryPrice: formatPx(openPos.entryPrice),
+      exitPrice: formatPx(fillExit),
       qty: Number(openPos.qty.toFixed(6)),
       pnl: Number(netPnl.toFixed(2)),
       pnlPct: Number(pnlPct.toFixed(2)),
@@ -784,6 +836,7 @@ function executeBacktest(params: {
     const rawPx = candles[idx].close;
     if (!Number.isFinite(rawPx) || rawPx <= 0) return null;
     const fillPx = side === 'LONG' ? rawPx * (1 + slipRate) : rawPx * (1 - slipRate);
+    if (!Number.isFinite(fillPx) || fillPx <= 0) return null;
     const alloc = cash * sizeFrac;
     const qty = alloc / (fillPx * (1 + feeRate));
     if (!Number.isFinite(qty) || qty <= 0) return null;
@@ -802,18 +855,18 @@ function executeBacktest(params: {
       entryPrice: fillPx,
       qty,
       entryFee,
-      highWater: candles[idx].high,
-      lowWater: candles[idx].low,
+      // Initialize watermarks to actual entry price (never entry bar's high/low which happened before close!)
+      highWater: fillPx,
+      lowWater: fillPx,
     };
   };
 
   for (let i = 0; i < candles.length; i += 1) {
     const c = candles[i];
+    let closedSideOnBar: 'LONG' | 'SHORT' | null = null;
     if (pos !== null) {
-      pos.highWater = Math.max(pos.highWater, c.high);
-      pos.lowWater = Math.min(pos.lowWater, c.low);
-
-      // 1. Intrabar Stop Loss / Trailing Stop / Take Profit evaluation (conservative SL-first)
+      // 1. Intrabar Stop Loss / Trailing Stop / Take Profit evaluation
+      // Evaluate using PRIOR-bar watermark first (zero lookahead), with open-gap priority & [low, high] clamping
       if (pos.side === 'LONG') {
         const fixedSl = stopLossPct && stopLossPct > 0 ? pos.entryPrice * (1 - stopLossPct / 100) : null;
         const trailSl =
@@ -822,17 +875,33 @@ function executeBacktest(params: {
           fixedSl !== null && trailSl !== null
             ? Math.max(fixedSl, trailSl)
             : (fixedSl ?? trailSl);
+        const slReason = trailSl !== null && effectiveSl === trailSl ? 'TRAIL_SL' : 'SL';
         const tp = takeProfitPct && takeProfitPct > 0 ? pos.entryPrice * (1 + takeProfitPct / 100) : null;
 
-        if (effectiveSl !== null && c.low <= effectiveSl) {
-          closePosition(pos, i, effectiveSl, trailSl !== null && effectiveSl === trailSl ? 'TRAIL_SL' : 'SL');
+        if (effectiveSl !== null && c.open <= effectiveSl) {
+          closePosition(pos, i, c.open, slReason);
+          closedSideOnBar = 'LONG';
+          pos = null;
+        } else if (tp !== null && c.open >= tp) {
+          closePosition(pos, i, c.open, 'TP');
+          closedSideOnBar = 'LONG';
+          pos = null;
+        } else if (effectiveSl !== null && c.low <= effectiveSl) {
+          closePosition(pos, i, Math.min(c.high, Math.max(c.low, effectiveSl)), slReason);
+          closedSideOnBar = 'LONG';
           pos = null;
         } else if (tp !== null && c.high >= tp) {
-          closePosition(pos, i, tp, 'TP');
+          closePosition(pos, i, Math.min(c.high, Math.max(c.low, tp)), 'TP');
+          closedSideOnBar = 'LONG';
           pos = null;
         } else if (longExit[i] || shortEntry[i]) {
           closePosition(pos, i, c.close, 'SIGNAL');
+          closedSideOnBar = 'LONG';
           pos = null;
+        } else {
+          // Position survived bar `i` — update watermark for bar `i + 1`
+          pos.highWater = Math.max(pos.highWater, c.high);
+          pos.lowWater = Math.min(pos.lowWater, c.low);
         }
       } else {
         const fixedSl = stopLossPct && stopLossPct > 0 ? pos.entryPrice * (1 + stopLossPct / 100) : null;
@@ -842,26 +911,41 @@ function executeBacktest(params: {
           fixedSl !== null && trailSl !== null
             ? Math.min(fixedSl, trailSl)
             : (fixedSl ?? trailSl);
+        const slReason = trailSl !== null && effectiveSl === trailSl ? 'TRAIL_SL' : 'SL';
         const tp = takeProfitPct && takeProfitPct > 0 ? pos.entryPrice * (1 - takeProfitPct / 100) : null;
 
-        if (effectiveSl !== null && c.high >= effectiveSl) {
-          closePosition(pos, i, effectiveSl, trailSl !== null && effectiveSl === trailSl ? 'TRAIL_SL' : 'SL');
+        if (effectiveSl !== null && c.open >= effectiveSl) {
+          closePosition(pos, i, c.open, slReason);
+          closedSideOnBar = 'SHORT';
+          pos = null;
+        } else if (tp !== null && c.open <= tp) {
+          closePosition(pos, i, c.open, 'TP');
+          closedSideOnBar = 'SHORT';
+          pos = null;
+        } else if (effectiveSl !== null && c.high >= effectiveSl) {
+          closePosition(pos, i, Math.min(c.high, Math.max(c.low, effectiveSl)), slReason);
+          closedSideOnBar = 'SHORT';
           pos = null;
         } else if (tp !== null && c.low <= tp) {
-          closePosition(pos, i, tp, 'TP');
+          closePosition(pos, i, Math.min(c.high, Math.max(c.low, tp)), 'TP');
+          closedSideOnBar = 'SHORT';
           pos = null;
         } else if (shortExit[i] || longEntry[i]) {
           closePosition(pos, i, c.close, 'SIGNAL');
+          closedSideOnBar = 'SHORT';
           pos = null;
+        } else {
+          pos.highWater = Math.max(pos.highWater, c.high);
+          pos.lowWater = Math.min(pos.lowWater, c.low);
         }
       }
     }
 
-    // 2. New entry on signal
-    if (pos === null) {
-      if (longEntry[i] && !shortEntry[i]) {
+    // 2. New entry on signal (skip brand-new 0-bar entry on final bar; prevent same-bar same-direction re-entry churn)
+    if (pos === null && i < candles.length - 1) {
+      if (longEntry[i] && !shortEntry[i] && closedSideOnBar !== 'LONG') {
         pos = openPosition(i, 'LONG');
-      } else if (shortEntry[i] && !longEntry[i]) {
+      } else if (shortEntry[i] && !longEntry[i] && closedSideOnBar !== 'SHORT') {
         pos = openPosition(i, 'SHORT');
       }
     }
@@ -889,12 +973,23 @@ function executeBacktest(params: {
     });
   }
 
-  // Close remaining open trade at final close so metrics reflect realized final equity
+  // Close remaining open trade at final close and synchronize final equity, drawdown, and last bar return
   if (pos !== null && candles.length > 0) {
+    const prevBeforeFinal =
+      equityCurve.length >= 2 ? equityCurve[equityCurve.length - 2].equity : initialCapital;
     closePosition(pos, candles.length - 1, candles[candles.length - 1].close, 'EOD');
     pos = null;
+    if (cash > peakEquity) peakEquity = cash;
+    const eodDd = Math.max(0, peakEquity - cash);
+    const eodDdPct = peakEquity > 0 ? (eodDd / peakEquity) * 100 : 0;
+    if (eodDd > maxDrawdown) maxDrawdown = eodDd;
+    if (eodDdPct > maxDrawdownPct) maxDrawdownPct = eodDdPct;
     if (equityCurve.length > 0) {
       equityCurve[equityCurve.length - 1].equity = Number(cash.toFixed(2));
+      equityCurve[equityCurve.length - 1].drawdownPct = Number(eodDdPct.toFixed(2));
+    }
+    if (barReturns.length > 0 && prevBeforeFinal > 0) {
+      barReturns[barReturns.length - 1] = (cash - prevBeforeFinal) / prevBeforeFinal;
     }
   }
 
@@ -915,12 +1010,16 @@ function executeBacktest(params: {
       curWinStreak += 1;
       curLossStreak = 0;
       if (curWinStreak > maxConsecutiveWins) maxConsecutiveWins = curWinStreak;
-    } else {
+    } else if (t.pnl < 0) {
       losingTrades += 1;
       grossLoss += Math.abs(t.pnl);
       curLossStreak += 1;
       curWinStreak = 0;
       if (curLossStreak > maxConsecutiveLosses) maxConsecutiveLosses = curLossStreak;
+    } else {
+      // Exact breakeven (pnl === 0) resets streaks and counts neither as a win nor a loss
+      curWinStreak = 0;
+      curLossStreak = 0;
     }
   }
 
@@ -940,26 +1039,39 @@ function executeBacktest(params: {
   const avgLoss = losingTrades > 0 ? Number((-grossLoss / losingTrades).toFixed(2)) : 0;
   const avgHoldBars = totalTrades > 0 ? Number((totalHoldBars / totalTrades).toFixed(1)) : 0;
 
-  // Annualized-style Sharpe & Sortino approximations over bar returns
+  // Timeframe-accurate annualized Sharpe & Sortino using sample variance (N - 1)
   let sharpeRatio = 0;
   let sortinoRatio = 0;
   if (barReturns.length > 5) {
-    const scaleFactor = Math.sqrt(Math.min(252, barReturns.length));
+    const barsPerYear = estimateBarsPerYear(timeframe, timesSec);
+    const scaleFactor = Math.sqrt(barsPerYear);
     const meanRet = barReturns.reduce((a, b) => a + b, 0) / barReturns.length;
-    const varRet = barReturns.reduce((a, b) => a + (b - meanRet) ** 2, 0) / barReturns.length;
+    const varRet =
+      barReturns.reduce((a, b) => a + (b - meanRet) ** 2, 0) / Math.max(1, barReturns.length - 1);
     const stdRet = Math.sqrt(varRet);
     if (stdRet > 1e-9) {
       sharpeRatio = Number(((meanRet / stdRet) * scaleFactor).toFixed(2));
     }
     const downsideSq =
-      barReturns.reduce((acc, r) => acc + (r < 0 ? r * r : 0), 0) / barReturns.length;
+      barReturns.reduce((acc, r) => acc + (r < 0 ? r * r : 0), 0) / Math.max(1, barReturns.length - 1);
     const downsideDev = Math.sqrt(downsideSq);
     if (downsideDev > 1e-9) {
       sortinoRatio = Number(((meanRet / downsideDev) * scaleFactor).toFixed(2));
     }
   }
+  const elapsedSec =
+    timesSec.length >= 2 ? Math.max(0, timesSec[timesSec.length - 1] - timesSec[0]) : 0;
+  const elapsedYears = elapsedSec / (365.25 * 86_400);
+  const annualizedReturnPct =
+    elapsedYears >= 30 / 365.25 && initialCapital > 0 && finalEquity > 0
+      ? (Math.pow(finalEquity / initialCapital, 1 / elapsedYears) - 1) * 100
+      : netProfitPct;
   const calmarRatio =
-    maxDrawdownPct > 0.05 ? Number((netProfitPct / maxDrawdownPct).toFixed(2)) : netProfitPct > 0 ? 9.9 : 0;
+    maxDrawdownPct > 0.05
+      ? Number((annualizedReturnPct / maxDrawdownPct).toFixed(2))
+      : annualizedReturnPct > 0
+        ? 9.9
+        : 0;
 
   const metrics: PythonBacktestMetrics = {
     initialCapital,
@@ -1094,7 +1206,8 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
   ]);
 
   const plots: PythonScriptPlotSeries[] = [];
-  const markers: PythonScriptMarker[] = [];
+  const signalMarkers: PythonScriptMarker[] = [];
+  let backtestMarkers: PythonScriptMarker[] = [];
   const logs: string[] = [];
   let backtestResult: PythonBacktestResult | null = null;
 
@@ -1293,7 +1406,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         const color = toScalarString(kwArgs.color ?? (side === 'BUY' ? '#089981' : '#F23645'));
         for (let i = 0; i < n; i += 1) {
           if (mask[i]) {
-            markers.push({
+            signalMarkers.push({
               timeSec: timesSec[i],
               side,
               price: closeArr[i],
@@ -1327,6 +1440,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         backtestResult = executeBacktest({
           candles,
           timesSec,
+          timeframe,
           longEntry,
           longExit,
           shortEntry,
@@ -1339,9 +1453,8 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
           trailingStopPct,
           positionSizePct,
         });
-        for (const m of backtestResult.markers) {
-          markers.push(m);
-        }
+        // Replace prior backtest markers cleanly if a script invokes backtest() more than once
+        backtestMarkers = backtestResult.markers.slice();
         return null;
       }
       case 'print': {
@@ -1530,7 +1643,29 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
           }
           next();
           const alt = parseTernary();
-          return toScalarBool(cond, false) ? first : alt;
+          const uCond = unwrapPrimary(cond);
+          const uFirst = unwrapPrimary(first);
+          const uAlt = unwrapPrimary(alt);
+          // Elementwise vector ternary when condition or branches are series/bool_series
+          if (isSeries(uCond) || isBoolSeries(uCond)) {
+            const condMask = toBoolArray(uCond, n);
+            const bothBool =
+              (typeof uFirst === 'boolean' || isBoolSeries(uFirst)) &&
+              (typeof uAlt === 'boolean' || isBoolSeries(uAlt));
+            if (bothBool) {
+              const fa = toBoolArray(uFirst, n);
+              const aa = toBoolArray(uAlt, n);
+              const out = new Array<boolean>(n);
+              for (let i = 0; i < n; i += 1) out[i] = condMask[i] ? fa[i] : aa[i];
+              return { kind: 'bool_series', data: out };
+            }
+            const fa = toNumArray(uFirst, n);
+            const aa = toNumArray(uAlt, n);
+            const out = new Array<number>(n);
+            for (let i = 0; i < n; i += 1) out[i] = condMask[i] ? fa[i] : aa[i];
+            return { kind: 'series', data: out };
+          }
+          return toScalarBool(uCond, false) ? first : alt;
         }
         return first;
       } finally {
@@ -1562,21 +1697,30 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
       return left;
     };
 
+    const isComparisonOp = (tok: Token): boolean =>
+      tok.type === 'OP' &&
+      (tok.value === '>' ||
+        tok.value === '>=' ||
+        tok.value === '<' ||
+        tok.value === '<=' ||
+        tok.value === '==' ||
+        tok.value === '!=');
+
     const parseComparison = (): RuntimeVal => {
       let left = parseAddSub();
-      while (
-        peek().type === 'OP' &&
-        (peek().value === '>' ||
-          peek().value === '>=' ||
-          peek().value === '<' ||
-          peek().value === '<=' ||
-          peek().value === '==' ||
-          peek().value === '!=')
-      ) {
-        const op = next().value;
-        left = applyBinaryOp(op, left, parseAddSub());
+      if (!isComparisonOp(peek())) {
+        return left;
       }
-      return left;
+      // Support Python chained comparisons (e.g. `30 < rsi < 70` => `(30 < rsi) & (rsi < 70)`)
+      let combined: RuntimeVal | null = null;
+      while (isComparisonOp(peek())) {
+        const op = next().value;
+        const right = parseAddSub();
+        const cmp = applyBinaryOp(op, left, right);
+        combined = combined === null ? cmp : applyBinaryOp('&', combined, cmp);
+        left = right;
+      }
+      return combined!;
     };
 
     const parseAddSub = (): RuntimeVal => {
@@ -1595,8 +1739,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         (peek().value === '*' ||
           peek().value === '/' ||
           peek().value === '//' ||
-          peek().value === '%' ||
-          peek().value === '**')
+          peek().value === '%')
       ) {
         const op = next().value;
         left = applyBinaryOp(op, left, parseUnary());
@@ -1629,10 +1772,21 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
           }
           return !toScalarBool(val, false);
         }
-        return parsePostfix();
+        return parsePower();
       } finally {
         leaveDepth();
       }
+    };
+
+    // Python exponentiation (`**`): tighter than unary `-` (`-2 ** 2 == -4`) and right-associative (`2 ** 3 ** 2 == 512`)
+    const parsePower = (): RuntimeVal => {
+      let base = parsePostfix();
+      if (peek().type === 'OP' && peek().value === '**') {
+        next();
+        const exp = parseUnary();
+        base = applyBinaryOp('**', base, exp);
+      }
+      return base;
     };
 
     const parsePostfix = (): RuntimeVal => {
@@ -1808,7 +1962,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
       endTimeSec: timesSec[n - 1] ?? null,
       elapsedMs,
       plots,
-      markers,
+      markers: [...signalMarkers, ...backtestMarkers],
       logs,
       backtest: backtestResult,
     };
@@ -1826,7 +1980,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
       endTimeSec: timesSec[n - 1] ?? null,
       elapsedMs,
       plots,
-      markers,
+      markers: [...signalMarkers, ...backtestMarkers],
       logs,
       backtest: null,
     };

@@ -402,11 +402,14 @@ export function mergeBoundedTickerSnapshots(
 }
 
 export function hasPaperEvaluationTargetsForTick(state: AppState, targetKey?: string): boolean {
+  const isReplay = Boolean(state.isReplayActive);
   const hasPositions = state.paperPositions.length > 0;
-  const hasLiveOrders = state.liveOrders.length > 0;
+  // Never evaluate live broker orders against historical Replay candles
+  const hasLiveOrders = !isReplay && state.liveOrders.length > 0;
   let hasOpenPaperOrder = false;
   for (let i = 0; i < state.paperOrders.length; i += 1) {
-    if (state.paperOrders[i].status === 'OPEN') {
+    const o = state.paperOrders[i];
+    if (o.status === 'OPEN' && Boolean(o.isReplay) === isReplay) {
       hasOpenPaperOrder = true;
       break;
     }
@@ -418,6 +421,7 @@ export function hasPaperEvaluationTargetsForTick(state: AppState, targetKey?: st
   const isDirectOptionTick = Boolean(effectiveTickTarget && isOptionSymbolLike(effectiveTickTarget));
   for (let i = 0; i < state.paperPositions.length; i += 1) {
     const pos = state.paperPositions[i];
+    if (Boolean(pos.isReplay) !== isReplay) continue;
     if (
       doesPaperItemMatchTickTarget(
         targetKey,
@@ -436,6 +440,7 @@ export function hasPaperEvaluationTargetsForTick(state: AppState, targetKey?: st
       const order = state.paperOrders[i];
       if (
         order.status === 'OPEN' &&
+        Boolean(order.isReplay) === isReplay &&
         doesPaperItemMatchTickTarget(
           targetKey,
           order.instrumentId,
@@ -736,13 +741,17 @@ export function evaluateOptionSlTpTrigger(
   stopLoss: number | null | undefined,
   takeProfit: number | null | undefined,
   currentOptPrice: number,
+  lowOptPrice?: number,
+  highOptPrice?: number,
 ): { reason: 'STOP_LOSS' | 'TAKE_PROFIT'; exitPrice: number } | null {
+  const lowPx = typeof lowOptPrice === 'number' && Number.isFinite(lowOptPrice) ? lowOptPrice : currentOptPrice;
+  const highPx = typeof highOptPrice === 'number' && Number.isFinite(highOptPrice) ? highOptPrice : currentOptPrice;
   if (side === 'BUY') {
-    if (stopLoss && currentOptPrice <= stopLoss) return { reason: 'STOP_LOSS', exitPrice: stopLoss };
-    if (takeProfit && currentOptPrice >= takeProfit) return { reason: 'TAKE_PROFIT', exitPrice: takeProfit };
+    if (stopLoss && lowPx <= stopLoss) return { reason: 'STOP_LOSS', exitPrice: stopLoss };
+    if (takeProfit && highPx >= takeProfit) return { reason: 'TAKE_PROFIT', exitPrice: takeProfit };
   } else {
-    if (stopLoss && currentOptPrice >= stopLoss) return { reason: 'STOP_LOSS', exitPrice: stopLoss };
-    if (takeProfit && currentOptPrice <= takeProfit) return { reason: 'TAKE_PROFIT', exitPrice: takeProfit };
+    if (stopLoss && highPx >= stopLoss) return { reason: 'STOP_LOSS', exitPrice: stopLoss };
+    if (takeProfit && lowPx <= takeProfit) return { reason: 'TAKE_PROFIT', exitPrice: takeProfit };
   }
   return null;
 }

@@ -1805,11 +1805,12 @@ export const ChartSettingsModal: React.FC = () => {
                 </div>
 
                 <div className="tv-settings-group">
-                  <div className="tv-settings-group-label">Day, Week &amp; Month Breaks (All Periods)</div>
+                  <div className="tv-settings-group-label">Day, Week &amp; Month Breaks (All Periods — Lower Timeframes)</div>
                   <SettingToggleRow
                     label="Day Break"
+                    hint="< 1D"
                     checked={chartSettings.showDayBreak}
-                    onChange={(v) => applyAndPersist({ showDayBreak: v })}
+                    onChange={(v) => applyAndPersist({ showDayBreak: v, periodSeparatorAutoMode: false })}
                     testId="setting-day-break"
                   >
                     <TradingViewColorPicker
@@ -1847,8 +1848,9 @@ export const ChartSettingsModal: React.FC = () => {
 
                   <SettingToggleRow
                     label="Week Break"
+                    hint="< 1W"
                     checked={chartSettings.showWeekBreak}
-                    onChange={(v) => applyAndPersist({ showWeekBreak: v })}
+                    onChange={(v) => applyAndPersist({ showWeekBreak: v, periodSeparatorAutoMode: false })}
                     testId="setting-week-break"
                   >
                     <TradingViewColorPicker
@@ -1886,8 +1888,9 @@ export const ChartSettingsModal: React.FC = () => {
 
                   <SettingToggleRow
                     label="Month Break"
+                    hint="< 1M"
                     checked={chartSettings.showMonthBreak}
-                    onChange={(v) => applyAndPersist({ showMonthBreak: v })}
+                    onChange={(v) => applyAndPersist({ showMonthBreak: v, periodSeparatorAutoMode: false })}
                     testId="setting-month-break"
                   >
                     <TradingViewColorPicker

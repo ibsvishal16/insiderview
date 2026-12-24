@@ -121,16 +121,16 @@ import {
 } from './volume-series';
 
 export const TRADINGVIEW_DARK_THEME = Object.freeze({
-  backgroundColor: '#0F131C',
-  panelColor: '#11151F',
-  gridBaseHex: '#1D2230',
-  gridColor: 'rgba(29, 34, 48, 0.50)',
-  borderColor: '#202534',
-  textColor: '#9598A1',
+  backgroundColor: '#090C12',
+  panelColor: '#0C0F16',
+  gridBaseHex: '#161B26',
+  gridColor: 'rgba(22, 27, 38, 0.50)',
+  borderColor: '#181D29',
+  textColor: '#989CA6',
   accentBlue: '#2962FF',
   crosshairColor: '#677082',
-  crosshairLabelBg: '#2A2F3D',
-  separatorColor: '#202534',
+  crosshairLabelBg: '#202634',
+  separatorColor: '#181D29',
   bullishColor: '#089981',
   bearishColor: '#F23645',
   volumeBullishColor: 'rgba(8, 153, 129, 0.38)',
@@ -1144,6 +1144,7 @@ export class CandlestickChartController {
       chartType?: ChartType;
       initialLogicalRange?: { from: number; to: number } | null;
       forceInitialLogicalRange?: boolean;
+      preserveExactLogicalRange?: boolean;
     },
   ): { renderedCount: number; rejectedCount: number } {
     if (this.isDisposed || !this.chart) {
@@ -1237,6 +1238,10 @@ export class CandlestickChartController {
       }
     }
 
+    // Cancel any in-flight async resetView whose target logical range was calculated for a prior dataset length
+    this.activeResetGen += 1;
+    this.pendingResetPromise = null;
+
     this.validCandles = validCandles;
     this.lastDatasetKey = nextDatasetKey;
 
@@ -1246,6 +1251,7 @@ export class CandlestickChartController {
       isDatasetSwitch,
       preserveSameSymbolAnchor,
       Boolean(formatOptions?.forceInitialLogicalRange),
+      Boolean(formatOptions?.preserveExactLogicalRange),
     );
     return { renderedCount, rejectedCount };
   }
@@ -1254,6 +1260,7 @@ export class CandlestickChartController {
     applyDefaultViewport = false,
     preserveLiveHorizontalAnchor = false,
     forceInitialLogicalRange = false,
+    preserveExactLogicalRange = false,
   ): number {
     if (
       this.isDisposed ||
@@ -1464,6 +1471,7 @@ export class CandlestickChartController {
     this.syncOiPriceLines();
 
     const prevRenderedCount = this.renderedTimeSecs.length;
+    const prevFirstTimeSec = prevRenderedCount > 0 ? this.renderedTimeSecs[0] : undefined;
     const prevRange =
       (!applyDefaultViewport || preserveLiveHorizontalAnchor) && prevRenderedCount > 0
         ? this.chart.timeScale().getVisibleLogicalRange()
@@ -1617,6 +1625,32 @@ export class CandlestickChartController {
     } else if (
       renderedCount > 0 &&
       !applyDefaultViewport &&
+      preserveExactLogicalRange &&
+      prevRange &&
+      Number.isFinite(prevRange.from) &&
+      Number.isFinite(prevRange.to) &&
+      prevRange.to > prevRange.from &&
+      prevFirstTimeSec !== undefined &&
+      this.renderedTimeSecs[0] === prevFirstTimeSec
+    ) {
+      // Bar Replay cut / jump on the same prefix series: keep every candle to the left of the cut
+      // at its EXACT screen pixel position (zero horizontal jump), only re-framing if the cut bar
+      // is completely outside the visible viewport (e.g. scrubber jump).
+      const cutIdx = renderedCount - 1;
+      const span = Math.max(12, prevRange.to - prevRange.from);
+      const isCutVisible = cutIdx >= prevRange.from + 1 && cutIdx <= prevRange.to - 1;
+      const targetRange = isCutVisible
+        ? { from: prevRange.from, to: prevRange.to }
+        : {
+            from: cutIdx + Math.max(8, Math.round(span * 0.25)) - span,
+            to: cutIdx + Math.max(8, Math.round(span * 0.25)),
+          };
+      this.runTrackedRangeMutation('renderCurrentSeries.preserveReplayCut', () => {
+        this.chart!.timeScale().setVisibleLogicalRange(targetRange);
+      });
+    } else if (
+      renderedCount > 0 &&
+      !applyDefaultViewport &&
       prevRange &&
       prevAnchorTime !== undefined
     ) {
@@ -1717,7 +1751,11 @@ export class CandlestickChartController {
     const isDefaultBg =
       !rawBgLower ||
       rawBgLower === DEFAULT_CHART_SETTINGS.backgroundColor.toLowerCase() ||
-      (this.appTheme !== 'light' && rawBgLower === '#ffffff');
+      (this.appTheme !== 'light' &&
+        (rawBgLower === '#ffffff' ||
+          rawBgLower === '#0c0e14' ||
+          rawBgLower === '#0f131c' ||
+          rawBgLower === '#131722'));
     const cleanBg = isDefaultBg ? themeDefaults.backgroundColor : rawBg;
 
     const rawGrid = this.currentSettings.gridColor;
@@ -5685,7 +5723,12 @@ export class CandlestickChartController {
 
     // Wait for chart layout & scale update to settle (2 animation frames)
     await this.waitForLayoutSettle();
-    if (this.isDisposed || !this.chart || gen !== this.activeResetGen) {
+    if (
+      this.isDisposed ||
+      !this.chart ||
+      gen !== this.activeResetGen ||
+      this.renderedTimeSecs.length !== renderedCount
+    ) {
       return null;
     }
 
@@ -7177,14 +7220,41 @@ export class CandlestickChartController {
       let bestRealSec = -Infinity;
       let minRealSec = Infinity;
       let maxRealSec = -Infinity;
-      this.renkoTimeMap.forEach((realSec, logicalKey) => {
-        if (realSec < minRealSec) minRealSec = realSec;
-        if (realSec > maxRealSec) maxRealSec = realSec;
-        if (realSec <= timeSec && realSec >= bestRealSec) {
-          bestRealSec = realSec;
-          bestKey = logicalKey;
+      const renderedKeys = this.renderedTimeSecs;
+      if (renderedKeys.length > 0) {
+        const getRealSec = (idx: number): number => {
+          const raw = this.renkoTimeMap.get(renderedKeys[idx]);
+          if (raw === undefined) return renderedKeys[idx];
+          return raw > 1e11 ? Math.floor(raw / 1000) : raw;
+        };
+        minRealSec = getRealSec(0);
+        maxRealSec = getRealSec(renderedKeys.length - 1);
+        if (timeSec >= minRealSec && timeSec <= maxRealSec + 7200) {
+          let lo = 0;
+          let hi = renderedKeys.length - 1;
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const rs = getRealSec(mid);
+            if (rs <= timeSec) {
+              bestRealSec = rs;
+              bestKey = renderedKeys[mid];
+              lo = mid + 1;
+            } else {
+              hi = mid - 1;
+            }
+          }
         }
-      });
+      } else {
+        this.renkoTimeMap.forEach((rawReal, logicalKey) => {
+          const realSec = rawReal > 1e11 ? Math.floor(rawReal / 1000) : rawReal;
+          if (realSec < minRealSec) minRealSec = realSec;
+          if (realSec > maxRealSec) maxRealSec = realSec;
+          if (realSec <= timeSec && realSec >= bestRealSec) {
+            bestRealSec = realSec;
+            bestKey = logicalKey;
+          }
+        });
+      }
       if (bestKey === null || timeSec < minRealSec || timeSec > maxRealSec + 7200) {
         this.clearExternalCrosshairPosition();
         return;

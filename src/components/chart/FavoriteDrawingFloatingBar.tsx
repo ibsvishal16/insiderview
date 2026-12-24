@@ -6,6 +6,7 @@ import { useAppStore } from '../../store/useAppStore';
 export const FavoriteDrawingFloatingBar: React.FC = () => {
   const favoriteDrawingTools = useAppStore((s) => s.favoriteDrawingTools);
   const showFavoriteBar = useAppStore((s) => s.showFavoriteBar);
+  const multiChartLayout = useAppStore((s) => s.multiChartLayout);
   const activeDrawingTool = useAppStore((s) => s.activeDrawingTool);
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const setShowFavoriteBar = useAppStore((s) => s.setShowFavoriteBar);
@@ -48,7 +49,14 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
     .map((id) => ALL_DRAWING_TOOLS_META_MAP.get(id))
     .filter((item): item is NonNullable<typeof item> => Boolean(item));
 
-  if (!showFavoriteBar || favoriteItems.length === 0) {
+  if (
+    !showFavoriteBar ||
+    favoriteItems.length === 0 ||
+    multiChartLayout === '4x' ||
+    multiChartLayout === '2v' ||
+    multiChartLayout === '3l' ||
+    multiChartLayout === '3c'
+  ) {
     return null;
   }
 
@@ -114,7 +122,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
             aria-label={label}
             onClick={() => setActiveDrawingTool(id)}
           >
-            <Icon size={22} strokeWidth={1.25} />
+            <Icon size={16} strokeWidth={1.35} />
           </button>
         );
       })}
@@ -129,7 +137,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
         aria-label="Hide Favorites Toolbar"
         onClick={() => setShowFavoriteBar(false)}
       >
-        <X size={13} strokeWidth={1.4} />
+        <X size={11} strokeWidth={1.5} />
       </button>
     </div>
   );

@@ -1,5 +1,6 @@
 import {
   hasChartOverlaySettingsDelta,
+  isSameInstrumentId,
   mergeIndicatorTemplatesLww,
   sharedCloudSyncClient,
 } from '../../services/cloudSyncClient';
@@ -41,7 +42,11 @@ import {
   type ReplayMicroTick,
   type ReplaySubBarSource,
 } from '../../utils/tickReplayEngine';
-import { multiChartSyncBus } from '../../utils/multiChartSyncBus';
+import {
+  getVisibleMultiChartTabIds,
+  multiChartSyncBus,
+  RESET_REPLAY_STATE,
+} from '../../utils/multiChartSyncBus';
 import { DEFAULT_HOTKEY_BINDINGS, normalizeComboString, type HotkeyBindingMap } from '../../utils/hotkeyManager';
 import { multiWindowLinkBus } from '../../utils/multiWindowLinkBus';
 import { snapshotsNearlyEqual, type PriceCoordinateSnapshot } from '../../chart-engine/price-coordinate-contract';
@@ -246,6 +251,47 @@ function isSpecialWorkspaceTab(tab: Pick<ChartTabItem, 'tabType'> | undefined | 
   );
 }
 
+// Monotonic sequence guard for deferred Bar Replay paper evaluations so stale setTimeout callbacks
+// from an earlier step can never fire after backward scrub, symbol/timeframe switch, or exit.
+let replayEvalSeq = 0;
+
+function markToMarketReplayPositions(
+  prev: Pick<
+    AppState,
+    'paperPositions' | 'paperAccount' | 'paperAccountsById' | 'activePaperAccountId' | 'selectedInstrumentId' | 'selectedSymbol'
+  >,
+  price: number,
+): Partial<AppState> {
+  if (!Number.isFinite(price) || price <= 0) return {};
+  let changed = false;
+  const targetInst = prev.selectedInstrumentId;
+  const targetSym = prev.selectedSymbol.toUpperCase();
+  const updatedPositions = prev.paperPositions.map((pos) => {
+    if (!pos.isReplay) return pos;
+    const matches =
+      (targetInst && isSameInstrumentId(pos.instrumentId, targetInst)) ||
+      pos.symbol.toUpperCase() === targetSym;
+    if (!matches) return pos;
+    changed = true;
+    const dir = pos.side === 'BUY' ? 1 : -1;
+    const mult =
+      typeof pos.multiplier === 'number' && Number.isFinite(pos.multiplier) && pos.multiplier > 0
+        ? pos.multiplier
+        : 1;
+    const grossPnl = (price - pos.entryPrice) * pos.qty * mult * dir;
+    const unrealized = grossPnl - (pos.feesPaid ?? 0);
+    const notional = Math.max(1e-9, pos.entryPrice * pos.qty * mult);
+    return {
+      ...pos,
+      currentPrice: price,
+      unrealizedPnl: unrealized,
+      unrealizedPnlPercent: (unrealized / notional) * 100,
+    };
+  });
+  if (!changed) return {};
+  return { paperPositions: updatedPositions };
+}
+
 export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): ChartSessionAuthSlice => ({
   setV2FeedStatus: (v2FeedStatus) => set({ v2FeedStatus }),
   setV2RightPanel: (v2RightPanel) => set({ v2RightPanel }),
@@ -383,10 +429,12 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
                 ? 'FYERS'
                 : prev.selectedExchange;
 
-      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
-      const updatedTabs = prev.chartTabs.map((t, idx) =>
-        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+      const visibleSlotIds = syncAllSlots
+        ? getVisibleMultiChartTabIds(prev.chartTabs, prev.activeTabId, prev.multiChartLayout)
+        : null;
+      const updatedTabs = prev.chartTabs.map((t) =>
+        (t.id === prev.activeTabId || (visibleSlotIds !== null && visibleSlotIds.has(t.id))) &&
         !isSpecialWorkspaceTab(t)
           ? {
               ...t,
@@ -462,10 +510,12 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         prev.instruments.find((i) => i.symbol.toUpperCase() === normalized);
       const nextInstId = matched ? (matched.id ?? matched.symbol) : normalized;
       const nextSymb = matched ? matched.symbol : normalized;
-      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
-      const updatedTabs = prev.chartTabs.map((t, idx) =>
-        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+      const visibleSlotIds = syncAllSlots
+        ? getVisibleMultiChartTabIds(prev.chartTabs, prev.activeTabId, prev.multiChartLayout)
+        : null;
+      const updatedTabs = prev.chartTabs.map((t) =>
+        (t.id === prev.activeTabId || (visibleSlotIds !== null && visibleSlotIds.has(t.id))) &&
         !isSpecialWorkspaceTab(t)
           ? {
               ...t,
@@ -524,10 +574,12 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   setIsRefreshingCatalog: (isRefreshingCatalog) => set({ isRefreshingCatalog }),
   setActiveTimeframe: (activeTimeframe) =>
     set((prev) => {
-      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.timeframe;
-      const updatedTabs = prev.chartTabs.map((t, idx) =>
-        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+      const visibleSlotIds = syncAllSlots
+        ? getVisibleMultiChartTabIds(prev.chartTabs, prev.activeTabId, prev.multiChartLayout)
+        : null;
+      const updatedTabs = prev.chartTabs.map((t) =>
+        (t.id === prev.activeTabId || (visibleSlotIds !== null && visibleSlotIds.has(t.id))) &&
         !isSpecialWorkspaceTab(t)
           ? {
               ...t,
@@ -619,12 +671,16 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   // Historical Bar Replay actions
   startReplaySelect: () =>
     set((prev) => {
+      replayEvalSeq += 1;
       const fullCandles = prev.replayFullCandles.length > 0 ? prev.replayFullCandles : prev.candles;
       const initialCut = Math.max(0, fullCandles.length - 1);
       return {
         isReplayActive: true,
         isReplaySelecting: true,
         isReplayPlaying: false,
+        selectedDrawingId: null,
+        activeDrawingTool: 'crosshair',
+        latestLiveCandle: null,
         replayFullCandles: fullCandles,
         replayCutIndex: prev.isReplayActive ? prev.replayCutIndex : initialCut,
       };
@@ -641,20 +697,41 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       if (full.length === 0) {
         return { isReplaySelecting: false };
       }
+      const seq = ++replayEvalSeq;
       const clamped = Math.max(0, Math.min(full.length - 1, Math.floor(index)));
       const sliced = full.slice(0, clamped + 1);
       const currentCandle = full[clamped];
       const expectedInstId = prev.selectedInstrumentId;
-      if (currentCandle && (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN'))) {
+      const expectedTf = prev.activeTimeframe;
+      const isForwardJump = prev.isReplayActive && clamped > prev.replayCutIndex;
+      if (
+        isForwardJump &&
+        currentCandle &&
+        (prev.paperPositions.some((p) => p.isReplay) || prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN'))
+      ) {
         setTimeout(() => {
           const s = get();
-          if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+          if (
+            seq !== replayEvalSeq ||
+            !s.isReplayActive ||
+            s.selectedInstrumentId !== expectedInstId ||
+            s.activeTimeframe !== expectedTf
+          ) {
+            return;
+          }
           s.evaluatePaperOrdersAndPositions(currentCandle, currentCandle.openTimeMs);
         }, 0);
       }
+      const mtmPatch =
+        !isForwardJump && currentCandle ? markToMarketReplayPositions(prev, currentCandle.close) : {};
       return {
+        ...mtmPatch,
         isReplayActive: true,
         isReplaySelecting: false,
+        isReplayPlaying: false,
+        selectedDrawingId: null,
+        activeDrawingTool: 'crosshair',
+        latestLiveCandle: null,
         replayCutIndex: clamped,
         replayFullCandles: full,
         replayTickIndex: 0,
@@ -667,7 +744,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     set((prev) => {
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
+      const seq = ++replayEvalSeq;
       const expectedInstId = prev.selectedInstrumentId;
+      const expectedTf = prev.activeTimeframe;
       const isIntraBarMode = prev.replayGranularity === 'tick' || prev.replayGranularity === 'subbar';
 
       if (isIntraBarMode) {
@@ -681,7 +760,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           } else {
             updatedCandles.push(tick.formingCandle);
           }
-          if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+          if (
+            prev.paperPositions.some((p) => p.isReplay) ||
+            prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN')
+          ) {
             const stepEvalBar: CanonicalCandle = {
               ...tick.formingCandle,
               open: tick.prevPrice,
@@ -691,23 +773,43 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
             };
             setTimeout(() => {
               const s = get();
-              if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+              if (
+                seq !== replayEvalSeq ||
+                !s.isReplayActive ||
+                s.selectedInstrumentId !== expectedInstId ||
+                s.activeTimeframe !== expectedTf
+              ) {
+                return;
+              }
               s.evaluatePaperOrdersAndPositions(stepEvalBar, tick.timestampMs);
             }, 0);
           }
-          const isEndOfSeries =
-            prev.replayCutIndex >= full.length - 1 && nextTickIdx >= prev.replayCurrentTicks.length - 1;
           return {
             replayTickIndex: nextTickIdx,
             replaySubBarSource: tick.source ?? prev.replaySubBarSource,
             candles: updatedCandles,
-            isReplayPlaying: isEndOfSeries ? false : prev.isReplayPlaying,
           };
         }
 
         // Advance to next bar and start its real sub-bar or micro-tick sequence at step 0
         const nextIdx = prev.replayCutIndex + 1;
         if (nextIdx >= full.length) {
+          if (prev.isReplayPlaying) {
+            return {
+              isReplayActive: false,
+              isReplaySelecting: false,
+              isReplayPlaying: false,
+              replayCutIndex: 0,
+              replayTickIndex: 0,
+              replayCurrentTicks: [],
+              replaySubBarTimeframe: null,
+              replaySubBarCandles: [],
+              replaySubBarLoading: false,
+              replaySubBarSource: null,
+              replayFullCandles: [],
+              candles: full,
+            };
+          }
           return { isReplayPlaying: false };
         }
         const nextBar = full[nextIdx];
@@ -730,7 +832,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         const firstTick = ticks[0];
         const sliced = full.slice(0, nextIdx);
         sliced.push(firstTick.formingCandle);
-        if (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN')) {
+        if (
+          prev.paperPositions.some((p) => p.isReplay) ||
+          prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN')
+        ) {
           const stepEvalBar: CanonicalCandle = {
             ...firstTick.formingCandle,
             open: firstTick.prevPrice,
@@ -740,7 +845,14 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           };
           setTimeout(() => {
             const s = get();
-            if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+            if (
+              seq !== replayEvalSeq ||
+              !s.isReplayActive ||
+              s.selectedInstrumentId !== expectedInstId ||
+              s.activeTimeframe !== expectedTf
+            ) {
+              return;
+            }
             s.evaluatePaperOrdersAndPositions(stepEvalBar, firstTick.timestampMs);
           }, 0);
         }
@@ -756,13 +868,40 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       // Standard Bar-by-Bar stepping
       const nextIdx = prev.replayCutIndex + 1;
       if (nextIdx >= full.length) {
+        if (prev.isReplayPlaying) {
+          return {
+            isReplayActive: false,
+            isReplaySelecting: false,
+            isReplayPlaying: false,
+            replayCutIndex: 0,
+            replayTickIndex: 0,
+            replayCurrentTicks: [],
+            replaySubBarTimeframe: null,
+            replaySubBarCandles: [],
+            replaySubBarLoading: false,
+            replaySubBarSource: null,
+            replayFullCandles: [],
+            candles: full,
+          };
+        }
         return { isReplayPlaying: false };
       }
       const nextCandle = full[nextIdx];
-      if (nextCandle && (prev.paperPositions.length > 0 || prev.paperOrders.some((o) => o.status === 'OPEN'))) {
+      if (
+        nextCandle &&
+        (prev.paperPositions.some((p) => p.isReplay) ||
+          prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN'))
+      ) {
         setTimeout(() => {
           const s = get();
-          if (!s.isReplayActive || s.selectedInstrumentId !== expectedInstId) return;
+          if (
+            seq !== replayEvalSeq ||
+            !s.isReplayActive ||
+            s.selectedInstrumentId !== expectedInstId ||
+            s.activeTimeframe !== expectedTf
+          ) {
+            return;
+          }
           s.evaluatePaperOrdersAndPositions(nextCandle, nextCandle.openTimeMs);
         }, 0);
       }
@@ -771,7 +910,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayTickIndex: 0,
         replayCurrentTicks: [],
         candles: full.slice(0, nextIdx + 1),
-        isReplayPlaying: nextIdx >= full.length - 1 ? false : prev.isReplayPlaying,
       };
     }),
 
@@ -779,10 +917,11 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     set((prev) => {
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
+      replayEvalSeq += 1;
       const isIntraBarMode = prev.replayGranularity === 'tick' || prev.replayGranularity === 'subbar';
 
       // In tick / subbar mode, step back 1 step within the current bar before stepping to previous bar.
-      // Never trigger forward SL/TP/limit fills when rewinding time backward.
+      // Never trigger forward SL/TP/limit fills when rewinding time backward, but do mark-to-market open replay positions.
       if (isIntraBarMode && prev.replayCurrentTicks.length > 0 && prev.replayTickIndex > 0) {
         const prevTickIdx = prev.replayTickIndex - 1;
         const tick = prev.replayCurrentTicks[prevTickIdx];
@@ -790,7 +929,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         if (updatedCandles.length > 0) {
           updatedCandles[updatedCandles.length - 1] = tick.formingCandle;
         }
+        const mtmPatch = markToMarketReplayPositions(prev, tick.price);
         return {
+          ...mtmPatch,
           replayTickIndex: prevTickIdx,
           replaySubBarSource: tick.source ?? prev.replaySubBarSource,
           candles: updatedCandles,
@@ -800,6 +941,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const prevIdx = prev.replayCutIndex - 1;
       if (prevIdx < 0) return {};
       const prevCandle = full[prevIdx];
+      const mtmPatch = prevCandle ? markToMarketReplayPositions(prev, prevCandle.close) : {};
       if (isIntraBarMode && prevCandle) {
         const barDurMs = resolveCandleDurationMs(prevCandle, 60_000);
         const built =
@@ -815,6 +957,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
                 source: 'synthetic' as ReplaySubBarSource,
               };
         return {
+          ...mtmPatch,
           replayCutIndex: prevIdx,
           replayTickIndex: Math.max(0, built.ticks.length - 1),
           replayCurrentTicks: built.ticks,
@@ -823,6 +966,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         };
       }
       return {
+        ...mtmPatch,
         replayCutIndex: prevIdx,
         replayTickIndex: 0,
         replayCurrentTicks: [],
@@ -839,36 +983,22 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         prev.replayCurrentTicks.length > 0 &&
         prev.replayTickIndex < prev.replayCurrentTicks.length - 1;
       if (!prev.isReplayPlaying && prev.replayCutIndex >= prev.replayFullCandles.length - 1 && !hasRemainingTicks) {
-        if (isIntraBarMode && prev.replayFullCandles.length > 0) {
-          const firstBar = prev.replayFullCandles[0];
-          const barDurMs = resolveCandleDurationMs(firstBar, 60_000);
-          const built =
-            prev.replayGranularity === 'subbar'
-              ? buildSubBarReplayTicks(
-                  firstBar,
-                  prev.replaySubBarCandles,
-                  barDurMs,
-                  prev.replayTicksPerBar,
-                )
-              : {
-                  ticks: buildIntraBarTicks(firstBar, prev.replayTicksPerBar, barDurMs),
-                  source: 'synthetic' as ReplaySubBarSource,
-                };
-          return {
-            isReplayPlaying: true,
-            replayCutIndex: 0,
-            replayTickIndex: 0,
-            replayCurrentTicks: built.ticks,
-            replaySubBarSource: built.source,
-            candles: [built.ticks[0].formingCandle],
-          };
-        }
+        // TradingView behavior: once Replay reaches the final live bar, pressing Play closes Bar Replay
+        // and returns cleanly to the live current price — never wrapping backward to Bar 1.
+        const restored = prev.replayFullCandles.length > 0 ? prev.replayFullCandles : prev.candles;
         return {
-          isReplayPlaying: true,
+          isReplayActive: false,
+          isReplaySelecting: false,
+          isReplayPlaying: false,
           replayCutIndex: 0,
           replayTickIndex: 0,
           replayCurrentTicks: [],
-          candles: prev.replayFullCandles.slice(0, 1),
+          replaySubBarTimeframe: null,
+          replaySubBarCandles: [],
+          replaySubBarLoading: false,
+          replaySubBarSource: null,
+          replayFullCandles: [],
+          candles: restored,
         };
       }
       return { isReplayPlaying: !prev.isReplayPlaying };
@@ -905,8 +1035,15 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
 
   setReplaySubBarData: ({ timeframe, candles: subCandles, loading = false }) =>
     set((prev) => {
+      let alreadySorted = true;
+      for (let i = 1; i < subCandles.length; i++) {
+        if (subCandles[i].openTimeMs < subCandles[i - 1].openTimeMs) {
+          alreadySorted = false;
+          break;
+        }
+      }
       const sorted =
-        subCandles.length > 1
+        !alreadySorted && subCandles.length > 1
           ? [...subCandles].sort((a, b) => a.openTimeMs - b.openTimeMs)
           : subCandles.slice();
       return {
@@ -927,6 +1064,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
 
   exitReplay: () =>
     set((prev) => {
+      replayEvalSeq += 1;
       const restored = prev.replayFullCandles.length > 0 ? prev.replayFullCandles : prev.candles;
       return {
         isReplayActive: false,
@@ -958,10 +1096,14 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         multiChartSyncBus.clearAll();
       }
       // Immediately align visible multi-chart tabs if symbol or timeframe sync was just enabled
-      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       if (prev.multiChartLayout !== '1x' && (patch.symbol === true || patch.timeframe === true)) {
-        const updatedTabs = prev.chartTabs.map((t, idx) => {
-          if (idx >= slotCount || isSpecialWorkspaceTab(t)) return t;
+        const visibleSlotIds = getVisibleMultiChartTabIds(
+          prev.chartTabs,
+          prev.activeTabId,
+          prev.multiChartLayout,
+        );
+        const updatedTabs = prev.chartTabs.map((t) => {
+          if (!visibleSlotIds.has(t.id) || isSpecialWorkspaceTab(t)) return t;
           const nextSym = patch.symbol === true ? prev.selectedSymbol : t.symbol;
           const nextInst = patch.symbol === true ? prev.selectedInstrumentId : t.instrumentId;
           const nextTf = patch.timeframe === true ? prev.activeTimeframe : t.timeframe;
@@ -1007,10 +1149,12 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
                 ? 'FYERS'
                 : prev.selectedExchange;
 
-      const slotCount = prev.multiChartLayout === '4x' ? 4 : prev.multiChartLayout === '1x' ? 1 : 2;
       const syncAllSlots = prev.multiChartLayout !== '1x' && prev.multiChartSync.symbol;
-      const updatedTabs = prev.chartTabs.map((t, idx) =>
-        (t.id === prev.activeTabId || (syncAllSlots && idx < slotCount)) &&
+      const visibleSlotIds = syncAllSlots
+        ? getVisibleMultiChartTabIds(prev.chartTabs, prev.activeTabId, prev.multiChartLayout)
+        : null;
+      const updatedTabs = prev.chartTabs.map((t) =>
+        (t.id === prev.activeTabId || (visibleSlotIds !== null && visibleSlotIds.has(t.id))) &&
         !isSpecialWorkspaceTab(t)
           ? {
               ...t,
@@ -1045,13 +1189,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         chartVisiblePriceRange: null,
         chartVisibleLogicalRange: null,
         chartPriceCoordinateSnapshot: null,
-        isReplayActive: false,
-        isReplaySelecting: false,
-        isReplayPlaying: false,
-        replayCutIndex: 0,
-        replayTickIndex: 0,
-        replayCurrentTicks: [],
-        replayFullCandles: [],
+        ...RESET_REPLAY_STATE,
       };
     }),
 
@@ -2009,7 +2147,9 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           ? mergeBoundedTickerSnapshots(prev.tickerSnapshots, snapshotUpdates, collectProtectedTickerKeys(prev))
           : prev.tickerSnapshots;
       return {
-        ...(sameCandle ? {} : { latestLiveCandle: candle, liveUpdatesCount: prev.liveUpdatesCount + 1 }),
+        ...(sameCandle || prev.isReplayActive
+          ? {}
+          : { latestLiveCandle: candle, liveUpdatesCount: prev.liveUpdatesCount + 1 }),
         ...(snapshotUpdates.length > 0 ? { tickerSnapshots: nextSnapshots } : {}),
         ...(shouldAutoHealStream
           ? {
@@ -2019,10 +2159,11 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           : {}),
       };
     });
-    // Immediately evaluate price, trendline & indicator alerts for this candle
+    // Immediately evaluate price, trendline & indicator alerts for this candle (strictly blocked during Bar Replay!)
     const targetKey = matchedActiveKey || candle.instrumentId || candle.symbol;
     if (targetKey && candle.close > 0) {
       const storeState = get();
+      if (storeState.isReplayActive) return;
       const candleSec = Number.isFinite(candle.openTimeMs) ? Math.floor(candle.openTimeMs / 1000) : undefined;
       storeState.evaluatePriceAlerts(targetKey, candle.close, candleSec);
       if (storeState.candles.length >= 3) {
@@ -2082,9 +2223,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         };
       });
     }
-    // Also evaluate price alerts and paper orders/positions for watchlist ticker updates
+    // Also evaluate price alerts and paper orders/positions for watchlist ticker updates (blocked during Bar Replay!)
     if (typeof snapshot.lastPrice === 'number' && snapshot.lastPrice > 0) {
       const storeState = get();
+      if (storeState.isReplayActive) return;
       storeState.evaluatePriceAlerts(key, snapshot.lastPrice);
       if (hasPaperEvaluationTargetsForTick(storeState, key)) {
         storeState.evaluatePaperOrdersAndPositions(snapshot.lastPrice, snapshot.updatedAtMs || Date.now(), key);
@@ -2205,42 +2347,81 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   setMultiChartLayout: (layout) => {
     set((prev) => {
       let nextTabs = [...prev.chartTabs];
-      if ((layout === '2h' || layout === '2v') && nextTabs.length < 2) {
-        const first = nextTabs[0];
+      const regularTabs = () => nextTabs.filter((t) => !isSpecialWorkspaceTab(t));
+      const existingRegular = regularTabs();
+
+      const resolveCatalogInstrumentId = (fallbackId: string, symbol: string): string => {
+        const upSym = symbol.toUpperCase();
+        const match = prev.instruments.find(
+          (inst) => inst.symbol.toUpperCase() === upSym && isSameInstrumentId(inst.id, fallbackId),
+        );
+        return match?.id ?? fallbackId;
+      };
+
+      const requiredRegularCount =
+        layout === '4x' ? 4 : layout === '3l' || layout === '3c' ? 3 : layout === '2h' || layout === '2v' ? 2 : 1;
+
+      if ((layout === '2h' || layout === '2v') && existingRegular.length < 2) {
+        const first = existingRegular[0];
         const newTab: ChartTabItem = {
           id: `tab-${Date.now()}-2`,
-          title: first ? `${first.symbol} · 1h` : 'ETHUSDT · 1h',
-          instrumentId: first ? first.instrumentId : 'BINANCE:SPOT:ETHUSDT',
+          title: first ? `${first.symbol} · ${first.timeframe === '1h' ? '15m' : '1h'}` : 'ETHUSDT · 1h',
+          instrumentId: first ? first.instrumentId : resolveCatalogInstrumentId('BINANCE:SPOT:ETHUSDT', 'ETHUSDT'),
           symbol: first ? first.symbol : 'ETHUSDT',
           timeframe: first?.timeframe === '1h' ? '15m' : '1h',
           chartType: first ? first.chartType : 'candlestick',
+          tabType: 'chart',
         };
         nextTabs.push(newTab);
-      } else if (layout === '4x' && nextTabs.length < 4) {
+      } else if (requiredRegularCount >= 3 && existingRegular.length < requiredRegularCount) {
         const defaultConfigs: Array<{ symbol: string; id: string; tf: Timeframe }> = [
-          { symbol: 'BTCUSDT', id: 'BINANCE:SPOT:BTCUSDT', tf: '15m' },
-          { symbol: 'ETHUSDT', id: 'BINANCE:SPOT:ETHUSDT', tf: '1h' },
-          { symbol: 'SOLUSDT', id: 'BINANCE:SPOT:SOLUSDT', tf: '4h' },
-          { symbol: 'CADCHF', id: 'EXNESS:FOREX:CADCHF', tf: '30m' },
+          { symbol: 'BTCUSDT', id: resolveCatalogInstrumentId('BINANCE:SPOT:BTCUSDT', 'BTCUSDT'), tf: '15m' },
+          { symbol: 'ETHUSDT', id: resolveCatalogInstrumentId('BINANCE:SPOT:ETHUSDT', 'ETHUSDT'), tf: '1h' },
+          { symbol: 'SOLUSDT', id: resolveCatalogInstrumentId('BINANCE:SPOT:SOLUSDT', 'SOLUSDT'), tf: '4h' },
+          { symbol: 'CADCHF', id: resolveCatalogInstrumentId('EXNESS:FOREX:CADCHF', 'CADCHF'), tf: '30m' },
+          { symbol: 'XAUUSD', id: resolveCatalogInstrumentId('EXNESS:FOREX:XAUUSD', 'XAUUSD'), tf: '15m' },
+          { symbol: 'EURUSD', id: resolveCatalogInstrumentId('EXNESS:FOREX:EURUSD', 'EURUSD'), tf: '15m' },
         ];
-        while (nextTabs.length < 4) {
-          const cfg = defaultConfigs[nextTabs.length] || defaultConfigs[0];
-          const newTab: ChartTabItem = {
-            id: `tab-${Date.now()}-${nextTabs.length + 1}`,
+        const usedSymbols = new Set(existingRegular.map((t) => t.symbol.toUpperCase()));
+        let added = 0;
+        let regularCount = existingRegular.length;
+        for (const cfg of defaultConfigs) {
+          if (regularCount >= requiredRegularCount) break;
+          if (usedSymbols.has(cfg.symbol.toUpperCase())) continue;
+          usedSymbols.add(cfg.symbol.toUpperCase());
+          added += 1;
+          regularCount += 1;
+          nextTabs.push({
+            id: `tab-${Date.now()}-${added}`,
             title: `${cfg.symbol} · ${cfg.tf}`,
             instrumentId: cfg.id,
             symbol: cfg.symbol,
             timeframe: cfg.tf,
             chartType: 'candlestick',
-          };
-          nextTabs.push(newTab);
+            tabType: 'chart',
+          });
+        }
+        while (regularCount < requiredRegularCount) {
+          const cfg = defaultConfigs[regularCount % defaultConfigs.length];
+          added += 1;
+          regularCount += 1;
+          nextTabs.push({
+            id: `tab-${Date.now()}-${added}`,
+            title: `${cfg.symbol} · ${cfg.tf}`,
+            instrumentId: cfg.id,
+            symbol: cfg.symbol,
+            timeframe: cfg.tf,
+            chartType: 'candlestick',
+            tabType: 'chart',
+          });
         }
       }
 
+      multiChartSyncBus.clearAll();
       if (layout !== '1x' && (prev.multiChartSync.symbol || prev.multiChartSync.timeframe)) {
-        const slotCount = layout === '4x' ? 4 : 2;
-        nextTabs = nextTabs.map((t, idx) => {
-          if (idx >= slotCount || isSpecialWorkspaceTab(t)) return t;
+        const visibleRegularIds = getVisibleMultiChartTabIds(nextTabs, prev.activeTabId, layout);
+        nextTabs = nextTabs.map((t) => {
+          if (!visibleRegularIds.has(t.id) || isSpecialWorkspaceTab(t)) return t;
           const nextSym = prev.multiChartSync.symbol ? prev.selectedSymbol : t.symbol;
           const nextInst = prev.multiChartSync.symbol ? prev.selectedInstrumentId : t.instrumentId;
           const nextTf = prev.multiChartSync.timeframe ? prev.activeTimeframe : t.timeframe;

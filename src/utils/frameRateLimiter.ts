@@ -262,6 +262,13 @@ class RendererFrameCapController {
 
   public unregisterChartPanel(chartId: string): void {
     this.chartPanels.delete(chartId);
+    const prefix = `chart-${chartId}-`;
+    for (const [channelId, entry] of this.namedChannelCallbacks.entries()) {
+      if (channelId.startsWith(prefix)) {
+        this.handleCancelAnimationFrame(entry.id);
+        this.namedChannelCallbacks.delete(channelId);
+      }
+    }
   }
 
   public isChartPanelActive(chartId: string): boolean {

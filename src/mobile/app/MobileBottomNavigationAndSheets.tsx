@@ -770,11 +770,9 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                           </div>
                         )}
                         {(chartSettings.showPeriodSeparators ||
-                          chartSettings.periodSeparatorAutoMode ||
                           chartSettings.showDayBreak ||
                           chartSettings.showWeekBreak ||
-                          chartSettings.showMonthBreak ||
-                          chartSettings.showYearBreak) && (
+                          chartSettings.showMonthBreak) && (
                           <div
                             style={{
                               display: 'flex',

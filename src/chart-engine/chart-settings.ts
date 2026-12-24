@@ -20,7 +20,7 @@ import type {
 
 export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   // Core / Legacy fields
-  backgroundColor: '#0C0E14',
+  backgroundColor: '#090C12',
   bullishColor: '#089981',
   bearishColor: '#F23645',
   showGrid: true,
@@ -208,8 +208,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
 
   // Section 4: Canvas
   backgroundType: 'solid',
-  backgroundGradientTopColor: '#121622',
-  backgroundGradientBottomColor: '#0C0E14',
+  backgroundGradientTopColor: '#0D111A',
+  backgroundGradientBottomColor: '#070A0F',
   watermarkVisible: false,
   watermarkText: '',
   watermarkColor: '#868993',

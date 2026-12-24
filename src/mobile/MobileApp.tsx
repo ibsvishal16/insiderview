@@ -1370,21 +1370,21 @@ export const MobileApp: React.FC = () => {
   const isMidnight = appTheme === 'midnight';
   const P = useMemo(
     () => ({
-      bg: isLight ? '#FFFFFF' : isMidnight ? '#05070C' : '#0F131C',
-      surface: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#11151F',
-      surfaceAlt: isLight ? '#F2F2F2' : isMidnight ? '#101520' : '#191E2B',
-      inputBg: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#191E2B',
-      border: isLight ? '#EBEBEB' : isMidnight ? '#171D2B' : '#202534',
-      borderStrong: isLight ? '#D6D6D6' : isMidnight ? '#242D40' : '#2C3345',
-      text: isLight ? '#0F0F0F' : isMidnight ? '#B6C0D2' : '#B2B5BE',
-      textStrong: isLight ? '#000000' : isMidnight ? '#E5EBF5' : '#E3E6EE',
-      muted: isLight ? '#787B86' : isMidnight ? '#7A869E' : '#7C818F',
+      bg: isLight ? '#FFFFFF' : isMidnight ? '#05070C' : '#090C12',
+      surface: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#0C0F16',
+      surfaceAlt: isLight ? '#F2F2F2' : isMidnight ? '#101520' : '#121722',
+      inputBg: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#121722',
+      border: isLight ? '#EBEBEB' : isMidnight ? '#171D2B' : '#181D29',
+      borderStrong: isLight ? '#D6D6D6' : isMidnight ? '#242D40' : '#232A3B',
+      text: isLight ? '#0F0F0F' : isMidnight ? '#B6C0D2' : '#B8BCC7',
+      textStrong: isLight ? '#000000' : isMidnight ? '#E5EBF5' : '#E8EBF2',
+      muted: isLight ? '#787B86' : isMidnight ? '#7A869E' : '#7D8393',
       accent: '#2962FF',
-      accentSoft: isLight ? '#E3EFFD' : 'rgba(41, 98, 255, 0.20)',
+      accentSoft: isLight ? '#E3EFFD' : 'rgba(41, 98, 255, 0.22)',
       accentText: isLight ? '#2962FF' : '#5B9CF6',
       green: '#089981',
       red: '#F23645',
-      legendBg: isLight ? 'rgba(255, 255, 255, 0.94)' : isMidnight ? 'rgba(5, 7, 12, 0.88)' : 'rgba(15, 19, 28, 0.86)',
+      legendBg: isLight ? 'rgba(255, 255, 255, 0.94)' : isMidnight ? 'rgba(5, 7, 12, 0.88)' : 'rgba(9, 12, 18, 0.88)',
       dangerText: isLight ? '#F23645' : '#FCA5A5',
       warningText: isLight ? '#D97706' : '#F59E0B',
       infoIcon: isLight ? '#0284C7' : '#38BDF8',
@@ -5688,11 +5688,11 @@ export const MobileApp: React.FC = () => {
     matchesInstrumentDrawing(d.instrumentId, activeSymbol.id, activeSymbol.symbol),
   );
   const selectedDrawing = useMemo(() => {
-    if (!selectedDrawingId || drawingsHidden) return null;
+    if (!selectedDrawingId || (drawingsHidden && !drawingSettingsOpen)) return null;
     const found = drawings.find((d) => d.id === selectedDrawingId) ?? null;
     if (!found) return null;
     return matchesInstrumentDrawing(found.instrumentId, activeSymbol.id, activeSymbol.symbol) ? found : null;
-  }, [drawings, selectedDrawingId, drawingsHidden, activeSymbol.id, activeSymbol.symbol]);
+  }, [drawings, selectedDrawingId, drawingsHidden, drawingSettingsOpen, activeSymbol.id, activeSymbol.symbol]);
 
   const alertDrawingIds = useMemo(() => {
     const ids = new Set<string>();
@@ -5725,11 +5725,9 @@ export const MobileApp: React.FC = () => {
   const activeVolumeBubbles = Boolean(volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden);
   const activeChartExtrasOnlyCount =
     (chartSettings.showPeriodSeparators ||
-    chartSettings.periodSeparatorAutoMode ||
     chartSettings.showDayBreak ||
     chartSettings.showWeekBreak ||
-    chartSettings.showMonthBreak ||
-    chartSettings.showYearBreak
+    chartSettings.showMonthBreak
       ? 1
       : 0) +
     (chartSettings.showHtfCandles && !chartSettings.htfCandlesHidden ? 1 : 0) +

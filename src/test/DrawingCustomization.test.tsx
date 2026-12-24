@@ -510,6 +510,12 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     const pathDrawing = useAppStore.getState().drawings[1];
     expect(pathDrawing.tool).toBe('path');
     expect(pathDrawing.points).toHaveLength(3);
+    // Drawing tool & newly drawn shape auto-deselect cleanly upon completion
+    expect(useAppStore.getState().activeDrawingTool).toBe('crosshair');
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+    // Click Path shape to select and open quick toolbar + anchor handles
+    fireEvent.mouseDown(screen.getByTestId(`drawing-shape-${pathDrawing.id}`), { button: 0, clientX: 280, clientY: 200 });
+    fireEvent.mouseUp(window, { clientX: 280, clientY: 200 });
     expect(screen.getByTestId('dqt-tool-label')).toHaveTextContent('Path');
 
     // Reshape middle vertex independently via handle
@@ -561,6 +567,10 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     expect(useAppStore.getState().drawings).toHaveLength(1);
     const hray = useAppStore.getState().drawings[0];
     expect(hray.tool).toBe('hray');
+    expect(useAppStore.getState().activeDrawingTool).toBe('crosshair');
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+    fireEvent.mouseDown(screen.getByTestId(`drawing-shape-${hray.id}`), { button: 0, clientX: 250, clientY: 250 });
+    fireEvent.mouseUp(window, { clientX: 250, clientY: 250 });
     expect(screen.getByTestId('dqt-tool-label')).toHaveTextContent('Horizontal Ray');
 
     // Move hray from anywhere along its shape
@@ -591,6 +601,10 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     expect(useAppStore.getState().drawings).toHaveLength(2);
     const dr = useAppStore.getState().drawings[1];
     expect(dr.tool).toBe('dateRange');
+    expect(useAppStore.getState().activeDrawingTool).toBe('crosshair');
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+    fireEvent.mouseDown(screen.getByTestId(`drawing-shape-${dr.id}`), { button: 0, clientX: 260, clientY: 250 });
+    fireEvent.mouseUp(window, { clientX: 260, clientY: 250 });
     expect(screen.getByTestId('dqt-tool-label')).toHaveTextContent('Date Range');
     expect(screen.getByTestId(`daterange-stats-${dr.id}`)).toBeInTheDocument();
 
@@ -661,6 +675,13 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     expect(pos.points).toHaveLength(3);
     expect(pos.points[1].price).toBeGreaterThan(pos.points[0].price);
     expect(pos.points[2].price).toBeLessThan(pos.points[0].price);
+    expect(useAppStore.getState().activeDrawingTool).toBe('crosshair');
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+
+    // Select placed Long Position by clicking its shape -> reveals Target, Stop, Entry pills & Quick Toolbar
+    fireEvent.mouseDown(screen.getByTestId(`drawing-shape-${pos.id}`), { button: 0, clientX: 250, clientY: 250 });
+    fireEvent.mouseUp(window, { clientX: 250, clientY: 250 });
+    expect(useAppStore.getState().selectedDrawingId).toBe(pos.id);
 
     // Verify Target, Stop, and Entry/Risk/Return solid-background pills render while selected
     const targetPill = screen.getByTestId(`position-target-pill-${pos.id}`);
@@ -790,6 +811,10 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     const fib = useAppStore.getState().drawings[0];
     expect(fib.tool).toBe('fibRetracement');
     expect(fib.points).toHaveLength(2);
+    expect(useAppStore.getState().activeDrawingTool).toBe('crosshair');
+    expect(useAppStore.getState().selectedDrawingId).toBeNull();
+    fireEvent.mouseDown(screen.getByTestId(`drawing-shape-${fib.id}`), { button: 0, clientX: 300, clientY: 250 });
+    fireEvent.mouseUp(window, { clientX: 300, clientY: 250 });
     expect(screen.getByTestId('dqt-tool-label')).toHaveTextContent('Fibonacci Retracement');
 
     // Verify default enabled Fib levels (0, 0.236, 0.382, 0.5, 0.618, 0.786, 1, 1.618, 2.618, 3.618, 4.236) render
