@@ -448,6 +448,26 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
     followUps: ['How to use R:R Position Sizer?', 'How to hide/show indicators on chart?'],
   },
   {
+    id: 'atas_orderflow_trio',
+    title: 'ATAS Orderflow Trio (HVN Profile · Imbalance Levels · Heavy Absorption)',
+    phrases: [
+      'hvn profile',
+      'imbalance levels',
+      'heavy absorption',
+      'atas orderflow',
+      'orderflow trio',
+      'stacked rays',
+    ],
+    keywords: ['hvn', 'imbalance', 'absorption', 'mitigated', 'untested', 'atas', 'wick'],
+    answer:
+      '**ATAS-Style Orderflow Trio (`Indicators` → `HVN Profile`, `Imbalance Levels`, `Heavy Absorption`):**\n' +
+      '• **1. HVN Profile (High Volume Node Zones):** High-volume institutional clusters ko horizontal split-fill bars (`Vol | %`, e.g. `113 | 66%`) mein extend karta hai — price zone todte hi bar cleanly auto-stop ho jata hai.\n' +
+      '• **2. Imbalance Levels (Stacked Rays):** Untested stacked Buy/Sell imbalances ko glowing horizontal rays (`5x | 29`, `8x | 27`) ke roop mein right extend karta hai — ideal reversal & Take-Profit targets.\n' +
+      '• **3. Heavy Absorption (Wick Circles):** Rejection wicks par glowing circles (Red @ bottom = passive buyers absorbing sells, Green @ top = passive sellers absorbing buys) + extra outer halo ring jab HVN/Imbalance confluence ho!\n' +
+      '• **Confluence Playbook:** Location (`HVN Zone`) + Trigger (`Heavy Absorption` circle) + Target (opposite untested `Imbalance Level` ray).',
+    followUps: ['Big Trade Bubbles kaise kaam karte hain?', 'Footprint & Imbalance kaise dekhein?'],
+  },
+  {
     id: 'footprint_orderflow',
     title: 'Footprint Clusters, Imbalance & Delta Divergence',
     phrases: ['footprint chart', 'delta divergence', 'stacked imbalance'],

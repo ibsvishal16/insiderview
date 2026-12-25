@@ -1497,6 +1497,11 @@ export interface IndicatorTemplateOverlaySnapshot {
   pvpPeriod?: VolumeProfileSettings['period'];
   pvpPeriodMultiplier?: number;
   volumeBubbleMode?: InstitutionalVolumeBubbleSettings['mode'];
+  hvnProfileEnabled?: boolean;
+  imbalanceLevelsEnabled?: boolean;
+  heavyAbsorptionEnabled?: boolean;
+  divergenceMarkersEnabled?: boolean;
+  footprintEnabled?: boolean;
 }
 
 export interface IndicatorTemplate {
@@ -3895,6 +3900,32 @@ export interface OrderflowMarkersSettings {
   speedBurstEnabled: boolean;
   speedBurstMinRatio: number; // default 2.2x rolling median pace
   depthHeatmapSpoofEnabled: boolean; // default true when DOM Heatmap is active
+
+  // ATAS Orderflow Trio — 1. HVN Profile (Unmitigated High Volume Node Bars with Vol | % Split)
+  hvnProfileEnabled: boolean;
+  hvnProfileHidden?: boolean;
+  hvnMinRatio: number; // default 1.6x median bar volume
+  hvnExtendUntilMitigated: boolean; // default true
+  hvnMaxZones: number; // default 12
+  hvnBuyColor: string; // default '#3B82F6'
+  hvnSellColor: string; // default '#D97706'
+
+  // ATAS Orderflow Trio — 2. Imbalance Levels (Unmitigated Stacked Imbalance Rays e.g. 5x | 29)
+  imbalanceLevelsEnabled: boolean;
+  imbalanceLevelsHidden?: boolean;
+  imbalanceMinRatio: number; // default 3.0 (300%)
+  imbalanceMinStack: number; // default 3 stacked levels
+  imbalanceExtendUntilMitigated: boolean; // default true
+  imbalanceMaxLevels: number; // default 14
+  imbalanceBuyColor: string; // default '#10B981'
+  imbalanceSellColor: string; // default '#EF4444'
+
+  // ATAS Orderflow Trio — 3. Heavy Absorption (Glowing Wick-Anchored Absorption Circles)
+  heavyAbsorptionEnabled: boolean;
+  heavyAbsorptionHidden?: boolean;
+  heavyAbsorptionMinRatio: number; // default 1.7x median volume
+  heavyAbsorptionBuyColor: string; // default '#EF4444' (red circle at bottom wick = passive buy absorption)
+  heavyAbsorptionSellColor: string; // default '#10B981' (green circle at top wick = passive sell absorption)
 }
 
 export const DEFAULT_ORDERFLOW_MARKERS_SETTINGS: OrderflowMarkersSettings = {
@@ -3925,6 +3956,29 @@ export const DEFAULT_ORDERFLOW_MARKERS_SETTINGS: OrderflowMarkersSettings = {
   speedBurstEnabled: false,
   speedBurstMinRatio: 2.2,
   depthHeatmapSpoofEnabled: true,
+
+  hvnProfileEnabled: false,
+  hvnProfileHidden: false,
+  hvnMinRatio: 1.6,
+  hvnExtendUntilMitigated: true,
+  hvnMaxZones: 12,
+  hvnBuyColor: '#3B82F6',
+  hvnSellColor: '#D97706',
+
+  imbalanceLevelsEnabled: false,
+  imbalanceLevelsHidden: false,
+  imbalanceMinRatio: 3.0,
+  imbalanceMinStack: 3,
+  imbalanceExtendUntilMitigated: true,
+  imbalanceMaxLevels: 14,
+  imbalanceBuyColor: '#10B981',
+  imbalanceSellColor: '#EF4444',
+
+  heavyAbsorptionEnabled: false,
+  heavyAbsorptionHidden: false,
+  heavyAbsorptionMinRatio: 1.7,
+  heavyAbsorptionBuyColor: '#EF4444',
+  heavyAbsorptionSellColor: '#10B981',
 };
 
 export interface CompareOverlayConfig {

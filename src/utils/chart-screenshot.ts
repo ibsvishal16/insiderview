@@ -376,7 +376,9 @@ export async function captureActiveChartDataUrl(params: {
   if (containerEl) {
     const compCtx = composite.getContext('2d');
     if (compCtx && typeof compCtx.drawImage === 'function') {
-      const overlayCanvases = containerEl.querySelectorAll('canvas[data-testid="footprint-canvas"], canvas[data-testid="volume-profile-canvas"]');
+      const overlayCanvases = containerEl.querySelectorAll(
+        'canvas[data-testid="footprint-canvas"], canvas[data-testid="volume-profile-canvas"], canvas[data-testid="orderflow-markers-canvas"]',
+      );
       overlayCanvases.forEach((el) => {
         if (el instanceof HTMLCanvasElement && el.width > 0 && el.height > 0 && el !== composite) {
           try {

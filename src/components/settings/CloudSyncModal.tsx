@@ -26,6 +26,7 @@ import {
   sanitizeIndicatorTemplates,
   sanitizeVolumeBubbleSettings,
 } from '../../store/sanitizers';
+import { sanitizeOrderflowMarkersSettings } from '../../utils/orderflowChartMarkers';
 import { persistIndicatorTemplates } from '../../store/storageHelpers';
 import {
   PAPER_ACCOUNT_IDS,
@@ -175,6 +176,7 @@ export function buildDesktopSyncSnapshot(): CloudSyncLocalSnapshot {
       ? {
           overlays: extractSyncableChartOverlays(st.chartSettings),
           volumeBubbles: st.volumeBubbleSettings,
+          orderflowMarkers: st.orderflowMarkersSettings,
           updatedAtMs: st.chartOverlaysUpdatedAtMs,
         }
       : undefined;
@@ -283,7 +285,9 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
         typeof remoteOverlays.updatedAtMs === 'number' &&
         remoteOverlays.updatedAtMs > 0 &&
         remoteOverlays.updatedAtMs > prev.chartOverlaysUpdatedAtMs &&
-        (Object.keys(remoteOverlays.overlays || {}).length > 0 || Boolean(remoteOverlays.volumeBubbles)),
+        (Object.keys(remoteOverlays.overlays || {}).length > 0 ||
+          Boolean(remoteOverlays.volumeBubbles) ||
+          Boolean(remoteOverlays.orderflowMarkers)),
     );
     const nextChartSettings = shouldApplyOverlays && remoteOverlays
       ? sanitizeChartSettings(remoteOverlays.overlays, prev.chartSettings)
@@ -295,10 +299,18 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
             ...remoteOverlays.volumeBubbles,
           })
         : prev.volumeBubbleSettings;
+    const nextOrderflowMarkers =
+      shouldApplyOverlays && remoteOverlays?.orderflowMarkers
+        ? sanitizeOrderflowMarkersSettings({
+            ...prev.orderflowMarkersSettings,
+            ...remoteOverlays.orderflowMarkers,
+          })
+        : prev.orderflowMarkersSettings;
     const overlaysActuallyChanged =
       shouldApplyOverlays &&
       (JSON.stringify(prev.chartSettings) !== JSON.stringify(nextChartSettings) ||
-        JSON.stringify(prev.volumeBubbleSettings) !== JSON.stringify(nextVolumeBubbles));
+        JSON.stringify(prev.volumeBubbleSettings) !== JSON.stringify(nextVolumeBubbles) ||
+        JSON.stringify(prev.orderflowMarkersSettings) !== JSON.stringify(nextOrderflowMarkers));
 
     const remoteTfPrefs = merged.timeframePrefs;
     const remoteFavTs = Number(remoteTfPrefs?.favoriteTimeframesUpdatedAtMs ?? 0);
@@ -482,6 +494,19 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
         ? {
             chartSettings: nextChartSettings,
             volumeBubbleSettings: nextVolumeBubbles,
+            orderflowMarkersSettings: (() => {
+              try {
+                if (typeof window !== 'undefined') {
+                  window.localStorage.setItem(
+                    'insiderview_orderflow_markers_v1',
+                    JSON.stringify(nextOrderflowMarkers),
+                  );
+                }
+              } catch {
+                // Non-fatal
+              }
+              return nextOrderflowMarkers;
+            })(),
             chartOverlaysUpdatedAtMs: remoteOverlays.updatedAtMs,
           }
         : {}),

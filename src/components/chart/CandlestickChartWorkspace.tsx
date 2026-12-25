@@ -3204,6 +3204,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         st.isDeltaProfileSettingsModalOpen ||
         st.isFRVPSettingsModalOpen ||
         st.isVolumeBubbleSettingsModalOpen ||
+        st.isOrderflowMarkersSettingsModalOpen ||
         st.isExnessSettingsModalOpen ||
         st.isFyersSettingsModalOpen ||
         st.isUpdateModalOpen ||
@@ -3365,6 +3366,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             toggleVDP();
           } else if (liveIndicatorId === '__overlay:market_profile') {
             toggleMarketProfile();
+          } else if (liveIndicatorId === '__overlay:hvn_profile') {
+            st.updateOrderflowMarkersSettings({
+              hvnProfileEnabled: false,
+              hvnProfileHidden: false,
+            });
+          } else if (liveIndicatorId === '__overlay:imbalance_levels') {
+            st.updateOrderflowMarkersSettings({
+              imbalanceLevelsEnabled: false,
+              imbalanceLevelsHidden: false,
+            });
+          } else if (liveIndicatorId === '__overlay:heavy_absorption') {
+            st.updateOrderflowMarkersSettings({
+              heavyAbsorptionEnabled: false,
+              heavyAbsorptionHidden: false,
+            });
           } else if (liveIndicatorId === '__overlay:orderflow_markers') {
             st.updateOrderflowMarkersSettings({
               sweepMarkersEnabled: false,
@@ -4864,7 +4880,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             plotBounds={plotBounds}
             candles={candles}
             footprintCandlesMapRef={footprintCandlesMapRef}
-            footprintVersion={footprintMeta.candleCount}
+            footprintVersion={footprintVersion}
             instrument={activeInstrument ?? null}
             settings={orderflowMarkersSettings}
             appTheme={appTheme}

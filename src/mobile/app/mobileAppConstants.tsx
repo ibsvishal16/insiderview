@@ -190,17 +190,21 @@ export const MOBILE_VP_INDICATORS: ReadonlyArray<{
   name: string;
   subtitle: string;
   color: string;
+  keywords: readonly string[];
   toggleKey?: keyof MobileVolumeProfileConfig;
   drawingTool?: MobileDrawingToolId;
 }> = [
-  { id: 'vrvp', name: 'Visible Range Volume Profile (VRVP)', subtitle: 'Synced to visible bars · POC + VAH/VAL', color: '#F59E0B', toggleKey: 'vrvp' },
-  { id: 'svp', name: 'Session Volume Profile (SVP)', subtitle: 'Per-day trading session profile · POC + VA', color: '#38BDF8', toggleKey: 'svp' },
-  { id: 'pvp', name: 'Periodic Volume Profile (PVP)', subtitle: 'Weekly multi-session periodic profile · POC + VA', color: '#A855F7', toggleKey: 'pvp' },
-  { id: 'vdp', name: 'Visible Range Delta Profile (VDP)', subtitle: 'Net Buy/Sell Delta histogram · Δ-POC', color: '#10B981', toggleKey: 'vdp' },
-  { id: 'tpo', name: 'Market Profile (TPO Profile)', subtitle: 'Session TPO distribution · POC + 70% VA', color: '#14B8A6', toggleKey: 'tpo' },
-  { id: 'footprint', name: 'Footprint (Bid × Ask Ladder)', subtitle: 'Auto-LOD Bid×Ask cells, POC & Bar Delta · 30d Archive', color: '#F97316', toggleKey: 'footprint' },
-  { id: 'frvp', name: 'Fixed Range Volume Profile (FRVP)', subtitle: 'Tap 2 points on chart to draw range profile', color: '#60A5FA', drawingTool: 'frvp' },
-  { id: 'avp', name: 'Anchored Volume Profile (AVP)', subtitle: 'Tap any bar to anchor profile forward', color: '#34D399', drawingTool: 'avp' },
+  { id: 'vrvp', name: 'Visible Range Volume Profile (VRVP)', subtitle: 'Synced to visible bars · POC + VAH/VAL', color: '#F59E0B', keywords: ['vrvp', 'volume profile', 'poc', 'vah', 'val'], toggleKey: 'vrvp' },
+  { id: 'svp', name: 'Session Volume Profile (SVP)', subtitle: 'Per-day trading session profile · POC + VA', color: '#38BDF8', keywords: ['svp', 'session', 'volume profile', 'poc'], toggleKey: 'svp' },
+  { id: 'pvp', name: 'Periodic Volume Profile (PVP)', subtitle: 'Weekly multi-session periodic profile · POC + VA', color: '#A855F7', keywords: ['pvp', 'periodic', 'volume profile', 'weekly'], toggleKey: 'pvp' },
+  { id: 'vdp', name: 'Visible Range Delta Profile (VDP)', subtitle: 'Net Buy/Sell Delta histogram · Δ-POC', color: '#10B981', keywords: ['vdp', 'delta', 'delta profile', 'orderflow'], toggleKey: 'vdp' },
+  { id: 'tpo', name: 'Market Profile (TPO Profile)', subtitle: 'Session TPO distribution · POC + 70% VA', color: '#14B8A6', keywords: ['tpo', 'market profile', 'profile'], toggleKey: 'tpo' },
+  { id: 'footprint', name: 'Footprint (Bid × Ask Ladder)', subtitle: 'Auto-LOD Bid×Ask cells, POC & Bar Delta · 30d Archive', color: '#F97316', keywords: ['footprint', 'orderflow', 'bid', 'ask', 'cluster', 'ladder'], toggleKey: 'footprint' },
+  { id: 'hvn_profile', name: 'HVN Profile (Orderflow Zones)', subtitle: 'Unmitigated High Volume Node bars · Vol | % split', color: '#3B82F6', keywords: ['atas', 'trio', 'orderflow', 'hvn', 'high volume node', 'zones', 'mitigated'], toggleKey: 'hvnProfile' },
+  { id: 'imbalance_levels', name: 'Imbalance Levels (Stacked Rays)', subtitle: 'Untested Stacked Buy/Sell Imbalance rays (5x | 29)', color: '#EF4444', keywords: ['atas', 'trio', 'orderflow', 'imbalance', 'stacked', 'rays', 'untested'], toggleKey: 'imbalanceLevels' },
+  { id: 'heavy_absorption', name: 'Heavy Absorption (Wick Circles)', subtitle: 'Glowing passive limit absorption circles on rejection wicks', color: '#10B981', keywords: ['atas', 'trio', 'orderflow', 'absorption', 'heavy', 'wick', 'circles', 'passive'], toggleKey: 'heavyAbsorption' },
+  { id: 'frvp', name: 'Fixed Range Volume Profile (FRVP)', subtitle: 'Tap 2 points on chart to draw range profile', color: '#60A5FA', keywords: ['frvp', 'fixed range', 'volume profile'], drawingTool: 'frvp' },
+  { id: 'avp', name: 'Anchored Volume Profile (AVP)', subtitle: 'Tap any bar to anchor profile forward', color: '#34D399', keywords: ['avp', 'anchored', 'volume profile'], drawingTool: 'avp' },
 ];
 
 export const MOBILE_UNSUPPORTED_INDICATOR_IDS = new Set<string>([
@@ -359,6 +363,9 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
       developingLevels: false,
       tpo: Boolean(savedVp?.tpo),
       footprint: Boolean(savedVp?.footprint),
+      hvnProfile: Boolean(savedVp?.hvnProfile),
+      imbalanceLevels: Boolean(savedVp?.imbalanceLevels),
+      heavyAbsorption: Boolean(savedVp?.heavyAbsorption),
     };
     const cleanedIndicators = Array.isArray(parsed.indicators)
       ? parsed.indicators.filter((i) => !MOBILE_UNSUPPORTED_INDICATOR_IDS.has(String(i.typeId)))

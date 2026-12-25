@@ -510,6 +510,12 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         sweepMarkersEnabled: false,
         divergenceMarkersEnabled: false,
         speedBurstEnabled: false,
+        hvnProfileEnabled: false,
+        hvnProfileHidden: false,
+        imbalanceLevelsEnabled: false,
+        imbalanceLevelsHidden: false,
+        heavyAbsorptionEnabled: false,
+        heavyAbsorptionHidden: false,
       };
       const nextCompare: CompareOverlayConfig = {
         ...prev.compareOverlayConfig,

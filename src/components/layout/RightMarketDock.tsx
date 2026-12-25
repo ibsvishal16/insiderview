@@ -610,6 +610,13 @@ export const RightMarketDock: React.FC = () => {
     setFlyoutPos({ top, right, maxHeight });
   }, [activeLayerFlyout, layersPos.left, layersPos.right, layersPos.top]);
 
+  const aiAssistantPanelWidthForLayers = useAppStore((s) =>
+    layersOpen ? s.aiAssistantPanelWidth : 0,
+  );
+  const customScriptPanelWidthForLayers = useAppStore((s) =>
+    layersOpen ? s.customScriptPanelWidth : 0,
+  );
+
   useLayoutEffect(() => {
     if (!layersOpen) {
       clearFlyoutCloseTimer();
@@ -624,6 +631,8 @@ export const RightMarketDock: React.FC = () => {
     rightDockTab,
     isAiAssistantOpen,
     isCustomScriptOpen,
+    aiAssistantPanelWidthForLayers,
+    customScriptPanelWidthForLayers,
     workspaceLayout.watchlistCollapsed,
     workspaceLayout.watchlistWidth,
     updateLayersPosition,
@@ -708,25 +717,23 @@ export const RightMarketDock: React.FC = () => {
   const updateWatchlistViewPrefs = useAppStore((s) => s.updateWatchlistViewPrefs);
   const setTickerSnapshot = useAppStore((s) => s.setTickerSnapshot);
   const [renameValue, setRenameValue] = useState('');
-  const [wlSortCol, setWlSortCol] = useState<WatchlistSortCol | null>(null);
-  const [wlSortDir, setWlSortDir] = useState<WatchlistSortDir>('desc');
+  const [wlSort, setWlSort] = useState<{ col: WatchlistSortCol | null; dir: WatchlistSortDir }>({
+    col: null,
+    dir: 'desc',
+  });
+  const wlSortCol = wlSort.col;
+  const wlSortDir = wlSort.dir;
   const tickerSnapshots = useAppStore((s) =>
     s.rightDockTab === 'watchlist' && wlSortCol && wlSortCol !== 'symbol' ? s.tickerSnapshots : null,
   );
 
   const handleWlSortClick = useCallback((col: WatchlistSortCol) => {
-    setWlSortCol((prevCol) => {
-      if (prevCol !== col) {
-        setWlSortDir('desc');
-        return col;
-      }
-      if (wlSortDir === 'desc') {
-        setWlSortDir('asc');
-        return col;
-      }
-      return null;
+    setWlSort((prev) => {
+      if (prev.col !== col) return { col, dir: 'desc' };
+      if (prev.dir === 'desc') return { col, dir: 'asc' };
+      return { col: null, dir: 'desc' };
     });
-  }, [wlSortDir]);
+  }, []);
 
   if (typeof window !== 'undefined' && (window as any).__componentRenderCounts) {
     (window as any).__componentRenderCounts.rightMarketDock =
@@ -828,6 +835,16 @@ export const RightMarketDock: React.FC = () => {
       return wlSortDir === 'asc' ? diff : -diff;
     });
   }, [rawWatchlistInstruments, tickerSnapshots, wlSortCol, wlSortDir]);
+  const watchlistInstrumentsRef = useRef<Instrument[]>(watchlistInstruments);
+  watchlistInstrumentsRef.current = watchlistInstruments;
+  const rowDragCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      rowDragCleanupRef.current?.();
+      rowDragCleanupRef.current = null;
+      document.body.classList.remove('iv-reordering-watchlist');
+    };
+  }, []);
 
   const handleCreateWatchlist = (e: React.FormEvent) => {
     e.preventDefault();
@@ -942,11 +959,15 @@ export const RightMarketDock: React.FC = () => {
       void backendClient.saveWorkspaceLayout(latestLayout);
     };
 
-    window.addEventListener('pointermove', onPointerMove);
-    window.addEventListener('pointerup', handleFinish);
-    window.addEventListener('pointercancel', handleFinish);
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', handleFinish);
+    const src = dragStartRef.current?.source ?? 'pointer';
+    if (src === 'pointer') {
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', handleFinish);
+      window.addEventListener('pointercancel', handleFinish);
+    } else {
+      window.addEventListener('mousemove', onMouseMove);
+      window.addEventListener('mouseup', handleFinish);
+    }
     return () => {
       document.body.classList.remove('iv-resizing-panel');
       window.removeEventListener('pointermove', onPointerMove);
@@ -1023,7 +1044,8 @@ export const RightMarketDock: React.FC = () => {
       index: number,
       instrumentId: string,
     ) => {
-      if (!activeUserWatchlist || watchlistInstruments.length <= 1) return;
+      // Disable manual row drag while column sorting is active so underlying watchlist indices are never corrupted
+      if (!activeUserWatchlist || wlSortCol !== null || watchlistInstruments.length <= 1) return;
       const el = target as HTMLElement | null;
       if (el?.closest('.wl-mini-btn') || rowPendingDragRef.current) return;
       suppressRowClickRef.current = false;
@@ -1039,21 +1061,31 @@ export const RightMarketDock: React.FC = () => {
       };
       const onPointerMove = (ev: PointerEvent) => handleRowMoveClient(ev.clientX, ev.clientY);
       const onMouseMove = (ev: MouseEvent) => handleRowMoveClient(ev.clientX, ev.clientY);
-      const cleanup = () => {
+      const detachOnly = () => {
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', cleanup);
         window.removeEventListener('pointercancel', cleanup);
         window.removeEventListener('mousemove', onMouseMove);
         window.removeEventListener('mouseup', cleanup);
+      };
+      const cleanup = () => {
+        detachOnly();
+        if (rowDragCleanupRef.current === detachOnly) {
+          rowDragCleanupRef.current = null;
+        }
         finishRowDrag();
       };
-      window.addEventListener('pointermove', onPointerMove);
-      window.addEventListener('pointerup', cleanup);
-      window.addEventListener('pointercancel', cleanup);
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', cleanup);
+      rowDragCleanupRef.current = detachOnly;
+      if (source === 'pointer') {
+        window.addEventListener('pointermove', onPointerMove);
+        window.addEventListener('pointerup', cleanup);
+        window.addEventListener('pointercancel', cleanup);
+      } else {
+        window.addEventListener('mousemove', onMouseMove);
+        window.addEventListener('mouseup', cleanup);
+      }
     },
-    [activeUserWatchlist, finishRowDrag, handleRowMoveClient, watchlistInstruments.length],
+    [activeUserWatchlist, finishRowDrag, handleRowMoveClient, watchlistInstruments.length, wlSortCol],
   );
 
   const handleRowPointerDown = useCallback(
@@ -1159,8 +1191,9 @@ export const RightMarketDock: React.FC = () => {
   }, [activeWatchlistId]);
 
   // Proactively fetch & live-poll latest candle snapshot for visible watchlist instruments
+  // Keyed on rawWatchlistInstruments (NOT tick-volatile sorted watchlistInstruments) so sorting never thrashes polls!
   useEffect(() => {
-    if (collapsed || rightDockTab !== 'watchlist' || watchlistInstruments.length === 0) return;
+    if (collapsed || rightDockTab !== 'watchlist' || rawWatchlistInstruments.length === 0) return;
 
     let isCancelled = false;
     let isPollInFlight = false;
@@ -1274,7 +1307,7 @@ export const RightMarketDock: React.FC = () => {
     const snapshots = useAppStore.getState().tickerSnapshots;
     const activeIdNow = useAppStore.getState().selectedInstrumentId;
     const activeSymNow = useAppStore.getState().selectedSymbol;
-    const missing = watchlistInstruments.filter(
+    const missing = rawWatchlistInstruments.filter(
       (inst) =>
         inst.id !== activeIdNow &&
         inst.symbol !== activeSymNow &&
@@ -1301,8 +1334,9 @@ export const RightMarketDock: React.FC = () => {
       isPollInFlight = true;
       try {
         const { start, end } = visibleRangeRef.current;
-        const visibleTargets = watchlistInstruments.slice(start, end);
-        const pool = visibleTargets.length > 0 ? visibleTargets : watchlistInstruments.slice(0, 15);
+        const currentList = watchlistInstrumentsRef.current;
+        const visibleTargets = currentList.slice(start, end);
+        const pool = visibleTargets.length > 0 ? visibleTargets : currentList.slice(0, 15);
         if (pool.length === 0) return;
         if (isWebRuntime) {
           await fetchWebBatchQuotes(pool.slice(0, 30));
@@ -1367,7 +1401,7 @@ export const RightMarketDock: React.FC = () => {
       }
       streamUnsub?.();
     };
-  }, [collapsed, rightDockTab, watchlistInstruments, setTickerSnapshot]);
+  }, [collapsed, rightDockTab, rawWatchlistInstruments, setTickerSnapshot]);
 
   const effectiveViewportH = listViewportHeight > 0 ? listViewportHeight : 600;
   const visibleStartIdx = Math.max(
@@ -1484,15 +1518,11 @@ export const RightMarketDock: React.FC = () => {
     window.addEventListener('pointermove', handlePointerMove);
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handlePointerUp);
-    window.addEventListener('mousemove', handlePointerMove as unknown as EventListener);
-    window.addEventListener('mouseup', handlePointerUp);
 
     return () => {
       window.removeEventListener('pointermove', handlePointerMove);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handlePointerUp);
-      window.removeEventListener('mousemove', handlePointerMove as unknown as EventListener);
-      window.removeEventListener('mouseup', handlePointerUp);
     };
   }, [colResizeState, updateWatchlistViewPrefs]);
 

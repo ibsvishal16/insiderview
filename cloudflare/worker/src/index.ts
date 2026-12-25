@@ -3008,12 +3008,13 @@ export async function handleWorkerRequest(
     const subjectKey = claims ? `user:${claims.sub}` : `ip:${ipHash}`;
     const dailyLimit = resolveDailyFreeAiLimit(env.AI_DAILY_FREE_LIMIT);
 
-    // Burst rate limit protection against automated spam
+    // Burst rate limit protection against automated spam (fail-closed on D1 errors)
     const burstRl = await checkSlidingWindowRateLimit(env, {
       bucketKey: `ai:tape:burst:${subjectKey}`,
       maxAttempts: 12,
       windowMs: 60 * 1000,
       blockMs: 60 * 1000,
+      failClosed: true,
     });
     if (!burstRl.allowed) {
       return jsonResponse(
@@ -3054,12 +3055,15 @@ export async function handleWorkerRequest(
     }
     const safeMessage = rawMessage.slice(0, MAX_AI_MESSAGE_CHARS);
 
-    // Layer 2: Pre-LLM Deterministic Security Firewall (checks current message, history turns,
-    // cross-turn split strings, AND all raw tapeSnapshot text fields; 0 AI neurons & 0 quota consumed!)
+    // Layer 2: Pre-LLM Deterministic Security Firewall (checks current message, prior USER turns ONLY
+    // so assistant security refusals / offline docs never poison the session, cross-turn split strings,
+    // AND all raw tapeSnapshot text fields; 0 AI neurons & 0 quota consumed!)
     const recentHistoryTexts = Array.isArray(body?.history)
       ? body.history
+          .slice(-6)
+          .filter((h) => h && h.role === 'user' && typeof h.text === 'string')
           .slice(-4)
-          .map((h) => (h && typeof h.text === 'string' ? h.text : ''))
+          .map((h) => h.text)
           .filter(Boolean)
       : [];
     const fw = inspectSecurityFirewall(safeMessage);
@@ -3234,6 +3238,7 @@ export async function handleWorkerRequest(
       maxAttempts: 4,
       windowMs: 60 * 1000,
       blockMs: 60 * 1000,
+      failClosed: true,
     });
     if (!burstRl.allowed) {
       return jsonResponse(
@@ -3309,7 +3314,7 @@ export async function handleWorkerRequest(
     }
 
     // Domain gate: reject non-trading coding/prose abuse before consuming Neurons or quota
-    if (!isValidStrategyCoderPrompt(safePrompt, Boolean(brokenCode))) {
+    if (!isValidStrategyCoderPrompt(safePrompt, brokenCode, errorHint)) {
       const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
       return jsonResponse(
         {

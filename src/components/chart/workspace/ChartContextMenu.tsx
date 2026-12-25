@@ -311,6 +311,9 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
               orderflowMarkersSettings.sweepMarkersEnabled ||
               orderflowMarkersSettings.divergenceMarkersEnabled ||
               orderflowMarkersSettings.speedBurstEnabled ||
+              orderflowMarkersSettings.hvnProfileEnabled ||
+              orderflowMarkersSettings.imbalanceLevelsEnabled ||
+              orderflowMarkersSettings.heavyAbsorptionEnabled ||
               compareOverlayConfig.enabled ||
               activePythonOverlays.length > 0 ||
               activePythonMarkers.length > 0 ||

@@ -1273,6 +1273,21 @@ export function sanitizeIndicatorTemplates(raw: unknown): IndicatorTemplate[] {
         ? { pvpPeriodMultiplier: rawOv.pvpPeriodMultiplier }
         : {}),
       ...(rawOv.volumeBubbleMode ? { volumeBubbleMode: rawOv.volumeBubbleMode } : {}),
+      ...(typeof rawOv.hvnProfileEnabled === 'boolean'
+        ? { hvnProfileEnabled: rawOv.hvnProfileEnabled }
+        : {}),
+      ...(typeof rawOv.imbalanceLevelsEnabled === 'boolean'
+        ? { imbalanceLevelsEnabled: rawOv.imbalanceLevelsEnabled }
+        : {}),
+      ...(typeof rawOv.heavyAbsorptionEnabled === 'boolean'
+        ? { heavyAbsorptionEnabled: rawOv.heavyAbsorptionEnabled }
+        : {}),
+      ...(typeof rawOv.divergenceMarkersEnabled === 'boolean'
+        ? { divergenceMarkersEnabled: rawOv.divergenceMarkersEnabled }
+        : {}),
+      ...(typeof rawOv.footprintEnabled === 'boolean'
+        ? { footprintEnabled: rawOv.footprintEnabled }
+        : {}),
     };
     out.push({
       id,

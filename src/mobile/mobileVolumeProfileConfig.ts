@@ -13,6 +13,12 @@ export interface MobileVolumeProfileConfig {
   tpo: boolean;
   /** Lightweight Mobile Footprint (Auto-LOD Bid × Ask Ladder, POC & Bar Delta) */
   footprint: boolean;
+  /** ATAS Orderflow Trio: Unmitigated High Volume Node horizontal zones */
+  hvnProfile?: boolean;
+  /** ATAS Orderflow Trio: Unmitigated Stacked Imbalance rays (5x | 29) */
+  imbalanceLevels?: boolean;
+  /** ATAS Orderflow Trio: Glowing wick-anchored Heavy Absorption circles */
+  heavyAbsorption?: boolean;
 }
 
 export const DEFAULT_MOBILE_VP_CONFIG: MobileVolumeProfileConfig = {
@@ -23,4 +29,7 @@ export const DEFAULT_MOBILE_VP_CONFIG: MobileVolumeProfileConfig = {
   developingLevels: false,
   tpo: false,
   footprint: false,
+  hvnProfile: false,
+  imbalanceLevels: false,
+  heavyAbsorption: false,
 };

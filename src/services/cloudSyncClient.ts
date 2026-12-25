@@ -16,6 +16,7 @@ import type {
   IndicatorConfig,
   IndicatorTemplate,
   InstitutionalVolumeBubbleSettings,
+  OrderflowMarkersSettings,
   PriceAlertItem,
   Timeframe,
   UserWatchlistCollection,
@@ -67,6 +68,7 @@ export interface CloudSyncedIndicatorTemplatesSnapshot {
 export interface CloudSyncedChartOverlaysSnapshot {
   overlays: Partial<ChartSettings>;
   volumeBubbles?: Partial<InstitutionalVolumeBubbleSettings>;
+  orderflowMarkers?: Partial<OrderflowMarkersSettings>;
   updatedAtMs: number;
 }
 
@@ -1067,6 +1069,9 @@ export function buildSyncEntitiesFromSnapshot(
         ...(snapshot.chartOverlays.volumeBubbles
           ? { volumeBubbles: { ...snapshot.chartOverlays.volumeBubbles } }
           : {}),
+        ...(snapshot.chartOverlays.orderflowMarkers
+          ? { orderflowMarkers: { ...snapshot.chartOverlays.orderflowMarkers } }
+          : {}),
         updatedAtMs: overlaysUpdatedAt,
       },
       deleted: false,
@@ -1213,6 +1218,9 @@ export function mergeRemoteEntitiesIntoSnapshot(
         overlays: { ...local.chartOverlays.overlays },
         ...(local.chartOverlays.volumeBubbles
           ? { volumeBubbles: { ...local.chartOverlays.volumeBubbles } }
+          : {}),
+        ...(local.chartOverlays.orderflowMarkers
+          ? { orderflowMarkers: { ...local.chartOverlays.orderflowMarkers } }
           : {}),
         updatedAtMs: local.chartOverlays.updatedAtMs,
       }
@@ -1370,13 +1378,18 @@ export function mergeRemoteEntitiesIntoSnapshot(
           remoteObj?.volumeBubbles && typeof remoteObj.volumeBubbles === 'object'
             ? { ...remoteObj.volumeBubbles }
             : chartOverlays?.volumeBubbles;
-        if (Object.keys(remoteOverlays).length > 0 || remoteBubbles) {
+        const remoteOfm =
+          remoteObj?.orderflowMarkers && typeof remoteObj.orderflowMarkers === 'object'
+            ? { ...remoteObj.orderflowMarkers }
+            : chartOverlays?.orderflowMarkers;
+        if (Object.keys(remoteOverlays).length > 0 || remoteBubbles || remoteOfm) {
           chartOverlays = {
             overlays: {
               ...(chartOverlays?.overlays ?? {}),
               ...remoteOverlays,
             },
             ...(remoteBubbles ? { volumeBubbles: remoteBubbles } : {}),
+            ...(remoteOfm ? { orderflowMarkers: remoteOfm } : {}),
             updatedAtMs: rec.updatedAtMs,
           };
         }

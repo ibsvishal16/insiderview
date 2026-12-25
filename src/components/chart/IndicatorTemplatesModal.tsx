@@ -47,6 +47,10 @@ export function summarizeIndicatorTemplate(tpl: IndicatorTemplate): string[] {
   if (ov.vdpEnabled) tags.push('Delta');
   if (ov.marketProfileEnabled) tags.push('TPO');
   if (ov.volumeBubblesEnabled) tags.push('Bubbles');
+  if (ov.hvnProfileEnabled) tags.push('HVN');
+  if (ov.imbalanceLevelsEnabled) tags.push('Imbalance');
+  if (ov.heavyAbsorptionEnabled) tags.push('Absorption');
+  if (ov.divergenceMarkersEnabled) tags.push('DIV');
   if (ov.htfCandlesEnabled) tags.push('HTF');
   if (ov.economicNewsEnabled) tags.push('News');
   if (ov.periodSeparatorsEnabled) tags.push('Periods');

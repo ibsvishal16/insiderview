@@ -56,6 +56,7 @@ import {
 } from '../../services/quant-agent-engine';
 import {
   isDirectStrategyBuildPrompt,
+  isQwenCoderModeBuildPrompt,
   runLiveStrategyBuilderPipeline,
   type LiveStrategyBuildState,
 } from '../../services/ai-strategy-builder';
@@ -68,13 +69,18 @@ const AI_CHAT_SESSIONS_STORAGE_KEY = 'insiderview_ai_chat_sessions_v2';
 const AI_ACTIVE_SESSION_ID_STORAGE_KEY = 'insiderview_ai_active_session_id_v1';
 const AI_FREE_MODEL_STORAGE_KEY = 'insiderview_ai_free_model_v1';
 
-type FreeAiModelId = 'tape-ai' | 'tape-ai-deep' | 'offline-guide';
+type FreeAiModelId = 'tape-ai' | 'tape-ai-deep' | 'qwen-coder-32b' | 'offline-guide';
 
 function loadPersistedFreeModel(): FreeAiModelId {
   try {
     if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
       const saved = window.localStorage.getItem(AI_FREE_MODEL_STORAGE_KEY);
-      if (saved === 'tape-ai' || saved === 'tape-ai-deep' || saved === 'offline-guide') {
+      if (
+        saved === 'tape-ai' ||
+        saved === 'tape-ai-deep' ||
+        saved === 'qwen-coder-32b' ||
+        saved === 'offline-guide'
+      ) {
         return saved;
       }
     }
@@ -510,6 +516,7 @@ export const AiAssistantModal: React.FC<{
   const openStrategyTesterWithResult = useAppStore((s) => s.openStrategyTesterWithResult);
   const setStrategyTesterSubTab = useAppStore((s) => s.setStrategyTesterSubTab);
   const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
+  const currentUserId = useAppStore((s) => s.currentUser?.id ?? null);
 
   const isRightDocked = dockSide === 'right' && !embedded;
   const isVisible = embedded || isOpen;
@@ -584,6 +591,18 @@ export const AiAssistantModal: React.FC<{
     }
     if (st.chartSettings?.eventsShowEconomic && !st.chartSettings.economicNewsHidden) {
       activeIndicatorNames.push('Economic News');
+    }
+    if (st.orderflowMarkersSettings?.hvnProfileEnabled && !st.orderflowMarkersSettings.hvnProfileHidden) {
+      activeIndicatorNames.push('HVN Profile');
+    }
+    if (st.orderflowMarkersSettings?.imbalanceLevelsEnabled && !st.orderflowMarkersSettings.imbalanceLevelsHidden) {
+      activeIndicatorNames.push('Imbalance Levels');
+    }
+    if (st.orderflowMarkersSettings?.heavyAbsorptionEnabled && !st.orderflowMarkersSettings.heavyAbsorptionHidden) {
+      activeIndicatorNames.push('Heavy Absorption');
+    }
+    if (st.orderflowMarkersSettings?.divergenceMarkersEnabled && !st.orderflowMarkersSettings.divergenceMarkersHidden) {
+      activeIndicatorNames.push('Delta Divergence');
     }
     if (st.isReplayActive) {
       activeIndicatorNames.push(`Bar Replay (${st.replayGranularity || 'bar'})`);
@@ -956,7 +975,7 @@ export const AiAssistantModal: React.FC<{
       active = false;
       quotaAc.abort();
     };
-  }, [isVisible]);
+  }, [isVisible, currentUserId]);
 
   useEffect(() => {
     if (embedded || isRightDocked || !isOpen) return;
@@ -1321,7 +1340,11 @@ export const AiAssistantModal: React.FC<{
 
       // Vela-Style 1-Prompt Live Strategy Builder:
       // Live Thinking -> Code Streaming -> Compile/Auto-Fix -> Zero-Click Chart Auto-Plot + Bottom Equity Curve Panel!
-      if (isDirectStrategyBuildPrompt(trimmed)) {
+      const isQwenCoder32bSelected = mode === 'normal' && freeModel === 'qwen-coder-32b';
+      if (
+        isDirectStrategyBuildPrompt(trimmed) ||
+        (isQwenCoder32bSelected && isQwenCoderModeBuildPrompt(trimmed))
+      ) {
         const snapStrat = getFreshChartSnapshot();
         const seqBuild = ++requestSeqRef.current;
         sendingRef.current = true;
@@ -1356,7 +1379,12 @@ export const AiAssistantModal: React.FC<{
             role: 'assistant',
             createdAtMs: Date.now(),
             modeUsed: mode,
-            tapeSourceLabel: mode === 'api' && hasApiKey ? model : 'Strategy Builder',
+            tapeSourceLabel:
+              mode === 'api' && hasApiKey
+                ? model
+                : isQwenCoder32bSelected
+                  ? 'Qwen 2.5 Coder 32B · Free'
+                  : 'Strategy Builder',
             text: '',
             liveStrategyBuild: initialBuildState,
           },
@@ -1364,8 +1392,7 @@ export const AiAssistantModal: React.FC<{
 
         try {
           const isTestEnv = typeof process !== 'undefined' && process.env?.NODE_ENV === 'test';
-          const canUseCloudCoder =
-            mode === 'normal' && (freeModel === 'tape-ai' || freeModel === 'tape-ai-deep');
+          const canUseCloudCoder = mode === 'normal' && freeModel !== 'offline-guide';
           const buildRes = await runLiveStrategyBuilderPipeline({
             prompt: trimmed,
             candles: snapStrat.candles.map((c) => ({
@@ -1394,6 +1421,7 @@ export const AiAssistantModal: React.FC<{
                   return res;
                 }
               : undefined,
+            forceCloudCoder: isQwenCoder32bSelected,
             stepDelayMs: isTestEnv ? 0 : 120,
             signal: buildAc.signal,
             onState: (nextBuildState) => {
@@ -1504,7 +1532,11 @@ export const AiAssistantModal: React.FC<{
               : buildRes.synthesisSourceLabel
             : buildRes.quotaExceeded
               ? 'Local Blueprint · Quota Full'
-              : 'Local Blueprint · 0 Quota';
+              : buildRes.rateLimited
+                ? 'Local Blueprint · Rate Limited'
+                : buildRes.consumedFrom
+                  ? 'Local Blueprint · Fallback'
+                  : 'Local Blueprint · 0 Quota';
 
           setMessages((prev) =>
             prev.map((m) =>
@@ -1572,13 +1604,15 @@ export const AiAssistantModal: React.FC<{
     const userMsg: ChatMessage = {
       id: `u_${Date.now()}_${seq}`,
       role: 'user',
+      createdAtMs: Date.now(),
       text: trimmed,
       imageDataUrl: visionAttachment?.dataUrl ?? null,
     };
 
+    // Send only clean prior USER turns in history so assistant security refusals or offline docs never poison the thread
     const historyPayload = messages
-      .filter((m) => m.id !== 'welcome')
-      .slice(-8)
+      .filter((m) => m.id !== 'welcome' && m.role === 'user' && !m.blockedBySecurity)
+      .slice(-6)
       .map((m) => ({ role: m.role, text: m.text }));
 
     const liveContext = buildAiLiveContext({
@@ -1605,12 +1639,22 @@ export const AiAssistantModal: React.FC<{
         tapeAbortRef.current?.abort();
         const tapeAc = new AbortController();
         tapeAbortRef.current = tapeAc;
+        const fpWin = historicalDataManager.getFootprintWindow(
+          snap.selectedInstrumentId || snap.selectedSymbol,
+          snap.activeTimeframe,
+        );
+        const liveFpMap =
+          fpWin && fpWin.candles.length > 0
+            ? new Map(fpWin.candles.map((fp) => [fp.candleOpenMs, fp]))
+            : null;
         const tapeSnapshot = await collectLiveMarketTapeSnapshot({
           symbol: snap.selectedSymbol,
           instrumentId: snap.selectedInstrumentId,
           timeframe: snap.activeTimeframe,
           candles: snap.candles,
           tickerSnapshot: snap.tickerSnapshot,
+          footprintMap: liveFpMap,
+          orderflowMarkersSettings: useAppStore.getState().orderflowMarkersSettings,
         });
         if (seq !== requestSeqRef.current || tapeAc.signal.aborted) return;
         const tapeRes = await requestCloudTapeAiAnalysis({
@@ -3655,7 +3699,9 @@ export const AiAssistantModal: React.FC<{
                         ? 'offline-guide'
                         : v === 'tape-ai-deep'
                           ? 'tape-ai-deep'
-                          : 'tape-ai';
+                          : v === 'qwen-coder-32b'
+                            ? 'qwen-coder-32b'
+                            : 'tape-ai';
                     setFreeModel(nextModel);
                     try {
                       window.localStorage?.setItem(AI_FREE_MODEL_STORAGE_KEY, nextModel);
@@ -3666,14 +3712,19 @@ export const AiAssistantModal: React.FC<{
                   style={{
                     border: 'none',
                     background: 'transparent',
-                    color: freeModel === 'offline-guide' ? palette.subText : '#38BDF8',
+                    color:
+                      freeModel === 'offline-guide'
+                        ? palette.subText
+                        : freeModel === 'qwen-coder-32b'
+                          ? '#A78BFA'
+                          : '#38BDF8',
                     fontSize: 11.5,
                     fontWeight: 600,
                     cursor: 'pointer',
                     outline: 'none',
                     minWidth: 0,
                     flexShrink: 1,
-                    maxWidth: 150,
+                    maxWidth: 155,
                     textOverflow: 'ellipsis',
                   }}
                 >
@@ -3694,6 +3745,15 @@ export const AiAssistantModal: React.FC<{
                     }}
                   >
                     Qwen Coder 70B
+                  </option>
+                  <option
+                    value="qwen-coder-32b"
+                    style={{
+                      backgroundColor: isLight ? '#FFFFFF' : '#0F172A',
+                      color: isLight ? '#0F172A' : '#F8FAFC',
+                    }}
+                  >
+                    Qwen 2.5 Coder 32B
                   </option>
                   <option
                     value="offline-guide"

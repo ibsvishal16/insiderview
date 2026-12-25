@@ -122,6 +122,9 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   const vdpEnabled = useAppStore((s) => s.vdpSettings.enabled);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const divergenceMarkersEnabled = useAppStore((s) => s.orderflowMarkersSettings.divergenceMarkersEnabled);
+  const hvnProfileEnabled = useAppStore((s) => s.orderflowMarkersSettings.hvnProfileEnabled);
+  const imbalanceLevelsEnabled = useAppStore((s) => s.orderflowMarkersSettings.imbalanceLevelsEnabled);
+  const heavyAbsorptionEnabled = useAppStore((s) => s.orderflowMarkersSettings.heavyAbsorptionEnabled);
 
   const [isStackCollapsed, setIsStackCollapsed] = useState<boolean>(() => {
     try {
@@ -209,7 +212,10 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
     (vrvpEnabled ? 1 : 0) +
     (vdpEnabled ? 1 : 0) +
     (isMarketProfileActive ? 1 : 0) +
-    (divergenceMarkersEnabled ? 1 : 0);
+    (divergenceMarkersEnabled ? 1 : 0) +
+    (hvnProfileEnabled ? 1 : 0) +
+    (imbalanceLevelsEnabled ? 1 : 0) +
+    (heavyAbsorptionEnabled ? 1 : 0);
 
   const effectiveCollapsed = isStackCollapsed && totalActiveIndicatorRows >= 1;
   const showCollapseToggle = totalActiveIndicatorRows >= 1;

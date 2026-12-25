@@ -830,6 +830,10 @@ function summarizeTemplate(tpl: IndicatorTemplate): string {
   if (ov.pvpEnabled) parts.push('PVP');
   if (ov.vdpEnabled) parts.push('VDP');
   if (ov.marketProfileEnabled) parts.push('TPO');
+  if (ov.footprintEnabled) parts.push('Footprint');
+  if (ov.hvnProfileEnabled) parts.push('HVN');
+  if (ov.imbalanceLevelsEnabled) parts.push('Imbalance');
+  if (ov.heavyAbsorptionEnabled) parts.push('Absorption');
   if (ov.volumeBubblesEnabled) parts.push('Bubbles');
   if (ov.htfCandlesEnabled) {
     parts.push(`HTF ${ov.htfCandlesCustomTimeframes || '4H'}`);

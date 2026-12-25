@@ -188,7 +188,12 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
           const isForex = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
           const ofmRec = useAppStore.getState().orderflowMarkersSettings;
           const wantsOrderflowMarkersRec =
-            Boolean(ofmRec?.divergenceMarkersEnabled) && !isForex;
+            Boolean(
+              ofmRec?.divergenceMarkersEnabled ||
+                ofmRec?.hvnProfileEnabled ||
+                ofmRec?.imbalanceLevelsEnabled ||
+                ofmRec?.heavyAbsorptionEnabled,
+            ) && !isForex;
           const needsFootprintClusters =
             isTradeFootprintActive ||
             isOrderflowBarFootprintActiveRef.current ||
@@ -641,7 +646,12 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
 
         const hasDeltaProfile = drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
         const ofm = useAppStore.getState().orderflowMarkersSettings;
-        const wantsOrderflowMarkersFp = Boolean(ofm?.divergenceMarkersEnabled);
+        const wantsOrderflowMarkersFp = Boolean(
+          ofm?.divergenceMarkersEnabled ||
+            ofm?.hvnProfileEnabled ||
+            ofm?.imbalanceLevelsEnabled ||
+            ofm?.heavyAbsorptionEnabled,
+        );
         const wantsLiveFp = isTradeFootprintActive || isOrderflowBarFootprintActiveRef.current;
         if ((wantsLiveFp || hasDeltaProfile || wantsOrderflowMarkersFp) && isActiveFpMatch && fpEvent?.candle) {
           historicalDataManager.applyLiveFootprint(eventInstId, eventTf, fpEvent);

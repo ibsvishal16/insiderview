@@ -69,7 +69,12 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     footprintOverlayRef.current?.clear();
     const isForex = isForexInstrument(activeInstrument ?? null, effectiveInstrumentId || selectedSymbol);
     const wantsOrderflowMarkersFp =
-      Boolean(orderflowMarkersSettings.divergenceMarkersEnabled) && !isForex;
+      Boolean(
+        orderflowMarkersSettings.divergenceMarkersEnabled ||
+          orderflowMarkersSettings.hvnProfileEnabled ||
+          orderflowMarkersSettings.imbalanceLevelsEnabled ||
+          orderflowMarkersSettings.heavyAbsorptionEnabled,
+      ) && !isForex;
     if (
       !isFootprintActive &&
       !hasDeltaProfileTool &&
@@ -232,6 +237,9 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     connectionState,
     hasDeltaProfileTool,
     orderflowMarkersSettings.divergenceMarkersEnabled,
+    orderflowMarkersSettings.hvnProfileEnabled,
+    orderflowMarkersSettings.imbalanceLevelsEnabled,
+    orderflowMarkersSettings.heavyAbsorptionEnabled,
     setCandlesAndGaps,
   ]);
 

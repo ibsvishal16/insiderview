@@ -112,6 +112,41 @@ export function isDirectStrategyBuildPrompt(rawPrompt: string): boolean {
   return mentionsStrategy && (wantsCreate || shortCommandStyle);
 }
 
+/**
+ * When the user explicitly selects `Qwen 2.5 Coder 32B` in the Free model selector,
+ * allow shorthand rule/strategy prompts (even without typing "strategy", e.g.
+ * "EMA 9 and 21 crossover with 1% SL") while NEVER hijacking live-chart analysis,
+ * software docs/settings questions, or pure indicator-code requests.
+ */
+export function isQwenCoderModeBuildPrompt(rawPrompt: string): boolean {
+  const lower = String(rawPrompt || '').trim().toLowerCase();
+  if (!lower) return false;
+  if (isDirectStrategyBuildPrompt(lower)) return true;
+  // Never hijack questions, analytical chart queries, software/settings/alert queries, or pure indicator code requests
+  if (
+    lower.includes('?') ||
+    /^(?:analyze|analyse|check|read|is|are|where|when|why|who|can\s+i|does|do\s+you|tell\s+me|show\s+me)\b/i.test(
+      lower,
+    ) ||
+    /\bkaise\s+(?:use|kaam|dekhein|dekhe|lagaye|lagayein|set\s+kare|save\s+kare|calculate|kahan)\b|\bkahan\s+(?:hai|milega|hota)\b|\bhow\s+(?:to|does|do)\b|\bwhat\s+(?:is|are)\b|\bkya\s+(?:hai|chal\s+raha|lag\s+raha)\b|\b(explain|samjhao|guide|manual|settings?|alerts?|python\s+studio|indicator\s+code|read\s+(?:live\s+)?tape|analyze\s+(?:live|current|this|[a-z0-9._:/-]{2,20})|review\s+my\s+trading\s+journal|show\s+all\s+features|what\s+can\s+you\s+do)\b/i.test(
+      lower,
+    )
+  ) {
+    return false;
+  }
+  const hasStrategyRuleShape =
+    /\b(crossover|crossunder|breakout|pullback|reversion|scalp|supertrend|vwap|bollinger|volume\s*profile|rolling\s*vp|donchian|macd|rsi|ema|sma|atr|stop\s*loss|take\s*profit|\bsl\b|\btp\b|backtest|long\s+entry|short\s+entry|opening\s*range|\borb\b)\b/i.test(
+      lower,
+    );
+  const hasBuildVerb = /\b(create|build|make|generate|write|design|banao|bana\s*do|likho|code|script|strategy)\b/i.test(
+    lower,
+  );
+  // Require either an explicit rule combination/shorthand (e.g. "EMA 9 and 21 crossover with 1% SL") or build verb + TA term
+  const hasNumericOrComboRule =
+    /\d/.test(lower) || /\b(with|when|above|below|cross(?:over|under)|and|\bsl\b|\btp\b|stop\s*loss|take\s*profit|long\s+entry|short\s+entry|backtest)\b/i.test(lower);
+  return hasStrategyRuleShape && (hasBuildVerb || hasNumericOrComboRule);
+}
+
 function extractFencedPythonCode(rawReply?: string | null): string | null {
   if (!rawReply) return null;
   const fenced = /```(?:python|py)?\s*\r?\n([\s\S]*?)```/i.exec(rawReply);
@@ -658,6 +693,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
   timeframe: string;
   callLlm?: QuantLlmPromptFn;
   callCloudStrategyCoder?: CloudStrategyCoderFn;
+  forceCloudCoder?: boolean;
   stepDelayMs?: number;
   signal?: AbortSignal;
   onState: (state: LiveStrategyBuildState) => void;
@@ -722,7 +758,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
   const shouldUseCloudCoder = Boolean(
     !shouldUseGeminiLlm &&
       params.callCloudStrategyCoder &&
-      needsCustomAiStrategySynthesis(params.prompt) &&
+      (params.forceCloudCoder || needsCustomAiStrategySynthesis(params.prompt)) &&
       !params.signal?.aborted,
   );
   const activeScriptName =
@@ -867,6 +903,14 @@ export async function runLiveStrategyBuilderPipeline(params: {
       cloudRateLimited = true;
       cloudFallbackNotice =
         'Cloud Strategy AI burst limit hit — plotted a verified local blueprint instead (retry custom prompt in ~15 seconds).';
+    } else if (cloudRes && !cloudRes.ok) {
+      if (cloudRes.consumedFrom) {
+        consumedFrom = cloudRes.consumedFrom;
+      }
+      cloudFallbackNotice =
+        cloudRes.error && cloudRes.error.trim()
+          ? `Cloud Qwen 32B fallback (${cloudRes.error.trim().slice(0, 120)}) — plotted a verified local blueprint instead.`
+          : 'Cloud Qwen 32B was temporarily unavailable — plotted a verified local blueprint instead.';
     }
   }
 

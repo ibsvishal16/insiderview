@@ -146,7 +146,7 @@ import {
   MobileDrawingAlertModal,
   MobileDrawingSettingsModal,
 } from './MobileSettingsModals';
-import type { MobileVolumeProfileConfig } from './mobileVolumeProfileConfig';
+import { DEFAULT_MOBILE_VP_CONFIG, type MobileVolumeProfileConfig } from './mobileVolumeProfileConfig';
 import { MobileAuthGate, isMobileJwtExpired } from './MobileAuthGate';
 import { MobileErrorBoundary } from './MobileErrorBoundary';
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
@@ -359,7 +359,30 @@ export const MobileApp: React.FC = () => {
   const mobilePrimaryTabRef = useRef<MobilePrimaryTab>(mobilePrimaryTab);
   mobilePrimaryTabRef.current = mobilePrimaryTab;
   const [favorites, setFavorites] = useState<string[]>(initial.favorites);
-  const [vpConfig, setVpConfig] = useState<MobileVolumeProfileConfig>(initial.vpConfig);
+  const [vpConfig, setVpConfigState] = useState<MobileVolumeProfileConfig>(initial.vpConfig);
+  const vpConfigRef = useRef<MobileVolumeProfileConfig>(vpConfig);
+  vpConfigRef.current = vpConfig;
+  const setVpConfig = useCallback(
+    (
+      updater:
+        | MobileVolumeProfileConfig
+        | ((prev: MobileVolumeProfileConfig) => MobileVolumeProfileConfig),
+    ) => {
+      setVpConfigState((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        const atasChanged =
+          Boolean(prev.hvnProfile) !== Boolean(next.hvnProfile) ||
+          Boolean(prev.imbalanceLevels) !== Boolean(next.imbalanceLevels) ||
+          Boolean(prev.heavyAbsorption) !== Boolean(next.heavyAbsorption);
+        if (atasChanged) {
+          chartOverlaysUpdatedAtRef.current = Date.now();
+          setChartOverlaysVersion((v) => v + 1);
+        }
+        return next;
+      });
+    },
+    [],
+  );
   const showMobileVolumeProfile = vpConfig.vrvp;
   const [quickTradeCollapsed, setQuickTradeCollapsed] = useState<boolean>(Boolean(initial.quickTradeCollapsed));
   const [objectTreeScope, setObjectTreeScope] = useState<'chart' | 'all'>('chart');
@@ -2501,6 +2524,11 @@ export const MobileApp: React.FC = () => {
         ? {
             overlays: extractSyncableChartOverlays(chartSettingsRef.current),
             volumeBubbles: volumeBubbleSettingsRef.current,
+            orderflowMarkers: {
+              hvnProfileEnabled: Boolean(vpConfigRef.current.hvnProfile),
+              imbalanceLevelsEnabled: Boolean(vpConfigRef.current.imbalanceLevels),
+              heavyAbsorptionEnabled: Boolean(vpConfigRef.current.heavyAbsorption),
+            },
             updatedAtMs: chartOverlaysUpdatedAtRef.current,
           }
         : undefined;
@@ -2691,7 +2719,9 @@ export const MobileApp: React.FC = () => {
         remoteOverlays.updatedAtMs > 0 &&
         (chartOverlaysUpdatedAtRef.current === 0 ||
           remoteOverlays.updatedAtMs > chartOverlaysUpdatedAtRef.current) &&
-        (Object.keys(remoteOverlays.overlays || {}).length > 0 || Boolean(remoteOverlays.volumeBubbles))
+        (Object.keys(remoteOverlays.overlays || {}).length > 0 ||
+          Boolean(remoteOverlays.volumeBubbles) ||
+          Boolean(remoteOverlays.orderflowMarkers))
       ) {
         const nextSettings = sanitizeChartSettings(remoteOverlays.overlays, chartSettingsRef.current);
         const nextBubbles = remoteOverlays.volumeBubbles
@@ -2708,6 +2738,23 @@ export const MobileApp: React.FC = () => {
         if (JSON.stringify(volumeBubbleSettingsRef.current) !== JSON.stringify(nextBubbles)) {
           appliedRemoteState = true;
           setVolumeBubbleSettings(nextBubbles);
+        }
+        if (remoteOverlays.orderflowMarkers) {
+          const rOfm = remoteOverlays.orderflowMarkers;
+          const nextVp: MobileVolumeProfileConfig = {
+            ...vpConfigRef.current,
+            ...(typeof rOfm.hvnProfileEnabled === 'boolean' ? { hvnProfile: rOfm.hvnProfileEnabled } : {}),
+            ...(typeof rOfm.imbalanceLevelsEnabled === 'boolean'
+              ? { imbalanceLevels: rOfm.imbalanceLevelsEnabled }
+              : {}),
+            ...(typeof rOfm.heavyAbsorptionEnabled === 'boolean'
+              ? { heavyAbsorption: rOfm.heavyAbsorptionEnabled }
+              : {}),
+          };
+          if (JSON.stringify(vpConfigRef.current) !== JSON.stringify(nextVp)) {
+            appliedRemoteState = true;
+            setVpConfigState(nextVp);
+          }
         }
       }
 
@@ -2857,6 +2904,7 @@ export const MobileApp: React.FC = () => {
     setActiveIndicatorTemplateId(null);
     setChartSettings({ ...DEFAULT_CHART_SETTINGS });
     setVolumeBubbleSettings({ ...DEFAULT_VOLUME_BUBBLE_SETTINGS });
+    setVpConfigState({ ...DEFAULT_MOBILE_VP_CONFIG });
     setAlerts([]);
     setPaperPositions([]);
     setClosedTrades([]);
@@ -3238,6 +3286,10 @@ export const MobileApp: React.FC = () => {
         pvpEnabled: Boolean(vpConfig.pvp),
         vdpEnabled: Boolean(vpConfig.vdp),
         marketProfileEnabled: Boolean(vpConfig.tpo),
+        footprintEnabled: Boolean(vpConfig.footprint),
+        hvnProfileEnabled: Boolean(vpConfig.hvnProfile),
+        imbalanceLevelsEnabled: Boolean(vpConfig.imbalanceLevels),
+        heavyAbsorptionEnabled: Boolean(vpConfig.heavyAbsorption),
         volumeBubblesEnabled: Boolean(vb.enabled && !vb.hidden),
         volumeBubbleMode: vb.mode,
         htfCandlesEnabled: Boolean(cs.showHtfCandles && !cs.htfCandlesHidden),
@@ -3340,6 +3392,10 @@ export const MobileApp: React.FC = () => {
         pvp: Boolean(ov.pvpEnabled),
         vdp: Boolean(ov.vdpEnabled),
         tpo: Boolean(ov.marketProfileEnabled),
+        footprint: Boolean(ov.footprintEnabled),
+        hvnProfile: Boolean(ov.hvnProfileEnabled),
+        imbalanceLevels: Boolean(ov.imbalanceLevelsEnabled),
+        heavyAbsorption: Boolean(ov.heavyAbsorptionEnabled),
       }));
 
       updateVolumeBubbleSettings({
@@ -5714,14 +5770,19 @@ export const MobileApp: React.FC = () => {
     (vpConfig.pvp ? 1 : 0) +
     (vpConfig.vdp ? 1 : 0) +
     (vpConfig.tpo ? 1 : 0) +
-    (vpConfig.footprint ? 1 : 0);
+    (vpConfig.footprint ? 1 : 0) +
+    (vpConfig.hvnProfile ? 1 : 0) +
+    (vpConfig.imbalanceLevels ? 1 : 0) +
+    (vpConfig.heavyAbsorption ? 1 : 0);
   const activeProfileOnlyCount =
     (vpConfig.vrvp ? 1 : 0) +
     (vpConfig.svp ? 1 : 0) +
     (vpConfig.pvp ? 1 : 0) +
     (vpConfig.vdp ? 1 : 0) +
     (vpConfig.tpo ? 1 : 0);
-  const activeOrderflowOverlay = Boolean(vpConfig.footprint);
+  const activeOrderflowOverlay = Boolean(
+    vpConfig.footprint || vpConfig.hvnProfile || vpConfig.imbalanceLevels || vpConfig.heavyAbsorption,
+  );
   const activeVolumeBubbles = Boolean(volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden);
   const activeChartExtrasOnlyCount =
     (chartSettings.showPeriodSeparators ||
@@ -5741,7 +5802,7 @@ export const MobileApp: React.FC = () => {
       (vp) =>
         vp.name.toLowerCase().includes(q) ||
         vp.subtitle.toLowerCase().includes(q) ||
-        'volume profile delta tpo footprint orderflow'.includes(q),
+        vp.keywords.some((kw) => kw.includes(q)),
     );
   }, [indicatorSearch]);
 
@@ -5766,9 +5827,15 @@ export const MobileApp: React.FC = () => {
     triggerMobileHaptic('light', hapticsEnabled);
 
     try {
-      const enabledIndLabels = indicators
-        .filter((i) => i.enabled)
-        .map((i) => i.name || i.typeId || i.id);
+      const enabledIndLabels = [
+        ...indicators.filter((i) => i.enabled).map((i) => i.name || i.typeId || i.id),
+        ...(vpConfig.hvnProfile ? ['HVN Profile'] : []),
+        ...(vpConfig.imbalanceLevels ? ['Imbalance Levels'] : []),
+        ...(vpConfig.heavyAbsorption ? ['Heavy Absorption'] : []),
+        ...(vpConfig.footprint ? ['Footprint'] : []),
+        ...(vpConfig.vrvp ? ['VRVP'] : []),
+        ...(activeVolumeBubbles ? ['Bubbles'] : []),
+      ];
       const snapshot = await captureMobileChartWithLevelsSnapshot({
         chartMainEl: chartMainRef.current,
         chartHostEl: chartHostRef.current,
@@ -7142,6 +7209,10 @@ export const MobileApp: React.FC = () => {
                     provider={activeSymbol.provider}
                     timeframe={timeframe}
                     showFootprint={vpConfig.footprint}
+                    showHvnProfile={Boolean(vpConfig.hvnProfile)}
+                    showImbalanceLevels={Boolean(vpConfig.imbalanceLevels)}
+                    showHeavyAbsorption={Boolean(vpConfig.heavyAbsorption)}
+                    isLight={isLight}
                     pricePrecision={activeSymbol.pricePrecision}
                   />
                 </Suspense>

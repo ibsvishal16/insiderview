@@ -29,6 +29,7 @@ import {
   DEFAULT_PVP_SETTINGS,
   DEFAULT_AVP_SETTINGS,
   DEFAULT_VOLUME_BUBBLE_SETTINGS,
+  DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
   DEFAULT_ADP_SETTINGS,
   DEFAULT_FRDP_SETTINGS,
   DEFAULT_VDP_SETTINGS,
@@ -1699,6 +1700,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         pvpPeriod: prev.pvpSettings.period,
         pvpPeriodMultiplier: prev.pvpSettings.periodMultiplier,
         volumeBubbleMode: prev.volumeBubbleSettings.mode,
+        hvnProfileEnabled: Boolean(prev.orderflowMarkersSettings.hvnProfileEnabled),
+        imbalanceLevelsEnabled: Boolean(prev.orderflowMarkersSettings.imbalanceLevelsEnabled),
+        heavyAbsorptionEnabled: Boolean(prev.orderflowMarkersSettings.heavyAbsorptionEnabled),
+        divergenceMarkersEnabled: Boolean(prev.orderflowMarkersSettings.divergenceMarkersEnabled),
       };
       const clonedIndicators = prev.indicators.map((ind) => ({
         ...ind,
@@ -1845,6 +1850,27 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           hidden: false,
           ...(ov.volumeBubbleMode ? { mode: ov.volumeBubbleMode } : {}),
         },
+        orderflowMarkersSettings: (() => {
+          const nextOfm = {
+            ...prev.orderflowMarkersSettings,
+            hvnProfileEnabled: Boolean(ov.hvnProfileEnabled),
+            hvnProfileHidden: false,
+            imbalanceLevelsEnabled: Boolean(ov.imbalanceLevelsEnabled),
+            imbalanceLevelsHidden: false,
+            heavyAbsorptionEnabled: Boolean(ov.heavyAbsorptionEnabled),
+            heavyAbsorptionHidden: false,
+            divergenceMarkersEnabled: Boolean(ov.divergenceMarkersEnabled),
+            divergenceMarkersHidden: false,
+          };
+          try {
+            if (typeof window !== 'undefined') {
+              window.localStorage.setItem('insiderview_orderflow_markers_v1', JSON.stringify(nextOfm));
+            }
+          } catch {
+            // Non-fatal
+          }
+          return nextOfm;
+        })(),
         ...(found.rememberTimeframe && found.timeframe ? { activeTimeframe: found.timeframe } : {}),
         ...(found.rememberChartType && found.chartType ? { activeChartType: found.chartType } : {}),
         activeIndicatorTemplateId: found.id,
@@ -1930,6 +1956,28 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       vdpSettings: { ...prev.vdpSettings, enabled: false },
       isMarketProfileActive: false,
       volumeBubbleSettings: { ...prev.volumeBubbleSettings, enabled: false },
+      orderflowMarkersSettings: (() => {
+        const nextOfm = {
+          ...prev.orderflowMarkersSettings,
+          sweepMarkersEnabled: false,
+          divergenceMarkersEnabled: false,
+          divergenceMarkersHidden: false,
+          hvnProfileEnabled: false,
+          hvnProfileHidden: false,
+          imbalanceLevelsEnabled: false,
+          imbalanceLevelsHidden: false,
+          heavyAbsorptionEnabled: false,
+          heavyAbsorptionHidden: false,
+        };
+        try {
+          if (typeof window !== 'undefined') {
+            window.localStorage.setItem('insiderview_orderflow_markers_v1', JSON.stringify(nextOfm));
+          }
+        } catch {
+          // Non-fatal
+        }
+        return nextOfm;
+      })(),
       activeIndicatorTemplateId: null,
       };
     }),
@@ -2863,6 +2911,17 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   avpSettings: { ...DEFAULT_AVP_SETTINGS },
   volumeBubbleSettings: { ...DEFAULT_VOLUME_BUBBLE_SETTINGS },
   isVolumeBubbleSettingsModalOpen: false,
+  orderflowMarkersSettings: (() => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem('insiderview_orderflow_markers_v1');
+      }
+    } catch {
+      // Non-fatal
+    }
+    return { ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS };
+  })(),
+  isOrderflowMarkersSettingsModalOpen: false,
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },

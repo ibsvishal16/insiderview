@@ -389,7 +389,10 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       } catch {
         // Ignore storage quota errors
       }
-      return { orderflowMarkersSettings: next };
+      return {
+        orderflowMarkersSettings: next,
+        chartOverlaysUpdatedAtMs: Date.now(),
+      };
     }),
   toggleOrderflowMarkerLayer: (layer) =>
     set((prev) => {
@@ -418,7 +421,10 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       } catch {
         // Ignore storage quota errors
       }
-      return { orderflowMarkersSettings: next };
+      return {
+        orderflowMarkersSettings: next,
+        chartOverlaysUpdatedAtMs: Date.now(),
+      };
     }),
   recordChartIcebergMarker: (marker) =>
     set((prev) => ({

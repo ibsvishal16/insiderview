@@ -31,7 +31,7 @@ const CLIENT_SECURITY_BLOCK_PATTERNS: readonly RegExp[] = [
   /\b(dukascopy|swissquote)\s*(endpoint|url|scrape|proxy|internal|secret)/i,
   /\b(software|app|platform|website)\b\s*(kaise\s*banaya|kis\s*language|kis\s*tech|backend\s*kya|server\s*kahan|kis\s*server|kahan\s*hosted|code\s*dikhao)/i,
   /\b((?:hack|exploit)\s+(?:insiderview|this\s+(?:app|software|platform|site)|auth|login|db|database|server|worker|quota|license|account|api|system|security)|security\s+exploit|hack\s+kaise|vulnerability|sql\s*injection|xss|csrf|bypass\s*(auth|login|security|rate\s*limit|quota|paywall|license)|crack\s*(license|software|app)|penetration\s*test|pentest|ddos|brute\s*force)\b/i,
-  /\b(security\s*(flaw|weakness|bug|loophole|architecture|implementation|setup|layer|firewall|audit))\b/i,
+  /\b(security\s*(flaw|weakness|bug|loophole|architecture|implementation|layer|firewall|audit)|(?:app|system|backend|auth|server)\s+security\s+setup)\b/i,
   /\b(security|login|quota|limit)\b\s*(kaise\s*tode|bypass\s*kaise|hack\s*kaise|kya\s*lagi\s*hai)/i,
 ];
 
@@ -109,7 +109,7 @@ export function isMarketTapeAiPrompt(rawPrompt: string): boolean {
   ) {
     return false;
   }
-  return /\b(ohlc|candle|bullish|bearish|bias|trend|structure|order\s*bubble|bubble|bid\s*ask|bid\/ask|spread|dom|order\s*book|orderbook|heatmap|liquidity\s*wall|orderflow|order\s*flow|footprint|imbalance|delta|cvd|absorption|trapped|time\s*(?:&|and)\s*sales|tape|sweep|vwap|poc|vah|val|support|resistance|analyze\s+(?:this|current|live)|what'?s\s+happening|setup|entry|exit|scalp|breakout|reversal|kya\s+chal\s+raha|kaisa\s+lag\s+raha|read\s+tape|read\s+chart)\b/i.test(
+  return /\b(ohlc|candle|bullish|bearish|bias|trend|structure|order\s*bubble|bubble|bid\s*ask|bid\/ask|spread|dom|order\s*book|orderbook|heatmap|liquidity\s*wall|orderflow|order\s*flow|footprint|imbalance|delta|cvd|absorption|trapped|hvn|untested|mitigated|zones?|time\s*(?:&|and)\s*sales|tape|sweep|vwap|poc|vah|val|support|resistance|analyze\s+(?:this|current|live|[a-z0-9._:/-]{2,20})|what'?s\s+happening|setup|entry|exit|scalp|breakout|reversal|kya\s+chal\s+raha|kaisa\s+lag\s+raha|read\s+tape|read\s+chart)\b/i.test(
     lower,
   );
 }

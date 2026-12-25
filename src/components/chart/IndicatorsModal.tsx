@@ -43,6 +43,9 @@ interface ScriptItem {
     | 'tpo'
     | 'avwap'
     | 'volume_bubbles'
+    | 'hvn_profile'
+    | 'imbalance_levels'
+    | 'heavy_absorption'
     | 'htf_candles'
     | 'economic_news'
     | 'cot_report'
@@ -196,6 +199,36 @@ const ALL_SCRIPTS: ScriptItem[] = [
     isAction: 'volume_bubbles',
     description:
       'Institutional Big Trade Bubbles (Day/Swing/Scalp) with USD notional, Time-of-Day P95/P99 seasonality, Live Absorption & Trapped halos, Untested ATR rays & Buyers vs Sellers breakdown',
+  },
+  {
+    id: 'hvn_profile',
+    name: 'HVN Profile (Orderflow Zones)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    alsoInDeltaProfiles: true,
+    isAction: 'hvn_profile',
+    description:
+      'ATAS-style High Volume Node horizontal zones with Volume | % split fill bars that automatically extend right until broken/mitigated',
+  },
+  {
+    id: 'imbalance_levels',
+    name: 'Imbalance Levels (Stacked Rays)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    alsoInDeltaProfiles: true,
+    isAction: 'imbalance_levels',
+    description:
+      'ATAS-style untested Stacked Buy/Sell Imbalance horizontal rays (e.g. 5x | 29, 8x | 27) extending right as precision targets until mitigated',
+  },
+  {
+    id: 'heavy_absorption',
+    name: 'Heavy Absorption (Wick Circles)',
+    category: 'indicators',
+    alsoInIndicators: true,
+    alsoInDeltaProfiles: true,
+    isAction: 'heavy_absorption',
+    description:
+      'ATAS-style glowing wick-anchored absorption circles showing absorbed volume where passive limit orders trap aggressive market flow (with HVN confluence ring)',
   },
   {
     id: 'atas_sweep_divergence',
@@ -575,9 +608,31 @@ export const IndicatorsModal: React.FC = () => {
       toggleMarketProfile();
       return;
     }
+    if (item.isAction === 'hvn_profile') {
+      updateOrderflowMarkersSettings({
+        hvnProfileEnabled: !orderflowMarkersSettings.hvnProfileEnabled,
+        hvnProfileHidden: false,
+      });
+      return;
+    }
+    if (item.isAction === 'imbalance_levels') {
+      updateOrderflowMarkersSettings({
+        imbalanceLevelsEnabled: !orderflowMarkersSettings.imbalanceLevelsEnabled,
+        imbalanceLevelsHidden: false,
+      });
+      return;
+    }
+    if (item.isAction === 'heavy_absorption') {
+      updateOrderflowMarkersSettings({
+        heavyAbsorptionEnabled: !orderflowMarkersSettings.heavyAbsorptionEnabled,
+        heavyAbsorptionHidden: false,
+      });
+      return;
+    }
     if (item.isAction === 'sweep_divergence_markers') {
       updateOrderflowMarkersSettings({
         divergenceMarkersEnabled: !orderflowMarkersSettings.divergenceMarkersEnabled,
+        divergenceMarkersHidden: false,
         sweepMarkersEnabled: false,
       });
       return;
@@ -668,9 +723,28 @@ export const IndicatorsModal: React.FC = () => {
       setIndicatorsModalOpen(false);
       return;
     }
+    if (item.isAction === 'hvn_profile') {
+      updateOrderflowMarkersSettings({ hvnProfileEnabled: true, hvnProfileHidden: false });
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'imbalance_levels') {
+      updateOrderflowMarkersSettings({ imbalanceLevelsEnabled: true, imbalanceLevelsHidden: false });
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
+    if (item.isAction === 'heavy_absorption') {
+      updateOrderflowMarkersSettings({ heavyAbsorptionEnabled: true, heavyAbsorptionHidden: false });
+      setIndicatorsModalOpen(false);
+      setOrderflowMarkersSettingsModalOpen(true);
+      return;
+    }
     if (item.isAction === 'sweep_divergence_markers') {
       updateOrderflowMarkersSettings({
         divergenceMarkersEnabled: true,
+        divergenceMarkersHidden: false,
         sweepMarkersEnabled: false,
       });
       setIndicatorsModalOpen(false);
@@ -729,6 +803,15 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'tpo') {
       return Boolean(isMarketProfileActive);
+    }
+    if (item.isAction === 'hvn_profile') {
+      return Boolean(orderflowMarkersSettings.hvnProfileEnabled);
+    }
+    if (item.isAction === 'imbalance_levels') {
+      return Boolean(orderflowMarkersSettings.imbalanceLevelsEnabled);
+    }
+    if (item.isAction === 'heavy_absorption') {
+      return Boolean(orderflowMarkersSettings.heavyAbsorptionEnabled);
     }
     if (item.isAction === 'sweep_divergence_markers') {
       return Boolean(orderflowMarkersSettings.divergenceMarkersEnabled);

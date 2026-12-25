@@ -19,6 +19,7 @@ import {
 } from '../../services/cloudSyncClient';
 import type { IndicatorMtfTimeframe } from '../../types/market';
 import { triggerMobileHaptic } from '../mobileNativeBridge';
+import { MOBILE_VP_INDICATORS } from './mobileAppConstants';
 import type { MobileAppViewContext } from './mobileAppViewTypes';
 
 export function renderMobileObjectTreeBody(ctx: MobileAppViewContext): React.ReactNode {
@@ -29,6 +30,8 @@ export function renderMobileObjectTreeBody(ctx: MobileAppViewContext): React.Rea
     setDrawingsHidden,
     indicators,
     setIndicators,
+    vpConfig,
+    setVpConfig,
     isDesktopWeb,
     setIndicatorsModalOpen,
     customOptionSymbols,
@@ -404,36 +407,84 @@ export function renderMobileObjectTreeBody(ctx: MobileAppViewContext): React.Rea
         </div>
 
         {/* Active Indicators Section */}
-        <div style={{ paddingTop: 10, borderTop: `1px solid ${P.border}` }}>
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-            <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>ACTIVE INDICATORS ({indicators.length})</span>
-            <button
-              type="button"
-              onClick={() => {
-                if (isDesktopWeb) {
-                  setIndicatorsModalOpen(true);
-                } else {
-                  setActiveSheet('none');
-                  setIndicatorsDropdownOpen(true);
-                }
-              }}
-              style={{
-                border: 'none',
-                background: 'transparent',
-                color: P.accentText,
-                fontSize: 11,
-                fontWeight: 700,
-                cursor: 'pointer',
-              }}
-            >
-              + Add
-            </button>
-          </div>
-          {indicators.length === 0 ? (
-            <div style={{ fontSize: 11, color: P.muted }}>No active indicators on this chart.</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
-              {indicators.map((ind) => (
+        {(() => {
+          const activeVpRows = MOBILE_VP_INDICATORS.filter((vp) => vp.toggleKey && vpConfig[vp.toggleKey]);
+          const totalActiveCount = indicators.length + activeVpRows.length;
+          return (
+            <div style={{ paddingTop: 10, borderTop: `1px solid ${P.border}` }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                <span style={{ fontSize: 11, fontWeight: 700, color: P.muted }}>
+                  ACTIVE INDICATORS ({totalActiveCount})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isDesktopWeb) {
+                      setIndicatorsModalOpen(true);
+                    } else {
+                      setActiveSheet('none');
+                      setIndicatorsDropdownOpen(true);
+                    }
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: P.accentText,
+                    fontSize: 11,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  + Add
+                </button>
+              </div>
+              {totalActiveCount === 0 ? (
+                <div style={{ fontSize: 11, color: P.muted }}>No active indicators on this chart.</div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                  {activeVpRows.map((vp) => (
+                    <div
+                      key={`ot-vp-${vp.id}`}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        backgroundColor: P.inputBg,
+                        border: `1px solid ${P.accent}`,
+                        fontSize: 11.5,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        <span style={{ width: 7, height: 7, borderRadius: 999, backgroundColor: vp.color, flexShrink: 0 }} />
+                        <span style={{ fontWeight: 600, color: P.textStrong }}>{vp.name}</span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${vp.name}`}
+                        onClick={() => {
+                          if (vp.toggleKey) {
+                            const k = vp.toggleKey;
+                            setVpConfig((prev) => ({ ...prev, [k]: false }));
+                            triggerMobileHaptic('light', hapticsEnabled);
+                          }
+                        }}
+                        style={{
+                          border: 'none',
+                          background: 'transparent',
+                          color: '#F87171',
+                          cursor: 'pointer',
+                          padding: 4,
+                          display: 'flex',
+                        }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))}
+                  {indicators.map((ind) => (
                 <div
                   key={ind.id}
                   style={{
@@ -499,7 +550,9 @@ export function renderMobileObjectTreeBody(ctx: MobileAppViewContext): React.Rea
               ))}
             </div>
           )}
-        </div>
+            </div>
+          );
+        })()}
       </div>
     );
 }

@@ -5,6 +5,7 @@ import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
 import { runLocalPythonStrategy } from '../chart-engine/local-python-strategy-engine';
 import {
   isDirectStrategyBuildPrompt,
+  isQwenCoderModeBuildPrompt,
   needsCustomAiStrategySynthesis,
   runLiveStrategyBuilderPipeline,
 } from '../services/ai-strategy-builder';
@@ -255,6 +256,37 @@ describe('Vela-Style 1-Prompt Live Strategy Builder + Zero-Click Auto-Plot + Bot
     expect(quotaFallback.ok).toBe(true);
     expect(quotaFallback.quotaExceeded).toBe(true);
     expect(quotaFallback.notesBullets.join(' ')).toContain('Daily Free AI quota reached');
+
+    // Explicit Qwen 2.5 Coder 32B dropdown selection routes shorthand prompts & forces 32B cloud coder
+    expect(isQwenCoderModeBuildPrompt('EMA 9 and 21 crossover with 1% SL')).toBe(true);
+    expect(isQwenCoderModeBuildPrompt('Read live tape')).toBe(false);
+    const forcedCoderSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      modelUsed: '@cf/qwen/qwen2.5-coder-32b-instruct',
+      consumedFrom: 'free_daily',
+      code: [
+        'poc, vah, val = ta.rolling_vp(high, low, close, volume, 24, 20, 0.70)',
+        'long_entry = ta.crossover(close, vah)',
+        'short_entry = ta.crossunder(close, val)',
+        'plot("VAH", vah, color="#38BDF8")',
+        'plot("POC", poc, color="#F59E0B")',
+        'plot("VAL", val, color="#A855F7")',
+        'backtest(long_entry=long_entry, long_exit=short_entry, short_entry=short_entry, short_exit=long_entry, stop_loss_pct=1.2, take_profit_pct=2.4)',
+      ].join('\n'),
+    });
+    const forcedRes = await runLiveStrategyBuilderPipeline({
+      prompt: 'create volume profile strategy',
+      candles,
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      callCloudStrategyCoder: forcedCoderSpy,
+      forceCloudCoder: true,
+      stepDelayMs: 0,
+      onState: () => undefined,
+    });
+    expect(forcedCoderSpy).toHaveBeenCalledTimes(1);
+    expect(forcedRes.ok).toBe(true);
+    expect(forcedRes.notesBullets.join(' ')).toContain('Qwen 2.5 Coder 32B');
   });
 
   it('runs end-to-end: "create volume profile strategy" -> compiles Live Script Card -> zero-click plots POC/VAH/VAL & arrows -> auto-opens Bottom Equity Curve Tester -> switches to Trades -> removes cleanly', async () => {

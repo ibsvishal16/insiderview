@@ -14,7 +14,14 @@
  */
 
 import { backendClient } from '../services/backend-client';
-import type { CanonicalCandle, InstrumentTickerSnapshot } from '../types/market';
+import { computeAtasOrderflowTrio } from '../chart-engine/atas-orderflow-trio';
+import {
+  DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
+  type CanonicalCandle,
+  type FootprintCandle,
+  type InstrumentTickerSnapshot,
+  type OrderflowMarkersSettings,
+} from '../types/market';
 import { computeAiChartLevels } from './aiLiveContext';
 export {
   CLIENT_SECURITY_REFUSAL_REPLY,
@@ -77,6 +84,24 @@ export interface ClientMarketTapeSnapshot {
     val: number | null;
     stackedBuyImbalances?: number;
     stackedSellImbalances?: number;
+    activeHvnZones?: Array<{
+      side: 'BUY' | 'SELL';
+      price: number;
+      volume: number;
+      dominantPct: number;
+    }>;
+    untestedImbalanceLevels?: Array<{
+      side: 'BUY' | 'SELL';
+      price: number;
+      stackCount: number;
+      volume: number;
+    }>;
+    recentHeavyAbsorption?: Array<{
+      side: 'BUY_ABSORPTION' | 'SELL_ABSORPTION';
+      price: number;
+      volume: number;
+      onZoneConfluence: boolean;
+    }>;
   };
   timeAndSales?: {
     recentBuySweeps: number;
@@ -88,7 +113,8 @@ export interface ClientMarketTapeSnapshot {
 
 function round(v: number, digits = 4): number {
   if (!Number.isFinite(v)) return 0;
-  const p = 10 ** digits;
+  const effDigits = v !== 0 && Math.abs(v) < 0.01 ? Math.max(digits, 8) : digits;
+  const p = 10 ** effDigits;
   return Math.round(v * p) / p;
 }
 
@@ -153,11 +179,19 @@ export async function collectLiveMarketTapeSnapshot(params: {
   timeframe: string;
   candles: readonly CanonicalCandle[];
   tickerSnapshot?: InstrumentTickerSnapshot | null;
+  footprintMap?: ReadonlyMap<number, FootprintCandle> | null;
+  orderflowMarkersSettings?: Partial<OrderflowMarkersSettings> | null;
 }): Promise<ClientMarketTapeSnapshot> {
   const symbol = (params.symbol || 'CHART').trim().toUpperCase();
   const instrumentId = (params.instrumentId || symbol).trim();
   const timeframe = params.timeframe || '15m';
-  const candles = (Array.isArray(params.candles) ? params.candles : []).filter(
+  // Slice tail BEFORE filtering so 20k-bar charts never burn UI thread scanning ancient candles
+  const rawTail = Array.isArray(params.candles)
+    ? params.candles.length > 650
+      ? params.candles.slice(params.candles.length - 650)
+      : params.candles
+    : [];
+  const candles = rawTail.filter(
     (c) =>
       c &&
       Number.isFinite(c.open) &&
@@ -300,6 +334,52 @@ export async function collectLiveMarketTapeSnapshot(params: {
           ? 'BEARISH_FALLING'
           : 'FLAT';
 
+    const atasSlice = candles.length > 600 ? candles.slice(candles.length - 600) : candles;
+    const atasTrio = computeAtasOrderflowTrio({
+      candles: atasSlice,
+      footprintMap: params.footprintMap ?? null,
+      settings: {
+        ...DEFAULT_ORDERFLOW_MARKERS_SETTINGS,
+        ...(params.orderflowMarkersSettings ?? {}),
+        hvnProfileEnabled: true,
+        imbalanceLevelsEnabled: true,
+        heavyAbsorptionEnabled: true,
+      },
+    });
+    const refClose = lastBar.close;
+    const activeHvnZones = atasTrio.hvnZones
+      .filter((z) => !z.mitigated)
+      .slice()
+      .sort((a, b) => Math.abs(a.centerPrice - refClose) - Math.abs(b.centerPrice - refClose))
+      .slice(0, 3)
+      .map((z) => ({
+        side: z.dominantSide,
+        price: round(z.centerPrice, 5),
+        volume: round(z.totalVolume, 2),
+        dominantPct: z.dominantPct,
+      }));
+    const untestedImbalanceLevels = atasTrio.imbalanceLevels
+      .filter((lv) => !lv.mitigated)
+      .slice()
+      .sort((a, b) => Math.abs(a.price - refClose) - Math.abs(b.price - refClose))
+      .slice(0, 4)
+      .map((lv) => ({
+        side: lv.side,
+        price: round(lv.price, 5),
+        stackCount: lv.stackCount,
+        volume: round(lv.volume, 2),
+      }));
+    const recentCutoffBar = Math.max(0, atasSlice.length - 25);
+    const recentHeavyAbsorption = atasTrio.absorptionCircles
+      .filter((ab) => ab.barIndex >= recentCutoffBar)
+      .slice(-3)
+      .map((ab) => ({
+        side: ab.side,
+        price: round(ab.price, 5),
+        volume: round(ab.absorbedVolume, 2),
+        onZoneConfluence: ab.onZoneConfluence,
+      }));
+
     snapshot.orderflow = {
       lastBarBuyVol: round(lastFlow.buyVol, 2),
       lastBarSellVol: round(lastFlow.sellVol, 2),
@@ -308,6 +388,9 @@ export async function collectLiveMarketTapeSnapshot(params: {
       poc: totalHistVol > 0 ? binPrice(pocIdx) : null,
       vah: totalHistVol > 0 ? binPrice(hiIdx) : null,
       val: totalHistVol > 0 ? binPrice(loIdx) : null,
+      ...(activeHvnZones.length > 0 ? { activeHvnZones } : {}),
+      ...(untestedImbalanceLevels.length > 0 ? { untestedImbalanceLevels } : {}),
+      ...(recentHeavyAbsorption.length > 0 ? { recentHeavyAbsorption } : {}),
     };
   }
 

@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  BarChart3,
   CircleDot,
   Cloud,
   Plus,
@@ -61,6 +62,11 @@ export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({
     filteredSymbolsAll,
     filteredSymbols,
     filteredIndicatorTemplates,
+    filteredVpIndicators,
+    vpConfig,
+    setVpConfig,
+    activeTool,
+    setActiveTool,
     renderCloudSyncBody,
   } = ctx;
   return (
@@ -241,6 +247,56 @@ export const MobileWorkspaceModals: React.FC<{ ctx: MobileAppViewContext }> = ({
                       </span>
                     </button>
                   )}
+                  {filteredVpIndicators.map((vp) => {
+                    const isOn = vp.toggleKey ? Boolean(vpConfig[vp.toggleKey]) : activeTool === vp.drawingTool;
+                    return (
+                      <button
+                        key={vp.id}
+                        type="button"
+                        data-testid={`mobile-web-ind-opt-${vp.id}`}
+                        onClick={() => {
+                          if (vp.toggleKey) {
+                            const k = vp.toggleKey;
+                            setVpConfig((prev) => ({ ...prev, [k]: !prev[k] }));
+                          } else if (vp.drawingTool) {
+                            setActiveTool(vp.drawingTool);
+                            setIndicatorsModalOpen(false);
+                          }
+                        }}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          padding: '9px 12px',
+                          borderRadius: 8,
+                          border: `1px solid ${isOn ? P.accent : P.border}`,
+                          backgroundColor: isOn ? P.accentSoft : P.inputBg,
+                          color: P.textStrong,
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                          <BarChart3 size={14} color={vp.color} style={{ flexShrink: 0 }} />
+                          <div style={{ display: 'flex', flexDirection: 'column', minWidth: 0 }}>
+                            <span style={{ fontSize: 12.5, fontWeight: 600 }}>{vp.name}</span>
+                            <span style={{ fontSize: 10, color: P.muted }}>{vp.subtitle}</span>
+                          </div>
+                        </div>
+                        <span
+                          style={{
+                            fontSize: 10.5,
+                            fontWeight: 700,
+                            flexShrink: 0,
+                            color: isOn ? P.green : P.muted,
+                          }}
+                        >
+                          {vp.toggleKey ? (isOn ? 'ON ✓' : 'OFF') : 'Draw'}
+                        </span>
+                      </button>
+                    );
+                  })}
                   {filteredIndicatorTemplates.map((tpl) => (
                     <button
                       key={tpl.typeId}

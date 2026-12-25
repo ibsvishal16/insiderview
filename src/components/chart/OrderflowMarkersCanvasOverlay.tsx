@@ -14,8 +14,25 @@ import {
   computeChartDeltaDivergenceMarkers,
   type ChartDeltaDivergenceMarker,
 } from '../../utils/orderflowChartMarkers';
+import {
+  computeAtasOrderflowTrio,
+  type AtasOrderflowTrioResult,
+} from '../../chart-engine/atas-orderflow-trio';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { useAppStore } from '../../store/useAppStore';
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = String(hex || '').replace('#', '').trim();
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean.slice(0, 6);
+  if (full.length !== 6) return `rgba(59, 130, 246, ${alpha})`;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    return `rgba(59, 130, 246, ${alpha})`;
+  }
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
 
 export interface OrderflowMarkersCanvasHandle {
   requestDraw: () => void;
@@ -89,11 +106,29 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
   const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
   const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
   const isOrderflowSelected = selectedIndicatorId === '__overlay:orderflow_markers';
+  const isHvnSelected = selectedIndicatorId === '__overlay:hvn_profile';
+  const isImbalanceSelected = selectedIndicatorId === '__overlay:imbalance_levels';
+  const isHeavyAbsSelected = selectedIndicatorId === '__overlay:heavy_absorption';
 
   // Computation caches so pan/zoom & live ticks stay fast with zero O(20k) recompute
   const divCacheRef = useRef<{ key: string; markers: ChartDeltaDivergenceMarker[] }>({ key: '', markers: [] });
+  const atasTrioCacheRef = useRef<{ key: string; result: AtasOrderflowTrioResult }>({
+    key: '',
+    result: { hvnZones: [], imbalanceLevels: [], absorptionCircles: [] },
+  });
 
-  const anyActive = settings.divergenceMarkersEnabled;
+  const anyAtasTrioActive = Boolean(
+    settings.hvnProfileEnabled || settings.imbalanceLevelsEnabled || settings.heavyAbsorptionEnabled,
+  );
+  const anyAtasTrioVisible = Boolean(
+    (settings.hvnProfileEnabled && !settings.hvnProfileHidden) ||
+      (settings.imbalanceLevelsEnabled && !settings.imbalanceLevelsHidden) ||
+      (settings.heavyAbsorptionEnabled && !settings.heavyAbsorptionHidden),
+  );
+  const anyVisible = Boolean(
+    (settings.divergenceMarkersEnabled && !settings.divergenceMarkersHidden) || anyAtasTrioVisible,
+  );
+  const anyActive = Boolean(settings.divergenceMarkersEnabled || anyAtasTrioActive);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -120,16 +155,31 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    if (!anyActive || candles.length === 0) return;
+    if (!anyVisible || candles.length === 0) return;
 
     const isLight = appTheme === 'light';
+    const maxIdx = candles.length - 1;
     const firstCandle = candles[0];
-    const lastCandle = candles[candles.length - 1];
+    const lastCandle = candles[maxIdx];
     const visRange = controller.getSourceCandleVisibleRange?.() ?? null;
-    const visFrom = visRange ? Math.max(0, Math.floor(visRange.from) - 2) : 0;
-    const visTo = visRange ? Math.min(candles.length - 1, Math.ceil(visRange.to) + 2) : candles.length - 1;
-    const replayKey = isReplayActive ? String(replayMaxTimestampMs ?? 'r') : 'live';
-    const baseDataKey = `${instrument?.id ?? ''}:${candles.length}:${firstCandle.openTimeMs}:${lastCandle.openTimeMs}:${lastCandle.close}:${lastCandle.volume}:${replayKey}`;
+    if (visRange && (Math.floor(visRange.from) > maxIdx + 2 || Math.ceil(visRange.to) < -2)) {
+      return;
+    }
+    const visFrom = visRange
+      ? Math.max(0, Math.min(maxIdx, Math.floor(visRange.from) - 2))
+      : 0;
+    const visTo = visRange
+      ? Math.max(0, Math.min(maxIdx, Math.ceil(visRange.to) + 2))
+      : maxIdx;
+    if (visFrom > visTo) return;
+
+    const replayFpCutoffMs = isReplayActive
+      ? lastCandle.isComplete === false
+        ? lastCandle.openTimeMs - 1
+        : (replayMaxTimestampMs ?? lastCandle.openTimeMs)
+      : null;
+    const replayKey = isReplayActive ? `${replayMaxTimestampMs ?? 'r'}:${replayFpCutoffMs}` : 'live';
+    const baseDataKey = `${instrument?.id ?? ''}:${candles.length}:${firstCandle.openTimeMs}:${lastCandle.openTimeMs}:${lastCandle.high}:${lastCandle.low}:${lastCandle.close}:${lastCandle.volume}:${lastCandle.isComplete ? 1 : 0}:${replayKey}`;
     const minVisSec = Math.floor(candles[visFrom].openTimeMs / 1000);
     const maxVisSec = Math.floor(candles[visTo].openTimeMs / 1000);
 
@@ -141,7 +191,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
       ctx.clip();
     }
 
-    // Per-candle badge stacking maps so Speed, ABS, DIV, and SWP badges NEVER collide on the same bar
+    // Per-candle badge stacking maps so Absorption circles & DIV badges NEVER collide on the same bar
     const topSlotBySec = new Map<number, number>();
     const botSlotBySec = new Map<number, number>();
     const takeTopSlot = (sec: number): number => {
@@ -155,10 +205,299 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
       return slot;
     };
 
-    const fpMap = footprintCandlesMapRef?.current ?? null;
+    const rawFpMap = footprintCandlesMapRef?.current ?? null;
+    let fpMap: ReadonlyMap<number, FootprintCandle> | null = rawFpMap;
+    if (rawFpMap && replayFpCutoffMs !== null) {
+      const filtered = new Map<number, FootprintCandle>();
+      rawFpMap.forEach((fp, k) => {
+        if (fp && fp.candleOpenMs <= replayFpCutoffMs) filtered.set(k, fp);
+      });
+      fpMap = filtered;
+    }
     const fpSize = fpMap?.size ?? 0;
     const lastFp = fpMap && lastCandle ? fpMap.get(lastCandle.openTimeMs) : undefined;
     const fpVersionKey = `${fpSize}:${footprintVersion}:${lastFp?.updatedAtMs ?? 0}`;
+
+    // =========================================================================
+    // ATAS Orderflow Trio: 1. HVN Profile · 2. Imbalance Levels · 3. Heavy Absorption
+    // =========================================================================
+    if (anyAtasTrioVisible && candles.length >= 5) {
+      // Anchor window around viewport with 250-bar lookback so deep historical panning still renders Trio zones!
+      const isNearRightEdge = visTo >= candles.length - 60;
+      const winEnd = isNearRightEdge ? candles.length : Math.min(candles.length, visTo + 25);
+      const winStart = isNearRightEdge
+        ? Math.max(0, candles.length - 600)
+        : Math.max(0, Math.min(visFrom - 250, winEnd - 600));
+      const atasKey = `${baseDataKey}:atas:${winStart}:${winEnd}:${fpVersionKey}:${settings.hvnProfileEnabled}:${settings.hvnProfileHidden}:${settings.hvnMinRatio}:${settings.hvnExtendUntilMitigated}:${settings.hvnMaxZones}:${settings.imbalanceLevelsEnabled}:${settings.imbalanceLevelsHidden}:${settings.imbalanceMinRatio}:${settings.imbalanceMinStack}:${settings.imbalanceExtendUntilMitigated}:${settings.imbalanceMaxLevels}:${settings.heavyAbsorptionEnabled}:${settings.heavyAbsorptionHidden}:${settings.heavyAbsorptionMinRatio}`;
+      let trio = atasTrioCacheRef.current.result;
+      if (atasTrioCacheRef.current.key !== atasKey) {
+        const windowCandles = winStart > 0 || winEnd < candles.length ? candles.slice(winStart, winEnd) : candles;
+        trio = computeAtasOrderflowTrio({
+          candles: windowCandles,
+          footprintMap: fpMap,
+          maxFootprintOpenMs: replayFpCutoffMs,
+          settings: {
+            ...settings,
+            hvnProfileEnabled: settings.hvnProfileEnabled && !settings.hvnProfileHidden,
+            imbalanceLevelsEnabled: settings.imbalanceLevelsEnabled && !settings.imbalanceLevelsHidden,
+            heavyAbsorptionEnabled: settings.heavyAbsorptionEnabled && !settings.heavyAbsorptionHidden,
+          },
+        });
+        atasTrioCacheRef.current = { key: atasKey, result: trio };
+      }
+
+      const visSpanSec = Math.max(1, maxVisSec - minVisSec);
+      const visStartCoord = controller.timeToCoordinate(minVisSec);
+      const visEndCoord = controller.timeToCoordinate(maxVisSec);
+      const resolveTimeX = (sec: number): number | null => {
+        const direct = controller.timeToCoordinate(sec);
+        if (direct !== null && Number.isFinite(direct)) return direct;
+        if (sec <= minVisSec) return 0;
+        if (sec >= maxVisSec) return w;
+        if (visStartCoord !== null && visEndCoord !== null) {
+          const frac = (sec - minVisSec) / visSpanSec;
+          return visStartCoord + frac * (visEndCoord - visStartCoord);
+        }
+        return null;
+      };
+
+      // 1. HVN Profile — Horizontal High Volume Node Zone Bars with Clipped Opposing-Side Vol | % Split
+      if (settings.hvnProfileEnabled && !settings.hvnProfileHidden && trio.hvnZones.length > 0) {
+        ctx.save();
+        ctx.font = '700 9.5px ui-monospace, "JetBrains Mono", Consolas, monospace';
+        ctx.textBaseline = 'middle';
+        const buyFillAct = hexToRgba(settings.hvnBuyColor, isLight ? 0.24 : 0.34);
+        const buyFillMit = hexToRgba(settings.hvnBuyColor, isLight ? 0.13 : 0.18);
+        const sellFillAct = hexToRgba(settings.hvnSellColor, isLight ? 0.24 : 0.34);
+        const sellFillMit = hexToRgba(settings.hvnSellColor, isLight ? 0.13 : 0.18);
+        const buySplitAct = hexToRgba(settings.hvnSellColor, isLight ? 0.22 : 0.30);
+        const buySplitMit = hexToRgba(settings.hvnSellColor, 0.14);
+        const sellSplitAct = hexToRgba(settings.hvnBuyColor, isLight ? 0.22 : 0.30);
+        const sellSplitMit = hexToRgba(settings.hvnBuyColor, 0.14);
+        const buyStrokeAct = hexToRgba(settings.hvnBuyColor, 0.72);
+        const buyStrokeMit = hexToRgba(settings.hvnBuyColor, 0.35);
+        const sellStrokeAct = hexToRgba(settings.hvnSellColor, 0.72);
+        const sellStrokeMit = hexToRgba(settings.hvnSellColor, 0.35);
+        const labelColor = isLight ? '#0F172A' : '#F8FAFC';
+
+        for (let i = 0; i < trio.hvnZones.length; i += 1) {
+          const z = trio.hvnZones[i];
+          if (z.endTimeSec !== null && z.endTimeSec < minVisSec) continue;
+          if (z.startTimeSec > maxVisSec) continue;
+
+          const rawStartX = resolveTimeX(z.startTimeSec);
+          const rawEndX = z.endTimeSec !== null ? resolveTimeX(z.endTimeSec) : w;
+          if (rawStartX === null || rawEndX === null) continue;
+          // Cull fully off-screen zones BEFORE clamping (prevents phantom left-edge stubs!)
+          if (rawEndX <= 0 || rawStartX >= w) continue;
+
+          const x1 = Math.max(0, rawStartX);
+          const x2 = Math.min(w, z.mitigated ? Math.max(x1 + 2, rawEndX) : Math.max(x1 + 14, rawEndX));
+          if (x2 <= x1) continue;
+
+          const yTopRaw = controller.priceToCoordinate(z.priceHigh);
+          const yBotRaw = controller.priceToCoordinate(z.priceLow);
+          const yMidRaw = controller.priceToCoordinate(z.centerPrice);
+          if (yMidRaw === null) continue;
+
+          const rawH =
+            yTopRaw !== null && yBotRaw !== null ? Math.abs(yBotRaw - yTopRaw) : 14;
+          const barH = Math.max(12, Math.min(22, rawH));
+          const yTop = yMidRaw - barH * 0.5;
+          if (yTop + barH < -10 || yTop > h + 10) continue;
+
+          const barW = x2 - x1;
+          const isBuy = z.dominantSide === 'BUY';
+          const domFrac = Math.max(0.5, Math.min(1, z.dominantPct / 100));
+          const splitStartX = x1 + barW * domFrac;
+
+          // Clip inside rounded rect so opposing split segment never double-blends or bleeds past rounded corners
+          ctx.save();
+          ctx.beginPath();
+          drawRoundedRect(ctx, x1, yTop, barW, barH, 2.5);
+          if (typeof ctx.clip === 'function') {
+            ctx.clip();
+            const showSplit = barW > 42 && z.dominantPct < 99;
+            ctx.fillStyle = isBuy ? (z.mitigated ? buyFillMit : buyFillAct) : (z.mitigated ? sellFillMit : sellFillAct);
+            ctx.fillRect(x1, yTop, showSplit ? Math.max(1, splitStartX - x1) : barW, barH);
+            if (showSplit) {
+              ctx.fillStyle = isBuy ? (z.mitigated ? buySplitMit : buySplitAct) : (z.mitigated ? sellSplitMit : sellSplitAct);
+              ctx.fillRect(splitStartX, yTop, Math.max(1, x2 - splitStartX), barH);
+            }
+          } else {
+            ctx.fillStyle = isBuy ? (z.mitigated ? buyFillMit : buyFillAct) : (z.mitigated ? sellFillMit : sellFillAct);
+            ctx.fill();
+          }
+          ctx.restore();
+
+          ctx.strokeStyle = isBuy ? (z.mitigated ? buyStrokeMit : buyStrokeAct) : (z.mitigated ? sellStrokeMit : sellStrokeAct);
+          ctx.lineWidth = z.mitigated ? 0.8 : 1.1;
+          ctx.beginPath();
+          drawRoundedRect(ctx, x1, yTop, barW, barH, 2.5);
+          ctx.stroke();
+
+          // Volume | Dominant % inline label right-aligned inside zone
+          const labelW = ctx.measureText(z.label).width;
+          if (barW >= labelW + 10) {
+            ctx.textAlign = 'right';
+            ctx.fillStyle = labelColor;
+            ctx.fillText(z.label, x2 - 6, yMidRaw + 0.5);
+          }
+        }
+        ctx.restore();
+      }
+
+      // 2. Imbalance Levels — Unmitigated Stacked Imbalance Rays (e.g. 5x | 29, 8x | 27)
+      if (settings.imbalanceLevelsEnabled && !settings.imbalanceLevelsHidden && trio.imbalanceLevels.length > 0) {
+        ctx.save();
+        ctx.font = '700 8.5px ui-monospace, "JetBrains Mono", Consolas, monospace';
+        ctx.textBaseline = 'middle';
+        const imbBuyRibAct = hexToRgba(settings.imbalanceBuyColor, 0.24);
+        const imbBuyRibMit = hexToRgba(settings.imbalanceBuyColor, 0.11);
+        const imbSellRibAct = hexToRgba(settings.imbalanceSellColor, 0.24);
+        const imbSellRibMit = hexToRgba(settings.imbalanceSellColor, 0.11);
+        const imbBuyLineAct = hexToRgba(settings.imbalanceBuyColor, 0.92);
+        const imbBuyLineMit = hexToRgba(settings.imbalanceBuyColor, 0.50);
+        const imbSellLineAct = hexToRgba(settings.imbalanceSellColor, 0.92);
+        const imbSellLineMit = hexToRgba(settings.imbalanceSellColor, 0.50);
+        const imbBuyPillStrokeAct = hexToRgba(settings.imbalanceBuyColor, 0.80);
+        const imbBuyPillStrokeMit = hexToRgba(settings.imbalanceBuyColor, 0.42);
+        const imbSellPillStrokeAct = hexToRgba(settings.imbalanceSellColor, 0.80);
+        const imbSellPillStrokeMit = hexToRgba(settings.imbalanceSellColor, 0.42);
+        const pillBg = isLight ? 'rgba(255,255,255,0.95)' : 'rgba(10,14,22,0.88)';
+        const lightBuyText = '#047857';
+        const lightSellText = '#B91C1C';
+        const placedTags: Array<{ x: number; w: number; y: number }> = [];
+
+        for (let i = 0; i < trio.imbalanceLevels.length; i += 1) {
+          const lv = trio.imbalanceLevels[i];
+          if (lv.endTimeSec !== null && lv.endTimeSec < minVisSec) continue;
+          if (lv.startTimeSec > maxVisSec) continue;
+
+          const rawStartX = resolveTimeX(lv.startTimeSec);
+          const rawEndX = lv.endTimeSec !== null ? resolveTimeX(lv.endTimeSec) : w;
+          if (rawStartX === null || rawEndX === null) continue;
+          if (rawEndX <= 0 || rawStartX >= w) continue;
+
+          const x1 = Math.max(0, rawStartX);
+          const x2 = Math.min(w, lv.mitigated ? Math.max(x1 + 2, rawEndX) : Math.max(x1 + 12, rawEndX));
+          if (x2 <= x1) continue;
+
+          const y = controller.priceToCoordinate(lv.price);
+          if (y === null || y < -14 || y > h + 14) continue;
+
+          const isBuy = lv.side === 'BUY';
+          const ribbonH = lv.mitigated ? 3 : 5;
+
+          // Subtle translucent ribbon + crisp glowing ray core
+          ctx.fillStyle = isBuy ? (lv.mitigated ? imbBuyRibMit : imbBuyRibAct) : (lv.mitigated ? imbSellRibMit : imbSellRibAct);
+          ctx.fillRect(x1, y - ribbonH * 0.5, x2 - x1, ribbonH);
+
+          ctx.strokeStyle = isBuy ? (lv.mitigated ? imbBuyLineMit : imbBuyLineAct) : (lv.mitigated ? imbSellLineMit : imbSellLineAct);
+          ctx.lineWidth = lv.mitigated ? 1 : 1.5;
+          ctx.beginPath();
+          ctx.moveTo(x1, y);
+          ctx.lineTo(x2, y);
+          ctx.stroke();
+
+          // Compact ATAS stack tag (e.g. "5x | 29") anchored cleanly without overlapping nearby pills
+          const tagText = lv.label;
+          const tw = ctx.measureText(tagText).width;
+          const bw = tw + 8;
+          if (x1 > w - bw - 4 && x2 - x1 < bw) continue;
+          const tagX = Math.max(2, Math.min(w - bw - 4, x1 + Math.min(18, Math.max(0, (x2 - x1 - bw) * 0.25))));
+          let tagY = isBuy ? Math.min(h - 9, y + 9) : Math.max(9, y - 9);
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const overlaps = placedTags.some(
+              (pt) => Math.abs(pt.y - tagY) < 13 && tagX < pt.x + pt.w + 3 && tagX + bw + 3 > pt.x,
+            );
+            if (!overlaps) break;
+            tagY = isBuy ? Math.min(h - 9, tagY + 14) : Math.max(9, tagY - 14);
+          }
+          placedTags.push({ x: tagX, w: bw, y: tagY });
+
+          ctx.fillStyle = pillBg;
+          ctx.strokeStyle = isBuy
+            ? (lv.mitigated ? imbBuyPillStrokeMit : imbBuyPillStrokeAct)
+            : (lv.mitigated ? imbSellPillStrokeMit : imbSellPillStrokeAct);
+          ctx.lineWidth = 0.9;
+          ctx.beginPath();
+          drawRoundedRect(ctx, tagX, tagY - 6.5, bw, 13, 3);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.textAlign = 'center';
+          ctx.fillStyle = isLight
+            ? (isBuy ? lightBuyText : lightSellText)
+            : (isBuy ? settings.imbalanceBuyColor : settings.imbalanceSellColor);
+          ctx.fillText(tagText, tagX + bw * 0.5, tagY + 0.5);
+        }
+        ctx.restore();
+      }
+
+      // 3. Heavy Absorption — Glowing Wick-Anchored Absorption Circles (Red @ Lows / Green @ Highs)
+      if (settings.heavyAbsorptionEnabled && !settings.heavyAbsorptionHidden && trio.absorptionCircles.length > 0) {
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        const buyHaloConf = hexToRgba(settings.heavyAbsorptionBuyColor, 0.22);
+        const buyHaloBase = hexToRgba(settings.heavyAbsorptionBuyColor, 0.14);
+        const sellHaloConf = hexToRgba(settings.heavyAbsorptionSellColor, 0.22);
+        const sellHaloBase = hexToRgba(settings.heavyAbsorptionSellColor, 0.14);
+        const buyRing = hexToRgba(settings.heavyAbsorptionBuyColor, 0.55);
+        const sellRing = hexToRgba(settings.heavyAbsorptionSellColor, 0.55);
+        const buyFill = hexToRgba(settings.heavyAbsorptionBuyColor, isLight ? 0.82 : 0.48);
+        const sellFill = hexToRgba(settings.heavyAbsorptionSellColor, isLight ? 0.82 : 0.48);
+        const buyStroke = hexToRgba(settings.heavyAbsorptionBuyColor, 0.96);
+        const sellStroke = hexToRgba(settings.heavyAbsorptionSellColor, 0.96);
+
+        for (let i = 0; i < trio.absorptionCircles.length; i += 1) {
+          const ab = trio.absorptionCircles[i];
+          if (ab.timeSec < minVisSec || ab.timeSec > maxVisSec) continue;
+          const x = controller.timeToCoordinate(ab.timeSec);
+          const y = controller.priceToCoordinate(ab.price);
+          if (x === null || y === null || x < -28 || x > w + 28 || y < -28 || y > h + 28) continue;
+
+          const isBuyAbs = ab.side === 'BUY_ABSORPTION';
+          // Reserve vertical badge slot so DIV ↑/↓ badges never paint over Heavy Absorption circles!
+          if (isBuyAbs) takeBotSlot(ab.timeSec);
+          else takeTopSlot(ab.timeSec);
+
+          const baseRadius = Math.round(10.5 + ab.intensity * 7.5);
+          ctx.font = `800 ${baseRadius >= 15 ? 9.5 : 8.5}px ui-monospace, "JetBrains Mono", Consolas, monospace`;
+          const textW = ctx.measureText(ab.label).width;
+          const radius = Math.min(24, Math.max(baseRadius, Math.ceil(textW * 0.5 + 4)));
+
+          // Outer glow halo (stronger double ring when confluent with an active HVN or Imbalance zone!)
+          ctx.fillStyle = isBuyAbs ? (ab.onZoneConfluence ? buyHaloConf : buyHaloBase) : (ab.onZoneConfluence ? sellHaloConf : sellHaloBase);
+          ctx.beginPath();
+          ctx.arc(x, y, radius + (ab.onZoneConfluence ? 6.5 : 4), 0, Math.PI * 2);
+          ctx.fill();
+
+          if (ab.onZoneConfluence) {
+            ctx.strokeStyle = isBuyAbs ? buyRing : sellRing;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.arc(x, y, radius + 4.5, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+
+          // Main absorption circle + crisp luminous outline
+          ctx.fillStyle = isBuyAbs ? buyFill : sellFill;
+          ctx.strokeStyle = isBuyAbs ? buyStroke : sellStroke;
+          ctx.lineWidth = ab.onZoneConfluence ? 1.8 : 1.4;
+          ctx.beginPath();
+          ctx.arc(x, y, radius, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          // Bold absorbed contract/volume count centered inside circle
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillText(ab.label, x, y + 0.5);
+        }
+        ctx.restore();
+      }
+    }
 
     // =========================================================================
     // On-Chart Delta Divergence Markers (DIV ↑ / DIV ↓)
@@ -219,7 +558,8 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
 
     ctx.restore(); // End plot rect clip
   }, [
-    anyActive,
+    anyAtasTrioVisible,
+    anyVisible,
     appTheme,
     candles,
     controllerRef,
@@ -248,8 +588,8 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
   useImperativeHandle(ref, () => ({ requestDraw }), [requestDraw]);
 
   useEffect(() => {
-    draw();
-  }, [draw, svgTick]);
+    requestDraw();
+  }, [requestDraw, svgTick]);
 
   useEffect(() => {
     return () => {
@@ -274,6 +614,258 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
             pointerEvents: 'none',
           }}
         >
+          {settings.hvnProfileEnabled && (
+            <div
+              className={`chart-indicator-status-row${settings.hvnProfileHidden ? ' hidden' : ''}${isHvnSelected ? ' selected' : ''}`}
+              data-testid="indicator-status-hvn-profile"
+              aria-selected={isHvnSelected}
+              title="Click to select (press Delete to remove), Double-click for settings"
+              style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedIndicatorId('__overlay:hvn_profile');
+                setSelectedDrawingId(null);
+                setSelectedVolumeProfileId(null);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onOpenSettings?.();
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: settings.hvnBuyColor || '#3B82F6',
+                  flexShrink: 0,
+                  opacity: settings.hvnProfileHidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: settings.hvnProfileHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                }}
+              >
+                HVN Profile
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="hvn-profile-hide-btn"
+                  title={settings.hvnProfileHidden ? 'Show HVN Profile' : 'Hide HVN Profile'}
+                  aria-label={settings.hvnProfileHidden ? 'Show HVN Profile' : 'Hide HVN Profile'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateSettings?.({ hvnProfileHidden: !settings.hvnProfileHidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {settings.hvnProfileHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    title="HVN Profile Settings"
+                    aria-label="HVN Profile Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSettings();
+                    }}
+                  >
+                    <Settings size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="hvn-profile-remove-btn"
+                  title="Remove HVN Profile"
+                  aria-label="Remove HVN Profile"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isHvnSelected) setSelectedIndicatorId(null);
+                    onUpdateSettings?.({ hvnProfileEnabled: false, hvnProfileHidden: false });
+                  }}
+                >
+                  <SolidTrashIcon size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {settings.imbalanceLevelsEnabled && (
+            <div
+              className={`chart-indicator-status-row${settings.imbalanceLevelsHidden ? ' hidden' : ''}${isImbalanceSelected ? ' selected' : ''}`}
+              data-testid="indicator-status-imbalance-levels"
+              aria-selected={isImbalanceSelected}
+              title="Click to select (press Delete to remove), Double-click for settings"
+              style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedIndicatorId('__overlay:imbalance_levels');
+                setSelectedDrawingId(null);
+                setSelectedVolumeProfileId(null);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onOpenSettings?.();
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: settings.imbalanceSellColor || '#EF4444',
+                  flexShrink: 0,
+                  opacity: settings.imbalanceLevelsHidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: settings.imbalanceLevelsHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                }}
+              >
+                Imbalance Levels
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="imbalance-levels-hide-btn"
+                  title={settings.imbalanceLevelsHidden ? 'Show Imbalance Levels' : 'Hide Imbalance Levels'}
+                  aria-label={settings.imbalanceLevelsHidden ? 'Show Imbalance Levels' : 'Hide Imbalance Levels'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateSettings?.({ imbalanceLevelsHidden: !settings.imbalanceLevelsHidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {settings.imbalanceLevelsHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    title="Imbalance Levels Settings"
+                    aria-label="Imbalance Levels Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSettings();
+                    }}
+                  >
+                    <Settings size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="imbalance-levels-remove-btn"
+                  title="Remove Imbalance Levels"
+                  aria-label="Remove Imbalance Levels"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isImbalanceSelected) setSelectedIndicatorId(null);
+                    onUpdateSettings?.({ imbalanceLevelsEnabled: false, imbalanceLevelsHidden: false });
+                  }}
+                >
+                  <SolidTrashIcon size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {settings.heavyAbsorptionEnabled && (
+            <div
+              className={`chart-indicator-status-row${settings.heavyAbsorptionHidden ? ' hidden' : ''}${isHeavyAbsSelected ? ' selected' : ''}`}
+              data-testid="indicator-status-heavy-absorption"
+              aria-selected={isHeavyAbsSelected}
+              title="Click to select (press Delete to remove), Double-click for settings"
+              style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedIndicatorId('__overlay:heavy_absorption');
+                setSelectedDrawingId(null);
+                setSelectedVolumeProfileId(null);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onOpenSettings?.();
+              }}
+            >
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: '50%',
+                  backgroundColor: settings.heavyAbsorptionSellColor || '#10B981',
+                  flexShrink: 0,
+                  opacity: settings.heavyAbsorptionHidden ? 0.4 : 1,
+                }}
+              />
+              <span
+                style={{
+                  color: settings.heavyAbsorptionHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                  fontWeight: 600,
+                }}
+              >
+                Heavy Absorption
+              </span>
+              <div className="indicator-status-actions">
+                <button
+                  type="button"
+                  className="ind-action-btn"
+                  data-testid="heavy-absorption-hide-btn"
+                  title={settings.heavyAbsorptionHidden ? 'Show Heavy Absorption' : 'Hide Heavy Absorption'}
+                  aria-label={settings.heavyAbsorptionHidden ? 'Show Heavy Absorption' : 'Hide Heavy Absorption'}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onUpdateSettings?.({ heavyAbsorptionHidden: !settings.heavyAbsorptionHidden });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  {settings.heavyAbsorptionHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                </button>
+                {onOpenSettings && (
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    title="Heavy Absorption Settings"
+                    aria-label="Heavy Absorption Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSettings();
+                    }}
+                  >
+                    <Settings size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="ind-action-btn danger"
+                  data-testid="heavy-absorption-remove-btn"
+                  title="Remove Heavy Absorption"
+                  aria-label="Remove Heavy Absorption"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isHeavyAbsSelected) setSelectedIndicatorId(null);
+                    onUpdateSettings?.({ heavyAbsorptionEnabled: false, heavyAbsorptionHidden: false });
+                  }}
+                >
+                  <SolidTrashIcon size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+
           {settings.divergenceMarkersEnabled && (
             <div
               className={`chart-indicator-status-row${settings.divergenceMarkersHidden ? ' hidden' : ''}${isOrderflowSelected ? ' selected' : ''}`}
@@ -348,6 +940,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
                   aria-label="Remove Delta Divergence"
                   onClick={(e) => {
                     e.stopPropagation();
+                    if (isOrderflowSelected) setSelectedIndicatorId(null);
                     onUpdateSettings?.({
                       sweepMarkersEnabled: false,
                       divergenceMarkersEnabled: false,

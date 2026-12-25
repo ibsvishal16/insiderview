@@ -177,7 +177,10 @@ export const LeftDrawingBar: React.FC = () => {
     hasPythonOverlaysOrMarkers ||
     orderflowMarkersSettings.sweepMarkersEnabled ||
     orderflowMarkersSettings.divergenceMarkersEnabled ||
-    orderflowMarkersSettings.speedBurstEnabled;
+    orderflowMarkersSettings.speedBurstEnabled ||
+    orderflowMarkersSettings.hvnProfileEnabled ||
+    orderflowMarkersSettings.imbalanceLevelsEnabled ||
+    orderflowMarkersSettings.heavyAbsorptionEnabled;
 
   const hasDeletableItems =
     activeChartDrawings.length > 0 ||

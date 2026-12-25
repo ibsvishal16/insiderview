@@ -744,6 +744,49 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                       </div>
                     ) : (
                       <>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 4 }}>
+                          <button
+                            type="button"
+                            data-testid="mobile-active-indicators-clear-all"
+                            onClick={() => {
+                              indicators.forEach((ind) => handleDeleteIndicator(ind.id));
+                              setVpConfig({
+                                vrvp: false,
+                                svp: false,
+                                pvp: false,
+                                vdp: false,
+                                developingLevels: false,
+                                tpo: false,
+                                footprint: false,
+                                hvnProfile: false,
+                                imbalanceLevels: false,
+                                heavyAbsorption: false,
+                              });
+                              updateVolumeBubbleSettings({ enabled: false });
+                              updateChartSettings({
+                                showHtfCandles: false,
+                                eventsShowEconomic: false,
+                                showPeriodSeparators: false,
+                                showDayBreak: false,
+                                showWeekBreak: false,
+                                showMonthBreak: false,
+                              });
+                              triggerMobileHaptic('medium', hapticsEnabled);
+                            }}
+                            style={{
+                              border: `1px solid ${P.borderStrong}`,
+                              backgroundColor: 'rgba(239, 68, 68, 0.12)',
+                              color: '#F87171',
+                              borderRadius: 6,
+                              padding: '4px 9px',
+                              fontSize: 11,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Clear All
+                          </button>
+                        </div>
                         {volumeBubbleSettings.enabled && !volumeBubbleSettings.hidden && (
                           <div
                             style={{
@@ -872,13 +915,15 @@ export const MobileBottomNavigationAndSheets: React.FC<{ ctx: MobileAppViewConte
                             </span>
                             <button
                               type="button"
+                              aria-label={`Remove ${vp.name}`}
                               onClick={() => {
                                 if (vp.toggleKey) {
                                   const k = vp.toggleKey;
                                   setVpConfig((prev) => ({ ...prev, [k]: false }));
+                                  triggerMobileHaptic('light', hapticsEnabled);
                                 }
                               }}
-                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 3 }}
+                              style={{ background: 'transparent', border: 'none', color: '#F87171', cursor: 'pointer', padding: 6 }}
                             >
                               <Trash2 size={14} />
                             </button>

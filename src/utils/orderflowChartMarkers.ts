@@ -68,7 +68,11 @@ function clampFinite(val: unknown, fallback: number, min: number, max: number): 
 }
 
 function safeColor(val: unknown, fallback: string): string {
-  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : fallback;
+  if (typeof val !== 'string') return fallback;
+  const trimmed = val.trim();
+  if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) return trimmed;
+  if (/^rgba?\(\s*[\d.,\s%]+\)$/i.test(trimmed)) return trimmed;
+  return fallback;
 }
 
 /**
@@ -116,6 +120,36 @@ export function sanitizeOrderflowMarkersSettings(
     speedBurstMinRatio: Math.round(clampFinite(r.speedBurstMinRatio, d.speedBurstMinRatio, 1.3, 6) * 10) / 10,
     depthHeatmapSpoofEnabled:
       typeof r.depthHeatmapSpoofEnabled === 'boolean' ? r.depthHeatmapSpoofEnabled : d.depthHeatmapSpoofEnabled,
+
+    hvnProfileEnabled: typeof r.hvnProfileEnabled === 'boolean' ? r.hvnProfileEnabled : d.hvnProfileEnabled,
+    hvnProfileHidden: typeof r.hvnProfileHidden === 'boolean' ? r.hvnProfileHidden : false,
+    hvnMinRatio: Math.round(clampFinite(r.hvnMinRatio, d.hvnMinRatio, 1.1, 4.5) * 10) / 10,
+    hvnExtendUntilMitigated:
+      typeof r.hvnExtendUntilMitigated === 'boolean' ? r.hvnExtendUntilMitigated : d.hvnExtendUntilMitigated,
+    hvnMaxZones: Math.round(clampFinite(r.hvnMaxZones, d.hvnMaxZones, 3, 28)),
+    hvnBuyColor: safeColor(r.hvnBuyColor, d.hvnBuyColor),
+    hvnSellColor: safeColor(r.hvnSellColor, d.hvnSellColor),
+
+    imbalanceLevelsEnabled:
+      typeof r.imbalanceLevelsEnabled === 'boolean' ? r.imbalanceLevelsEnabled : d.imbalanceLevelsEnabled,
+    imbalanceLevelsHidden: typeof r.imbalanceLevelsHidden === 'boolean' ? r.imbalanceLevelsHidden : false,
+    imbalanceMinRatio: Math.round(clampFinite(r.imbalanceMinRatio, d.imbalanceMinRatio, 1.8, 8.0) * 10) / 10,
+    imbalanceMinStack: Math.round(clampFinite(r.imbalanceMinStack, d.imbalanceMinStack, 2, 8)),
+    imbalanceExtendUntilMitigated:
+      typeof r.imbalanceExtendUntilMitigated === 'boolean'
+        ? r.imbalanceExtendUntilMitigated
+        : d.imbalanceExtendUntilMitigated,
+    imbalanceMaxLevels: Math.round(clampFinite(r.imbalanceMaxLevels, d.imbalanceMaxLevels, 4, 30)),
+    imbalanceBuyColor: safeColor(r.imbalanceBuyColor, d.imbalanceBuyColor),
+    imbalanceSellColor: safeColor(r.imbalanceSellColor, d.imbalanceSellColor),
+
+    heavyAbsorptionEnabled:
+      typeof r.heavyAbsorptionEnabled === 'boolean' ? r.heavyAbsorptionEnabled : d.heavyAbsorptionEnabled,
+    heavyAbsorptionHidden: typeof r.heavyAbsorptionHidden === 'boolean' ? r.heavyAbsorptionHidden : false,
+    heavyAbsorptionMinRatio:
+      Math.round(clampFinite(r.heavyAbsorptionMinRatio, d.heavyAbsorptionMinRatio, 1.2, 5.0) * 10) / 10,
+    heavyAbsorptionBuyColor: safeColor(r.heavyAbsorptionBuyColor, d.heavyAbsorptionBuyColor),
+    heavyAbsorptionSellColor: safeColor(r.heavyAbsorptionSellColor, d.heavyAbsorptionSellColor),
   };
 }
 
