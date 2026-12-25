@@ -1595,10 +1595,10 @@ export const AiAssistantModal: React.FC<{
     setSending(true);
 
     try {
-      // Isolated Market-Tape-Only Cloudflare Workers AI path (Free Mode + Tape AI Fast/Deep selected, live tape prompts only, zero DB/PII)
+      // Isolated Market-Tape-Only Cloudflare Workers AI path (Free Mode + Cloud AI selected, live tape prompts only, zero DB/PII)
       if (
         mode === 'normal' &&
-        (freeModel === 'tape-ai' || freeModel === 'tape-ai-deep') &&
+        freeModel !== 'offline-guide' &&
         !visionAttachment &&
         isMarketTapeAiPrompt(trimmed)
       ) {
@@ -1642,11 +1642,11 @@ export const AiAssistantModal: React.FC<{
                 ? 'Security Firewall'
                 : tapeRes.consumedFrom === 'paid_credit'
                   ? isDeepModel
-                    ? 'Tape AI 70B · Credit'
-                    : 'Tape AI · Credit'
+                    ? 'Qwen Coder 70B · Credit'
+                    : 'Qwen Coder 8B · Credit'
                   : isDeepModel
-                    ? 'Tape AI 70B · Free'
-                    : 'Tape AI · Free',
+                    ? 'Qwen Coder 70B · Free'
+                    : 'Qwen Coder 8B · Free',
               text: tapeRes.reply!,
               followUps: tapeRes.blockedBySecurity
                 ? [`Analyze live tape on ${snap.selectedSymbol}`, 'Big Trade Bubbles kaise kaam karte hain?']
@@ -3684,7 +3684,7 @@ export const AiAssistantModal: React.FC<{
                       color: isLight ? '#0F172A' : '#F8FAFC',
                     }}
                   >
-                    {tapeAiAvailable ? 'Tape AI · 8B Fast' : 'Tape AI · Auto'}
+                    Qwen Coder 8B
                   </option>
                   <option
                     value="tape-ai-deep"
@@ -3693,7 +3693,7 @@ export const AiAssistantModal: React.FC<{
                       color: isLight ? '#0F172A' : '#F8FAFC',
                     }}
                   >
-                    Tape AI · 70B Deep
+                    Qwen Coder 70B
                   </option>
                   <option
                     value="offline-guide"

@@ -39,8 +39,8 @@ android {
         applicationId "com.insiderview.mobile"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 62
-        versionName "0.2.0-beta.56"
+        versionCode 63
+        versionName "0.2.0-beta.57"
         buildConfigField "String", "EXPECTED_RELEASE_SIGNING_CERT_SHA256", "\"${expectedReleaseCertSha256}\""
         resourceConfigurations += ["en"]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
