@@ -410,9 +410,17 @@ export const useAppStore = create<AppState>((set, get) => {
   isPaperBuySellWidgetOpen: initialPaperBuySellWidgetOpen,
   isHistoricalTradeLevelsVisible: initialHistoricalTradeLevelsVisible,
   paperDefaultQty: initialUiSnapshot?.paperDefaultQty ?? 0.1,
-  isPaperBottomPanelOpen: initialUiSnapshot?.isPaperBottomPanelOpen ?? false,
-  bottomTradingMode: initialUiSnapshot?.bottomTradingMode ?? 'paper',
+  isPaperBottomPanelOpen:
+    initialUiSnapshot?.bottomTradingMode === 'strategy_tester'
+      ? false
+      : (initialUiSnapshot?.isPaperBottomPanelOpen ?? false),
+  bottomTradingMode:
+    initialUiSnapshot?.bottomTradingMode === 'strategy_tester'
+      ? 'paper'
+      : (initialUiSnapshot?.bottomTradingMode ?? 'paper'),
   paperBottomPanelHeight: initialUiSnapshot?.paperBottomPanelHeight ?? 250,
+  activeStrategyTester: null,
+  strategyTesterSubTab: 'overview',
   smartDomAtmConfig: (() => {
     try {
       const raw = typeof window !== 'undefined' ? window.localStorage.getItem('insiderview_smartdom_atm_v1') : null;

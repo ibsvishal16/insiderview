@@ -73,7 +73,7 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(panel.getAttribute('data-dock-side')).toBe('right');
     expect(screen.getByTestId('ai-assistant-resizer')).toBeInTheDocument();
     expect(screen.getByTestId('ai-welcome-hero')).toHaveTextContent(
-      'Hi trader, the charts are always waiting. How can I help?',
+      'Ask anything about SOLUSDT',
     );
 
     // Close panel
@@ -194,34 +194,31 @@ describe('AiAssistantModal — Dual-Mode Gemini AI Assistant', () => {
     expect(useAppStore.getState().isAiAssistantOpen).toBe(true);
   });
 
-  it('copies prompt and opens Gemini Web when Open Gemini Web is clicked', async () => {
+  it('removes Open Gemini Web and hides Gemini API settings & models completely when switched back to Free mode', async () => {
     vi.spyOn(backendClient, 'fetchAiConfig').mockResolvedValue({
       hasApiKey: false,
       maskedKey: '',
       model: 'gemini-2.5-flash',
       defaultMode: 'normal',
+      supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro'],
     });
-    const writeTextMock = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: writeTextMock },
-      configurable: true,
-    });
-    const openSpy = vi.spyOn(window, 'open').mockImplementation(() => null);
 
     useAppStore.getState().setAiAssistantOpen(true);
     render(<AiAssistantModal />);
 
-    fireEvent.change(screen.getByTestId('ai-chat-input'), {
-      target: { value: 'EMA crossover strategy banao' },
-    });
-    fireEvent.click(screen.getByTestId('ai-open-web-btn'));
+    // Open Gemini Web button is removed
+    expect(screen.queryByTestId('ai-open-web-btn')).not.toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(writeTextMock).toHaveBeenCalledTimes(1);
-    });
-    expect(writeTextMock.mock.calls[0][0]).toContain('Symbol=SOLUSDT');
-    expect(openSpy).toHaveBeenCalledWith('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
-    expect(await screen.findByTestId('ai-toast-banner')).toHaveTextContent('Prompt copied! Paste into Gemini Web.');
+    // Switching to API shows Gemini API settings drawer & Gemini models
+    fireEvent.click(screen.getByTestId('ai-mode-api-btn'));
+    expect(await screen.findByTestId('ai-settings-drawer')).toBeInTheDocument();
+    expect((screen.getByTestId('ai-composer-model-select') as HTMLSelectElement).value).toBe('gemini-2.5-flash');
+
+    // Switching back to Free immediately hides Gemini API settings drawer & shows Free Tape AI models only
+    fireEvent.click(screen.getByTestId('ai-mode-normal-btn'));
+    expect(screen.queryByTestId('ai-settings-drawer')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('ai-settings-toggle-btn')).not.toBeInTheDocument();
+    expect((screen.getByTestId('ai-composer-model-select') as HTMLSelectElement).value).toBe('tape-ai');
   });
 
   it('answers ETH/RTH, Compare, Color Linking, SMC, MTF, Position Sizer & Telegram Alerts for FREE in Normal Mode', async () => {

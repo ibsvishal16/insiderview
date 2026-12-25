@@ -154,6 +154,19 @@ import {
   type CoinDcxMarginMode,
   type CoinDcxMarketType,
 } from './coindcxTrading';
+import {
+  MAX_AI_MESSAGE_CHARS,
+  SECURITY_REFUSAL_REPLY,
+  consumeAiQuotaOrCredit,
+  getAiQuotaStatus,
+  inspectSecurityFirewall,
+  inspectTapeSnapshotSecurity,
+  pruneExpiredAiQuotaRows,
+  refundAiQuotaOrCredit,
+  resolveDailyFreeAiLimit,
+  runIsolatedTapeAi,
+  sanitizeMarketTapeSnapshot,
+} from './tapeAiAnalyst';
 import type {
   SyncEntityRecord,
   SyncEntityType,
@@ -238,7 +251,7 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
   }
   if (!request.body) {
     const t = await request.text();
-    return t.length <= maxBytes ? t : null;
+    return new TextEncoder().encode(t).byteLength <= maxBytes ? t : null;
   }
   const reader = request.body.getReader();
   const decoder = new TextDecoder();
@@ -2938,6 +2951,256 @@ export async function handleWorkerRequest(
     return jsonResponse({ ok: true, ...result, retentionDays: TICK_ARCHIVE_RETENTION_DAYS }, 200, cors);
   }
 
+  // =========================================================================
+  // Isolated Market-Tape-Only Cloudflare Workers AI + 5-Layer Security Guard
+  // =========================================================================
+  if (pathname === '/api/ai/quota' && request.method === 'GET') {
+    const hasBearer = Boolean(extractBearerToken(request));
+    const claims = await authenticateRequest(request, env);
+    if (hasBearer && !claims) {
+      return jsonResponse(
+        { ok: false, code: 'AUTH_TOKEN_INVALID', error: 'Session expired. Please sign in again.' },
+        401,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const ipHash = await getHashedClientIp(request);
+    const subjectKey = claims ? `user:${claims.sub}` : `ip:${ipHash}`;
+    const quotaRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `ai:quota:${subjectKey}`,
+      maxAttempts: 60,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!quotaRl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many quota checks. Please wait a moment.' },
+        429,
+        cors,
+        { 'Retry-After': String(quotaRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+    const dailyLimit = resolveDailyFreeAiLimit(env.AI_DAILY_FREE_LIMIT);
+    const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+    return jsonResponse(
+      { ok: true, aiAvailable: Boolean(env.AI), quota },
+      200,
+      cors,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
+  if (pathname === '/api/ai/tape' && request.method === 'POST') {
+    const hasBearer = Boolean(extractBearerToken(request));
+    const claims = await authenticateRequest(request, env);
+    if (hasBearer && !claims) {
+      return jsonResponse(
+        { ok: false, code: 'AUTH_TOKEN_INVALID', error: 'Session expired. Please sign in again.' },
+        401,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const ipHash = await getHashedClientIp(request);
+    const subjectKey = claims ? `user:${claims.sub}` : `ip:${ipHash}`;
+    const dailyLimit = resolveDailyFreeAiLimit(env.AI_DAILY_FREE_LIMIT);
+
+    // Burst rate limit protection against automated spam
+    const burstRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `ai:tape:burst:${subjectKey}`,
+      maxAttempts: 12,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!burstRl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many AI requests. Please wait a few seconds.' },
+        429,
+        cors,
+        { 'Retry-After': String(burstRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    // Bounded body read (24 KB max) prevents oversized payload memory DoS
+    const rawBodyText = await readBoundedText(request, 24 * 1024);
+    if (rawBodyText === null) {
+      return jsonResponse({ ok: false, error: 'Payload too large (max 24 KB).' }, 413, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    type TapeReqBody = {
+      message?: string;
+      history?: Array<{ role: 'user' | 'assistant'; text: string }>;
+      tapeSnapshot?: unknown;
+    };
+    let body: TapeReqBody | null = null;
+    try {
+      body = JSON.parse(rawBodyText) as TapeReqBody;
+    } catch {
+      return jsonResponse({ ok: false, error: 'Invalid JSON body.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    const rawMessage = typeof body?.message === 'string' ? body.message.trim() : '';
+    if (!rawMessage) {
+      return jsonResponse({ ok: false, error: 'Missing message field.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    const safeMessage = rawMessage.slice(0, MAX_AI_MESSAGE_CHARS);
+
+    // Layer 2: Pre-LLM Deterministic Security Firewall (checks current message, history turns,
+    // cross-turn split strings, AND all raw tapeSnapshot text fields; 0 AI neurons & 0 quota consumed!)
+    const recentHistoryTexts = Array.isArray(body?.history)
+      ? body.history
+          .slice(-4)
+          .map((h) => (h && typeof h.text === 'string' ? h.text : ''))
+          .filter(Boolean)
+      : [];
+    const fw = inspectSecurityFirewall(safeMessage);
+    const historyAttack = !fw.blocked
+      ? recentHistoryTexts.map((t) => inspectSecurityFirewall(t)).find((r) => r.blocked)
+      : undefined;
+    const crossTurnAttack =
+      !fw.blocked && !historyAttack?.blocked && recentHistoryTexts.length > 0
+        ? inspectSecurityFirewall(`${recentHistoryTexts.join(' ')} ${safeMessage}`)
+        : undefined;
+    const tapeAttack =
+      !fw.blocked && !historyAttack?.blocked && !crossTurnAttack?.blocked
+        ? inspectTapeSnapshotSecurity(body?.tapeSnapshot)
+        : undefined;
+    const effectiveFw = fw.blocked
+      ? fw
+      : historyAttack?.blocked
+        ? historyAttack
+        : crossTurnAttack?.blocked
+          ? crossTurnAttack
+          : tapeAttack;
+    if (effectiveFw?.blocked) {
+      const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: true,
+          blockedBySecurity: true,
+          securityCategory: effectiveFw.category,
+          reply: effectiveFw.refusalText || SECURITY_REFUSAL_REPLY,
+          quota,
+        },
+        200,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    if (!env.AI) {
+      const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: false,
+          aiUnavailable: true,
+          error: 'Cloudflare Workers AI binding is not configured on this edge node yet.',
+          quota,
+        },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    // Layer 5: Tamper-Proof Server-Side Daily Free Quota + Paid Wallet Credits Check
+    const budget = await consumeAiQuotaOrCredit(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+    if (budget.storageError) {
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'AI quota service temporarily unavailable. Please try again.',
+          quota: budget.quota,
+        },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    if (!budget.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          quotaExceeded: true,
+          error: `Daily free limit (${budget.quota.dailyLimit}/day) reached. Buy AI Credits or connect your Gemini API Key to continue.`,
+          quota: budget.quota,
+        },
+        402,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    // Layer 1 + 3 + 4: Strictly Isolated Workers AI (ONLY sanitized 6-channel Market Tape JSON)
+    let aiRes: { ok: boolean; reply: string; modelUsed: string; redacted: boolean; error?: string };
+    try {
+      const sanitizedTape = sanitizeMarketTapeSnapshot(body?.tapeSnapshot);
+      aiRes = await runIsolatedTapeAi({
+        ai: env.AI,
+        message: safeMessage,
+        history: Array.isArray(body?.history) ? body.history : undefined,
+        tapeSnapshot: sanitizedTape,
+      });
+    } catch (err) {
+      aiRes = {
+        ok: false,
+        reply: '',
+        modelUsed: 'workers-ai',
+        redacted: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (!aiRes.ok) {
+      console.error(
+        JSON.stringify({
+          event: 'tape_ai_upstream_failed',
+          model: aiRes.modelUsed,
+          reason: aiRes.error || 'unknown',
+        }),
+      );
+      // Automatically refund reserved free message / paid credit on upstream Workers AI failure
+      await refundAiQuotaOrCredit(
+        env.DB,
+        subjectKey,
+        claims?.sub ?? null,
+        budget.consumedFrom,
+        budget.quota.dayUtc,
+      );
+      const refundedQuota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'Market Tape AI is temporarily unavailable. Please try again.',
+          quota: refundedQuota,
+        },
+        502,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        reply: aiRes.reply,
+        modelUsed: aiRes.modelUsed,
+        consumedFrom: budget.consumedFrom,
+        redacted: aiRes.redacted,
+        quota: budget.quota,
+      },
+      200,
+      cors,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
   return jsonResponse({ ok: false, error: `Route not found: ${pathname}` }, 404, cors);
 }
 
@@ -3078,6 +3341,7 @@ export default {
         pruneExpiredAuthArtifacts(env.DB),
         pruneExpiredTelemetryEvents(env.DB),
         pruneSecurityTables(env),
+        pruneExpiredAiQuotaRows(env.DB),
         ensureCentralFyersTokenFresh(env),
         evaluateBackgroundAlertsAndPush(env),
       );

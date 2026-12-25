@@ -1,3 +1,5 @@
+import { checkClientSecurityGuardrail } from './aiSecurityGuard';
+
 export interface OfflineAiChartContext {
   symbol?: string;
   timeframe?: string;
@@ -16,6 +18,7 @@ export interface OfflineAiReply {
   suggestedCode: string | null;
   suggestedMode: 'indicator' | 'backtest';
   followUps: string[];
+  requiresApiKey?: boolean;
 }
 
 interface KnowledgeTopic {
@@ -86,6 +89,57 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
     answer:
       'Yeh raha **Supertrend (10, 3) Trend-Following Strategy** Python template.',
     followUps: ['How to use MTF Indicators?', 'How to set Supertrend Flip alert?'],
+  },
+  {
+    id: 'quant_2_0',
+    title: 'Quant 2.0 Backtest Loop, Prop Firms & Monte Carlo',
+    phrases: [
+      'quant agent',
+      'quant 2',
+      'backtest loop',
+      'prop firm',
+      'prop firms',
+      'monte carlo',
+      'stress test',
+      'stress-test',
+      'never seen',
+      'unseen data',
+      'auto alert',
+    ],
+    keywords: ['quant', 'gauntlet', 'montecarlo', 'ftmo', 'the5ers', 'fundingpips', 'unseen', 'oos'],
+    answer:
+      '### Quant 2.0 (Backtest Loop · Free Local Engine)\n\n' +
+      '1. **Pre-Loop 3-Step Wizard (`Configure Plan`):** Direction (`Long & Short` / `Long Only` / `Short Only`), interactive draggable **`70% Backtested` / `30% Never seen`** Unseen OOS split, aur custom Criteria Gates (`PF`, `DD`, `Win %`, `Sharpe`, `Recovery`) set karein.\n' +
+      '2. **4-Pillar Gauntlet:** Har strategy attempt `Runs` → `Gate 2` → `Gate 3` → `Never seen` pillars se guzarta hai aur real-time `Attempts`, `Failed`, `Passed` track karta hai.\n' +
+      '3. **Institutional Report & Prop Firms:** **`Open report`** mein `Performance`, `Trades Analysis`, `Trades Log`, aur **`Prop Firms`** (FTMO, The5ers, FundingPips, FundedNext, Topstep, Apex) + **2,000-Run Monte Carlo Stress-Test** aur `0.25x–2x` Position Size Optimizer milta hai.\n' +
+      '4. **1-Click Actions:** **`Add to chart`** se winning strategy lines + Buy/Sell markers live chart par plot ho jaate hain, aur **`Auto-Alert`** se In-app + Telegram alert lag jaata hai.',
+    followUps: [
+      'create a strategy above 70% winrate',
+      'Big Trade Bubbles kaise kaam karte hain?',
+      'COT Report & Institutional Bias kaise dekhein?',
+    ],
+  },
+  {
+    id: 'indicator_controls_shortcuts',
+    title: 'Indicator Select, Delete Key & Legend Collapse',
+    phrases: [
+      'delete indicator',
+      'remove indicator',
+      'collapse indicator',
+      'hide indicator',
+      'indicator legend',
+    ],
+    keywords: ['collapse', 'trash', 'legend', 'strikethrough', 'backspace'],
+    answer:
+      '### Indicator Management & Legend Controls\n\n' +
+      '• **Click-to-Select + `Delete`/`Backspace`:** Kisi bhi indicator pill, sub-pane (`RSI`, `MACD`, `Volume`, `COT`), ya overlay (`SVP`, `PVP`, `Big Trade Bubbles`, `Python Strategy`) par click karein aur keyboard se **`Delete`** ya **`Backspace`** press karke turant hata dein.\n' +
+      '• **Legend Collapse (`⌃` / `⌄`):** Top-left indicator stack ke neeche compact chevron button se saare indicator names collapse kar sakte hain (chart space maximize hota hai, active indicators intact rehte hain).\n' +
+      '• **Clean Hide (`👁`):** Hide karne par indicator ka naam clean muted rehta hai (koi strikethrough cut line nahi aati).',
+    followUps: [
+      'Indicator Templates kaise save karein?',
+      'Quant Agent & Backtest Loop kaise use karein?',
+      'Show all features',
+    ],
   },
   {
     id: 'big_trade_bubbles',
@@ -407,7 +461,14 @@ const OFFLINE_TOPICS: readonly KnowledgeTopic[] = [
   {
     id: 'volume_delta_profile_vwap',
     title: 'Volume Profile (VRVP/FRVP/AVP/SVP/PVP), Delta Profile & VWAP',
-    phrases: ['volume profile', 'delta profile', 'anchored vwap', 'market profile'],
+    phrases: [
+      'volume profile',
+      'delta profile',
+      'anchored vwap',
+      'market profile',
+      'profile levels',
+      'explain the profile',
+    ],
     keywords: ['vrvp', 'frvp', 'avp', 'svp', 'tpo', 'vdp', 'cvd', 'vwap', 'avwap', 'poc', 'vah', 'val'],
     answer:
       '**Volume Profile, Delta Profile & VWAP (`Indicators` Left Sidebar):**\n' +
@@ -504,6 +565,121 @@ function levenshteinWithin1(a: string, b: string): boolean {
   return diffs <= 1;
 }
 
+/**
+ * Converts the raw machine telemetry string (`liveSnapshotText`) into a super clean,
+ * beginner-friendly human summary.
+ */
+function parseSimpleChartTelemetry(raw: string): {
+  price: string | null;
+  change: string | null;
+  biasWord: 'Bullish' | 'Bearish' | 'Sideways';
+  biasExplain: string;
+  swingHigh: string | null;
+  swingLow: string | null;
+  vwap: string | null;
+  vwapDist: string | null;
+  ema9: string | null;
+  ema21: string | null;
+  rsiVal: number | null;
+  rsiText: string;
+  atr: string | null;
+} {
+  const price = /Last:\s*([^\s(]+)/i.exec(raw)?.[1] ?? null;
+  const change = /Window Chg:\s*([^)]+)\)/i.exec(raw)?.[1] ?? null;
+  const swingHigh = /Swing High=([^,\s]+)/i.exec(raw)?.[1] ?? null;
+  const swingLow = /Swing Low=([^,\s]+)/i.exec(raw)?.[1] ?? null;
+  const vwap = /VWAP=([^\s(,]+)/i.exec(raw)?.[1] ?? null;
+  const vwapDist = /\(([-+]?[\d.]+%)\s*from VWAP\)/i.exec(raw)?.[1] ?? null;
+  const ema9Raw = /EMA9=([^,\s]+)/i.exec(raw)?.[1] ?? null;
+  const ema21Raw = /EMA21=([^,\s]+)/i.exec(raw)?.[1] ?? null;
+  const ema9 = ema9Raw && ema9Raw !== 'n/a' ? ema9Raw : null;
+  const ema21 = ema21Raw && ema21Raw !== 'n/a' ? ema21Raw : null;
+  const rsiRaw = /RSI\(14\)=([^,\s]+)/i.exec(raw)?.[1] ?? null;
+  const rsiNum = rsiRaw && rsiRaw !== 'n/a' ? Number(rsiRaw) : NaN;
+  const rsiVal = Number.isFinite(rsiNum) ? rsiNum : null;
+  const atrRaw = /ATR\(14\)=([^\s,\n]+)/i.exec(raw)?.[1] ?? null;
+  const atr = atrRaw && atrRaw !== 'n/a' ? atrRaw : null;
+
+  const isBull = /Trend Bias:\s*(?:SHORT-TERM\s+)?BULLISH/i.test(raw);
+  const isBear = /Trend Bias:\s*(?:SHORT-TERM\s+)?BEARISH/i.test(raw);
+  const biasWord: 'Bullish' | 'Bearish' | 'Sideways' = isBull
+    ? 'Bullish'
+    : isBear
+      ? 'Bearish'
+      : 'Sideways';
+
+  let biasExplain = 'Price is moving in a range — wait for a clear breakout.';
+  if (biasWord === 'Bullish') {
+    biasExplain =
+      ema9 && ema21
+        ? `Buyers in control (price is above EMA 9 \`${ema9}\` & EMA 21 \`${ema21}\`).`
+        : 'Buyers are currently stronger on recent candles.';
+  } else if (biasWord === 'Bearish') {
+    biasExplain =
+      ema9 && ema21
+        ? `Sellers in control (price is below EMA 9 \`${ema9}\` & EMA 21 \`${ema21}\`).`
+        : 'Sellers are currently stronger on recent candles.';
+  }
+
+  let rsiText = 'Normal momentum';
+  if (rsiVal !== null) {
+    if (rsiVal >= 70) rsiText = `Overbought (\`RSI ${rsiVal.toFixed(1)}\` — watch for pullback)`;
+    else if (rsiVal <= 30) rsiText = `Oversold (\`RSI ${rsiVal.toFixed(1)}\` — watch for bounce)`;
+    else if (rsiVal >= 55) rsiText = `Bullish momentum (\`RSI ${rsiVal.toFixed(1)}\`)`;
+    else if (rsiVal <= 45) rsiText = `Weak / Bearish momentum (\`RSI ${rsiVal.toFixed(1)}\`)`;
+    else rsiText = `Neutral (\`RSI ${rsiVal.toFixed(1)}\` — balanced buyers & sellers)`;
+  }
+
+  return {
+    price,
+    change,
+    biasWord,
+    biasExplain,
+    swingHigh,
+    swingLow,
+    vwap,
+    vwapDist,
+    ema9,
+    ema21,
+    rsiVal,
+    rsiText,
+    atr,
+  };
+}
+
+function buildSimpleChartSummaryLines(rawSnapshot: string): {
+  overviewBlock: string;
+  levelsBlock: string;
+  parsed: ReturnType<typeof parseSimpleChartTelemetry>;
+} {
+  const p = parseSimpleChartTelemetry(rawSnapshot);
+  const overview: string[] = [];
+  if (p.price) {
+    overview.push(
+      `• **Price:** \`${p.price}\`${p.change ? ` (${p.change})` : ''}`,
+    );
+  }
+  overview.push(`• **Trend:** **${p.biasWord}** — ${p.biasExplain}`);
+  overview.push(`• **Momentum:** ${p.rsiText}`);
+  if (p.vwap) {
+    const posWord = p.vwapDist && p.vwapDist.startsWith('-') ? 'below' : 'above';
+    overview.push(
+      `• **VWAP:** \`${p.vwap}\`${p.vwapDist ? ` (price is ${p.vwapDist} ${posWord} VWAP)` : ''}`,
+    );
+  }
+
+  const levels: string[] = [];
+  if (p.swingHigh) levels.push(`• **Resistance (High):** \`${p.swingHigh}\``);
+  if (p.swingLow) levels.push(`• **Support (Low):** \`${p.swingLow}\``);
+  if (p.atr) levels.push(`• **Avg Candle Move (ATR):** \`±${p.atr}\``);
+
+  return {
+    overviewBlock: overview.join('\n'),
+    levelsBlock: levels.join('\n'),
+    parsed: p,
+  };
+}
+
 const GREETING_RE = /^(hi+|hey+|hello+|namaste|namaskar|hola|good\s*(morning|afternoon|evening)|yo)\b[!.,?\s]*$/i;
 const THANKS_RE = /^(thanks|thank\s*you|thx|ty|shukriya|dhanyawad|ok|okay|thik\s*hai|nice|great|awesome|cool|got\s*it)\b[!.,?\s]*$/i;
 const IDENTITY_RE = /(who\s+are\s+you|what\s+are\s+you|tum\s+kaun|aap\s+kaun|what\s+can\s+you\s+do|introduce\s+yourself)/i;
@@ -514,6 +690,23 @@ export function answerOfflineInsiderviewQuestion(
 ): OfflineAiReply {
   const cleaned = (prompt || '').trim();
   const lower = cleaned.toLowerCase();
+
+  // 0. Client-side Security Firewall (blocks DB, credentials, source/architecture, security/jailbreak queries)
+  const securityCheck = checkClientSecurityGuardrail(cleaned);
+  if (securityCheck.blocked && securityCheck.refusalReply) {
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      reply: securityCheck.refusalReply,
+      followUps: [
+        'Analyze live OHLC, Order Bubbles, Bid/Ask, Heatmap, Orderflow & Time & Sales',
+        'Big Trade Bubbles kaise kaam karte hain?',
+        'Show all features',
+      ],
+    };
+  }
 
   // 1. Friendly Website-Style Conversational Intents
   if (GREETING_RE.test(cleaned)) {
@@ -574,22 +767,26 @@ export function answerOfflineInsiderviewQuestion(
       lower.includes('trade plan'));
 
   if (asksPlanEntryExit && chartCtx?.liveSnapshotText) {
+    const { overviewBlock, levelsBlock, parsed } = buildSimpleChartSummaryLines(chartCtx.liveSnapshotText);
     const posLine =
       chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
-        ? `\n\n**Active Positions:**\n${chartCtx.positionsSummary}`
+        ? `\n\n### Open Position\n${chartCtx.positionsSummary}`
         : '';
+    const buyZone = parsed.vwap || parsed.swingLow || 'Support';
+    const sellZone = parsed.swingHigh || parsed.vwap || 'Resistance';
     return {
       ok: true,
       modeUsed: 'normal',
       suggestedCode: null,
       suggestedMode: 'indicator',
       reply:
-        `**Entry & Exit Trade Plan (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})**\n` +
-        `${chartCtx.liveSnapshotText}${posLine}\n\n` +
-        '• **Long Setup Plan:** Wait for pullback/retest near **VWAP / EMA9** or **Swing Low** with bullish volume confirmation. Place SL `1× ATR` below the structure low and target **Swing High** (`TP1 ≥ 1:2 R:R`).\n' +
-        '• **Short Setup Plan:** Look for rejection near **Swing High** or breakdown below **VWAP** with bearish delta. Place SL `1× ATR` above resistance and target **Swing Low** (`TP1 ≥ 1:2 R:R`).\n' +
-        '• **Tip:** Use **"Mark key levels on this chart"** to plot these levels directly on your chart, then drop the **R:R Position Sizer** tool for automatic risk-based Qty.',
-      followUps: ['Mark key levels on this chart', 'Rate my current setup', 'How to use R:R Position Sizer?'],
+        `### Simple Trade Plan (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})\n\n` +
+        `${overviewBlock}\n\n` +
+        `### Key Levels\n${levelsBlock}${posLine}\n\n` +
+        `### Entry & Exit Idea\n` +
+        `• **Buy Setup:** Wait for a bounce near \`${buyZone}\` · SL below \`${parsed.swingLow || 'Support'}\` · Target \`${parsed.swingHigh || 'Resistance'}\`.\n` +
+        `• **Sell Setup:** Wait for rejection near \`${sellZone}\` · SL above \`${parsed.swingHigh || 'Resistance'}\` · Target \`${parsed.swingLow || 'Support'}\`.`,
+      followUps: ['Mark key levels on this chart', 'Rate my current setup'],
     };
   }
 
@@ -602,20 +799,18 @@ export function answerOfflineInsiderviewQuestion(
       lower.includes('setup score'));
 
   if (asksRateSetup && chartCtx?.liveSnapshotText) {
-    const isBull = chartCtx.liveSnapshotText.includes('BULLISH');
-    const isBear = chartCtx.liveSnapshotText.includes('BEARISH');
-    const grade = isBull || isBear ? '7.5 / 10 (Trending Structure)' : '5.5 / 10 (Range / Choppy — Wait for Breakout)';
-    const indList =
-      Array.isArray(chartCtx.activeIndicators) && chartCtx.activeIndicators.length > 0
-        ? chartCtx.activeIndicators.join(', ')
-        : 'Clean Price Action (No extra indicators)';
+    const { overviewBlock, levelsBlock, parsed } = buildSimpleChartSummaryLines(chartCtx.liveSnapshotText);
+    const grade =
+      parsed.biasWord === 'Sideways'
+        ? '5.5 / 10 — Sideways (Wait for Breakout)'
+        : '7.5 / 10 — Trending Structure';
     const posLine =
       chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
         ? `\n• **Open Positions:** ${chartCtx.positionsSummary}`
         : '';
     const journalLine =
       chartCtx.journalSummary && !chartCtx.journalSummary.startsWith('No closed')
-        ? `\n\n**Your Journal Edge Check:**\n${chartCtx.journalSummary}`
+        ? `\n\n### Journal Edge\n${chartCtx.journalSummary}`
         : '';
     return {
       ok: true,
@@ -623,11 +818,11 @@ export function answerOfflineInsiderviewQuestion(
       suggestedCode: null,
       suggestedMode: 'indicator',
       reply:
-        `**Setup Rating (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''}): ${grade}**\n` +
-        `${chartCtx.liveSnapshotText}\n` +
-        `• **Active Chart Stack:** ${indList}${posLine}${journalLine}\n\n` +
-        '• **Checklist before clicking Buy/Sell:** Confirm alignment with higher timeframe (`MTF`), verify `R:R ≥ 1:2`, and avoid chasing extended candles far from `VWAP`.',
-      followUps: ['Plan entry and exit', 'Review my Trading Journal performance', 'Mark key levels on this chart'],
+        `### Setup Rating (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''}): ${grade}\n\n` +
+        `${overviewBlock}${posLine}\n\n` +
+        `### Key Levels\n${levelsBlock}${journalLine}\n\n` +
+        `• Confirm higher-timeframe alignment, keep \`1:2\` minimum R:R, and avoid chasing far from VWAP.`,
+      followUps: ['Plan entry and exit', 'Mark key levels on this chart'],
     };
   }
 
@@ -647,19 +842,26 @@ export function answerOfflineInsiderviewQuestion(
       lower.includes('latest on'));
 
   if (asksLiveChartReview && chartCtx?.liveSnapshotText) {
-    const posLine = chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
-      ? `\n\n**Open Positions:**\n${chartCtx.positionsSummary}`
-      : '';
+    const { overviewBlock, levelsBlock, parsed } = buildSimpleChartSummaryLines(chartCtx.liveSnapshotText);
+    const posLine =
+      chartCtx.positionsSummary && !chartCtx.positionsSummary.startsWith('No open')
+        ? `\n\n### Open Positions\n${chartCtx.positionsSummary}`
+        : '';
+    const bullWatch = parsed.vwap || parsed.swingHigh || 'Resistance';
+    const bearWatch = parsed.swingLow || 'Support';
     return {
       ok: true,
       modeUsed: 'normal',
       suggestedCode: null,
       suggestedMode: 'indicator',
       reply:
-        `**Live Chart Structure Analysis (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})**\n` +
-        `${chartCtx.liveSnapshotText}${posLine}\n\n` +
-        '• **Actionable Note:** Swing High/Low ke paas Footprint stacked imbalance aur Delta Divergence confirm karke entry lein. Deeper visual candle-pattern review ke liye **Gemini API** mode me **"Analyze Chart"** click karein.',
-      followUps: ['Plan entry and exit', 'Rate my current setup', 'Review my Trading Journal performance'],
+        `### Live Chart Structure Analysis (${chartCtx.symbol || 'Chart'} · ${chartCtx.timeframe || ''})\n\n` +
+        `${overviewBlock}\n\n` +
+        `### Key Levels\n${levelsBlock}${posLine}\n\n` +
+        `### What to Watch\n` +
+        `• **Bullish:** Clean move above \`${bullWatch}\`.\n` +
+        `• **Bearish:** Breakdown below \`${bearWatch}\`.`,
+      followUps: ['Mark key levels on this chart', 'Plan entry and exit'],
     };
   }
 
@@ -685,6 +887,34 @@ export function answerOfflineInsiderviewQuestion(
         `${chartCtx.journalSummary}\n\n` +
         '• **Coaching Focus:** Apne Best Setup par size concentrate karein, weakest setup / negative-emotion trades par hard daily stop lagayein, aur har trade me Planned Risk enter karke **R-Multiple** track karein.',
       followUps: ['Analyze current chart structure', 'How to use R:R Position Sizer?'],
+    };
+  }
+
+  // Market predictions, directional forecasts & live trade opinions require Gemini API (not static software docs)
+  const asksMarketPredictionOrAdvice =
+    !asksForCode &&
+    /\bwill\b.*\b(rally|pump|dump|crash|drop|fall|rise|go\s+up|go\s+down|breakout|hit)\b|\bshould\s+i\s+(buy|sell|long|short|hold)\b|\b(buy|sell)\s+karu\b|\b(upar|neeche)\s+jayega\b|\bprice\s+prediction\b|\bmarket\s+prediction\b|\btomorrow\b.*\b(market|gold|btc|nifty|forex)\b/i.test(
+      lower,
+    );
+
+  if (asksMarketPredictionOrAdvice) {
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      requiresApiKey: true,
+      reply:
+        '### Gemini API Required for Live Macro / Directional Forecasts\n\n' +
+        'News-impact predictions, macro forecasts, aur custom Buy/Sell advice built-in **Free Software Guide** mein nahi aate.\n\n' +
+        '• **Free Built-In:** Live **Market Tape AI (`15/day`)**, `Backtest Loop`, 1-prompt Strategy Builder, `Economic Calendar`, `COT Report`, aur `Mark key levels` 100% Free hain.\n' +
+        '• **With Gemini API Key:** Live macro/news reasoning, Chart Vision analysis, aur open-ended AI answers unlock ho jaate hain.\n\n' +
+        'Agar chahein toh **API** mode par switch karke apni Gemini key connect karein.',
+      followUps: [
+        'COT Report & Institutional Bias kaise dekhein?',
+        'Economic Calendar & News Icons guide',
+        'Backtest Loop kaise use karein?',
+      ],
     };
   }
 
@@ -757,22 +987,50 @@ export function answerOfflineInsiderviewQuestion(
 
   const sym = chartCtx?.symbol || 'BTCUSDT';
   const tf = chartCtx?.timeframe || '15m';
+
+  // Explicit "show all features / what can you do" -> clean Free software directory
+  const asksFeatureOverview =
+    /\bshow\s+all\s+features\b|\bwhat\s+can\s+you\s+do\b|\ball\s+features\b|\bkya\s+kya\s+kar\s+sakte\b|\bsoftware\s+guide\b|\bhelp\b/i.test(
+      lower,
+    );
+
+  if (asksFeatureOverview) {
+    return {
+      ok: true,
+      modeUsed: 'normal',
+      suggestedCode: null,
+      suggestedMode: 'indicator',
+      reply:
+        `### Insiderview Free Built-In Software Guide (${sym} · ${tf})\n\n` +
+        'Aap mujhse Insiderview ke kisi bhi tool ke baare mein Hinglish ya English mein pooch sakte hain — **100% Free**:\n\n' +
+        '• **Live Market Tape AI (15/day Free)** — Live OHLC, Order Bubbles, Bid/Ask, Heatmap, Orderflow & Time & Sales analysis\n' +
+        '• **1-Prompt Strategy Builder & Backtest Loop** — Type any strategy to auto-plot + backtest with Equity Curve, Unseen OOS %, Prop Firms & 2,000-run Monte Carlo\n' +
+        '• **Big Trade Bubbles** — `Auto` / `Scalp` / `Day` / `Swing` modes, Buy/Sell Delta split, Trapped ring & Institutional Rays\n' +
+        '• **Institutional COT Report & Economic Calendar** — Weekly CFTC bias, COT Sub-Pane, Forex Factory Calendar & chart News icons\n' +
+        '• **Orderflow & Profiles** — Footprint, Volume Profile (`SVP`/`PVP`/`FRVP`), Delta Profile, Market Profile (`TPO`) & VWAP\n' +
+        '• **HTF Candles, Period Separators & Templates** — Multi-TF overlays, `PDH/PDL` breaks, legend collapse & Cloud Sync\n' +
+        '• **Price-Axis `+` & Sub-Bar (`SUB`) Replay** — Hover price axis for instant Alert/Order & realistic lower-TF bar replay\n' +
+        '• **Live Trading & Alerts** — `FYERS`, `CoinDCX`, `Exness`, Paper Trading, R:R Position Sizer & Telegram Bot alerts',
+      followUps: [...WELCOME_FOLLOW_UPS],
+    };
+  }
+
+  // Anything outside built-in Insiderview software docs / live chart telemetry -> explain API option cleanly
   return {
     ok: true,
     modeUsed: 'normal',
     suggestedCode: null,
     suggestedMode: 'indicator',
+    requiresApiKey: true,
     reply:
-      `**Hello! I am Insiderview Assistant (${sym} · ${tf}) — Free Built-In Guide**\n` +
-      'Aap mujhse software ke kisi bhi feature ke baare mein Hinglish ya English mein pooch sakte hain:\n' +
-      '• **Big Trade Bubbles** — Auto / Scalp / Day / Swing modes, Buy/Sell Delta split, Trapped ring & Institutional Rays\n' +
-      '• **Institutional COT Report & Economic Calendar** — Weekly CFTC bias, COT Sub-Pane, Forex Factory Calendar & bottom-chart News icons\n' +
-      '• **HTF Candles, Period Separators & Advanced PVP** — Multi-TF candle overlay, Day/Week/Month/Year breaks & Periodic Volume Profile\n' +
-      '• **Indicator Templates & Cross-System Cloud Sync** — Dedicated Templates menu + Desktop/Web/Mobile sync (incl. Favorite Timeframes & Save to Gallery)\n' +
-      '• **Price-Axis `+` & Smooth Sub-Bar (`SUB`) Replay** — Hover price axis for instant Alert/Order & realistic lower-TF bar replay\n' +
-      '• **`ETH / RTH`, `Compare`, Color Linking & `MTF` Indicators** — Session filters, benchmarks & multi-monitor sync\n' +
-      '• **R:R Position Sizer, Alerts + Telegram, Footprint/VWAP, Journal, System Health & Python Code Templates**\n' +
-      '• Full step-by-step guide ke liye header mein **Book (`User Manual`)** icon ya `Ctrl+K` → **User Manual** kholein.',
-    followUps: [...WELCOME_FOLLOW_UPS],
+      `### Advanced AI Query — Gemini API Optional\n\n` +
+      `Yeh query built-in **Free Software Guide** se bahar hai (open-ended AI reasoning, macro/news research, ya Chart Vision ke liye **API** mode chahiye).\n\n` +
+      '• **Free Built-In (No Key Needed):** Live **Market Tape AI (`15/day`)**, `Backtest Loop`, 1-prompt Strategy Builder, `Mark key levels`, aur saare software guides.\n' +
+      '• **With Gemini API Key:** Chart Vision screenshot analysis, deep journal coaching, custom Python coding, aur koi bhi open-ended sawaal.',
+    followUps: [
+      'What can you do?',
+      'Backtest Loop kaise use karein?',
+      'Big Trade Bubbles kaise kaam karte hain?',
+    ],
   };
 }

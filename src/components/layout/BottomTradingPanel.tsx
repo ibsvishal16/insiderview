@@ -19,6 +19,7 @@ import { BrokerConnectPanel } from './BrokerConnectPanel';
 import { TradingBrokerLoginModal } from './TradingBrokerLoginModal';
 import { PanelErrorBoundary } from './PanelErrorBoundary';
 import { TradingJournalPanel } from '../journal/TradingJournalPanel';
+import { BottomStrategyTesterPanel } from '../ai/BottomStrategyTesterPanel';
 import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
 import { backendClient } from '../../services/backend-client';
 import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
@@ -1119,6 +1120,10 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
       ) : bottomTradingMode === 'journal' ? (
         <PanelErrorBoundary panelName="Trading Journal" resetKey="journal">
           <TradingJournalPanel embedded />
+        </PanelErrorBoundary>
+      ) : bottomTradingMode === 'strategy_tester' ? (
+        <PanelErrorBoundary panelName="Strategy Tester" resetKey="strategy_tester">
+          <BottomStrategyTesterPanel />
         </PanelErrorBoundary>
       ) : (
       <>

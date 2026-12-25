@@ -29,3 +29,7 @@ binding = "DB"
 database_name = "insiderview-sync-db"
 database_id = "0e1ec240-8d20-4f37-bb26-0560cfe1eb3a"
 migrations_dir = "migrations"
+
+# Cloudflare Workers AI binding (10,000 free neurons/day) — strictly isolated Market-Tape-Only analyst
+[ai]
+binding = "AI"

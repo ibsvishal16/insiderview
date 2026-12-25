@@ -3044,6 +3044,7 @@ export function createWebBridge(): InsiderviewBridge {
           suggestedCode: localAns.suggestedCode ?? null,
           suggestedMode: localAns.suggestedMode ?? 'indicator',
           followUps: localAns.followUps,
+          requiresApiKey: localAns.requiresApiKey,
         };
       },
     },

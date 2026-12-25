@@ -2032,10 +2032,20 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const nextList = prev.customScripts.filter((s) => s.id !== id);
       persistStoredCustomScripts(nextList);
       const nextOverlays = prev.activePythonOverlays.filter((o) => o.scriptId !== id);
+      const clearingTester = prev.activeStrategyTester?.scriptId === id;
       return {
         customScripts: nextList,
         activePythonOverlays: nextOverlays,
         activePythonMarkers: nextOverlays.flatMap((o) => o.markers ?? []),
+        ...(clearingTester
+          ? {
+              activeStrategyTester: null,
+              strategyTesterSubTab: 'overview' as const,
+              ...(prev.bottomTradingMode === 'strategy_tester'
+                ? { isPaperBottomPanelOpen: false, bottomTradingMode: 'paper' as const }
+                : {}),
+            }
+          : {}),
       };
     }),
   setAiAssistantOpen: (isAiAssistantOpen) =>
@@ -2069,12 +2079,31 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   removeActivePythonOverlay: (scriptId) =>
     set((prev) => {
       const nextOverlays = prev.activePythonOverlays.filter((o) => o.scriptId !== scriptId);
+      const clearingTester = prev.activeStrategyTester?.scriptId === scriptId;
       return {
         activePythonOverlays: nextOverlays,
         activePythonMarkers: nextOverlays.flatMap((o) => o.markers ?? []),
+        ...(clearingTester
+          ? {
+              activeStrategyTester: null,
+              strategyTesterSubTab: 'overview' as const,
+              ...(prev.bottomTradingMode === 'strategy_tester'
+                ? { isPaperBottomPanelOpen: false, bottomTradingMode: 'paper' as const }
+                : {}),
+            }
+          : {}),
       };
     }),
-  clearActivePythonOverlays: () => set({ activePythonOverlays: [], activePythonMarkers: [] }),
+  clearActivePythonOverlays: () =>
+    set((prev) => ({
+      activePythonOverlays: [],
+      activePythonMarkers: [],
+      activeStrategyTester: null,
+      strategyTesterSubTab: 'overview' as const,
+      ...(prev.bottomTradingMode === 'strategy_tester'
+        ? { isPaperBottomPanelOpen: false, bottomTradingMode: 'paper' as const }
+        : {}),
+    })),
   bumpProviderConfigVersion: () => set((prev) => ({ providerConfigVersion: prev.providerConfigVersion + 1 })),
   setSymbolSearchModalOpen: (isSymbolSearchModalOpen) => set({ isSymbolSearchModalOpen }),
   openHeaderSearch: (targetWatchlistId = null, initialQuery = '') =>
@@ -2875,6 +2904,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       pythonStudioDraft: null,
       activePythonOverlays: [],
       activePythonMarkers: [],
+      activeStrategyTester: null,
+      strategyTesterSubTab: 'overview',
+      isPaperBottomPanelOpen: false,
+      bottomTradingMode: 'paper',
       settingsModalSection: null,
       isHeaderSearchOpen: false,
       headerSearchTargetWatchlistId: null,

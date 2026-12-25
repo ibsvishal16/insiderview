@@ -73,6 +73,9 @@ export async function permanentlyDeleteUserAccount(
   await tryDelete('oauth_identities', 'DELETE FROM oauth_identities WHERE user_id = ?', true, cleanUserId);
   await tryDelete('sync_entities', 'DELETE FROM sync_entities WHERE user_id = ?', true, cleanUserId);
   await tryDelete('push_device_tokens', 'DELETE FROM push_device_tokens WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('ai_daily_quota', 'DELETE FROM ai_daily_quota WHERE subject_key = ?', true, `user:${cleanUserId}`);
+  await tryDelete('user_ai_wallet', 'DELETE FROM user_ai_wallet WHERE user_id = ?', true, cleanUserId);
+  await tryDelete('ai_credit_ledger', 'DELETE FROM ai_credit_ledger WHERE user_id = ?', true, cleanUserId);
   await tryDelete('revoked_jwt_ids', 'DELETE FROM revoked_jwt_ids WHERE user_id = ?', false, cleanUserId);
   await tryDelete('security_integrity_nonces', 'DELETE FROM security_integrity_nonces WHERE user_id = ?', false, cleanUserId);
   if (resolvedEmail) {

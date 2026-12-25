@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowUpRight,
   ChevronDown,
   ChevronUp,
@@ -31,6 +32,8 @@ export interface BottomTradingLeftTabsProps {
 export const BottomTradingLeftTabs: React.FC<BottomTradingLeftTabsProps> = ({ compact = false }) => {
   const isPaperBottomPanelOpen = useAppStore((s) => s.isPaperBottomPanelOpen);
   const bottomTradingMode = useAppStore((s) => s.bottomTradingMode);
+  const activeStrategyTester = useAppStore((s) => s.activeStrategyTester);
+  const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
   const activeWorkspace = useAppStore((s) => s.activeWorkspace);
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const toggleTradingPanelFromDock = useAppStore((s) => s.toggleTradingPanelFromDock);
@@ -288,6 +291,70 @@ export const BottomTradingLeftTabs: React.FC<BottomTradingLeftTabsProps> = ({ co
           color={activeWorkspace === 'journal' ? '#38BDF8' : 'var(--text-muted)'}
         />
       </button>
+
+      {activeStrategyTester && (
+        <button
+          type="button"
+          className={`bottom-panel-toggle-pill statusbar-trading-tab ${
+            isPaperBottomPanelOpen && bottomTradingMode === 'strategy_tester' ? 'active' : ''
+          }`}
+          data-testid="bottom-panel-strategy-tester-pill"
+          title="Toggle Strategy Tester Equity Curve"
+          onClick={() => openBottomTradingMode('strategy_tester')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '5px',
+            height: '100%',
+            padding: `0 ${padX}`,
+            background:
+              isPaperBottomPanelOpen && bottomTradingMode === 'strategy_tester'
+                ? 'var(--bg-hover)'
+                : 'transparent',
+            border: 'none',
+            borderTop: `2px solid ${
+              isPaperBottomPanelOpen && bottomTradingMode === 'strategy_tester'
+                ? '#10B981'
+                : 'transparent'
+            }`,
+            borderRadius: 0,
+            color:
+              isPaperBottomPanelOpen && bottomTradingMode === 'strategy_tester'
+                ? 'var(--text-bright)'
+                : 'var(--text-primary)',
+            cursor: 'pointer',
+            fontFamily: 'var(--font-ui)',
+            fontWeight: 600,
+            fontSize,
+            transition: 'background-color 0.14s ease, color 0.14s ease',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <Activity size={iconSize} color="#10B981" />
+          <span>Strategy Tester</span>
+          {activeStrategyTester.runResult.backtest && (
+            <span
+              style={{
+                fontSize: '10px',
+                padding: '1px 5px',
+                borderRadius: '4px',
+                background:
+                  activeStrategyTester.runResult.backtest.metrics.netProfit >= 0
+                    ? 'rgba(16, 185, 129, 0.14)'
+                    : 'rgba(244, 63, 94, 0.14)',
+                color:
+                  activeStrategyTester.runResult.backtest.metrics.netProfit >= 0
+                    ? '#10B981'
+                    : '#F43F5E',
+                fontVariantNumeric: 'tabular-nums',
+                fontWeight: 700,
+              }}
+            >
+              PF {activeStrategyTester.runResult.backtest.metrics.profitFactor.toFixed(2)}
+            </span>
+          )}
+        </button>
+      )}
     </div>
   );
 };

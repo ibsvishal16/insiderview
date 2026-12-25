@@ -489,8 +489,10 @@ export function persistUiSessionSnapshot(state: AppState): void {
       adpSettings: state.adpSettings,
       frdpSettings: state.frdpSettings,
       vdpSettings: state.vdpSettings,
-      isPaperBottomPanelOpen: state.isPaperBottomPanelOpen,
-      bottomTradingMode: state.bottomTradingMode,
+      isPaperBottomPanelOpen:
+        state.bottomTradingMode === 'strategy_tester' ? false : state.isPaperBottomPanelOpen,
+      bottomTradingMode:
+        state.bottomTradingMode === 'strategy_tester' ? 'paper' : state.bottomTradingMode,
       paperBottomPanelHeight: state.paperBottomPanelHeight,
       paperDefaultQty: state.paperDefaultQty,
       optionChainUnderlying: state.optionChainUnderlying,

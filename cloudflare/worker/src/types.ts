@@ -10,8 +10,27 @@ export interface D1DatabaseLike {
   batch<T = unknown>(statements: D1PreparedStatementLike[]): Promise<T[]>;
 }
 
+export interface WorkersAiBindingLike {
+  run(
+    model: string,
+    inputs: Record<string, unknown>,
+  ): Promise<{
+    response?: string;
+    choices?: Array<{ message?: { content?: string } }>;
+    result?: {
+      response?: string;
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    [key: string]: unknown;
+  }>;
+}
+
 export interface WorkerEnv {
   DB: D1DatabaseLike;
+  /** Cloudflare Workers AI binding (isolated Market-Tape-Only analyst; never receives DB/secrets) */
+  AI?: WorkersAiBindingLike;
+  /** Optional override for daily free Market-Tape AI requests per user/IP (default "15") */
+  AI_DAILY_FREE_LIMIT?: string;
   JWT_SECRET?: string;
   JWT_ISSUER?: string;
   ALLOWED_ORIGINS?: string;

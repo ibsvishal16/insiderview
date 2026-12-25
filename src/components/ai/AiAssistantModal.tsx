@@ -1,27 +1,36 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUp,
+  Activity,
+  ArrowRight,
   BookOpen,
-  Bot,
   Camera,
   Check,
   ChevronDown,
   Code2,
   Copy,
+  Cpu,
   Crosshair,
-  ExternalLink,
   KeyRound,
   MessageSquarePlus,
   NotebookPen,
-  PanelRightClose,
+  PanelLeft,
   Play,
   Plus,
+  RefreshCw,
+  Search,
   Settings,
+  ShieldCheck,
   Sparkles,
   Trash2,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
+import {
+  fetchCloudTapeAiQuota,
+  requestCloudTapeAiAnalysis,
+  type CloudTapeAiQuota,
+} from '../../services/cloudTapeAiClient';
 import { historicalDataManager } from '../../services/historical-data-manager';
 import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
@@ -30,6 +39,8 @@ import {
   computeAiChartLevels,
   formatAiPrice,
 } from '../../utils/aiLiveContext';
+import { checkClientSecurityGuardrail, isMarketTapeAiPrompt } from '../../utils/aiSecurityGuard';
+import { collectLiveMarketTapeSnapshot } from '../../utils/marketTapeSnapshot';
 import { captureActiveChartDataUrl } from '../../utils/chart-screenshot';
 import { WELCOME_FOLLOW_UPS } from '../../utils/offlineAiKnowledge';
 import {
@@ -37,20 +48,68 @@ import {
   getDefaultDrawingStyleForTool,
   type ChartDrawingObject,
 } from '../../chart-engine/drawing-tools';
+import { runLocalPythonStrategy } from '../../chart-engine/local-python-strategy-engine';
+import {
+  detectChatQuantIntent,
+  deterministicRepairPythonDsl,
+} from '../../services/quant-agent-engine';
+import {
+  isDirectStrategyBuildPrompt,
+  runLiveStrategyBuilderPipeline,
+  type LiveStrategyBuildState,
+} from '../../services/ai-strategy-builder';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
+import { LiveStrategyBuildCard } from './LiveStrategyBuildCard';
+import { QuantAgentPanel, type QuantPendingHandoff } from './QuantAgentPanel';
 
 const AI_CHAT_HISTORY_STORAGE_KEY = 'insiderview_ai_chat_history_v1';
 const AI_CHAT_SESSIONS_STORAGE_KEY = 'insiderview_ai_chat_sessions_v2';
+const AI_ACTIVE_SESSION_ID_STORAGE_KEY = 'insiderview_ai_active_session_id_v1';
+
+function isHexColorLight(hex: string): boolean {
+  const clean = hex.replace('#', '').trim();
+  const full = clean.length === 3 ? clean.split('').map((c) => c + c).join('') : clean.slice(0, 6);
+  if (full.length !== 6) return false;
+  const r = parseInt(full.slice(0, 2), 16);
+  const g = parseInt(full.slice(2, 4), 16);
+  const b = parseInt(full.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return false;
+  const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  return luminance > 0.55;
+}
 
 interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  modeUsed?: 'api' | 'normal';
+  createdAtMs?: number;
+  modeUsed?: 'api' | 'normal' | 'tape_ai';
+  tapeSourceLabel?: string;
+  blockedBySecurity?: boolean;
+  quotaExceeded?: boolean;
   suggestedCode?: string | null;
   suggestedMode?: 'indicator' | 'backtest';
   suggestedName?: string;
   imageDataUrl?: string | null;
   followUps?: string[];
+  requiresApiKey?: boolean;
+  quantLoopCta?: {
+    prompt: string;
+    symbol: string;
+    timeframe: string;
+    targetSummary: string;
+  };
+  liveBacktestSummary?: {
+    netProfitPct: number;
+    profitFactor: number;
+    winRatePct: number;
+    maxDrawdownPct: number;
+    totalTrades: number;
+    symbol: string;
+    timeframe: string;
+  };
+  liveStrategyBuild?: LiveStrategyBuildState;
+  builtScriptId?: string;
   error?: string;
 }
 
@@ -73,17 +132,49 @@ const DEFAULT_WELCOME_MESSAGE: ChatMessage = {
 
 let sessionAiMessagesCache: ChatMessage[] | null = null;
 let sessionAiSessionsCache: StoredChatSession[] | null = null;
+let sessionActiveIdCache: string | null = null;
 
 export function resetAiChatSessionCache(): void {
   sessionAiMessagesCache = null;
   sessionAiSessionsCache = null;
+  sessionActiveIdCache = null;
   try {
     if (typeof window !== 'undefined' && typeof window.localStorage?.removeItem === 'function') {
       window.localStorage.removeItem(AI_CHAT_HISTORY_STORAGE_KEY);
       window.localStorage.removeItem(AI_CHAT_SESSIONS_STORAGE_KEY);
+      window.localStorage.removeItem(AI_ACTIVE_SESSION_ID_STORAGE_KEY);
     }
   } catch {
     // Ignore unavailable storage
+  }
+}
+
+function loadPersistedActiveSessionId(): string {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      const saved = window.localStorage.getItem(AI_ACTIVE_SESSION_ID_STORAGE_KEY);
+      if (saved && saved.trim()) {
+        sessionActiveIdCache = saved.trim();
+        return sessionActiveIdCache;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (sessionActiveIdCache) return sessionActiveIdCache;
+  const fresh = `chat_${Date.now()}`;
+  sessionActiveIdCache = fresh;
+  return fresh;
+}
+
+function persistActiveSessionId(id: string): void {
+  sessionActiveIdCache = id;
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.setItem === 'function') {
+      window.localStorage.setItem(AI_ACTIVE_SESSION_ID_STORAGE_KEY, id);
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -204,14 +295,26 @@ function persistSessions(sessions: StoredChatSession[]): void {
   }
 }
 
-/** Lightweight inline formatter for **bold** and `code` inside assistant bubbles */
-function renderFormattedChatText(text = ''): React.ReactNode {
+function formatRelativeChatTime(tsMs?: number): string {
+  if (!tsMs || !Number.isFinite(tsMs)) return 'just now';
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 45) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  return `${diffDay}d ago`;
+}
+
+/** Antigravity-style inline formatter: crisp **bold** + warm amber/gold `code` chips */
+function renderInlineMarkdown(text: string, isLight: boolean): React.ReactNode {
   const safeText = typeof text === 'string' ? text : '';
   const parts = safeText.split(/(\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
-        <strong key={idx} style={{ fontWeight: 700 }}>
+        <strong key={idx} style={{ fontWeight: 700, color: isLight ? '#0F172A' : '#F4F4F5' }}>
           {part.slice(2, -2)}
         </strong>
       );
@@ -221,11 +324,13 @@ function renderFormattedChatText(text = ''): React.ReactNode {
         <code
           key={idx}
           style={{
-            padding: '1px 5px',
-            borderRadius: 4,
-            background: 'rgba(56, 189, 248, 0.14)',
-            color: '#38BDF8',
-            fontSize: '0.92em',
+            padding: '1px 6px',
+            borderRadius: 5,
+            background: isLight ? '#F1F5F9' : '#141925',
+            border: isLight ? '1px solid #E2E8F0' : '1px solid #232A3B',
+            color: isLight ? '#B45309' : '#E8C57B',
+            fontSize: '0.88em',
+            fontWeight: 500,
             fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
           }}
         >
@@ -235,6 +340,125 @@ function renderFormattedChatText(text = ''): React.ReactNode {
     }
     return <React.Fragment key={idx}>{part}</React.Fragment>;
   });
+}
+
+/** Antigravity-style editorial Markdown block renderer (headings, numbered & bullet lists, dividers, prose) */
+function renderAntigravityMarkdown(text = '', isLight = false): React.ReactNode {
+  const safeText = typeof text === 'string' ? text : '';
+  const lines = safeText.split('\n');
+  const nodes: React.ReactNode[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      nodes.push(<div key={`sp-${i}`} style={{ height: 6 }} />);
+      continue;
+    }
+
+    if (/^-{3,}$/.test(trimmed)) {
+      nodes.push(
+        <hr
+          key={`hr-${i}`}
+          style={{
+            border: 'none',
+            borderTop: `1px solid ${isLight ? '#E2E8F0' : 'rgba(255, 255, 255, 0.08)'}`,
+            margin: '10px 0',
+          }}
+        />,
+      );
+      continue;
+    }
+
+    const headingMatch = /^#{1,3}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      nodes.push(
+        <div
+          key={`h-${i}`}
+          style={{
+            fontSize: 13.5,
+            fontWeight: 700,
+            color: isLight ? '#0F172A' : '#F4F4F5',
+            marginTop: i === 0 ? 0 : 10,
+            marginBottom: 4,
+            lineHeight: 1.4,
+            letterSpacing: '-0.01em',
+          }}
+        >
+          {renderInlineMarkdown(headingMatch[1], isLight)}
+        </div>,
+      );
+      continue;
+    }
+
+    const numMatch = /^(\d+)\.\s+(.+)$/.exec(trimmed);
+    if (numMatch) {
+      nodes.push(
+        <div
+          key={`ol-${i}`}
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 8,
+            marginTop: 5,
+            lineHeight: 1.6,
+          }}
+        >
+          <span
+            style={{
+              color: isLight ? '#64748B' : '#A1A1AA',
+              fontWeight: 600,
+              minWidth: 16,
+              flexShrink: 0,
+            }}
+          >
+            {numMatch[1]}.
+          </span>
+          <div style={{ flex: 1, minWidth: 0 }}>{renderInlineMarkdown(numMatch[2], isLight)}</div>
+        </div>,
+      );
+      continue;
+    }
+
+    const bulletMatch = /^(\s*)(?:•|-|\*)\s+(.+)$/.exec(raw);
+    if (bulletMatch) {
+      const nested = bulletMatch[1].length >= 2;
+      nodes.push(
+        <div
+          key={`ul-${i}`}
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            gap: 8,
+            paddingLeft: nested ? 22 : 6,
+            marginTop: 4,
+            lineHeight: 1.6,
+          }}
+        >
+          <span
+            style={{
+              color: isLight ? '#94A3B8' : '#71717A',
+              fontSize: nested ? 10 : 13,
+              lineHeight: 1.45,
+              flexShrink: 0,
+            }}
+          >
+            {nested ? '◦' : '•'}
+          </span>
+          <div style={{ flex: 1, minWidth: 0 }}>{renderInlineMarkdown(bulletMatch[2], isLight)}</div>
+        </div>,
+      );
+      continue;
+    }
+
+    nodes.push(
+      <div key={`p-${i}`} style={{ lineHeight: 1.62, marginTop: i === 0 ? 0 : 3 }}>
+        {renderInlineMarkdown(trimmed, isLight)}
+      </div>,
+    );
+  }
+
+  return nodes;
 }
 
 const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
@@ -249,14 +473,6 @@ function inferDraftName(promptHint: string, suggestedMode: 'indicator' | 'backte
   return suggestedMode === 'backtest' ? 'AI Custom Strategy' : 'AI Custom Indicator';
 }
 
-const SOFTWARE_GUIDE_CHIPS: Array<{ label: string; prompt: string }> = [
-  { label: 'Big Trade Bubbles', prompt: 'Big Trade Bubbles kaise kaam karte hain?' },
-  { label: 'COT & Economic Calendar', prompt: 'COT Report aur Economic Calendar kaise use karein?' },
-  { label: 'HTF, PVP & Templates', prompt: 'HTF Candles, Periodic Volume Profile aur Templates guide' },
-  { label: 'Axis + & SUB Replay', prompt: 'Price-Axis + aur Sub-Bar Replay kaise use karein?' },
-  { label: 'EMA Strategy Code', prompt: 'EMA crossover strategy ka backtest Python code do' },
-];
-
 export const AiAssistantModal: React.FC<{
   embedded?: boolean;
   dockSide?: 'right' | 'modal';
@@ -270,6 +486,11 @@ export const AiAssistantModal: React.FC<{
   const setAiAssistantPanelWidth = useAppStore((s) => s.setAiAssistantPanelWidth);
   const addDrawing = useAppStore((s) => s.addDrawing);
   const removeDrawing = useAppStore((s) => s.removeDrawing);
+  const upsertCustomScript = useAppStore((s) => s.upsertCustomScript);
+  const setActivePythonOverlay = useAppStore((s) => s.setActivePythonOverlay);
+  const openStrategyTesterWithResult = useAppStore((s) => s.openStrategyTesterWithResult);
+  const setStrategyTesterSubTab = useAppStore((s) => s.setStrategyTesterSubTab);
+  const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
 
   const isRightDocked = dockSide === 'right' && !embedded;
   const isVisible = embedded || isOpen;
@@ -283,11 +504,16 @@ export const AiAssistantModal: React.FC<{
   }, [embedded, setIsOpen, setPaperBottomPanelOpen]);
 
   const appTheme = useAppStore((s) => s.appTheme);
+  const chartBgColor = useAppStore((s) => s.chartSettings?.backgroundColor);
   const selectedSymbol = useAppStore((s) => s.selectedSymbol);
+  const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const requestSeqRef = useRef(0);
+  const tapeAbortRef = useRef<AbortController | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const replyCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const focusKeyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const getFreshChartSnapshot = useCallback(() => {
     const st = useAppStore.getState();
@@ -353,20 +579,37 @@ export const AiAssistantModal: React.FC<{
       selectedSymbol: st.selectedSymbol,
       selectedInstrumentId: st.selectedInstrumentId,
       activeTimeframe: st.activeTimeframe,
+      tickerSnapshot:
+        st.tickerSnapshots?.[st.selectedInstrumentId] ||
+        st.tickerSnapshots?.[st.selectedSymbol] ||
+        null,
     };
   }, []);
 
-  // Cancel in-flight streams and clear timers on unmount
+  const mountedRef = useRef<boolean>(true);
+  const sendingRef = useRef<boolean>(false);
+
+  // Cancel in-flight streams, Tape AI requests, and clear timers on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      sendingRef.current = false;
       requestSeqRef.current += 1;
+      tapeAbortRef.current?.abort();
+      tapeAbortRef.current = null;
       v2Bridge.client?.copilotClient.cancelActiveRequest();
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+      if (replyCopyTimerRef.current !== null) clearTimeout(replyCopyTimerRef.current);
+      if (focusKeyTimerRef.current !== null) clearTimeout(focusKeyTimerRef.current);
     };
   }, []);
 
   const [mode, setMode] = useState<'normal' | 'api'>('normal');
+  const [freeModel, setFreeModel] = useState<'tape-ai' | 'offline-guide'>('tape-ai');
+  const [activeTab, setActiveTab] = useState<'chat' | 'quant'>('chat');
+  const [quantHandoff, setQuantHandoff] = useState<QuantPendingHandoff | null>(null);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [maskedKey, setMaskedKey] = useState('');
   const [model, setModel] = useState('gemini-2.5-flash');
@@ -374,11 +617,14 @@ export const AiAssistantModal: React.FC<{
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [tapeQuota, setTapeQuota] = useState<CloudTapeAiQuota | null>(null);
+  const [tapeAiAvailable, setTapeAiAvailable] = useState(false);
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadPersistedAiMessages());
   const [sessions, setSessions] = useState<StoredChatSession[]>(() => loadPersistedSessions());
-  const [activeSessionId, setActiveSessionId] = useState<string>(() => `chat_${Date.now()}`);
+  const [activeSessionId, setActiveSessionId] = useState<string>(() => loadPersistedActiveSessionId());
   const [chatMenuOpen, setChatMenuOpen] = useState(false);
+  const [sessionSearch, setSessionSearch] = useState('');
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
 
   const [inputText, setInputText] = useState('');
@@ -386,14 +632,21 @@ export const AiAssistantModal: React.FC<{
   const [capturingVision, setCapturingVision] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [copiedReplyId, setCopiedReplyId] = useState<string | null>(null);
+  const apiKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
 
   const [isResizing, setIsResizing] = useState(false);
   const resizeDragRef = useRef<{ startX: number; startW: number } | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const lastUserPromptRef = useRef<string>('');
+  const userSelectedModeRef = useRef<boolean>(false);
   const chatMenuRef = useRef<HTMLDivElement | null>(null);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    persistActiveSessionId(activeSessionId);
+  }, [activeSessionId]);
 
   const hasConversation = useMemo(
     () => messages.some((m) => m.id !== 'welcome'),
@@ -450,10 +703,12 @@ export const AiAssistantModal: React.FC<{
   }, [isResizing, setAiAssistantPanelWidth]);
 
   const showToast = useCallback((msg: string) => {
+    if (!mountedRef.current) return;
     setToastMsg(msg);
     if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => {
       toastTimerRef.current = null;
+      if (!mountedRef.current) return;
       setToastMsg((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
@@ -462,11 +717,31 @@ export const AiAssistantModal: React.FC<{
     (msgsToSave: ChatMessage[]) => {
       const userMsgs = msgsToSave.filter((m) => m.role === 'user');
       if (userMsgs.length === 0) return;
+      const sanitizedMsgs = msgsToSave.map((m) => {
+        if (
+          m.liveStrategyBuild &&
+          (m.liveStrategyBuild.phase === 'thinking' ||
+            m.liveStrategyBuild.phase === 'coding' ||
+            m.liveStrategyBuild.phase === 'compiling' ||
+            m.liveStrategyBuild.phase === 'fixing')
+        ) {
+          return {
+            ...m,
+            liveStrategyBuild: {
+              ...m.liveStrategyBuild,
+              phase: 'failed' as const,
+              statusText: 'Cancelled',
+              compiledOk: false,
+            },
+          };
+        }
+        return m;
+      });
       const title =
         userMsgs[0].text.trim().slice(0, 36) || `${selectedSymbol} (${activeTimeframe})`;
       setSessions((prev) => {
         const next: StoredChatSession[] = [
-          { id: activeSessionId, title, updatedAtMs: Date.now(), messages: msgsToSave },
+          { id: activeSessionId, title, updatedAtMs: Date.now(), messages: sanitizedMsgs },
           ...prev.filter((s) => s.id !== activeSessionId),
         ].slice(0, 12);
         persistSessions(next);
@@ -478,21 +753,38 @@ export const AiAssistantModal: React.FC<{
 
   const cancelActiveChatRequest = useCallback(() => {
     requestSeqRef.current += 1;
+    sendingRef.current = false;
+    tapeAbortRef.current?.abort();
+    tapeAbortRef.current = null;
     v2Bridge.client?.copilotClient.cancelActiveRequest();
     setSending(false);
   }, []);
 
   const handleStartNewChat = useCallback(() => {
+    const hadMessages = messages.some((m) => m.id !== 'welcome');
     cancelActiveChatRequest();
-    archiveCurrentSession(messages);
+    if (hadMessages) {
+      archiveCurrentSession(messages);
+    }
+    setActiveTab('chat');
     setActiveSessionId(`chat_${Date.now()}`);
     setMessages([DEFAULT_WELCOME_MESSAGE]);
     persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
+    setInputText('');
     setChatMenuOpen(false);
-  }, [archiveCurrentSession, cancelActiveChatRequest, messages]);
+    setPlusMenuOpen(false);
+    setShowSettings(false);
+    if (focusKeyTimerRef.current !== null) clearTimeout(focusKeyTimerRef.current);
+    focusKeyTimerRef.current = setTimeout(() => {
+      focusKeyTimerRef.current = null;
+      chatInputRef.current?.focus();
+    }, 20);
+    showToast(hadMessages ? 'Started a new chat' : 'New chat ready');
+  }, [archiveCurrentSession, cancelActiveChatRequest, messages, showToast]);
 
   const handleSelectSession = useCallback(
     (session: StoredChatSession) => {
+      setActiveTab('chat');
       if (session.id !== activeSessionId) {
         cancelActiveChatRequest();
         archiveCurrentSession(messages);
@@ -504,35 +796,113 @@ export const AiAssistantModal: React.FC<{
     [activeSessionId, archiveCurrentSession, cancelActiveChatRequest, messages],
   );
 
-  const handleClearChat = useCallback(() => {
+  const handleDeleteSession = useCallback(
+    (sessionId: string) => {
+      setSessions((prev) => {
+        const next = prev.filter((s) => s.id !== sessionId);
+        persistSessions(next);
+        return next;
+      });
+      if (sessionId === activeSessionId) {
+        cancelActiveChatRequest();
+        setActiveSessionId(`chat_${Date.now()}`);
+        setMessages([DEFAULT_WELCOME_MESSAGE]);
+        persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
+      }
+      showToast('Chat deleted.');
+    },
+    [activeSessionId, cancelActiveChatRequest, showToast],
+  );
+
+  const handleClearAllSessions = useCallback(() => {
     cancelActiveChatRequest();
+    setSessions([]);
+    persistSessions([]);
     setActiveSessionId(`chat_${Date.now()}`);
     setMessages([DEFAULT_WELCOME_MESSAGE]);
     persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
     setChatMenuOpen(false);
-    showToast('Chat history cleared.');
+    showToast('All saved chats deleted.');
   }, [cancelActiveChatRequest, showToast]);
+
+  const handleClearChat = useCallback(() => {
+    cancelActiveChatRequest();
+    setSessions((prev) => {
+      const next = prev.filter((s) => s.id !== activeSessionId);
+      persistSessions(next);
+      return next;
+    });
+    setActiveSessionId(`chat_${Date.now()}`);
+    setMessages([DEFAULT_WELCOME_MESSAGE]);
+    persistAiMessages([DEFAULT_WELCOME_MESSAGE]);
+    setChatMenuOpen(false);
+    showToast('Chat deleted.');
+  }, [activeSessionId, cancelActiveChatRequest, showToast]);
+
+  const handleOpenConnectGeminiApi = useCallback(() => {
+    userSelectedModeRef.current = true;
+    setMode('api');
+    setShowSettings(true);
+    if (focusKeyTimerRef.current !== null) clearTimeout(focusKeyTimerRef.current);
+    focusKeyTimerRef.current = setTimeout(() => {
+      focusKeyTimerRef.current = null;
+      apiKeyInputRef.current?.focus();
+    }, 40);
+  }, []);
+
+  const handleCopyReplyText = useCallback(
+    async (msgId: string, text: string) => {
+      try {
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(text);
+        }
+        if (!mountedRef.current) return;
+        setCopiedReplyId(msgId);
+        if (replyCopyTimerRef.current !== null) clearTimeout(replyCopyTimerRef.current);
+        replyCopyTimerRef.current = setTimeout(() => {
+          replyCopyTimerRef.current = null;
+          if (!mountedRef.current) return;
+          setCopiedReplyId((cur) => (cur === msgId ? null : cur));
+        }, 1600);
+      } catch {
+        // Ignore clipboard restrictions
+      }
+    },
+    [],
+  );
+
+  const getFreshQuantCandles = useCallback(() => getFreshChartSnapshot().candles, [getFreshChartSnapshot]);
+  const handleConsumeQuantHandoff = useCallback(() => setQuantHandoff(null), []);
 
   const isLight = appTheme === 'light';
   const palette = useMemo(() => {
     const isMidnight = appTheme === 'midnight';
+    const fallbackChartBg = isLight ? '#FFFFFF' : isMidnight ? '#05070C' : '#090C12';
+    const candidateChartBg =
+      typeof chartBgColor === 'string' && /^#[0-9a-f]{3,8}$/i.test(chartBgColor.trim())
+        ? chartBgColor.trim()
+        : null;
+    const resolvedChartBg =
+      candidateChartBg && isHexColorLight(candidateChartBg) === isLight
+        ? candidateChartBg
+        : fallbackChartBg;
     return {
-      overlay: 'rgba(2, 6, 15, 0.55)',
-      bg: isLight ? '#FFFFFF' : isMidnight ? '#090D16' : '#111520',
-      panel: isLight ? '#FFFFFF' : isMidnight ? '#0B101B' : '#0E121C',
-      panelAlt: isLight ? '#F3F4F6' : '#161B28',
-      pillBg: isLight ? '#F1F3F6' : 'rgba(148, 163, 184, 0.1)',
-      pillHover: isLight ? '#E5E7EB' : 'rgba(148, 163, 184, 0.16)',
-      border: isLight ? '#E5E7EB' : 'rgba(148, 163, 184, 0.16)',
-      inputBorder: isLight ? '#D1D5DB' : 'rgba(148, 163, 184, 0.24)',
-      text: isLight ? '#0F172A' : '#E2E8F0',
-      subText: isLight ? '#64748B' : '#94A3B8',
-      userBubble: isLight ? '#EFF6FF' : 'rgba(41, 98, 255, 0.16)',
-      assistantBubble: isLight ? '#F8FAFC' : '#151B2B',
-      codeBg: '#0B0F1A',
+      overlay: 'rgba(2, 6, 15, 0.62)',
+      bg: resolvedChartBg,
+      panel: isLight ? '#F8F9FD' : isMidnight ? '#080B11' : '#0D1119',
+      panelAlt: isLight ? '#F1F4F9' : isMidnight ? '#0B0F17' : '#101520',
+      pillBg: isLight ? '#F1F5F9' : 'rgba(148, 163, 184, 0.08)',
+      pillHover: isLight ? '#E2E8F0' : 'rgba(148, 163, 184, 0.14)',
+      border: isLight ? '#E5E7EB' : isMidnight ? '#171D2B' : '#181D29',
+      inputBorder: isLight ? '#D1D5DB' : isMidnight ? '#242D40' : '#232A3B',
+      text: isLight ? '#0F172A' : '#CBD5E1',
+      subText: isLight ? '#64748B' : '#7D8393',
+      userBubble: isLight ? '#F1F5F9' : isMidnight ? '#101520' : '#131926',
+      assistantBubble: 'transparent',
+      codeBg: isLight ? '#0F172A' : '#06080D',
       accent: '#2962FF',
     };
-  }, [appTheme, isLight]);
+  }, [appTheme, chartBgColor, isLight]);
 
   useEffect(() => {
     if (!isVisible) return;
@@ -545,12 +915,23 @@ export const AiAssistantModal: React.FC<{
       if (Array.isArray(cfg.supportedModels) && cfg.supportedModels.length > 0) {
         setSupportedModels(cfg.supportedModels);
       }
-      if (cfg.defaultMode === 'api' && cfg.hasApiKey) {
-        setMode('api');
-      } else if (cfg.defaultMode === 'normal') {
-        setMode('normal');
+      if (!userSelectedModeRef.current) {
+        if (cfg.defaultMode === 'api' && cfg.hasApiKey) {
+          setMode('api');
+        } else if (cfg.defaultMode === 'normal') {
+          setMode('normal');
+        }
       }
     });
+    fetchCloudTapeAiQuota()
+      .then((q) => {
+        if (!active) return;
+        if (q.ok && q.quota) {
+          setTapeQuota(q.quota);
+          setTapeAiAvailable(q.aiAvailable);
+        }
+      })
+      .catch(() => undefined);
     return () => {
       active = false;
     };
@@ -583,6 +964,7 @@ export const AiAssistantModal: React.FC<{
         model,
         defaultMode: nextDefaultMode,
       });
+      if (!mountedRef.current) return;
       if (resp && resp.ok === false) {
         showToast('Failed to save Gemini AI configuration. Please try again.');
         return;
@@ -593,7 +975,8 @@ export const AiAssistantModal: React.FC<{
       if (clearKey) {
         setApiKeyInput('');
         setMode('normal');
-        showToast('Gemini API key cleared. Switched to Free Guide Mode.');
+        setShowSettings(false);
+        showToast('Gemini API key cleared. Switched to Free Mode.');
       } else {
         if (apiKeyInput.trim()) {
           setApiKeyInput('');
@@ -602,35 +985,126 @@ export const AiAssistantModal: React.FC<{
         showToast('Gemini AI configuration saved.');
       }
     } catch {
-      showToast('Failed to save Gemini AI configuration.');
-    } finally {
-      setSavingConfig(false);
-    }
-  };
-
-  const handleOpenGeminiWeb = async () => {
-    const snap = getFreshChartSnapshot();
-    const userDraft =
-      inputText.trim() ||
-      lastUserPromptRef.current ||
-      `Analyze ${snap.selectedSymbol} (${snap.activeTimeframe}) or write a Custom Script strategy.`;
-    const fullPrompt = [
-      'You are helping me inside Insiderview Desktop (Trading & Orderflow Platform).',
-      `Chart Context: Symbol=${snap.selectedSymbol}, Timeframe=${snap.activeTimeframe}, ChartType=${snap.activeChartType}, Candles=${snap.candles.length}, ActiveIndicators=${snap.activeIndicatorNames.join(', ') || 'None'}.`,
-      'Python Sandbox API Available: open, high, low, close, volume, delta, time, ta.sma, ta.ema, ta.rsi, ta.vwap, ta.atr, ta.macd, ta.bollinger, ta.supertrend, ta.crossover, ta.crossunder, plot(name, series, color=..., plot_type="line"|"bar"), signal(kind, index_or_mask, label=...), backtest(entries, exits, stop_loss_pct=..., take_profit_pct=...).',
-      `User Question: ${userDraft}`,
-    ].join('\n');
-
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(fullPrompt);
+      if (mountedRef.current) {
+        showToast('Failed to save Gemini AI configuration.');
       }
-    } catch {
-      // Clipboard might not be available in headless test envs
+    } finally {
+      if (mountedRef.current) {
+        setSavingConfig(false);
+      }
     }
-    window.open('https://gemini.google.com/app', '_blank', 'noopener,noreferrer');
-    showToast('Prompt copied! Paste into Gemini Web.');
   };
+
+  const callQuantLlm = useCallback(
+    async (promptText: string) => {
+      const snap = getFreshChartSnapshot();
+      const resp = await backendClient.sendAiChat({
+        message: promptText,
+        mode: 'api',
+        apiKey: apiKeyInput.trim() || undefined,
+        model,
+        history: [],
+        chartContext: {
+          symbol: snap.selectedSymbol,
+          timeframe: snap.activeTimeframe,
+          chartType: snap.activeChartType,
+          candleCount: snap.candles.length,
+          activeIndicators: snap.activeIndicatorNames,
+        },
+      });
+      return {
+        reply: resp.reply || '',
+        suggestedCode: resp.suggestedCode ?? null,
+        error: resp.error,
+      };
+    },
+    [apiKeyInput, getFreshChartSnapshot, model],
+  );
+
+  const handleHandoffCodeToQuant = useCallback((code: string, promptHint?: string) => {
+    setQuantHandoff({
+      nonce: Date.now(),
+      customCode: code,
+      prompt: promptHint || 'Self-heal and optimize risk parameters for this strategy',
+      family: 'custom_script',
+      autoRun: true,
+    });
+    setActiveTab('quant');
+  }, []);
+
+  const handleSwitchToBacktestLoop = useCallback((loopPrompt: string) => {
+    setQuantHandoff({
+      nonce: Date.now(),
+      prompt: loopPrompt,
+      openWizard: true,
+    });
+    setActiveTab('quant');
+  }, []);
+
+  const handleQuickPlotChatStrategy = useCallback(
+    (code: string, nameHint?: string, existingScriptId?: string) => {
+      const snap = getFreshChartSnapshot();
+      if (!Array.isArray(snap.candles) || snap.candles.length === 0) {
+        showToast('No candles loaded on chart yet.');
+        return;
+      }
+      const cleaned = deterministicRepairPythonDsl(code).code || code;
+      const run = runLocalPythonStrategy({
+        code: cleaned,
+        candles: snap.candles.map((c) => ({
+          openTimeMs: c.openTimeMs,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+          volume: c.volume,
+          ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+          ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
+        })),
+        symbol: snap.selectedSymbol,
+        timeframe: snap.activeTimeframe,
+        mode: /backtest\s*\(/i.test(cleaned) ? 'backtest' : 'indicator',
+      });
+      if (!run.ok) {
+        handleHandoffCodeToQuant(cleaned, `Fix & optimize ${nameHint || 'strategy'}`);
+        showToast('Detected script error — auto-healing in Backtest Loop...');
+        return;
+      }
+      const scriptMode: 'indicator' | 'backtest' = run.backtest ? 'backtest' : 'indicator';
+      const saved = upsertCustomScript({
+        ...(existingScriptId ? { id: existingScriptId } : {}),
+        name: nameHint || `AI · ${snap.selectedSymbol} Strategy`,
+        mode: scriptMode,
+        overlay: true,
+        description: run.backtest
+          ? `Chat Strategy · PF ${run.backtest.metrics.profitFactor.toFixed(2)} · Win ${run.backtest.metrics.winRatePct.toFixed(1)}%`
+          : 'AI Generated Indicator',
+        code: cleaned,
+        builtin: false,
+      });
+      setActivePythonOverlay(saved.id, saved.name, run.plots, run.markers);
+      if (run.backtest) {
+        openStrategyTesterWithResult({
+          scriptId: saved.id,
+          scriptName: saved.name,
+          symbol: snap.selectedSymbol,
+          timeframe: snap.activeTimeframe,
+          code: cleaned,
+          runResult: run,
+          updatedAtMs: Date.now(),
+        });
+      }
+      showToast(`Plotted "${saved.name}" (${run.markers.length} signals) on ${snap.selectedSymbol}`);
+    },
+    [
+      getFreshChartSnapshot,
+      handleHandoffCodeToQuant,
+      openStrategyTesterWithResult,
+      setActivePythonOverlay,
+      showToast,
+      upsertCustomScript,
+    ],
+  );
 
   /** Real chart action: computes Swing High (Resistance), VWAP/Pivot, and Swing Low (Support) and draws them onto the chart */
   const handleMarkKeyLevelsOnChart = useCallback(
@@ -733,13 +1207,281 @@ export const AiAssistantModal: React.FC<{
     fromVisionCapture = false,
   ) => {
     const trimmed = promptText.trim();
-    if (!trimmed || sending || (!fromVisionCapture && capturingVision)) return;
+    if (!trimmed || sendingRef.current || sending || (!fromVisionCapture && capturingVision)) return;
+
+    // Layer 2 Client Security Firewall (ALL modes — blocks DB/password/source/security/jailbreak with 0 network calls & 0 quota)
+    const secGuard = checkClientSecurityGuardrail(trimmed);
+    if (secGuard.blocked && secGuard.refusalReply) {
+      const seqSec = ++requestSeqRef.current;
+      setInputText('');
+      setMessages((prev) => [
+        ...prev,
+        { id: `u_${Date.now()}_${seqSec}`, role: 'user', text: trimmed },
+        {
+          id: `a_${Date.now()}_${seqSec}_sec`,
+          role: 'assistant',
+          createdAtMs: Date.now(),
+          modeUsed: 'normal',
+          blockedBySecurity: true,
+          tapeSourceLabel: 'Security Firewall',
+          text: secGuard.refusalReply!,
+          followUps: [
+            `Analyze live OHLC, Order Bubbles, Bid/Ask, Heatmap, Orderflow & Time & Sales on ${selectedSymbol}`,
+            'Big Trade Bubbles kaise kaam karte hain?',
+          ],
+        },
+      ]);
+      return;
+    }
+
+    // Intercept "Review the trade history" follow-up -> open Bottom Strategy Tester Trades tab directly
+    if (!visionAttachment && /^review\s+the\s+trade\s+history$/i.test(trimmed)) {
+      setInputText('');
+      if (useAppStore.getState().activeStrategyTester) {
+        setStrategyTesterSubTab('trades');
+        if (!useAppStore.getState().isPaperBottomPanelOpen || useAppStore.getState().bottomTradingMode !== 'strategy_tester') {
+          openBottomTradingMode('strategy_tester');
+        }
+        showToast('Opened Strategy Tester trade history');
+      } else {
+        showToast('No active strategy backtest — click Re-Plot to re-open Strategy Tester');
+      }
+      return;
+    }
+
+    // Intercept "Optimize in Backtest Loop" follow-up -> hand off latest built script into Quant 2.0
+    if (!visionAttachment && /^optimize\s+in\s+backtest\s+loop$/i.test(trimmed)) {
+      const latestScriptMsg = [...messages].reverse().find((m) => m.suggestedCode);
+      if (latestScriptMsg?.suggestedCode) {
+        setInputText('');
+        handleHandoffCodeToQuant(
+          latestScriptMsg.suggestedCode,
+          `Optimize & verify ${latestScriptMsg.suggestedName || 'this strategy'} through 4-Pillar Gauntlet`,
+        );
+        return;
+      }
+    }
 
     // Intercept "mark key levels" action directly when no vision snapshot attached
     if (!visionAttachment && /mark\s+key\s+levels|plot\s+key\s+levels|draw\s+support/i.test(trimmed)) {
       setInputText('');
       handleMarkKeyLevelsOnChart(trimmed);
       return;
+    }
+
+    // Smart Quant 2.0 Routing: target-driven strategy prompts (e.g. "create a strategy above 70% winrate")
+    // surface the inline Backtest Loop card right inside AI Chat (just like Vela Quant 2.0, with zero paywall!)
+    if (!visionAttachment) {
+      const quantIntent = detectChatQuantIntent(trimmed);
+      if (quantIntent.kind === 'backtest_loop') {
+        const snapLoop = getFreshChartSnapshot();
+        const seqLoop = ++requestSeqRef.current;
+        const userMsgLoop: ChatMessage = {
+          id: `u_${Date.now()}_${seqLoop}`,
+          role: 'user',
+          text: trimmed,
+        };
+        const botMsgLoop: ChatMessage = {
+          id: `a_${Date.now()}_${seqLoop}_qloop`,
+          role: 'assistant',
+          modeUsed: mode,
+          text: `Finding a strategy that clears **${quantIntent.targetSummary}** calls for testing and iterating across multiple strategy concepts, not just writing one set of rules.`,
+          quantLoopCta: {
+            prompt: trimmed,
+            symbol: snapLoop.selectedSymbol,
+            timeframe: snapLoop.activeTimeframe,
+            targetSummary: quantIntent.targetSummary,
+          },
+        };
+        setInputText('');
+        setMessages((prev) => [...prev, userMsgLoop, botMsgLoop]);
+        return;
+      }
+
+      // Vela-Style 1-Prompt Live Strategy Builder:
+      // Live Thinking -> Code Streaming -> Compile/Auto-Fix -> Zero-Click Chart Auto-Plot + Bottom Equity Curve Panel!
+      if (isDirectStrategyBuildPrompt(trimmed)) {
+        const snapStrat = getFreshChartSnapshot();
+        const seqBuild = ++requestSeqRef.current;
+        sendingRef.current = true;
+        tapeAbortRef.current?.abort();
+        const buildAc = new AbortController();
+        tapeAbortRef.current = buildAc;
+
+        const userMsgId = `u_${Date.now()}_${seqBuild}`;
+        const botMsgId = `a_${Date.now()}_${seqBuild}_build`;
+
+        const initialBuildState: LiveStrategyBuildState = {
+          phase: 'thinking',
+          statusText: 'Thinking',
+          scriptName: 'Custom Strategy',
+          thoughts: ['Analyzing chart regime and strategy rules...'],
+          codePreview: '',
+          totalLines: 0,
+          visibleLines: 0,
+          problemCount: 0,
+          repairCount: 0,
+          elapsedSec: 1,
+          compiledOk: false,
+        };
+
+        setInputText('');
+        setSending(true);
+        setMessages((prev) => [
+          ...prev,
+          { id: userMsgId, role: 'user', text: trimmed },
+          {
+            id: botMsgId,
+            role: 'assistant',
+            createdAtMs: Date.now(),
+            modeUsed: mode,
+            tapeSourceLabel: mode === 'api' && hasApiKey ? model : 'Strategy Builder',
+            text: '',
+            liveStrategyBuild: initialBuildState,
+          },
+        ]);
+
+        try {
+          const isTestEnv = typeof process !== 'undefined' && process.env?.NODE_ENV === 'test';
+          const buildRes = await runLiveStrategyBuilderPipeline({
+            prompt: trimmed,
+            candles: snapStrat.candles.map((c) => ({
+              openTimeMs: c.openTimeMs,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              volume: c.volume,
+              ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+              ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
+            })),
+            symbol: snapStrat.selectedSymbol,
+            timeframe: snapStrat.activeTimeframe,
+            callLlm: mode === 'api' && hasApiKey ? callQuantLlm : undefined,
+            stepDelayMs: isTestEnv ? 0 : 120,
+            signal: buildAc.signal,
+            onState: (nextBuildState) => {
+              if (!mountedRef.current || seqBuild !== requestSeqRef.current || buildAc.signal.aborted) return;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === botMsgId
+                    ? { ...m, liveStrategyBuild: nextBuildState, suggestedName: nextBuildState.scriptName }
+                    : m,
+                ),
+              );
+            },
+          });
+
+          if (tapeAbortRef.current === buildAc) tapeAbortRef.current = null;
+          if (!mountedRef.current || seqBuild !== requestSeqRef.current || buildAc.signal.aborted) return;
+
+          let savedId: string | undefined;
+          let liveBacktestSummary: ChatMessage['liveBacktestSummary'] | undefined;
+
+          if (buildRes.ok && buildRes.runResult.backtest) {
+            const bt = buildRes.runResult.backtest;
+            const saved = upsertCustomScript({
+              name: `${buildRes.scriptName} (${snapStrat.selectedSymbol})`,
+              mode: 'backtest',
+              overlay: true,
+              description: `Auto-built · PF ${bt.metrics.profitFactor.toFixed(2)} · Win ${bt.metrics.winRatePct.toFixed(1)}% · ${bt.metrics.totalTrades} trades`,
+              code: buildRes.code,
+              builtin: false,
+            });
+            savedId = saved.id;
+
+            // ZERO-CLICK AUTO-PLOT ON CHART + AUTO-OPEN BOTTOM STRATEGY TESTER EQUITY CURVE!
+            setActivePythonOverlay(
+              saved.id,
+              buildRes.scriptName,
+              buildRes.runResult.plots,
+              buildRes.runResult.markers,
+            );
+            openStrategyTesterWithResult({
+              scriptId: saved.id,
+              scriptName: buildRes.scriptName,
+              symbol: snapStrat.selectedSymbol,
+              timeframe: snapStrat.activeTimeframe,
+              code: buildRes.code,
+              runResult: buildRes.runResult,
+              updatedAtMs: Date.now(),
+            });
+
+            liveBacktestSummary = {
+              netProfitPct: bt.metrics.netProfitPct,
+              profitFactor: bt.metrics.profitFactor,
+              winRatePct: bt.metrics.winRatePct,
+              maxDrawdownPct: bt.metrics.maxDrawdownPct,
+              totalTrades: bt.metrics.totalTrades,
+              symbol: snapStrat.selectedSymbol,
+              timeframe: snapStrat.activeTimeframe,
+            };
+
+            showToast(
+              `Plotted "${buildRes.scriptName}" (${bt.metrics.totalTrades} trades) · Strategy Tester opened`,
+            );
+          }
+
+          const cleanProse = buildRes.ok
+            ? [
+                `### ${buildRes.summaryTitle}`,
+                '',
+                ...buildRes.summaryBullets.map((b) => `• ${b}`),
+                '',
+                '### Notes',
+                ...buildRes.notesBullets.map((n) => `• ${n}`),
+              ].join('\n')
+            : `Could not compile strategy on **${snapStrat.selectedSymbol}** (${buildRes.runResult.error || 'load more candles and retry'}).`;
+
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === botMsgId
+                ? {
+                    ...m,
+                    text: cleanProse,
+                    suggestedCode: buildRes.code,
+                    suggestedMode: 'backtest',
+                    suggestedName: buildRes.scriptName,
+                    builtScriptId: savedId,
+                    liveStrategyBuild: buildRes.finalState,
+                    liveBacktestSummary,
+                    followUps: buildRes.followUps,
+                  }
+                : m,
+            ),
+          );
+        } catch (err) {
+          if (!mountedRef.current || seqBuild !== requestSeqRef.current) return;
+          const msg = err instanceof Error ? err.message : 'Strategy build failed';
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === botMsgId
+                ? {
+                    ...m,
+                    error: msg,
+                    text: `Error: ${msg}`,
+                    liveStrategyBuild: m.liveStrategyBuild
+                      ? {
+                          ...m.liveStrategyBuild,
+                          phase: 'failed',
+                          statusText: msg,
+                          problemCount: 1,
+                          problemText: msg,
+                          compiledOk: false,
+                        }
+                      : undefined,
+                  }
+                : m,
+            ),
+          );
+        } finally {
+          if (seqBuild === requestSeqRef.current) {
+            sendingRef.current = false;
+            if (mountedRef.current) setSending(false);
+          }
+        }
+        return;
+      }
     }
 
     if (mode === 'api' && !hasApiKey && !apiKeyInput.trim()) {
@@ -749,10 +1491,10 @@ export const AiAssistantModal: React.FC<{
     }
 
     const seq = ++requestSeqRef.current;
+    sendingRef.current = true;
     const snap = getFreshChartSnapshot();
-    lastUserPromptRef.current = trimmed;
     const userMsg: ChatMessage = {
-      id: `u_${Date.now()}`,
+      id: `u_${Date.now()}_${seq}`,
       role: 'user',
       text: trimmed,
       imageDataUrl: visionAttachment?.dataUrl ?? null,
@@ -777,6 +1519,99 @@ export const AiAssistantModal: React.FC<{
     setSending(true);
 
     try {
+      // Isolated Market-Tape-Only Cloudflare Workers AI path (Free Mode + Tape AI selected, live tape prompts only, zero DB/PII)
+      if (mode === 'normal' && freeModel === 'tape-ai' && !visionAttachment && isMarketTapeAiPrompt(trimmed)) {
+        tapeAbortRef.current?.abort();
+        const tapeAc = new AbortController();
+        tapeAbortRef.current = tapeAc;
+        const tapeSnapshot = await collectLiveMarketTapeSnapshot({
+          symbol: snap.selectedSymbol,
+          instrumentId: snap.selectedInstrumentId,
+          timeframe: snap.activeTimeframe,
+          candles: snap.candles,
+          tickerSnapshot: snap.tickerSnapshot,
+        });
+        if (seq !== requestSeqRef.current || tapeAc.signal.aborted) return;
+        const tapeRes = await requestCloudTapeAiAnalysis({
+          message: trimmed,
+          history: historyPayload,
+          tapeSnapshot,
+          signal: tapeAc.signal,
+        });
+        if (tapeAbortRef.current === tapeAc) tapeAbortRef.current = null;
+        if (seq !== requestSeqRef.current || tapeAc.signal.aborted) return;
+        if (tapeRes.quota) {
+          setTapeQuota(tapeRes.quota);
+          setTapeAiAvailable(!tapeRes.aiUnavailable);
+        }
+        if (tapeRes.ok && tapeRes.reply) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `a_${Date.now()}_tape`,
+              role: 'assistant',
+              createdAtMs: Date.now(),
+              modeUsed: tapeRes.blockedBySecurity ? 'normal' : 'tape_ai',
+              blockedBySecurity: Boolean(tapeRes.blockedBySecurity),
+              tapeSourceLabel: tapeRes.blockedBySecurity
+                ? 'Security Firewall'
+                : tapeRes.consumedFrom === 'paid_credit'
+                  ? 'Tape AI · Credit'
+                  : 'Tape AI · Free',
+              text: tapeRes.reply!,
+              followUps: tapeRes.blockedBySecurity
+                ? [`Analyze live tape on ${snap.selectedSymbol}`, 'Big Trade Bubbles kaise kaam karte hain?']
+                : [
+                    'Mark key levels on this chart',
+                    `Check trapped traders & Order Bubbles on ${snap.selectedSymbol}`,
+                    `Check Bid/Ask imbalance & Heatmap walls on ${snap.selectedSymbol}`,
+                  ],
+            },
+          ]);
+          return;
+        }
+        if (tapeRes.quotaExceeded) {
+          const lim = tapeRes.quota?.dailyLimit ?? 15;
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `a_${Date.now()}_quota`,
+              role: 'assistant',
+              createdAtMs: Date.now(),
+              modeUsed: 'tape_ai',
+              quotaExceeded: true,
+              requiresApiKey: true,
+              tapeSourceLabel: 'Daily Limit Reached',
+              text:
+                `### Daily Free Market Tape AI Limit Reached (${lim}/${lim})\n\n` +
+                'Aaj ke aapke sabhi **Free Market Tape AI** messages use ho chuke hain (UTC `00:00` par automatically reset ho jayenge).\n\n' +
+                '• **Option 1 — Buy AI Credits:** Extra Market Tape AI token packs add karein (coming soon — server wallet ready).\n' +
+                '• **Option 2 — Connect Gemini API Key:** Apni personal Gemini key connect karein for unlimited advanced analysis & Chart Vision.',
+              followUps: ['Mark key levels on this chart', 'Show all features'],
+            },
+          ]);
+          return;
+        }
+        if (tapeRes.rateLimited) {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `a_${Date.now()}_${seq}_rl`,
+              role: 'assistant',
+              createdAtMs: Date.now(),
+              modeUsed: 'tape_ai',
+              tapeSourceLabel: 'Rate Limited',
+              text:
+                '### Too Many Requests\n\n' +
+                'Market Tape AI par short burst limit hit ho gaya hai. Kripya **10–15 seconds** wait karke dobara send karein (koi extra quota charge nahi hua hai).',
+              followUps: ['Mark key levels on this chart', 'Show all features'],
+            },
+          ]);
+          return;
+        }
+        // If offline / Worker AI unavailable / local test env, fall back cleanly to local live telemetry below
+      }
+
       const isV2SupportedTf = ['1m', '5m', '15m', '30m', '1h'].includes(
         String(snap.activeTimeframe).toLowerCase(),
       );
@@ -877,9 +1712,46 @@ export const AiAssistantModal: React.FC<{
       });
       if (seq !== requestSeqRef.current) return;
 
+      let liveBacktestSummary: ChatMessage['liveBacktestSummary'] | undefined;
+      if (resp.suggestedCode && /backtest\s*\(/i.test(resp.suggestedCode) && snap.candles.length >= 20) {
+        try {
+          const cleaned = deterministicRepairPythonDsl(resp.suggestedCode).code || resp.suggestedCode;
+          const quickRun = runLocalPythonStrategy({
+            code: cleaned,
+            candles: snap.candles.map((c) => ({
+              openTimeMs: c.openTimeMs,
+              open: c.open,
+              high: c.high,
+              low: c.low,
+              close: c.close,
+              volume: c.volume,
+              ...(typeof c.buyVolume === 'number' ? { buyVolume: c.buyVolume } : {}),
+              ...(typeof c.sellVolume === 'number' ? { sellVolume: c.sellVolume } : {}),
+            })),
+            symbol: snap.selectedSymbol,
+            timeframe: snap.activeTimeframe,
+            mode: 'backtest',
+          });
+          if (quickRun.ok && quickRun.backtest) {
+            liveBacktestSummary = {
+              netProfitPct: quickRun.backtest.metrics.netProfitPct,
+              profitFactor: quickRun.backtest.metrics.profitFactor,
+              winRatePct: quickRun.backtest.metrics.winRatePct,
+              maxDrawdownPct: quickRun.backtest.metrics.maxDrawdownPct,
+              totalTrades: quickRun.backtest.metrics.totalTrades,
+              symbol: snap.selectedSymbol,
+              timeframe: snap.activeTimeframe,
+            };
+          }
+        } catch {
+          // Non-critical preview evaluation
+        }
+      }
+
       const botMsg: ChatMessage = {
         id: `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         role: 'assistant',
+        createdAtMs: Date.now(),
         text: resp.reply || (resp.error ? `Error: ${resp.error}` : 'No response received.'),
         modeUsed: resp.modeUsed,
         suggestedCode: resp.suggestedCode ?? null,
@@ -887,6 +1759,8 @@ export const AiAssistantModal: React.FC<{
         suggestedName: resp.suggestedCode
           ? inferDraftName(trimmed, resp.suggestedMode || 'indicator')
           : undefined,
+        liveBacktestSummary,
+        requiresApiKey: Boolean(resp.requiresApiKey),
         followUps: Array.isArray(resp.followUps) ? resp.followUps : undefined,
         error: resp.error,
       };
@@ -909,13 +1783,17 @@ export const AiAssistantModal: React.FC<{
       }
     } finally {
       if (seq === requestSeqRef.current) {
-        setSending(false);
+        sendingRef.current = false;
+        if (mountedRef.current) {
+          setSending(false);
+        }
       }
     }
   };
 
   const handleAnalyzeChartVision = async () => {
-    if (sending || capturingVision) return;
+    if (sendingRef.current || sending || capturingVision) return;
+    const seqBefore = requestSeqRef.current;
     setCapturingVision(true);
     try {
       const snapCtx = getFreshChartSnapshot();
@@ -926,15 +1804,19 @@ export const AiAssistantModal: React.FC<{
         maxWidth: 1024,
         quality: 0.78,
       });
+      if (!mountedRef.current || seqBefore !== requestSeqRef.current) return;
       const prompt =
         draftSnapshot ||
-        `Analyze current chart structure on ${snapCtx.selectedSymbol} (${snapCtx.activeTimeframe}): trend bias, key swing S/R, VWAP/RSI context, and potential traps.`;
+        `Analyze current chart structure on ${snapCtx.selectedSymbol} (${snapCtx.activeTimeframe})`;
       await sendPrompt(prompt, snap, true);
     } catch (err) {
+      if (!mountedRef.current || seqBefore !== requestSeqRef.current) return;
       const msg = err instanceof Error ? err.message : 'Chart snapshot failed';
       showToast(msg);
     } finally {
-      setCapturingVision(false);
+      if (mountedRef.current) {
+        setCapturingVision(false);
+      }
     }
   };
 
@@ -943,53 +1825,18 @@ export const AiAssistantModal: React.FC<{
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(code);
       }
+      if (!mountedRef.current) return;
       setCopiedMsgId(msgId);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => {
         copyTimerRef.current = null;
+        if (!mountedRef.current) return;
         setCopiedMsgId((prev) => (prev === msgId ? null : prev));
       }, 1800);
     } catch {
       // Ignore clipboard failure
     }
   };
-
-  const heroQuickPrompts = useMemo(
-    () => [
-      { label: 'What can you do?', prompt: 'What can you do?', action: 'prompt' as const },
-      {
-        label: 'Is this chart bullish or bearish?',
-        prompt: `Is this chart (${selectedSymbol} ${activeTimeframe}) bullish or bearish?`,
-        action: 'prompt' as const,
-      },
-      {
-        label: 'Plan entry and exit',
-        prompt: `Plan entry and exit for ${selectedSymbol} (${activeTimeframe})`,
-        action: 'prompt' as const,
-      },
-      {
-        label: 'Mark key levels on this chart',
-        prompt: 'Mark key levels on this chart',
-        action: 'mark_levels' as const,
-      },
-      {
-        label: 'Rate my current setup',
-        prompt: `Rate my current setup on ${selectedSymbol} (${activeTimeframe})`,
-        action: 'prompt' as const,
-      },
-      {
-        label: 'Review my Trading Journal',
-        prompt: 'Review my Trading Journal performance and highlight key mistakes',
-        action: 'prompt' as const,
-      },
-      {
-        label: `What's the latest on ${selectedSymbol}?`,
-        prompt: `What's the latest on ${selectedSymbol}?`,
-        action: 'prompt' as const,
-      },
-    ],
-    [activeTimeframe, selectedSymbol],
-  );
 
   if (!isVisible) return null;
 
@@ -1046,7 +1893,7 @@ export const AiAssistantModal: React.FC<{
           data-testid="ai-assistant-resizer"
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize Gemini AI panel"
+          aria-label="Resize Insiderview AI panel"
           onMouseDown={(e) => {
             e.preventDefault();
             resizeDragRef.current = { startX: e.clientX, startW: aiAssistantPanelWidth };
@@ -1077,46 +1924,96 @@ export const AiAssistantModal: React.FC<{
         </div>
       )}
 
-      {/* Row 1: Minimal Header ("Gemini AI" + quick actions + Close) */}
+      {/* Unified Minimal Row 1: Insiderview AI Header (no separate Quant Agent tab) + Quick Actions */}
       <div
         style={{
-          padding: '10px 14px',
+          height: 36,
+          padding: '0 10px 0 12px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
+          borderBottom: `1px solid ${palette.border}`,
+          backgroundColor: palette.bg,
           flexShrink: 0,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
-          <PanelRightClose size={15} color={palette.subText} />
-          <span style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap' }}>Gemini AI</span>
+          {activeTab === 'quant' ? (
+            <button
+              type="button"
+              data-testid="ai-tab-chat-btn"
+              onClick={() => setActiveTab('chat')}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '3px 8px',
+                borderRadius: 6,
+                border: `1px solid ${palette.border}`,
+                background: palette.panel,
+                color: isLight ? '#0F172A' : '#F4F4F5',
+                fontSize: 11.5,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <span>← Chat</span>
+            </button>
+          ) : (
+            <Sparkles size={13.5} color="#38BDF8" style={{ flexShrink: 0 }} />
+          )}
           <span
-            title="Online · Built-in Free Guide + Gemini API"
             style={{
-              width: 7,
-              height: 7,
-              borderRadius: '50%',
-              backgroundColor: '#10B981',
-              display: 'inline-block',
-              flexShrink: 0,
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: isLight ? '#0F172A' : '#F4F4F5',
+              letterSpacing: '-0.01em',
+              whiteSpace: 'nowrap',
             }}
-          />
+          >
+            {activeTab === 'quant' ? 'Backtest Loop' : 'Insiderview AI'}
+          </span>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
+          <button
+            type="button"
+            data-testid="ai-header-new-chat-btn"
+            onClick={() => {
+              setActiveTab('chat');
+              handleStartNewChat();
+            }}
+            title="New chat"
+            aria-label="New chat"
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              width: 26,
+              height: 26,
+              borderRadius: 6,
+              border: 'none',
+              backgroundColor: 'transparent',
+              color: palette.subText,
+              cursor: 'pointer',
+            }}
+          >
+            <Plus size={15} />
+          </button>
+
           <button
             type="button"
             data-testid="ai-open-user-manual-btn"
             onClick={() => setUserManualModalOpen(true)}
-            title="Open Insiderview User Manual"
+            title="User Manual"
             aria-label="Open Insiderview User Manual"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',
-              width: 28,
-              height: 28,
+              width: 26,
+              height: 26,
               borderRadius: 6,
               border: 'none',
               backgroundColor: 'transparent',
@@ -1124,62 +2021,20 @@ export const AiAssistantModal: React.FC<{
               cursor: 'pointer',
             }}
           >
-            <BookOpen size={14} />
-          </button>
-
-          <button
-            type="button"
-            data-testid="ai-open-web-btn"
-            onClick={handleOpenGeminiWeb}
-            title="Copy chart prompt & open Gemini Web (no API key needed)"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              width: 28,
-              height: 28,
-              borderRadius: 6,
-              border: 'none',
-              backgroundColor: 'transparent',
-              color: palette.subText,
-              cursor: 'pointer',
-            }}
-          >
-            <ExternalLink size={14} />
-          </button>
-
-          <button
-            type="button"
-            data-testid="ai-clear-history-btn"
-            onClick={handleClearChat}
-            title="Clear saved chat history"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              width: 28,
-              height: 28,
-              borderRadius: 6,
-              border: 'none',
-              backgroundColor: 'transparent',
-              color: palette.subText,
-              cursor: 'pointer',
-            }}
-          >
-            <Trash2 size={14} />
+            <BookOpen size={13} />
           </button>
 
           <button
             type="button"
             data-testid="ai-assistant-close-btn"
             onClick={handleClose}
-            aria-label="Close Gemini AI"
+            aria-label="Close Insiderview AI"
             style={{
               display: 'inline-flex',
               alignItems: 'center',
               justifyContent: 'center',
-              width: 28,
-              height: 28,
+              width: 26,
+              height: 26,
               borderRadius: 6,
               border: 'none',
               backgroundColor: 'transparent',
@@ -1187,15 +2042,16 @@ export const AiAssistantModal: React.FC<{
               cursor: 'pointer',
             }}
           >
-            <X size={16} />
+            <X size={15} />
           </button>
         </div>
       </div>
 
-      {/* Row 2: Sub-header ("New chat v" + blue API Settings link + compact Free / API toggle) */}
+      {/* Antigravity-Style Row 2: Slim Conversation Strip (Previous Chats + Title | Delete + API Settings + Free/API) */}
       <div
         style={{
-          padding: '2px 14px 10px 14px',
+          height: 36,
+          padding: '0 12px',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -1204,26 +2060,32 @@ export const AiAssistantModal: React.FC<{
           flexShrink: 0,
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-          <div ref={chatMenuRef} style={{ position: 'relative' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+          <div ref={chatMenuRef} style={{ position: 'relative', minWidth: 0 }}>
             <button
               type="button"
               data-testid="ai-new-chat-menu-btn"
-              onClick={() => setChatMenuOpen((v) => !v)}
+              onClick={() => {
+                setSessionSearch('');
+                setChatMenuOpen((v) => !v);
+              }}
+              title="Previous chats & history"
               style={{
                 display: 'inline-flex',
                 alignItems: 'center',
-                gap: 5,
-                padding: '2px 4px',
+                gap: 6,
+                padding: '3px 6px 3px 2px',
+                borderRadius: 6,
                 border: 'none',
-                background: 'transparent',
-                color: palette.text,
-                fontSize: 16,
-                fontWeight: 700,
+                background: chatMenuOpen ? palette.pillBg : 'transparent',
+                color: isLight ? '#0F172A' : '#E4E4E7',
+                fontSize: 12.5,
+                fontWeight: 600,
                 cursor: 'pointer',
-                maxWidth: 190,
+                maxWidth: 185,
               }}
             >
+              <PanelLeft size={14} color={palette.subText} style={{ flexShrink: 0 }} />
               <span
                 style={{
                   overflow: 'hidden',
@@ -1233,7 +2095,7 @@ export const AiAssistantModal: React.FC<{
               >
                 {activeChatTitle}
               </span>
-              <ChevronDown size={15} color={palette.subText} />
+              <ChevronDown size={13} color={palette.subText} style={{ flexShrink: 0 }} />
             </button>
 
             {chatMenuOpen && (
@@ -1243,16 +2105,16 @@ export const AiAssistantModal: React.FC<{
                   position: 'absolute',
                   top: 'calc(100% + 6px)',
                   left: 0,
-                  width: 230,
+                  width: 270,
                   backgroundColor: palette.panel,
                   border: `1px solid ${palette.border}`,
                   borderRadius: 10,
-                  boxShadow: '0 14px 36px rgba(0,0,0,0.35)',
-                  padding: 6,
-                  zIndex: 40,
+                  boxShadow: '0 16px 40px rgba(0,0,0,0.45)',
+                  padding: 7,
+                  zIndex: 45,
                   display: 'flex',
                   flexDirection: 'column',
-                  gap: 2,
+                  gap: 5,
                 }}
               >
                 <button
@@ -1263,137 +2125,329 @@ export const AiAssistantModal: React.FC<{
                     display: 'flex',
                     alignItems: 'center',
                     gap: 8,
-                    padding: '7px 10px',
+                    padding: '7px 9px',
                     borderRadius: 7,
-                    border: 'none',
-                    background: 'transparent',
-                    color: palette.accent,
+                    border: `1px solid ${palette.border}`,
+                    background: palette.pillBg,
+                    color: isLight ? '#0F172A' : '#F4F4F5',
                     fontSize: 12,
                     fontWeight: 600,
                     cursor: 'pointer',
                     textAlign: 'left',
                   }}
                 >
-                  <MessageSquarePlus size={14} />
+                  <MessageSquarePlus size={13.5} color="#38BDF8" />
                   <span>New chat</span>
                 </button>
+
                 {sessions.length > 0 && (
                   <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '4px 8px',
+                      borderRadius: 7,
+                      border: `1px solid ${palette.border}`,
+                      backgroundColor: palette.bg,
+                    }}
+                  >
+                    <Search size={12} color={palette.subText} />
+                    <input
+                      type="text"
+                      data-testid="ai-search-sessions-input"
+                      value={sessionSearch}
+                      onChange={(e) => setSessionSearch(e.target.value)}
+                      placeholder="Search previous chats..."
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        border: 'none',
+                        background: 'transparent',
+                        color: palette.text,
+                        fontSize: 11.5,
+                        outline: 'none',
+                      }}
+                    />
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    padding: '3px 6px 1px',
+                  }}
+                >
+                  <span
                     style={{
                       fontSize: 10,
                       fontWeight: 700,
                       color: palette.subText,
-                      padding: '6px 10px 3px',
                       textTransform: 'uppercase',
                       letterSpacing: '0.04em',
                     }}
                   >
-                    Recent Chats
+                    Previous Chats ({sessions.length})
+                  </span>
+                  {sessions.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="ai-clear-all-sessions-btn"
+                      onClick={handleClearAllSessions}
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: '#F23645',
+                        fontSize: 10.5,
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        padding: 0,
+                      }}
+                    >
+                      Delete all
+                    </button>
+                  )}
+                </div>
+
+                {sessions.length === 0 ? (
+                  <div style={{ padding: '8px 6px', fontSize: 11.5, color: palette.subText }}>
+                    No previous chats yet. Start a new chat to archive this conversation.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 220, overflowY: 'auto' }}>
+                    {sessions
+                      .filter((s) =>
+                        !sessionSearch.trim()
+                          ? true
+                          : s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()),
+                      )
+                      .map((s) => (
+                        <div
+                          key={s.id}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            borderRadius: 7,
+                            padding: '2px 4px 2px 2px',
+                            background: s.id === activeSessionId ? palette.pillBg : 'transparent',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleSelectSession(s)}
+                            style={{
+                              flex: 1,
+                              minWidth: 0,
+                              padding: '5px 7px',
+                              border: 'none',
+                              background: 'transparent',
+                              color: isLight ? '#0F172A' : '#E4E4E7',
+                              fontSize: 12,
+                              textAlign: 'left',
+                              cursor: 'pointer',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 1,
+                            }}
+                          >
+                            <span
+                              style={{
+                                whiteSpace: 'nowrap',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                              }}
+                            >
+                              {s.title}
+                            </span>
+                            <span style={{ fontSize: 10, color: palette.subText }}>
+                              {formatRelativeChatTime(s.updatedAtMs)}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`ai-delete-session-btn-${s.id}`}
+                            title="Delete chat"
+                            aria-label={`Delete chat ${s.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteSession(s.id);
+                            }}
+                            className="ind-action-btn danger"
+                            style={{
+                              width: 24,
+                              height: 24,
+                              borderRadius: 5,
+                              border: 'none',
+                              background: 'transparent',
+                              color: palette.subText,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              cursor: 'pointer',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <SolidTrashIcon size={12} />
+                          </button>
+                        </div>
+                      ))}
                   </div>
                 )}
-                {sessions.slice(0, 6).map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    onClick={() => handleSelectSession(s)}
-                    style={{
-                      padding: '6px 10px',
-                      borderRadius: 7,
-                      border: 'none',
-                      background: s.id === activeSessionId ? palette.pillBg : 'transparent',
-                      color: palette.text,
-                      fontSize: 12,
-                      textAlign: 'left',
-                      cursor: 'pointer',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                    }}
-                  >
-                    {s.title}
-                  </button>
-                ))}
               </div>
             )}
           </div>
-
-          <button
-            type="button"
-            data-testid="ai-settings-toggle-btn"
-            onClick={() => setShowSettings((v) => !v)}
-            title="Configure Gemini API Key & Model"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 4,
-              border: 'none',
-              background: 'transparent',
-              color: hasApiKey ? '#10B981' : palette.accent,
-              fontSize: 12,
-              fontWeight: 600,
-              cursor: 'pointer',
-              padding: '2px 4px',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            <Settings size={12} />
-            <span>{hasApiKey ? 'API Key Ready' : 'API Settings'}</span>
-          </button>
         </div>
 
-        {/* Compact Mode Toggle (Free Assistant vs Gemini API) */}
-        <div
-          style={{
-            display: 'inline-flex',
-            padding: 2,
-            borderRadius: 8,
-            backgroundColor: palette.panelAlt,
-            border: `1px solid ${palette.border}`,
-            flexShrink: 0,
-          }}
-        >
-          <button
-            type="button"
-            data-testid="ai-mode-normal-btn"
-            onClick={() => setMode('normal')}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          {tapeQuota && mode === 'normal' && activeTab === 'chat' && (
+            <span
+              data-testid="ai-tape-quota-badge"
+              title={
+                `Cloudflare Market Tape AI (${tapeAiAvailable ? 'Active' : 'Fallback'}): ` +
+                `${tapeQuota.dailyRemaining}/${tapeQuota.dailyLimit} free left today (resets 00:00 UTC)` +
+                (tapeQuota.paidCredits > 0 ? ` · ${tapeQuota.paidCredits} paid credits` : '')
+              }
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 6px',
+                borderRadius: 6,
+                border: `1px solid ${palette.border}`,
+                backgroundColor: palette.panelAlt,
+                color:
+                  tapeQuota.dailyRemaining === 0 && tapeQuota.paidCredits === 0
+                    ? '#F59E0B'
+                    : '#38BDF8',
+                fontSize: 10,
+                fontWeight: 600,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Activity size={10} />
+              <span>
+                {tapeQuota.dailyRemaining}/{tapeQuota.dailyLimit}
+                {tapeQuota.paidCredits > 0 ? ` +${tapeQuota.paidCredits}` : ''}
+              </span>
+            </span>
+          )}
+
+          {hasConversation && activeTab === 'chat' && (
+            <button
+              type="button"
+              data-testid="ai-clear-history-btn"
+              onClick={handleClearChat}
+              title="Delete current chat"
+              aria-label="Delete current chat"
+              className="ind-action-btn danger"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 24,
+                height: 24,
+                borderRadius: 5,
+                border: 'none',
+                backgroundColor: 'transparent',
+                color: palette.subText,
+                cursor: 'pointer',
+              }}
+            >
+              <SolidTrashIcon size={12.5} />
+            </button>
+          )}
+
+          {mode === 'api' && (
+            <button
+              type="button"
+              data-testid="ai-settings-toggle-btn"
+              onClick={() => setShowSettings((v) => !v)}
+              title={hasApiKey ? 'Gemini API Key Ready — click to edit' : 'Gemini API Key Settings'}
+              aria-label="Gemini API Key Settings"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 4,
+                minWidth: 24,
+                height: 24,
+                borderRadius: 6,
+                border: 'none',
+                background: showSettings ? palette.pillBg : 'transparent',
+                color: hasApiKey ? '#10B981' : palette.subText,
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: 'pointer',
+                padding: hasApiKey ? '0 5px' : 0,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <Settings size={13} />
+              {hasApiKey && <span>API Key Ready</span>}
+            </button>
+          )}
+
+          <div
             style={{
-              padding: '3px 8px',
-              fontSize: 11,
-              fontWeight: 600,
-              borderRadius: 6,
-              border: 'none',
-              cursor: 'pointer',
-              backgroundColor: mode === 'normal' ? palette.accent : 'transparent',
-              color: mode === 'normal' ? '#FFFFFF' : palette.subText,
+              display: 'inline-flex',
+              padding: 2,
+              borderRadius: 7,
+              backgroundColor: palette.panelAlt,
+              border: `1px solid ${palette.border}`,
+              flexShrink: 0,
             }}
           >
-            Free
-          </button>
-          <button
-            type="button"
-            data-testid="ai-mode-api-btn"
-            onClick={() => {
-              setMode('api');
-              if (!hasApiKey) setShowSettings(true);
-            }}
-            style={{
-              padding: '3px 8px',
-              fontSize: 11,
-              fontWeight: 600,
-              borderRadius: 6,
-              border: 'none',
-              cursor: 'pointer',
-              backgroundColor: mode === 'api' ? '#059669' : 'transparent',
-              color: mode === 'api' ? '#FFFFFF' : palette.subText,
-            }}
-          >
-            API
-          </button>
+            <button
+              type="button"
+              data-testid="ai-mode-normal-btn"
+              onClick={() => {
+                userSelectedModeRef.current = true;
+                setMode('normal');
+                setShowSettings(false);
+              }}
+              style={{
+                padding: '2px 7px',
+                fontSize: 10.5,
+                fontWeight: 600,
+                borderRadius: 5,
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: mode === 'normal' ? (isLight ? '#0F172A' : '#2E323D') : 'transparent',
+                color: mode === 'normal' ? '#FFFFFF' : palette.subText,
+              }}
+            >
+              Free
+            </button>
+            <button
+              type="button"
+              data-testid="ai-mode-api-btn"
+              onClick={() => {
+                userSelectedModeRef.current = true;
+                setMode('api');
+                if (!hasApiKey) setShowSettings(true);
+              }}
+              style={{
+                padding: '2px 7px',
+                fontSize: 10.5,
+                fontWeight: 600,
+                borderRadius: 5,
+                border: 'none',
+                cursor: 'pointer',
+                backgroundColor: mode === 'api' ? '#059669' : 'transparent',
+                color: mode === 'api' ? '#FFFFFF' : palette.subText,
+              }}
+            >
+              API
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* Collapsible API Settings Drawer */}
-      {showSettings && (
+      {/* Collapsible API Settings Drawer (strictly visible only in API Mode) */}
+      {mode === 'api' && showSettings && (
         <div
           data-testid="ai-settings-drawer"
           style={{
@@ -1412,6 +2466,7 @@ export const AiAssistantModal: React.FC<{
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
             <input
+              ref={apiKeyInputRef}
               type="password"
               data-testid="ai-api-key-input"
               value={apiKeyInput}
@@ -1511,7 +2566,24 @@ export const AiAssistantModal: React.FC<{
         </div>
       )}
 
-      {/* Main Content Area: Clean Reference Hero when Empty, Chat Thread once Active */}
+      {/* Main Content Area: Autonomous Quant Agent OR Chat Thread + Composer */}
+      {activeTab === 'quant' ? (
+        <QuantAgentPanel
+          isLight={isLight}
+          palette={palette}
+          selectedSymbol={selectedSymbol}
+          selectedInstrumentId={selectedInstrumentId}
+          activeTimeframe={activeTimeframe}
+          hasApiKey={hasApiKey}
+          apiModeEnabled={mode === 'api'}
+          getFreshCandles={getFreshQuantCandles}
+          callLlm={mode === 'api' && hasApiKey ? callQuantLlm : undefined}
+          pendingHandoff={quantHandoff}
+          onConsumeHandoff={handleConsumeQuantHandoff}
+          onShowToast={showToast}
+        />
+      ) : (
+        <>
       <div
         ref={scrollRef}
         data-testid="ai-messages-list"
@@ -1519,11 +2591,11 @@ export const AiAssistantModal: React.FC<{
           flex: 1,
           minHeight: 0,
           overflowY: 'auto',
-          padding: hasConversation ? '14px' : '16px 16px 12px 16px',
+          padding: hasConversation ? '14px' : '24px 20px',
           display: 'flex',
           flexDirection: 'column',
-          justifyContent: hasConversation ? 'flex-start' : 'flex-end',
-          gap: hasConversation ? 12 : 14,
+          justifyContent: hasConversation ? 'flex-start' : 'center',
+          gap: hasConversation ? 12 : 10,
         }}
       >
         {!hasConversation ? (
@@ -1532,85 +2604,98 @@ export const AiAssistantModal: React.FC<{
             style={{
               display: 'flex',
               flexDirection: 'column',
-              alignItems: 'flex-start',
-              gap: 10,
-              paddingBottom: 6,
+              alignItems: 'center',
+              textAlign: 'center',
+              gap: 8,
+              padding: '0 6px',
             }}
           >
             <div
               style={{
                 fontSize: 15,
-                fontWeight: 700,
+                fontWeight: 600,
                 lineHeight: 1.4,
-                color: palette.text,
-                marginBottom: 4,
+                color: isLight ? '#0F172A' : '#E4E4E7',
+                letterSpacing: '-0.01em',
               }}
             >
-              Hi trader, the charts are always waiting. How can I help?
+              Ask anything about {selectedSymbol}
             </div>
-
-            {heroQuickPrompts.map((item) => (
-              <button
-                key={item.label}
-                type="button"
-                data-testid={
-                  item.action === 'mark_levels' ? 'ai-mark-key-levels-btn' : undefined
-                }
-                onClick={() => {
-                  if (item.action === 'mark_levels') {
-                    handleMarkKeyLevelsOnChart(item.prompt);
-                  } else {
-                    void sendPrompt(item.prompt);
-                  }
-                }}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 8,
-                  padding: '7px 13px',
-                  borderRadius: 10,
-                  border: `1px solid ${isLight ? 'rgba(15, 23, 42, 0.06)' : palette.border}`,
-                  backgroundColor: palette.pillBg,
-                  color: palette.text,
-                  fontSize: 12.5,
-                  fontWeight: 500,
-                  cursor: 'pointer',
-                  textAlign: 'left',
-                  maxWidth: '100%',
-                }}
-              >
-                <Sparkles size={13} color={isLight ? '#0F172A' : '#38BDF8'} style={{ flexShrink: 0 }} />
-                <span>{item.label}</span>
-              </button>
-            ))}
-
-            {/* Unified Insiderview Assistant Software Guide quick links */}
             <div
               style={{
-                marginTop: 6,
-                display: 'flex',
-                flexWrap: 'wrap',
-                gap: 6,
+                fontSize: 12,
+                lineHeight: 1.55,
+                color: palette.subText,
+                maxWidth: 270,
               }}
             >
-              {SOFTWARE_GUIDE_CHIPS.map((chip) => (
-                <button
-                  key={chip.label}
-                  type="button"
-                  onClick={() => void sendPrompt(chip.prompt)}
-                  style={{
-                    padding: '4px 9px',
-                    borderRadius: 999,
-                    border: `1px solid ${palette.border}`,
-                    backgroundColor: 'transparent',
-                    color: palette.subText,
-                    fontSize: 11,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {chip.label}
-                </button>
-              ))}
+              Analyze live chart &amp; orderflow, mark key levels, or describe any strategy to build and backtest.
+            </div>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                flexWrap: 'wrap',
+                gap: 6,
+                marginTop: 6,
+                fontSize: 11.5,
+                color: palette.subText,
+              }}
+            >
+              <button
+                type="button"
+                data-testid="ai-read-live-tape-btn"
+                onClick={() =>
+                  void sendPrompt(
+                    `Analyze live OHLC, Order Bubbles, Bid/Ask, Heatmap, Orderflow and Time & Sales on ${selectedSymbol} (${activeTimeframe})`,
+                  )
+                }
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: '#38BDF8',
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  padding: '2px 4px',
+                }}
+              >
+                Read live tape
+              </button>
+              <span style={{ opacity: 0.4 }}>·</span>
+              <button
+                type="button"
+                data-testid="ai-mark-key-levels-btn"
+                onClick={() => handleMarkKeyLevelsOnChart('Mark key levels on this chart')}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: palette.subText,
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  padding: '2px 4px',
+                }}
+              >
+                Mark key levels
+              </button>
+              <span style={{ opacity: 0.4 }}>·</span>
+              <button
+                type="button"
+                onClick={() => void sendPrompt('create volume profile strategy')}
+                style={{
+                  border: 'none',
+                  background: 'transparent',
+                  color: palette.subText,
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  cursor: 'pointer',
+                  padding: '2px 4px',
+                }}
+              >
+                Volume profile strategy
+              </button>
             </div>
           </div>
         ) : (
@@ -1621,37 +2706,24 @@ export const AiAssistantModal: React.FC<{
               return (
                 <div
                   key={msg.id}
-                  style={{
-                    alignSelf: isUser ? 'flex-end' : 'flex-start',
-                    maxWidth: isUser ? '86%' : '96%',
-                    backgroundColor: isUser ? palette.userBubble : palette.assistantBubble,
-                    border: `1px solid ${palette.border}`,
-                    borderRadius: 12,
-                    padding: '10px 13px',
-                  }}
+                  style={
+                    isUser
+                      ? {
+                          alignSelf: 'flex-end',
+                          maxWidth: '88%',
+                          backgroundColor: palette.userBubble,
+                          border: `1px solid ${palette.border}`,
+                          borderRadius: 10,
+                          padding: '8px 12px',
+                        }
+                      : {
+                          alignSelf: 'stretch',
+                          width: '100%',
+                          backgroundColor: 'transparent',
+                          padding: '4px 2px 6px',
+                        }
+                  }
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      fontSize: 10.5,
-                      color: palette.subText,
-                      marginBottom: 4,
-                    }}
-                  >
-                    {isUser ? (
-                      <span>You</span>
-                    ) : (
-                      <>
-                        <Bot size={12} color={palette.accent} />
-                        <span>
-                          Gemini AI · {msg.modeUsed === 'api' ? model : 'Insiderview Guide'}
-                        </span>
-                      </>
-                    )}
-                  </div>
-
                   {msg.imageDataUrl && (
                     <img
                       data-testid="ai-vision-thumb"
@@ -1669,38 +2741,248 @@ export const AiAssistantModal: React.FC<{
                     />
                   )}
 
-                  <div
-                    style={{
-                      fontSize: 12.5,
-                      lineHeight: 1.55,
-                      whiteSpace: 'pre-wrap',
-                      color: msg.error && !msg.suggestedCode ? '#F87171' : palette.text,
-                    }}
-                  >
-                    {isUser ? msg.text : renderFormattedChatText(msg.text)}
-                  </div>
+                  {!isUser && msg.liveStrategyBuild && (
+                    <LiveStrategyBuildCard
+                      build={msg.liveStrategyBuild}
+                      code={msg.suggestedCode || msg.liveStrategyBuild.codePreview}
+                      isLight={isLight}
+                      border={palette.border}
+                      subText={palette.subText}
+                      metrics={msg.liveBacktestSummary}
+                      onAddToChart={() =>
+                        handleQuickPlotChatStrategy(
+                          msg.suggestedCode || msg.liveStrategyBuild!.codePreview,
+                          msg.suggestedName || msg.liveStrategyBuild!.scriptName,
+                          msg.builtScriptId,
+                        )
+                      }
+                      onViewEquityCurve={() => {
+                        const st = useAppStore.getState();
+                        if (
+                          !st.activeStrategyTester ||
+                          (msg.builtScriptId && st.activeStrategyTester.scriptId !== msg.builtScriptId)
+                        ) {
+                          handleQuickPlotChatStrategy(
+                            msg.suggestedCode || msg.liveStrategyBuild!.codePreview,
+                            msg.suggestedName || msg.liveStrategyBuild!.scriptName,
+                            msg.builtScriptId,
+                          );
+                          return;
+                        }
+                        setStrategyTesterSubTab('overview');
+                        if (!st.isPaperBottomPanelOpen || st.bottomTradingMode !== 'strategy_tester') {
+                          openBottomTradingMode('strategy_tester');
+                        }
+                      }}
+                      onOptimizeInQuant={() =>
+                        handleHandoffCodeToQuant(
+                          msg.suggestedCode || msg.liveStrategyBuild!.codePreview,
+                          `Self-heal & optimize ${msg.suggestedName || msg.liveStrategyBuild!.scriptName}`,
+                        )
+                      }
+                      onOpenInCustomScript={() =>
+                        openPythonStudioWithDraft({
+                          id: msg.builtScriptId,
+                          code: msg.suggestedCode || msg.liveStrategyBuild!.codePreview,
+                          mode: 'backtest',
+                          name: msg.suggestedName || msg.liveStrategyBuild!.scriptName,
+                        })
+                      }
+                    />
+                  )}
 
-                  {!isUser && msg.followUps && msg.followUps.length > 0 && (
+                  {msg.text && (
+                    <div
+                      style={{
+                        fontSize: 13,
+                        lineHeight: 1.62,
+                        color:
+                          msg.error && !msg.suggestedCode
+                            ? '#F87171'
+                            : isUser
+                              ? isLight
+                                ? '#0F172A'
+                                : '#F4F4F5'
+                              : palette.text,
+                      }}
+                    >
+                      {isUser ? msg.text : renderAntigravityMarkdown(msg.text, isLight)}
+                    </div>
+                  )}
+
+                  {/* Clean Inline "Connect Gemini API" / "Buy AI Credits" Action Card */}
+                  {!isUser && (msg.quotaExceeded || (msg.requiresApiKey && !hasApiKey)) && (
+                    <div
+                      data-testid={msg.quotaExceeded ? 'ai-quota-exceeded-card' : 'ai-connect-gemini-api-card'}
+                      style={{
+                        marginTop: 10,
+                        padding: '10px 12px',
+                        borderRadius: 9,
+                        backgroundColor: palette.panel,
+                        border: `1px solid ${msg.quotaExceeded ? 'rgba(245, 158, 11, 0.42)' : palette.border}`,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                        <KeyRound size={14} color="#E8C57B" style={{ flexShrink: 0 }} />
+                        <div style={{ fontSize: 11.5, color: palette.text }}>
+                          <strong style={{ color: isLight ? '#0F172A' : '#F4F4F5' }}>
+                            {msg.quotaExceeded ? 'Need more Tape AI chats?' : 'Gemini API Mode'}
+                          </strong>
+                          <span style={{ color: palette.subText }}>
+                            {msg.quotaExceeded
+                              ? ' — Top up AI Credits or connect your Gemini API Key'
+                              : ' — Connect key for deep AI analysis & custom answers'}
+                          </span>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                        {msg.quotaExceeded && (
+                          <button
+                            type="button"
+                            data-testid="ai-buy-credits-btn"
+                            onClick={() =>
+                              showToast(
+                                'AI Credit packs checkout is coming soon. Daily free quota resets at 00:00 UTC, or connect your Gemini API Key now!',
+                              )
+                            }
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              padding: '5px 10px',
+                              borderRadius: 7,
+                              border: `1px solid ${palette.border}`,
+                              backgroundColor: palette.panelAlt,
+                              color: '#E8C57B',
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <span>Buy Credits</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          data-testid="ai-connect-gemini-api-cta-btn"
+                          onClick={handleOpenConnectGeminiApi}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '5px 11px',
+                            borderRadius: 7,
+                            border: 'none',
+                            backgroundColor: isLight ? '#0F172A' : '#F4F4F5',
+                            color: isLight ? '#FFFFFF' : '#0F172A',
+                            fontSize: 11.5,
+                            fontWeight: 700,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          <KeyRound size={11} />
+                          <span>Connect Gemini API Key</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Inline Quant 2.0 Backtest Loop Handoff Card (matches live Vela UX, zero paywall!) */}
+                  {!isUser && msg.quantLoopCta && (
+                    <div
+                      data-testid="ai-backtest-loop-cta-card"
+                      style={{
+                        marginTop: 10,
+                        padding: '11px 12px',
+                        borderRadius: 10,
+                        backgroundColor: isLight ? '#F8FAFC' : '#0D1119',
+                        border: `1px solid ${isLight ? '#CBD5E1' : '#1E2636'}`,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 9,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 9 }}>
+                        <div
+                          style={{
+                            width: 28,
+                            height: 28,
+                            borderRadius: 7,
+                            backgroundColor: isLight ? '#E2E8F0' : '#1B2335',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            flexShrink: 0,
+                            marginTop: 1,
+                          }}
+                        >
+                          <RefreshCw size={13} color="#38BDF8" />
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 700, color: palette.text }}>
+                            This is a job for the backtest loop
+                          </div>
+                          <div style={{ fontSize: 11, color: palette.subText, marginTop: 2, lineHeight: 1.4 }}>
+                            Iterate and backtest <strong style={{ color: palette.text }}>{msg.quantLoopCta.symbol} {msg.quantLoopCta.timeframe}</strong> strategy versions toward <strong style={{ color: '#38BDF8' }}>{msg.quantLoopCta.targetSummary}</strong>.
+                          </div>
+                          <div style={{ fontSize: 10.5, color: '#10B981', fontWeight: 600, marginTop: 3 }}>
+                            Runs locally on Insiderview Quant 2.0 · Configure your plan &amp; Unseen OOS split.
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid="ai-switch-backtest-loop-btn"
+                        onClick={() => handleSwitchToBacktestLoop(msg.quantLoopCta!.prompt)}
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: 6,
+                          padding: '7px 12px',
+                          borderRadius: 8,
+                          border: 'none',
+                          backgroundColor: isLight ? '#0F172A' : '#F8FAFC',
+                          color: isLight ? '#FFFFFF' : '#0F172A',
+                          fontSize: 11.5,
+                          fontWeight: 700,
+                          cursor: 'pointer',
+                          alignSelf: 'flex-start',
+                        }}
+                      >
+                        <RefreshCw size={12} />
+                        <span>Switch to backtest agent loop</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {!isUser && (!msg.suggestedCode || Boolean(msg.liveStrategyBuild)) && !msg.quantLoopCta && msg.followUps && msg.followUps.length > 0 && (
                     <div
                       data-testid={`ai-followups-${msg.id}`}
                       style={{
                         display: 'flex',
                         flexWrap: 'wrap',
                         gap: 6,
-                        marginTop: 9,
+                        marginTop: 10,
                       }}
                     >
-                      {msg.followUps.map((q) => (
+                      {msg.followUps.slice(0, msg.liveStrategyBuild ? 3 : 2).map((q) => (
                         <button
                           key={q}
                           type="button"
                           onClick={() => void sendPrompt(q)}
                           style={{
-                            padding: '4px 9px',
+                            padding: '4px 10px',
                             borderRadius: 999,
                             border: `1px solid ${palette.border}`,
-                            backgroundColor: palette.pillBg,
-                            color: palette.text,
+                            backgroundColor: 'transparent',
+                            color: palette.subText,
                             fontSize: 11,
                             fontWeight: 500,
                             cursor: 'pointer',
@@ -1712,7 +2994,7 @@ export const AiAssistantModal: React.FC<{
                     </div>
                   )}
 
-                  {msg.suggestedCode && (
+                  {msg.suggestedCode && !msg.liveStrategyBuild && (
                     <div
                       data-testid={`ai-code-card-${msg.id}`}
                       style={{
@@ -1746,7 +3028,33 @@ export const AiAssistantModal: React.FC<{
                           <Code2 size={12} />
                           Custom Script ({msg.suggestedMode === 'backtest' ? 'Strategy' : 'Indicator'})
                         </span>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            data-testid="ai-chat-plot-strategy-btn"
+                            onClick={() =>
+                              handleQuickPlotChatStrategy(
+                                msg.suggestedCode || '',
+                                msg.suggestedName,
+                              )
+                            }
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 8px',
+                              borderRadius: 5,
+                              border: 'none',
+                              backgroundColor: '#10B981',
+                              color: '#FFFFFF',
+                              fontSize: 10.5,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <TrendingUp size={10} />
+                            <span>Add to chart</span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => handleCopyCode(msg.id, msg.suggestedCode || '')}
@@ -1765,6 +3073,32 @@ export const AiAssistantModal: React.FC<{
                           >
                             {copiedMsgId === msg.id ? <Check size={11} color="#34D399" /> : <Copy size={11} />}
                             <span>{copiedMsgId === msg.id ? 'Copied' : 'Copy'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="ai-handoff-quant-btn"
+                            onClick={() =>
+                              handleHandoffCodeToQuant(
+                                msg.suggestedCode || '',
+                                `Self-heal & optimize ${msg.suggestedName || 'this strategy'}`,
+                              )
+                            }
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '3px 8px',
+                              borderRadius: 5,
+                              border: '1px solid rgba(139, 92, 246, 0.45)',
+                              backgroundColor: 'rgba(124, 58, 237, 0.25)',
+                              color: '#DDD6FE',
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Cpu size={10} />
+                            <span>Optimize</span>
                           </button>
                           <button
                             type="button"
@@ -1795,6 +3129,39 @@ export const AiAssistantModal: React.FC<{
                           </button>
                         </div>
                       </div>
+                      {msg.liveBacktestSummary && (
+                        <div
+                          data-testid="ai-chat-live-backtest-strip"
+                          style={{
+                            padding: '6px 10px',
+                            borderBottom: '1px solid rgba(148,163,184,0.16)',
+                            backgroundColor: 'rgba(16, 185, 129, 0.08)',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            fontSize: 10.5,
+                            color: '#CBD5E1',
+                          }}
+                        >
+                          <span style={{ color: '#34D399', fontWeight: 700 }}>
+                            Live Backtest ({msg.liveBacktestSummary.symbol} {msg.liveBacktestSummary.timeframe}):
+                          </span>
+                          <span>
+                            Net{' '}
+                            <strong style={{ color: msg.liveBacktestSummary.netProfitPct >= 0 ? '#34D399' : '#FB7185' }}>
+                              {msg.liveBacktestSummary.netProfitPct >= 0 ? '+' : ''}
+                              {msg.liveBacktestSummary.netProfitPct.toFixed(2)}%
+                            </strong>
+                            {' · '}PF <strong>{msg.liveBacktestSummary.profitFactor.toFixed(2)}</strong>
+                            {' · '}Win <strong>{msg.liveBacktestSummary.winRatePct.toFixed(1)}%</strong>
+                            {' · '}DD <strong>{msg.liveBacktestSummary.maxDrawdownPct.toFixed(1)}%</strong>
+                            {' · '}
+                            <strong>{msg.liveBacktestSummary.totalTrades}</strong> trades
+                          </span>
+                        </div>
+                      )}
                       <pre
                         style={{
                           margin: 0,
@@ -1811,26 +3178,132 @@ export const AiAssistantModal: React.FC<{
                       </pre>
                     </div>
                   )}
+
+                  {/* Antigravity-Style Subtle Footer Strip under Assistant Prose (Copy + Timestamp + Mode) */}
+                  {!isUser && (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 10,
+                        marginTop: 8,
+                        fontSize: 11,
+                        color: palette.subText,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyReplyText(msg.id, msg.text)}
+                        title="Copy reply"
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 4,
+                          border: 'none',
+                          background: 'transparent',
+                          color: copiedReplyId === msg.id ? '#10B981' : palette.subText,
+                          fontSize: 11,
+                          cursor: 'pointer',
+                          padding: 0,
+                        }}
+                      >
+                        {copiedReplyId === msg.id ? <Check size={12} /> : <Copy size={12} />}
+                      </button>
+                      <span>{formatRelativeChatTime(msg.createdAtMs)}</span>
+                      {(msg.tapeSourceLabel || msg.modeUsed === 'api' || msg.modeUsed === 'tape_ai') && (
+                        <>
+                          <span style={{ opacity: 0.45 }}>·</span>
+                          <span
+                            style={{
+                              opacity: 0.85,
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              color: msg.blockedBySecurity
+                                ? '#F59E0B'
+                                : msg.modeUsed === 'tape_ai'
+                                  ? '#38BDF8'
+                                  : undefined,
+                            }}
+                          >
+                            {msg.blockedBySecurity && <ShieldCheck size={11} />}
+                            {msg.tapeSourceLabel || (msg.modeUsed === 'api' ? model : 'Tape AI')}
+                          </span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
               );
             })
         )}
 
-        {sending && (
+        {sending && !messages[messages.length - 1]?.liveStrategyBuild && (
           <div
             style={{
               alignSelf: 'flex-start',
-              padding: '8px 13px',
-              borderRadius: 10,
-              backgroundColor: palette.assistantBubble,
-              border: `1px solid ${palette.border}`,
-              fontSize: 12,
+              padding: '4px 2px',
+              fontSize: 12.5,
               color: palette.subText,
             }}
           >
-            Analyzing {selectedSymbol}...
+            Thinking on {selectedSymbol}...
           </div>
         )}
+      </div>
+
+      {/* Vela-Style Quick Bar Right Above Input: New chat | Backtest loop */}
+      <div
+        style={{
+          padding: '4px 14px 2px',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          backgroundColor: palette.bg,
+          flexShrink: 0,
+        }}
+      >
+        <button
+          type="button"
+          data-testid="ai-footer-new-chat-btn"
+          onClick={handleStartNewChat}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            border: 'none',
+            background: 'transparent',
+            color: palette.subText,
+            fontSize: 11,
+            fontWeight: 500,
+            cursor: 'pointer',
+            padding: '2px 4px',
+          }}
+        >
+          <MessageSquarePlus size={12} />
+          <span>New chat</span>
+        </button>
+        <button
+          type="button"
+          data-testid="ai-footer-backtest-loop-btn"
+          onClick={() => setActiveTab('quant')}
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            border: 'none',
+            background: 'transparent',
+            color: palette.subText,
+            fontSize: 11,
+            fontWeight: 500,
+            cursor: 'pointer',
+            padding: '2px 4px',
+          }}
+        >
+          <RefreshCw size={11.5} />
+          <span>Backtest loop</span>
+        </button>
       </div>
 
       {/* Bottom Floating Rounded Input Composer (matching reference screenshot) */}
@@ -1858,6 +3331,7 @@ export const AiAssistantModal: React.FC<{
           }}
         >
           <textarea
+            ref={chatInputRef}
             data-testid="ai-chat-input"
             rows={2}
             value={inputText}
@@ -1935,6 +3409,30 @@ export const AiAssistantModal: React.FC<{
                   >
                     <button
                       type="button"
+                      data-testid="ai-plus-new-chat-btn"
+                      onClick={() => {
+                        handleStartNewChat();
+                      }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '7px 10px',
+                        borderRadius: 7,
+                        border: 'none',
+                        background: 'transparent',
+                        color: palette.text,
+                        fontSize: 12,
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <MessageSquarePlus size={13} color="#38BDF8" />
+                      <span>New Chat</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setPlusMenuOpen(false);
                         handleMarkKeyLevelsOnChart('Mark key levels on this chart');
@@ -2006,7 +3504,7 @@ export const AiAssistantModal: React.FC<{
                       type="button"
                       onClick={() => {
                         setPlusMenuOpen(false);
-                        void sendPrompt('Show all features');
+                        setUserManualModalOpen(true);
                       }}
                       style={{
                         display: 'flex',
@@ -2022,8 +3520,8 @@ export const AiAssistantModal: React.FC<{
                         textAlign: 'left',
                       }}
                     >
-                      <Sparkles size={13} color="#F59E0B" />
-                      <span>Software Features Guide</span>
+                      <BookOpen size={13} color="#F59E0B" />
+                      <span>Open User Manual</span>
                     </button>
                   </div>
                 )}
@@ -2034,62 +3532,82 @@ export const AiAssistantModal: React.FC<{
                 data-testid="ai-analyze-chart-btn"
                 disabled={sending || capturingVision}
                 onClick={handleAnalyzeChartVision}
-                title="Capture live chart screenshot + VWAP/RSI/EMA telemetry and analyze"
+                title="Capture live chart snapshot and analyze"
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 4,
-                  padding: '4px 8px',
-                  borderRadius: 999,
-                  border: `1px solid ${palette.border}`,
-                  backgroundColor: palette.pillBg,
+                  gap: 5,
+                  padding: '4px 7px',
+                  borderRadius: 7,
+                  border: 'none',
+                  backgroundColor: 'transparent',
                   color: palette.subText,
-                  fontSize: 11,
+                  fontSize: 11.5,
                   fontWeight: 500,
                   cursor: sending || capturingVision ? 'wait' : 'pointer',
                 }}
               >
-                <Camera size={12} color={palette.accent} />
+                <Camera size={13} color={palette.subText} />
                 <span>{capturingVision ? 'Capturing...' : 'Chart Vision'}</span>
               </button>
             </div>
 
-            {/* Right Composer Controls: Model/Auto Selector + Circular Up-Arrow Send Button */}
+            {/* Right Composer Controls: Mode-Specific Model Selector + Circular Send Button */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <select
-                aria-label="AI Mode and Model"
-                data-testid="ai-composer-model-select"
-                value={mode === 'normal' ? 'free-auto' : model}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === 'free-auto') {
-                    setMode('normal');
-                  } else {
-                    setModel(val);
-                    setMode('api');
-                    if (!hasApiKey) setShowSettings(true);
-                  }
-                }}
-                style={{
-                  border: 'none',
-                  background: 'transparent',
-                  color: palette.text,
-                  fontSize: 11.5,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  outline: 'none',
-                  maxWidth: 150,
-                }}
-              >
-                <option value="free-auto" style={{ color: '#0F172A' }}>
-                  Free Guide · Auto
-                </option>
-                {supportedModels.map((m) => (
-                  <option key={m} value={m} style={{ color: '#0F172A' }}>
-                    {m}
+              {mode === 'normal' ? (
+                <select
+                  aria-label="Free AI Model"
+                  data-testid="ai-composer-model-select"
+                  value={freeModel}
+                  onChange={(e) => {
+                    const val = e.target.value === 'offline-guide' ? 'offline-guide' : 'tape-ai';
+                    setFreeModel(val);
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: freeModel === 'tape-ai' ? '#38BDF8' : palette.subText,
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    outline: 'none',
+                    maxWidth: 165,
+                  }}
+                >
+                  <option value="tape-ai" style={{ color: '#0F172A' }}>
+                    {tapeAiAvailable ? 'Tape AI · Llama 3.1 (Free)' : 'Tape AI · Auto (Free)'}
                   </option>
-                ))}
-              </select>
+                  <option value="offline-guide" style={{ color: '#0F172A' }}>
+                    Offline Guide (0 Quota)
+                  </option>
+                </select>
+              ) : (
+                <select
+                  aria-label="Gemini API Model"
+                  data-testid="ai-composer-model-select"
+                  value={model}
+                  onChange={(e) => {
+                    setModel(e.target.value);
+                    if (!hasApiKey) setShowSettings(true);
+                  }}
+                  style={{
+                    border: 'none',
+                    background: 'transparent',
+                    color: '#10B981',
+                    fontSize: 11.5,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                    outline: 'none',
+                    maxWidth: 165,
+                  }}
+                >
+                  {supportedModels.map((m) => (
+                    <option key={m} value={m} style={{ color: '#0F172A' }}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
+              )}
 
               <button
                 type="submit"
@@ -2097,17 +3615,24 @@ export const AiAssistantModal: React.FC<{
                 aria-label="Send message"
                 disabled={sending || !inputText.trim()}
                 style={{
-                  width: 30,
-                  height: 30,
+                  width: 28,
+                  height: 28,
                   borderRadius: 999,
                   border: 'none',
                   backgroundColor:
                     sending || !inputText.trim()
                       ? isLight
                         ? '#E5E7EB'
-                        : '#1E293B'
-                      : palette.accent,
-                  color: sending || !inputText.trim() ? palette.subText : '#FFFFFF',
+                        : '#272A33'
+                      : isLight
+                        ? '#0F172A'
+                        : '#F4F4F5',
+                  color:
+                    sending || !inputText.trim()
+                      ? palette.subText
+                      : isLight
+                        ? '#FFFFFF'
+                        : '#0F172A',
                   display: 'inline-flex',
                   alignItems: 'center',
                   justifyContent: 'center',
@@ -2115,23 +3640,14 @@ export const AiAssistantModal: React.FC<{
                   flexShrink: 0,
                 }}
               >
-                <ArrowUp size={15} strokeWidth={2.25} />
+                <ArrowRight size={14} strokeWidth={2.25} />
               </button>
             </div>
           </div>
         </div>
-
-        <div
-          style={{
-            marginTop: 6,
-            fontSize: 10.5,
-            color: palette.subText,
-            paddingLeft: 2,
-          }}
-        >
-          AI can make mistakes. Not financial advice.
-        </div>
       </form>
+        </>
+      )}
     </div>
   );
 
@@ -2143,7 +3659,7 @@ export const AiAssistantModal: React.FC<{
     <div
       data-testid="ai-assistant-modal"
       role="dialog"
-      aria-label="Gemini AI"
+      aria-label="Insiderview AI"
       style={{
         position: 'fixed',
         inset: 0,

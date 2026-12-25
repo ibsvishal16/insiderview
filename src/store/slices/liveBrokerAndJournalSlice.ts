@@ -74,6 +74,9 @@ export type LiveBrokerAndJournalSlice = Pick<
   | 'setPaperBottomPanelOpen'
   | 'setBottomTradingMode'
   | 'openBottomTradingMode'
+  | 'openStrategyTesterWithResult'
+  | 'setStrategyTesterSubTab'
+  | 'clearStrategyTester'
   | 'connectTradingAccount'
   | 'disconnectTradingAccount'
   | 'openBrokerConnectPanel'
@@ -172,8 +175,6 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
   setBottomTradingMode: (bottomTradingMode) =>
     set((prev) => ({
       bottomTradingMode,
-      isAiAssistantOpen: false,
-      isPythonStudioOpen: false,
       ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
     })),
 
@@ -213,7 +214,9 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       const nextHeight =
         mode === 'journal'
           ? Math.max(prev.paperBottomPanelHeight, 360)
-          : prev.paperBottomPanelHeight;
+          : mode === 'strategy_tester'
+            ? Math.max(prev.paperBottomPanelHeight, 260)
+            : prev.paperBottomPanelHeight;
       return {
         isPaperBottomPanelOpen: true,
         bottomTradingMode: mode,
@@ -221,6 +224,27 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
         ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
       };
     }),
+
+  openStrategyTesterWithResult: (session, tab = 'overview') =>
+    set((prev) => ({
+      activeStrategyTester: session,
+      strategyTesterSubTab: tab,
+      isPaperBottomPanelOpen: true,
+      bottomTradingMode: 'strategy_tester',
+      paperBottomPanelHeight: Math.max(prev.paperBottomPanelHeight || 250, 265),
+      ...(prev.activeWorkspace !== 'chart' ? { activeWorkspace: 'chart' as const } : {}),
+    })),
+
+  setStrategyTesterSubTab: (strategyTesterSubTab) => set({ strategyTesterSubTab }),
+
+  clearStrategyTester: () =>
+    set((prev) => ({
+      activeStrategyTester: null,
+      strategyTesterSubTab: 'overview',
+      ...(prev.bottomTradingMode === 'strategy_tester'
+        ? { isPaperBottomPanelOpen: false, bottomTradingMode: 'paper' as const }
+        : {}),
+    })),
 
   connectTradingAccount: (account) => {
     try {
@@ -240,8 +264,6 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
         bottomTradingMode: nextMode,
         isPaperBottomPanelOpen: true,
         isLiveChartOrderArmed: account === 'PAPER' || account === 'NONE' ? false : prev.isLiveChartOrderArmed,
-        isAiAssistantOpen: false,
-        isPythonStudioOpen: false,
         ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
       };
     });
@@ -255,8 +277,6 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
     set((prev) => ({
       isPaperBottomPanelOpen: true,
       bottomTradingMode: 'connect',
-      isAiAssistantOpen: false,
-      isPythonStudioOpen: false,
       ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
     })),
 
@@ -270,8 +290,6 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       if (isShowingTradingTab) {
         return {
           isPaperBottomPanelOpen: false,
-          isAiAssistantOpen: false,
-          isPythonStudioOpen: false,
         };
       }
       const targetMode: BottomTradingMode =
@@ -285,8 +303,6 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       return {
         isPaperBottomPanelOpen: true,
         bottomTradingMode: targetMode,
-        isAiAssistantOpen: false,
-        isPythonStudioOpen: false,
         ...(prev.activeWorkspace === 'journal' ? { activeWorkspace: 'chart' as const } : {}),
       };
     }),

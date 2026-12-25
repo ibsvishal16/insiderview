@@ -1643,7 +1643,17 @@ export interface PaperTradeRecord {
 
 export type JournalTradeSource = 'paper' | 'live' | 'manual';
 export type JournalTradeSide = 'LONG' | 'SHORT';
-export type BottomTradingMode = 'paper' | 'live' | 'connect' | 'journal' | 'ai' | 'python';
+export type BottomTradingMode = 'paper' | 'live' | 'connect' | 'journal' | 'ai' | 'python' | 'strategy_tester';
+
+export interface ActiveStrategyTesterSession {
+  scriptId: string;
+  scriptName: string;
+  symbol: string;
+  timeframe: string;
+  code: string;
+  runResult: PythonScriptRunResponse;
+  updatedAtMs: number;
+}
 export type LiveBrokerId = 'FYERS' | 'EXNESS' | 'COINDCX';
 export type ConnectedTradingAccount = 'NONE' | 'PAPER' | 'FYERS' | 'EXNESS' | 'COINDCX';
 export type PaperBrokerProfile = 'AUTO' | 'FYERS' | 'COINDCX' | 'EXNESS';
@@ -3825,6 +3835,8 @@ export interface AiChatResponse {
   suggestedCode: string | null;
   suggestedMode: 'indicator' | 'backtest';
   followUps?: string[];
+  /** True when the user asked for an advanced/paid LLM capability in Free Mode without a Gemini API key */
+  requiresApiKey?: boolean;
   error?: string;
 }
 

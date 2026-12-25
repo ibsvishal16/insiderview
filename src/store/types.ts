@@ -8,6 +8,7 @@ import type { PaperAccountId } from '../services/trading/DualPaperAccounts';
 import type { FeedStatusBadgeState, RightPanelViewModel, TimezoneDisplaySelection } from '@v2/index';
 import type { ScannerConfig, ScannerRuntimeStatus, UnifiedAlertEvent } from '../types/scanner';
 import {
+  type ActiveStrategyTesterSession,
   type AppThemeId,
   type AppUpdaterState,
   type AuthSessionResponse,
@@ -393,6 +394,11 @@ export interface AppState {
   isPaperBottomPanelOpen: boolean;
   bottomTradingMode: BottomTradingMode;
   paperBottomPanelHeight: number;
+  activeStrategyTester: ActiveStrategyTesterSession | null;
+  strategyTesterSubTab: 'overview' | 'trades';
+  openStrategyTesterWithResult: (session: ActiveStrategyTesterSession, tab?: 'overview' | 'trades') => void;
+  setStrategyTesterSubTab: (tab: 'overview' | 'trades') => void;
+  clearStrategyTester: () => void;
 
   // Live Broker Desk, TradingView-Style Connected Account & Trading Journal State
   connectedTradingAccount: ConnectedTradingAccount;

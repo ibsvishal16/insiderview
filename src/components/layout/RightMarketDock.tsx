@@ -448,6 +448,12 @@ export const RightMarketDock: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => {
+    return () => {
+      clearFlyoutCloseTimer();
+    };
+  }, [clearFlyoutCloseTimer]);
+
   const scheduleFlyoutClose = useCallback(() => {
     clearFlyoutCloseTimer();
     flyoutCloseTimerRef.current = window.setTimeout(() => {
@@ -530,13 +536,25 @@ export const RightMarketDock: React.FC = () => {
         return { top, left: Math.max(8, Math.min(maxHorizontalOffset, rawLeft)) };
       }
 
-      const rawRight =
+      const stNow = useAppStore.getState();
+      const extraDockedWidth = stNow.isAiAssistantOpen
+        ? stNow.aiAssistantPanelWidth || 0
+        : stNow.isPythonStudioOpen
+          ? stNow.customScriptPanelWidth || 0
+          : 0;
+      const baseRight =
         dockRect && dockRect.width > 0
           ? Math.round(viewportW - dockRect.left + 6)
           : effectiveDockWidth + 6;
+      const rawRight = baseRight + extraDockedWidth;
       return { top, right: Math.max(8, Math.min(maxHorizontalOffset, rawRight)) };
     },
-    [workspaceLayout.watchlistCollapsed, workspaceLayout.watchlistWidth],
+    [
+      isAiAssistantOpen,
+      isCustomScriptOpen,
+      workspaceLayout.watchlistCollapsed,
+      workspaceLayout.watchlistWidth,
+    ],
   );
 
   const updateLayersPosition = useCallback(() => {
@@ -604,6 +622,8 @@ export const RightMarketDock: React.FC = () => {
     activeLayerFlyout,
     sessionSettingsOpen,
     rightDockTab,
+    isAiAssistantOpen,
+    isCustomScriptOpen,
     workspaceLayout.watchlistCollapsed,
     workspaceLayout.watchlistWidth,
     updateLayersPosition,
@@ -1072,22 +1092,23 @@ export const RightMarketDock: React.FC = () => {
   });
 
   const toggleRightRailHidden = useCallback(() => {
-    setIsRailHidden((prev) => {
-      const next = !prev;
-      try {
-        if (typeof window !== 'undefined') {
-          window.localStorage.setItem('insiderview_right_rail_collapsed_v1', next ? '1' : '0');
-        }
-      } catch {
-        // ignore storage quota errors
+    const next = !isRailHidden;
+    setIsRailHidden(next);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('insiderview_right_rail_collapsed_v1', next ? '1' : '0');
       }
-      if (next) {
-        setLayersOpen(false);
-        setWorkspaceLayout({ watchlistCollapsed: true });
-      }
-      return next;
-    });
-  }, [setWorkspaceLayout]);
+    } catch {
+      // ignore storage quota errors
+    }
+    if (next) {
+      setLayersOpen(false);
+      setWorkspaceLayout({ watchlistCollapsed: true });
+      const st = useAppStore.getState();
+      if (st.isAiAssistantOpen) st.setAiAssistantOpen(false);
+      if (st.isPythonStudioOpen) st.setPythonStudioOpen(false);
+    }
+  }, [isRailHidden, setWorkspaceLayout]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -3287,12 +3308,9 @@ export const RightMarketDock: React.FC = () => {
             aria-pressed={isCustomScriptOpen}
             onClick={(e) => {
               e.stopPropagation();
+              setLayersOpen(false);
               const st = useAppStore.getState();
-              const nextOpen = !st.isPythonStudioOpen;
-              if (nextOpen && !workspaceLayout.watchlistCollapsed) {
-                setWorkspaceLayout({ watchlistCollapsed: true });
-              }
-              st.setPythonStudioOpen(nextOpen);
+              st.setPythonStudioOpen(!st.isPythonStudioOpen);
             }}
           >
             <Code2 size={22} strokeWidth={1.35} />
@@ -3302,17 +3320,14 @@ export const RightMarketDock: React.FC = () => {
             type="button"
             data-testid="right-dock-tab-ai-assistant"
             className={`right-rail-btn ${isAiAssistantOpen ? 'active' : ''}`}
-            title={isAiAssistantOpen ? 'Close Gemini AI' : 'Gemini AI & Assistant'}
-            aria-label="Gemini AI"
+            title={isAiAssistantOpen ? 'Close Insiderview AI' : 'Insiderview AI Assistant'}
+            aria-label="Insiderview AI"
             aria-pressed={isAiAssistantOpen}
             onClick={(e) => {
               e.stopPropagation();
+              setLayersOpen(false);
               const st = useAppStore.getState();
-              const nextOpen = !st.isAiAssistantOpen;
-              if (nextOpen && !workspaceLayout.watchlistCollapsed) {
-                setWorkspaceLayout({ watchlistCollapsed: true });
-              }
-              st.setAiAssistantOpen(nextOpen);
+              st.setAiAssistantOpen(!st.isAiAssistantOpen);
             }}
           >
             <Sparkles size={20} strokeWidth={1.35} />

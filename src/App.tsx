@@ -1728,7 +1728,7 @@ const AppContent: React.FC = () => {
             )}
             {isAiAssistantOpen && (
               <PanelErrorBoundary
-                panelName="Gemini AI"
+                panelName="Insiderview AI"
                 onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}
               >
                 <Suspense fallback={null}>

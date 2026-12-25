@@ -409,6 +409,89 @@ function calcMacd(
   return [macdLine, signalLine, hist];
 }
 
+function calcRollingVolumeProfile(
+  high: readonly number[],
+  low: readonly number[],
+  close: readonly number[],
+  volume: readonly number[],
+  period = 30,
+  bins = 20,
+  vaPct = 0.7,
+): [number[], number[], number[]] {
+  const n = close.length;
+  const p = Math.max(5, Math.min(200, Math.round(period)));
+  const bCount = Math.max(6, Math.min(48, Math.round(bins)));
+  const normVa = Number.isFinite(vaPct) ? (vaPct > 1 ? vaPct / 100 : vaPct) : 0.7;
+  const targetFrac = Math.max(0.3, Math.min(0.95, normVa));
+  const pocOut = new Array<number>(n).fill(Number.NaN);
+  const vahOut = new Array<number>(n).fill(Number.NaN);
+  const valOut = new Array<number>(n).fill(Number.NaN);
+  const hist = new Float64Array(bCount);
+
+  // Uses strictly prior completed bars [i - p, i - 1] so zero lookahead bias leaks into bar i signals
+  for (let i = p; i < n; i += 1) {
+    let minP = Infinity;
+    let maxP = -Infinity;
+    let windowHasPosVol = false;
+    for (let j = i - p; j < i; j += 1) {
+      if (Number.isFinite(low[j]) && low[j] < minP) minP = low[j];
+      if (Number.isFinite(high[j]) && high[j] > maxP) maxP = high[j];
+      if (Number.isFinite(volume[j]) && volume[j] > 0) windowHasPosVol = true;
+    }
+    if (!Number.isFinite(minP) || !Number.isFinite(maxP)) continue;
+    const span = maxP - minP;
+    if (span <= 1e-12) {
+      pocOut[i] = minP;
+      vahOut[i] = minP;
+      valOut[i] = minP;
+      continue;
+    }
+
+    hist.fill(0);
+    let totalVol = 0;
+    for (let j = i - p; j < i; j += 1) {
+      const tp = (high[j] + low[j] + close[j]) / 3;
+      if (!Number.isFinite(tp)) continue;
+      const v = windowHasPosVol
+        ? (Number.isFinite(volume[j]) && volume[j] > 0 ? volume[j] : 0)
+        : 1;
+      if (v <= 0) continue;
+      const idx = Math.max(0, Math.min(bCount - 1, Math.floor(((tp - minP) / span) * bCount)));
+      hist[idx] += v;
+      totalVol += v;
+    }
+    if (totalVol <= 0) continue;
+
+    let pocIdx = 0;
+    for (let k = 1; k < bCount; k += 1) {
+      if (hist[k] > hist[pocIdx]) pocIdx = k;
+    }
+    let acc = hist[pocIdx];
+    let lo = pocIdx;
+    let hi = pocIdx;
+    const targetVol = totalVol * targetFrac;
+    while (acc < targetVol && (lo > 0 || hi < bCount - 1)) {
+      const leftV = lo > 0 ? hist[lo - 1] : -1;
+      const rightV = hi < bCount - 1 ? hist[hi + 1] : -1;
+      if (rightV >= leftV && hi < bCount - 1) {
+        hi += 1;
+        acc += hist[hi];
+      } else if (lo > 0) {
+        lo -= 1;
+        acc += hist[lo];
+      } else {
+        break;
+      }
+    }
+
+    pocOut[i] = minP + ((pocIdx + 0.5) / bCount) * span;
+    vahOut[i] = minP + ((hi + 1) / bCount) * span;
+    valOut[i] = minP + (lo / bCount) * span;
+  }
+
+  return [pocOut, vahOut, valOut];
+}
+
 function calcSupertrend(
   high: readonly number[],
   low: readonly number[],
@@ -1285,6 +1368,26 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
             { kind: 'series', data: m },
             { kind: 'series', data: s },
             { kind: 'series', data: h },
+          ],
+        };
+      }
+      case 'ta.rolling_vp':
+      case 'ta.volume_profile':
+      case 'ta.vp': {
+        const h = toNumArray(getArg(0, 'high', env.get('high')!), n);
+        const l = toNumArray(getArg(1, 'low', env.get('low')!), n);
+        const c = toNumArray(getArg(2, 'close', env.get('close')!), n);
+        const v = toNumArray(getArg(3, 'volume', env.get('volume')!), n);
+        const period = toScalarNumber(getArg(4, 'period', getArg(4, 'length', 30)), 30);
+        const bins = toScalarNumber(getArg(5, 'bins', 20), 20);
+        const vaPct = toScalarNumber(getArg(6, 'va_pct', 0.7), 0.7);
+        const [poc, vah, val] = calcRollingVolumeProfile(h, l, c, v, period, bins, vaPct);
+        return {
+          kind: 'tuple',
+          items: [
+            { kind: 'series', data: poc },
+            { kind: 'series', data: vah },
+            { kind: 'series', data: val },
           ],
         };
       }

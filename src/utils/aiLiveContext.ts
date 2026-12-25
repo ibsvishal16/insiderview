@@ -135,8 +135,11 @@ function calcLastRsi(values: readonly number[], period = 14): number | null {
     avgGain = (avgGain * (period - 1) + (diff > 0 ? diff : 0)) / period;
     avgLoss = (avgLoss * (period - 1) + (diff < 0 ? -diff : 0)) / period;
   }
+  if (!Number.isFinite(avgGain) || !Number.isFinite(avgLoss)) return null;
+  if (avgGain === 0 && avgLoss === 0) return 50;
   if (avgLoss === 0) return 100;
-  return 100 - 100 / (1 + avgGain / avgLoss);
+  const rsi = 100 - 100 / (1 + avgGain / avgLoss);
+  return Number.isFinite(rsi) ? rsi : null;
 }
 
 function calcLastAtr(candles: readonly CanonicalCandle[], period = 14): number | null {
@@ -180,66 +183,28 @@ export function buildAiLiveContext(params: {
   const { symbol, timeframe } = params;
   const candles = Array.isArray(params.candles) ? params.candles : [];
 
-  // 1. Live Chart Technical Snapshot
+  // 1. Live Chart Technical Snapshot (reuses sanitized computeAiChartLevels)
   let liveSnapshotText = '';
-  if (candles.length > 0) {
-    const slice = candles.slice(-60);
-    const last = slice[slice.length - 1];
-    const first = slice[0];
-    const closes = slice.map((c) => c.close);
-    const ema9 = calcLastEma(closes, 9);
-    const ema21 = calcLastEma(closes, 21);
-    const rsi14 = calcLastRsi(closes, 14);
-    const atr14 = calcLastAtr(slice, 14);
-
-    // Session/window VWAP
-    let pv = 0;
-    let volSum = 0;
-    const vwapSlice = slice.slice(-30);
-    for (const c of vwapSlice) {
-      const tp = (c.high + c.low + c.close) / 3;
-      const v = Math.max(0, Number(c.volume) || 0);
-      pv += tp * v;
-      volSum += v;
-    }
-    const vwap = volSum > 0 ? pv / volSum : last.close;
-    const vwapDistPct = vwap > 0 ? ((last.close - vwap) / vwap) * 100 : 0;
-
-    // 20-bar Swing High / Low
-    const swingSlice = slice.slice(-20);
-    let swingHigh = Number.NEGATIVE_INFINITY;
-    let swingLow = Number.POSITIVE_INFINITY;
-    for (const c of swingSlice) {
-      if (c.high > swingHigh) swingHigh = c.high;
-      if (c.low < swingLow) swingLow = c.low;
-    }
-
-    const changePct = first.open > 0 ? ((last.close - first.open) / first.open) * 100 : 0;
-    const trendBias =
-      ema9 !== null && ema21 !== null
-        ? ema9 > ema21 && last.close >= ema9
+  const levels = computeAiChartLevels(candles);
+  if (levels) {
+    const trendBiasText =
+      levels.ema9 !== null && levels.ema21 !== null
+        ? levels.trendBias === 'BULLISH'
           ? 'BULLISH (Price > EMA9 > EMA21)'
-          : ema9 < ema21 && last.close <= ema9
+          : levels.trendBias === 'BEARISH'
             ? 'BEARISH (Price < EMA9 < EMA21)'
             : 'SIDEWAYS / TRANSITION'
-        : last.close >= last.open
+        : levels.trendBias === 'BULLISH'
           ? 'SHORT-TERM BULLISH'
-          : 'SHORT-TERM BEARISH';
-
-    const recentBarsCompact = slice
-      .slice(-8)
-      .map(
-        (c) =>
-          `O:${fmtPrice(c.open)} H:${fmtPrice(c.high)} L:${fmtPrice(c.low)} C:${fmtPrice(c.close)} V:${Math.round(c.volume || 0)}`,
-      )
-      .join(' | ');
+          : levels.trendBias === 'BEARISH'
+            ? 'SHORT-TERM BEARISH'
+            : 'SIDEWAYS';
 
     liveSnapshotText = [
-      `Symbol: ${symbol} (${timeframe}) | Last: ${fmtPrice(last.close)} (Window Chg: ${changePct >= 0 ? '+' : ''}${changePct.toFixed(2)}%)`,
-      `Trend Bias: ${trendBias}`,
-      `Key Levels (20-bar): Swing High=${fmtPrice(swingHigh)}, Swing Low=${fmtPrice(swingLow)}, VWAP=${fmtPrice(vwap)} (${vwapDistPct >= 0 ? '+' : ''}${vwapDistPct.toFixed(2)}% from VWAP)`,
-      `Indicators: EMA9=${ema9 !== null ? fmtPrice(ema9) : 'n/a'}, EMA21=${ema21 !== null ? fmtPrice(ema21) : 'n/a'}, RSI(14)=${rsi14 !== null ? rsi14.toFixed(1) : 'n/a'}, ATR(14)=${atr14 !== null ? fmtPrice(atr14) : 'n/a'}`,
-      `Last 8 Bars: ${recentBarsCompact}`,
+      `Symbol: ${symbol} (${timeframe}) | Last: ${fmtPrice(levels.lastPrice)} (Window Chg: ${levels.changePct >= 0 ? '+' : ''}${levels.changePct.toFixed(2)}%)`,
+      `Trend Bias: ${trendBiasText}`,
+      `Key Levels (20-bar): Swing High=${fmtPrice(levels.swingHigh)}, Swing Low=${fmtPrice(levels.swingLow)}, VWAP=${fmtPrice(levels.vwap)} (${levels.vwapDistPct >= 0 ? '+' : ''}${levels.vwapDistPct.toFixed(2)}% from VWAP)`,
+      `Indicators: EMA9=${levels.ema9 !== null ? fmtPrice(levels.ema9) : 'n/a'}, EMA21=${levels.ema21 !== null ? fmtPrice(levels.ema21) : 'n/a'}, RSI(14)=${levels.rsi14 !== null ? levels.rsi14.toFixed(1) : 'n/a'}, ATR(14)=${levels.atr14 !== null ? fmtPrice(levels.atr14) : 'n/a'}`,
     ].join('\n');
   }
 
@@ -247,14 +212,16 @@ export function buildAiLiveContext(params: {
   const openLines: string[] = [];
   for (const p of (params.paperPositions || []).slice(0, 6)) {
     const sym = p.currency === 'INR' ? '₹' : '$';
+    const uPnl = Number.isFinite(p.unrealizedPnl) ? p.unrealizedPnl : 0;
     openLines.push(
-      `[PAPER] ${p.symbol} ${p.side} qty=${p.qty} entry=${fmtPrice(p.entryPrice)} SL=${p.stopLoss ? fmtPrice(p.stopLoss) : 'none'} TP=${p.takeProfit ? fmtPrice(p.takeProfit) : 'none'} uPnL=${p.unrealizedPnl >= 0 ? '+' : '-'}${sym}${Math.abs(p.unrealizedPnl).toFixed(2)}`,
+      `[PAPER] ${p.symbol} ${p.side} qty=${p.qty} entry=${fmtPrice(p.entryPrice)} SL=${p.stopLoss ? fmtPrice(p.stopLoss) : 'none'} TP=${p.takeProfit ? fmtPrice(p.takeProfit) : 'none'} uPnL=${uPnl >= 0 ? '+' : '-'}${sym}${Math.abs(uPnl).toFixed(2)}`,
     );
   }
   for (const lo of (params.liveOrders || []).filter((o) => o.status === 'FILLED').slice(0, 6)) {
     const sym = lo.currency === 'INR' ? '₹' : '$';
+    const uPnl = Number.isFinite(lo.unrealizedPnl ?? NaN) ? (lo.unrealizedPnl as number) : 0;
     openLines.push(
-      `[LIVE ${lo.broker}] ${lo.symbol} ${lo.side} qty=${lo.qty} entry=${fmtPrice(lo.price)} uPnL=${(lo.unrealizedPnl ?? 0) >= 0 ? '+' : '-'}${sym}${Math.abs(lo.unrealizedPnl ?? 0).toFixed(2)}`,
+      `[LIVE ${lo.broker}] ${lo.symbol} ${lo.side} qty=${lo.qty} entry=${fmtPrice(lo.price)} uPnL=${uPnl >= 0 ? '+' : '-'}${sym}${Math.abs(uPnl).toFixed(2)}`,
     );
   }
   const positionsSummary = openLines.length > 0 ? openLines.join(' ; ') : 'No open positions.';
@@ -267,18 +234,30 @@ export function buildAiLiveContext(params: {
     let grossWin = 0;
     let grossLoss = 0;
     let totalPnl = 0;
+    let totalInr = 0;
+    let totalUsd = 0;
+    let hasInr = false;
+    let hasUsd = false;
     let totalR = 0;
     let rCount = 0;
     const setupMap = new Map<string, { pnl: number; count: number; wins: number }>();
     const emotionMap = new Map<string, { pnl: number; count: number; wins: number }>();
 
     for (const e of journal) {
-      totalPnl += e.netPnl;
-      if (e.netPnl > 0) {
-        wins += 1;
-        grossWin += e.netPnl;
+      const net = Number.isFinite(e.netPnl) ? e.netPnl : 0;
+      totalPnl += net;
+      if (String(e.currency || '').toUpperCase() === 'INR') {
+        hasInr = true;
+        totalInr += net;
       } else {
-        grossLoss += Math.abs(e.netPnl);
+        hasUsd = true;
+        totalUsd += net;
+      }
+      if (net > 0) {
+        wins += 1;
+        grossWin += net;
+      } else {
+        grossLoss += Math.abs(net);
       }
       if (typeof e.rMultiple === 'number' && Number.isFinite(e.rMultiple)) {
         totalR += e.rMultiple;
@@ -286,16 +265,16 @@ export function buildAiLiveContext(params: {
       }
       const sKey = e.setup || 'Other';
       const sCur = setupMap.get(sKey) ?? { pnl: 0, count: 0, wins: 0 };
-      sCur.pnl += e.netPnl;
+      sCur.pnl += net;
       sCur.count += 1;
-      if (e.netPnl > 0) sCur.wins += 1;
+      if (net > 0) sCur.wins += 1;
       setupMap.set(sKey, sCur);
 
       const emKey = e.emotion || 'Neutral';
       const emCur = emotionMap.get(emKey) ?? { pnl: 0, count: 0, wins: 0 };
-      emCur.pnl += e.netPnl;
+      emCur.pnl += net;
       emCur.count += 1;
-      if (e.netPnl > 0) emCur.wins += 1;
+      if (net > 0) emCur.wins += 1;
       emotionMap.set(emKey, emCur);
     }
 
@@ -306,11 +285,14 @@ export function buildAiLiveContext(params: {
     const bestSetup = setupsSorted[0];
     const worstSetup = setupsSorted[setupsSorted.length - 1];
     const worstEmotion = emotionsSorted[emotionsSorted.length - 1];
-    const allInr = journal.every((e) => String(e.currency || '').toUpperCase() === 'INR');
-    const cSym = allInr ? '₹' : '$';
+    const isMixed = hasInr && hasUsd;
+    const cSym = isMixed ? '' : hasInr ? '₹' : '$';
+    const netPnlLabel = isMixed
+      ? `${totalUsd >= 0 ? '+' : '-'}$${Math.abs(totalUsd).toFixed(2)} & ${totalInr >= 0 ? '+' : '-'}₹${Math.abs(totalInr).toFixed(2)}`
+      : `${totalPnl >= 0 ? '+' : '-'}${cSym}${Math.abs(totalPnl).toFixed(2)}`;
 
     journalSummary = [
-      `Total Logged Trades: ${journal.length} | Win Rate: ${winRate.toFixed(1)}% (${wins}W/${journal.length - wins}L) | Profit Factor: ${pf.toFixed(2)} | Net P&L: ${totalPnl >= 0 ? '+' : '-'}${cSym}${Math.abs(totalPnl).toFixed(2)}${rCount > 0 ? ` | Avg R: ${(totalR / rCount) >= 0 ? '+' : ''}${(totalR / rCount).toFixed(2)}R (${rCount} tracked)` : ''}`,
+      `Total Logged Trades: ${journal.length} | Win Rate: ${winRate.toFixed(1)}% (${wins}W/${journal.length - wins}L) | Profit Factor: ${pf.toFixed(2)} | Net P&L: ${netPnlLabel}${rCount > 0 ? ` | Avg R: ${(totalR / rCount) >= 0 ? '+' : ''}${(totalR / rCount).toFixed(2)}R (${rCount} tracked)` : ''}`,
       bestSetup
         ? `Best Setup: ${bestSetup[0]} (${bestSetup[1].count}T, ${((bestSetup[1].wins / bestSetup[1].count) * 100).toFixed(0)}% Win, ${bestSetup[1].pnl >= 0 ? '+' : '-'}${cSym}${Math.abs(bestSetup[1].pnl).toFixed(0)})`
         : '',
