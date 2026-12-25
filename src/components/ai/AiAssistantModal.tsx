@@ -28,6 +28,7 @@ import {
 import { backendClient } from '../../services/backend-client';
 import {
   fetchCloudTapeAiQuota,
+  requestCloudStrategyCoder,
   requestCloudTapeAiAnalysis,
   type CloudTapeAiQuota,
 } from '../../services/cloudTapeAiClient';
@@ -65,6 +66,23 @@ import { QuantAgentPanel, type QuantPendingHandoff } from './QuantAgentPanel';
 const AI_CHAT_HISTORY_STORAGE_KEY = 'insiderview_ai_chat_history_v1';
 const AI_CHAT_SESSIONS_STORAGE_KEY = 'insiderview_ai_chat_sessions_v2';
 const AI_ACTIVE_SESSION_ID_STORAGE_KEY = 'insiderview_ai_active_session_id_v1';
+const AI_FREE_MODEL_STORAGE_KEY = 'insiderview_ai_free_model_v1';
+
+type FreeAiModelId = 'tape-ai' | 'tape-ai-deep' | 'offline-guide';
+
+function loadPersistedFreeModel(): FreeAiModelId {
+  try {
+    if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
+      const saved = window.localStorage.getItem(AI_FREE_MODEL_STORAGE_KEY);
+      if (saved === 'tape-ai' || saved === 'tape-ai-deep' || saved === 'offline-guide') {
+        return saved;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return 'tape-ai';
+}
 
 function isHexColorLight(hex: string): boolean {
   const clean = hex.replace('#', '').trim();
@@ -143,6 +161,7 @@ export function resetAiChatSessionCache(): void {
       window.localStorage.removeItem(AI_CHAT_HISTORY_STORAGE_KEY);
       window.localStorage.removeItem(AI_CHAT_SESSIONS_STORAGE_KEY);
       window.localStorage.removeItem(AI_ACTIVE_SESSION_ID_STORAGE_KEY);
+      window.localStorage.removeItem(AI_FREE_MODEL_STORAGE_KEY);
     }
   } catch {
     // Ignore unavailable storage
@@ -607,7 +626,7 @@ export const AiAssistantModal: React.FC<{
   }, []);
 
   const [mode, setMode] = useState<'normal' | 'api'>('normal');
-  const [freeModel, setFreeModel] = useState<'tape-ai' | 'offline-guide'>('tape-ai');
+  const [freeModel, setFreeModel] = useState<FreeAiModelId>(() => loadPersistedFreeModel());
   const [activeTab, setActiveTab] = useState<'chat' | 'quant'>('chat');
   const [quantHandoff, setQuantHandoff] = useState<QuantPendingHandoff | null>(null);
   const [hasApiKey, setHasApiKey] = useState(false);
@@ -907,6 +926,7 @@ export const AiAssistantModal: React.FC<{
   useEffect(() => {
     if (!isVisible) return;
     let active = true;
+    const quotaAc = new AbortController();
     backendClient.fetchAiConfig().then((cfg) => {
       if (!active || !cfg) return;
       setHasApiKey(Boolean(cfg.hasApiKey));
@@ -923,7 +943,7 @@ export const AiAssistantModal: React.FC<{
         }
       }
     });
-    fetchCloudTapeAiQuota()
+    fetchCloudTapeAiQuota(quotaAc.signal)
       .then((q) => {
         if (!active) return;
         if (q.ok && q.quota) {
@@ -934,6 +954,7 @@ export const AiAssistantModal: React.FC<{
       .catch(() => undefined);
     return () => {
       active = false;
+      quotaAc.abort();
     };
   }, [isVisible]);
 
@@ -1343,6 +1364,8 @@ export const AiAssistantModal: React.FC<{
 
         try {
           const isTestEnv = typeof process !== 'undefined' && process.env?.NODE_ENV === 'test';
+          const canUseCloudCoder =
+            mode === 'normal' && (freeModel === 'tape-ai' || freeModel === 'tape-ai-deep');
           const buildRes = await runLiveStrategyBuilderPipeline({
             prompt: trimmed,
             candles: snapStrat.candles.map((c) => ({
@@ -1358,6 +1381,19 @@ export const AiAssistantModal: React.FC<{
             symbol: snapStrat.selectedSymbol,
             timeframe: snapStrat.activeTimeframe,
             callLlm: mode === 'api' && hasApiKey ? callQuantLlm : undefined,
+            callCloudStrategyCoder: canUseCloudCoder
+              ? async (req) => {
+                  const res = await requestCloudStrategyCoder({
+                    ...req,
+                    signal: buildAc.signal,
+                  });
+                  if (res.quota && mountedRef.current) {
+                    setTapeQuota(res.quota);
+                    setTapeAiAvailable(!res.aiUnavailable);
+                  }
+                  return res;
+                }
+              : undefined,
             stepDelayMs: isTestEnv ? 0 : 120,
             signal: buildAc.signal,
             onState: (nextBuildState) => {
@@ -1375,13 +1411,40 @@ export const AiAssistantModal: React.FC<{
           if (tapeAbortRef.current === buildAc) tapeAbortRef.current = null;
           if (!mountedRef.current || seqBuild !== requestSeqRef.current || buildAc.signal.aborted) return;
 
+          if (buildRes.blockedBySecurity) {
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === botMsgId
+                  ? {
+                      ...m,
+                      blockedBySecurity: true,
+                      tapeSourceLabel: 'Security Firewall',
+                      liveStrategyBuild: undefined,
+                      text:
+                        buildRes.securityReply ||
+                        '### Security Policy Notice\n\nSecurity policy ke tahat yeh request block ki gayi hai.',
+                      followUps: [
+                        'create volume profile strategy',
+                        `Analyze live tape on ${snapStrat.selectedSymbol}`,
+                      ],
+                    }
+                  : m,
+              ),
+            );
+            return;
+          }
+
           let savedId: string | undefined;
           let liveBacktestSummary: ChatMessage['liveBacktestSummary'] | undefined;
 
           if (buildRes.ok && buildRes.runResult.backtest) {
             const bt = buildRes.runResult.backtest;
+            const symTag = `(${snapStrat.selectedSymbol})`;
+            const savedScriptName = buildRes.scriptName.includes(symTag)
+              ? buildRes.scriptName
+              : `${buildRes.scriptName} ${symTag}`;
             const saved = upsertCustomScript({
-              name: `${buildRes.scriptName} (${snapStrat.selectedSymbol})`,
+              name: savedScriptName,
               mode: 'backtest',
               overlay: true,
               description: `Auto-built · PF ${bt.metrics.profitFactor.toFixed(2)} · Win ${bt.metrics.winRatePct.toFixed(1)}% · ${bt.metrics.totalTrades} trades`,
@@ -1433,11 +1496,24 @@ export const AiAssistantModal: React.FC<{
               ].join('\n')
             : `Could not compile strategy on **${snapStrat.selectedSymbol}** (${buildRes.runResult.error || 'load more candles and retry'}).`;
 
+          const resolvedBadge = buildRes.synthesisSourceLabel
+            ? buildRes.synthesisSourceLabel.includes('Qwen')
+              ? buildRes.consumedFrom === 'paid_credit'
+                ? 'Qwen 2.5 Coder · Credit'
+                : 'Qwen 2.5 Coder · Free'
+              : buildRes.synthesisSourceLabel
+            : buildRes.quotaExceeded
+              ? 'Local Blueprint · Quota Full'
+              : 'Local Blueprint · 0 Quota';
+
           setMessages((prev) =>
             prev.map((m) =>
               m.id === botMsgId
                 ? {
                     ...m,
+                    tapeSourceLabel: resolvedBadge,
+                    quotaExceeded: buildRes.quotaExceeded,
+                    requiresApiKey: buildRes.quotaExceeded ? true : undefined,
                     text: cleanProse,
                     suggestedCode: buildRes.code,
                     suggestedMode: 'backtest',
@@ -1519,8 +1595,13 @@ export const AiAssistantModal: React.FC<{
     setSending(true);
 
     try {
-      // Isolated Market-Tape-Only Cloudflare Workers AI path (Free Mode + Tape AI selected, live tape prompts only, zero DB/PII)
-      if (mode === 'normal' && freeModel === 'tape-ai' && !visionAttachment && isMarketTapeAiPrompt(trimmed)) {
+      // Isolated Market-Tape-Only Cloudflare Workers AI path (Free Mode + Tape AI Fast/Deep selected, live tape prompts only, zero DB/PII)
+      if (
+        mode === 'normal' &&
+        (freeModel === 'tape-ai' || freeModel === 'tape-ai-deep') &&
+        !visionAttachment &&
+        isMarketTapeAiPrompt(trimmed)
+      ) {
         tapeAbortRef.current?.abort();
         const tapeAc = new AbortController();
         tapeAbortRef.current = tapeAc;
@@ -1536,6 +1617,7 @@ export const AiAssistantModal: React.FC<{
           message: trimmed,
           history: historyPayload,
           tapeSnapshot,
+          depth: freeModel === 'tape-ai-deep' ? 'deep' : 'fast',
           signal: tapeAc.signal,
         });
         if (tapeAbortRef.current === tapeAc) tapeAbortRef.current = null;
@@ -1545,10 +1627,13 @@ export const AiAssistantModal: React.FC<{
           setTapeAiAvailable(!tapeRes.aiUnavailable);
         }
         if (tapeRes.ok && tapeRes.reply) {
+          const isDeepModel = tapeRes.modelUsed
+            ? tapeRes.modelUsed.includes('70b')
+            : freeModel === 'tape-ai-deep';
           setMessages((prev) => [
             ...prev,
             {
-              id: `a_${Date.now()}_tape`,
+              id: `a_${Date.now()}_${seq}_tape`,
               role: 'assistant',
               createdAtMs: Date.now(),
               modeUsed: tapeRes.blockedBySecurity ? 'normal' : 'tape_ai',
@@ -1556,8 +1641,12 @@ export const AiAssistantModal: React.FC<{
               tapeSourceLabel: tapeRes.blockedBySecurity
                 ? 'Security Firewall'
                 : tapeRes.consumedFrom === 'paid_credit'
-                  ? 'Tape AI · Credit'
-                  : 'Tape AI · Free',
+                  ? isDeepModel
+                    ? 'Tape AI 70B · Credit'
+                    : 'Tape AI · Credit'
+                  : isDeepModel
+                    ? 'Tape AI 70B · Free'
+                    : 'Tape AI · Free',
               text: tapeRes.reply!,
               followUps: tapeRes.blockedBySecurity
                 ? [`Analyze live tape on ${snap.selectedSymbol}`, 'Big Trade Bubbles kaise kaam karte hain?']
@@ -3553,31 +3642,66 @@ export const AiAssistantModal: React.FC<{
             </div>
 
             {/* Right Composer Controls: Mode-Specific Model Selector + Circular Send Button */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flexShrink: 1 }}>
               {mode === 'normal' ? (
                 <select
                   aria-label="Free AI Model"
                   data-testid="ai-composer-model-select"
                   value={freeModel}
                   onChange={(e) => {
-                    const val = e.target.value === 'offline-guide' ? 'offline-guide' : 'tape-ai';
-                    setFreeModel(val);
+                    const v = e.target.value;
+                    const nextModel: FreeAiModelId =
+                      v === 'offline-guide'
+                        ? 'offline-guide'
+                        : v === 'tape-ai-deep'
+                          ? 'tape-ai-deep'
+                          : 'tape-ai';
+                    setFreeModel(nextModel);
+                    try {
+                      window.localStorage?.setItem(AI_FREE_MODEL_STORAGE_KEY, nextModel);
+                    } catch {
+                      // ignore
+                    }
                   }}
                   style={{
                     border: 'none',
                     background: 'transparent',
-                    color: freeModel === 'tape-ai' ? '#38BDF8' : palette.subText,
+                    color: freeModel === 'offline-guide' ? palette.subText : '#38BDF8',
                     fontSize: 11.5,
                     fontWeight: 600,
                     cursor: 'pointer',
                     outline: 'none',
-                    maxWidth: 165,
+                    minWidth: 0,
+                    flexShrink: 1,
+                    maxWidth: 150,
+                    textOverflow: 'ellipsis',
                   }}
                 >
-                  <option value="tape-ai" style={{ color: '#0F172A' }}>
-                    {tapeAiAvailable ? 'Tape AI · Llama 3.1 (Free)' : 'Tape AI · Auto (Free)'}
+                  <option
+                    value="tape-ai"
+                    style={{
+                      backgroundColor: isLight ? '#FFFFFF' : '#0F172A',
+                      color: isLight ? '#0F172A' : '#F8FAFC',
+                    }}
+                  >
+                    {tapeAiAvailable ? 'Tape AI · 8B Fast' : 'Tape AI · Auto'}
                   </option>
-                  <option value="offline-guide" style={{ color: '#0F172A' }}>
+                  <option
+                    value="tape-ai-deep"
+                    style={{
+                      backgroundColor: isLight ? '#FFFFFF' : '#0F172A',
+                      color: isLight ? '#0F172A' : '#F8FAFC',
+                    }}
+                  >
+                    Tape AI · 70B Deep
+                  </option>
+                  <option
+                    value="offline-guide"
+                    style={{
+                      backgroundColor: isLight ? '#FFFFFF' : '#0F172A',
+                      color: isLight ? '#0F172A' : '#F8FAFC',
+                    }}
+                  >
                     Offline Guide (0 Quota)
                   </option>
                 </select>
@@ -3598,11 +3722,21 @@ export const AiAssistantModal: React.FC<{
                     fontWeight: 600,
                     cursor: 'pointer',
                     outline: 'none',
-                    maxWidth: 165,
+                    minWidth: 0,
+                    flexShrink: 1,
+                    maxWidth: 150,
+                    textOverflow: 'ellipsis',
                   }}
                 >
                   {supportedModels.map((m) => (
-                    <option key={m} value={m} style={{ color: '#0F172A' }}>
+                    <option
+                      key={m}
+                      value={m}
+                      style={{
+                        backgroundColor: isLight ? '#FFFFFF' : '#0F172A',
+                        color: isLight ? '#0F172A' : '#F8FAFC',
+                      }}
+                    >
                       {m}
                     </option>
                   ))}

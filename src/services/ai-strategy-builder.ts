@@ -58,6 +58,12 @@ export interface LiveStrategyBuildResult {
   repairCount: number;
   elapsedSec: number;
   finalState: LiveStrategyBuildState;
+  blockedBySecurity?: boolean;
+  securityReply?: string;
+  quotaExceeded?: boolean;
+  rateLimited?: boolean;
+  synthesisSourceLabel?: string;
+  consumedFrom?: 'free_daily' | 'paid_credit' | 'none';
 }
 
 interface StrategyBlueprintSpec {
@@ -111,6 +117,78 @@ function extractFencedPythonCode(rawReply?: string | null): string | null {
   const fenced = /```(?:python|py)?\s*\r?\n([\s\S]*?)```/i.exec(rawReply);
   return fenced && fenced[1] && fenced[1].trim().length > 20 ? fenced[1].trim() : null;
 }
+
+const BUILTIN_FAMILY_PATTERNS: readonly RegExp[] = [
+  /\b(volume\s*profile|rolling\s*vp|\bvp\b|poc|vah|val|value\s*area)\b/i,
+  /\bsupertrend\b/i,
+  /\bvwap\b/i,
+  /\b(orderflow|order\s*flow|delta|cvd)\b/i,
+  /\b(bollinger|bb\b|squeeze)\b/i,
+  /\brsi\b/i,
+  /\b(donchian|smc|smart\s*money|liquidity|structure)\b/i,
+  /\bmacd\b/i,
+  /\b(ema|sma|moving\s*average)\b/i,
+];
+
+/**
+ * Decides whether a strategy prompt asks for custom rules/parameters/multi-indicator confluence
+ * that should be dynamically synthesized by Cloudflare Qwen 2.5 Coder 32B in Free mode,
+ * vs a bare 1-indicator template prompt ("create volume profile strategy") or bare generic
+ * ("create a strategy") handled instantly at 0 quota.
+ */
+export function needsCustomAiStrategySynthesis(rawPrompt: string): boolean {
+  const lower = String(rawPrompt || '').trim().toLowerCase();
+  if (!lower) return false;
+
+  let matchedFamilies = 0;
+  for (const re of BUILTIN_FAMILY_PATTERNS) {
+    if (re.test(lower)) matchedFamilies += 1;
+  }
+  // Multi-indicator confluence (e.g. "bollinger and vwap", "vwap rsi", "macd ema") -> custom synthesis
+  if (matchedFamilies >= 2) return true;
+
+  // Explicit parameters, direction locks, custom SL/TP/RR, or specialized strategy concepts
+  if (
+    /[+&]|\b(filter|above|below|between|stop\s*loss|take\s*profit|\bsl\b|\btp\b|trailing|confluence|combined|multi|custom|mean\s*reversion|opening\s*range|\borb\b|scalp(?:ing)?|inside\s*bar|engulfing|london|ny\s+session|pullback\s+and|(?:long|short|buy|sell)[- ]only|ichimoku|stochastic|adx|keltner)\b|\b\d+(?:\.\d+)?\s*(?:%|ema|sma|rsi|atr|period|bar|rr)\b|\b(?:ema|sma|rsi|atr|vwap|macd|bollinger|bb|supertrend)\s*\d+|\b\d+\s*[:/]\s*\d+\b/i.test(
+      lower,
+    )
+  ) {
+    return true;
+  }
+
+  // Bare generic request ("create a strategy", "strategy banao") -> 0-quota verified EMA blueprint
+  if (matchedFamilies === 0) {
+    const stripped = lower
+      .replace(
+        /\b(create|build|make|generate|write|design|banao|bana|do|likho|a|an|the|me|my|for|trading|strategy|strat|system|bot|python|code|backtest|good|best|simple|profitable|new|ek|koi|accha)\b/g,
+        '',
+      )
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim();
+    return stripped.length > 0;
+  }
+
+  return false;
+}
+
+export type CloudStrategyCoderFn = (req: {
+  prompt: string;
+  symbol: string;
+  timeframe: string;
+  avgAtrPct: number;
+  brokenCode?: string;
+  errorHint?: string;
+}) => Promise<{
+  ok: boolean;
+  code?: string;
+  reply?: string;
+  modelUsed?: string;
+  consumedFrom?: 'free_daily' | 'paid_credit' | 'none';
+  blockedBySecurity?: boolean;
+  quotaExceeded?: boolean;
+  rateLimited?: boolean;
+  error?: string;
+}>;
 
 function estimateAvgAtrPct(candles: readonly LocalPythonCandleInput[]): number {
   const win = candles.slice(-80);
@@ -579,6 +657,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
   symbol: string;
   timeframe: string;
   callLlm?: QuantLlmPromptFn;
+  callCloudStrategyCoder?: CloudStrategyCoderFn;
   stepDelayMs?: number;
   signal?: AbortSignal;
   onState: (state: LiveStrategyBuildState) => void;
@@ -639,15 +718,59 @@ export async function runLiveStrategyBuilderPipeline(params: {
     };
   }
 
-  // Phase 1: Thinking (transparent reasoning steps)
+  const shouldUseGeminiLlm = Boolean(params.callLlm && !params.signal?.aborted);
+  const shouldUseCloudCoder = Boolean(
+    !shouldUseGeminiLlm &&
+      params.callCloudStrategyCoder &&
+      needsCustomAiStrategySynthesis(params.prompt) &&
+      !params.signal?.aborted,
+  );
+  const activeScriptName =
+    shouldUseGeminiLlm || shouldUseCloudCoder ? `AI Custom Strategy (${params.symbol})` : spec.scriptName;
+
+  // Kick off network synthesis IMMEDIATELY in parallel with Phase 1 thinking animation (-360ms latency!)
+  const geminiPromise = shouldUseGeminiLlm
+    ? params.callLlm!(
+        `Write a clean Insiderview Python-DSL backtest strategy for: "${params.prompt.slice(0, 500)}".\n` +
+          `Available series: open, high, low, close, volume, delta.\n` +
+          `Available TA: ta.sma, ta.ema, ta.rsi, ta.vwap, ta.atr, ta.macd, ta.bollinger, ta.supertrend, ta.rolling_vp(high, low, close, volume, 28, 20, 0.70), ta.highest, ta.lowest, ta.crossover, ta.crossunder, ta.shift.\n` +
+          `Plot key overlay lines with plot(name, series, color="#...") and execute backtest(long_entry=..., long_exit=..., short_entry=..., short_exit=..., stop_loss_pct=..., take_profit_pct=...).\n` +
+          `Return ONLY code inside a \`\`\`python block.`,
+      ).catch(() => null)
+    : null;
+
+  const cloudCoderPromise = shouldUseCloudCoder
+    ? params
+        .callCloudStrategyCoder!({
+          prompt: params.prompt,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          avgAtrPct,
+        })
+        .catch(() => null)
+    : null;
+
+  // Phase 1: Thinking (transparent reasoning steps — runs concurrently with AI synthesis!)
+  const phase1Thoughts = shouldUseCloudCoder
+    ? [
+        'Parsing custom strategy rules & risk parameters',
+        'Synthesizing Python-DSL with Qwen 2.5 Coder 32B',
+      ]
+    : shouldUseGeminiLlm
+      ? [
+          'Parsing custom strategy rules & risk parameters',
+          'Synthesizing Python-DSL with Gemini API',
+        ]
+      : spec.thoughts;
+
   const revealedThoughts: string[] = [];
-  for (let i = 0; i < spec.thoughts.length; i += 1) {
+  for (let i = 0; i < phase1Thoughts.length; i += 1) {
     if (params.signal?.aborted) break;
-    revealedThoughts.push(spec.thoughts[i]);
+    revealedThoughts.push(phase1Thoughts[i]);
     emit({
       phase: 'thinking',
-      statusText: spec.thoughts[i],
-      scriptName: spec.scriptName,
+      statusText: phase1Thoughts[i],
+      scriptName: activeScriptName,
       thoughts: [...revealedThoughts],
       codePreview: '',
       totalLines: 0,
@@ -660,32 +783,97 @@ export async function runLiveStrategyBuilderPipeline(params: {
     await waitMs(stepMs, params.signal);
   }
 
-  // Optional Gemini API custom code synthesis when API mode is active
   let draftCode = spec.code;
   let usedLlmCustomCode = false;
-  if (params.callLlm && !params.signal?.aborted) {
-    try {
-      const llmPrompt =
-        `Write a clean Insiderview Python-DSL backtest strategy for: "${params.prompt.slice(0, 500)}".\n` +
-        `Available series: open, high, low, close, volume, delta.\n` +
-        `Available TA: ta.sma, ta.ema, ta.rsi, ta.vwap, ta.atr, ta.macd, ta.bollinger, ta.supertrend, ta.rolling_vp(high, low, close, volume, 28, 20, 0.70), ta.highest, ta.lowest, ta.crossover, ta.crossunder, ta.shift.\n` +
-        `Plot key overlay lines with plot(name, series, color="#...") and execute backtest(long_entry=..., long_exit=..., short_entry=..., short_exit=..., stop_loss_pct=..., take_profit_pct=...).\n` +
-        `Return ONLY code inside a \`\`\`python block.`;
-      const llmRes = await params.callLlm(llmPrompt);
+  let synthesisSourceLabel: string | undefined;
+  let consumedFrom: 'free_daily' | 'paid_credit' | 'none' | undefined;
+  let cloudQuotaExceeded = false;
+  let cloudRateLimited = false;
+  let cloudFallbackNotice: string | null = null;
+
+  if (geminiPromise && !params.signal?.aborted) {
+    const llmRes = await geminiPromise;
+    if (llmRes) {
       const extracted = llmRes.suggestedCode?.trim() || extractFencedPythonCode(llmRes.reply);
       if (extracted && extracted.length > 20) {
         const cleanedLlm = deterministicRepairPythonDsl(extracted).code;
         if (cleanedLlm) {
           draftCode = cleanedLlm;
           usedLlmCustomCode = true;
+          synthesisSourceLabel = 'Gemini API';
         }
       }
-    } catch {
-      // Seamlessly keep our verified institutional blueprint
+    }
+  } else if (cloudCoderPromise && !params.signal?.aborted) {
+    const cloudRes = await cloudCoderPromise;
+    if (cloudRes?.blockedBySecurity) {
+      const secState: LiveStrategyBuildState = {
+        phase: 'failed',
+        statusText: 'Blocked by Security Firewall',
+        scriptName: activeScriptName,
+        thoughts: [],
+        codePreview: '',
+        totalLines: 0,
+        visibleLines: 0,
+        problemCount: 1,
+        problemText: 'Blocked by Security Firewall',
+        repairCount: 0,
+        elapsedSec: elapsed(),
+        compiledOk: false,
+      };
+      emit(secState);
+      return {
+        ok: false,
+        scriptName: activeScriptName,
+        code: '',
+        runResult: {
+          ok: false,
+          symbol: params.symbol,
+          timeframe: params.timeframe,
+          candleCount: params.candles.length,
+          plots: [],
+          markers: [],
+          backtest: null,
+          logs: [],
+          error: 'Blocked by security policy.',
+        },
+        summaryTitle: 'Security Policy Notice',
+        summaryBullets: [],
+        notesBullets: [],
+        followUps: [],
+        repairCount: 0,
+        elapsedSec: secState.elapsedSec,
+        finalState: secState,
+        blockedBySecurity: true,
+        securityReply: cloudRes.reply,
+      };
+    }
+
+    if (cloudRes?.ok && cloudRes.code && cloudRes.code.trim().length > 20) {
+      const cleanedCloud = deterministicRepairPythonDsl(cloudRes.code).code;
+      if (cleanedCloud) {
+        draftCode = cleanedCloud;
+        usedLlmCustomCode = true;
+        consumedFrom = cloudRes.consumedFrom;
+        synthesisSourceLabel = cloudRes.modelUsed?.includes('qwen')
+          ? 'Qwen 2.5 Coder 32B (Cloudflare Edge)'
+          : 'Cloudflare Workers AI';
+      }
+    } else if (cloudRes?.quotaExceeded) {
+      cloudQuotaExceeded = true;
+      cloudFallbackNotice =
+        'Daily Free AI quota reached — plotted a verified 0-quota local blueprint instead. Connect Gemini API Key for unlimited custom strategy generation.';
+    } else if (cloudRes?.rateLimited) {
+      cloudRateLimited = true;
+      cloudFallbackNotice =
+        'Cloud Strategy AI burst limit hit — plotted a verified local blueprint instead (retry custom prompt in ~15 seconds).';
     }
   }
 
-  // Phase 2: Live Code Streaming inside compact Scripts card
+  const effectiveScriptName = usedLlmCustomCode ? activeScriptName : spec.scriptName;
+
+  // Phase 2: Live Code Streaming inside compact Scripts card (faster stream when network AI already waited)
+  const codeStepMs = shouldUseCloudCoder || shouldUseGeminiLlm ? Math.min(stepMs, 55) : stepMs;
   const allLines = draftCode.split('\n');
   const stageLabels = [
     'Adding the settings',
@@ -700,7 +888,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
     emit({
       phase: 'coding',
       statusText: stageLabels[Math.min(stageLabels.length - 1, c - 1)],
-      scriptName: spec.scriptName,
+      scriptName: effectiveScriptName,
       thoughts: [...revealedThoughts],
       codePreview: allLines.slice(0, vis).join('\n'),
       totalLines: allLines.length,
@@ -710,7 +898,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
       elapsedSec: elapsed(),
       compiledOk: false,
     });
-    await waitMs(stepMs, params.signal);
+    await waitMs(codeStepMs, params.signal);
   }
 
   if (params.signal?.aborted) {
@@ -728,7 +916,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
     const abortedState: LiveStrategyBuildState = {
       phase: 'failed',
       statusText: 'Cancelled',
-      scriptName: spec.scriptName,
+      scriptName: effectiveScriptName,
       thoughts: [...revealedThoughts],
       codePreview: draftCode,
       totalLines: allLines.length,
@@ -740,10 +928,10 @@ export async function runLiveStrategyBuilderPipeline(params: {
     };
     return {
       ok: false,
-      scriptName: spec.scriptName,
+      scriptName: effectiveScriptName,
       code: draftCode,
       runResult: abortedRun,
-      summaryTitle: spec.scriptName,
+      summaryTitle: effectiveScriptName,
       summaryBullets: [],
       notesBullets: [],
       followUps: [],
@@ -764,9 +952,13 @@ export async function runLiveStrategyBuilderPipeline(params: {
   });
 
   let repairCount = 0;
+  let usedLlmRepair = false;
+  let usedRelaxedFallback = false;
+  let fellBackFromCustomAiReason: 'compile_error' | 'zero_trades' | null = null;
 
   // Phase 4: Real Automatic Self-Healing if compile failed OR 0 trades generated!
   if ((!runResult.ok || !runResult.backtest || runResult.backtest.metrics.totalTrades === 0) && !params.signal?.aborted) {
+    const failedReason: 'compile_error' | 'zero_trades' = !runResult.ok ? 'compile_error' : 'zero_trades';
     const problemText = !runResult.ok
       ? runResult.error || 'Syntax error during compilation'
       : '0 trades triggered on current bar window — relaxing entry conditions';
@@ -774,7 +966,7 @@ export async function runLiveStrategyBuilderPipeline(params: {
     emit({
       phase: 'fixing',
       statusText: 'Working on a fix',
-      scriptName: spec.scriptName,
+      scriptName: effectiveScriptName,
       thoughts: [...revealedThoughts],
       codePreview: finalCode,
       totalLines: finalCode.split('\n').length,
@@ -785,28 +977,37 @@ export async function runLiveStrategyBuilderPipeline(params: {
       elapsedSec: elapsed(),
       compiledOk: false,
     });
-    await waitMs(stepMs, params.signal);
+    await waitMs(codeStepMs, params.signal);
 
-    // Try deterministic + optional LLM auto-repair first
-    const healed = await executeWithAutoRepair({
-      code: finalCode,
-      candles: params.candles,
-      symbol: params.symbol,
-      timeframe: params.timeframe,
-      initialCapital: 100_000,
-      feeBps: 0,
-      slippageBps: 0,
-      callLlm: params.callLlm,
-      maxRepairRounds: 2,
-      signal: params.signal,
-    });
-    repairCount = Math.max(1, healed.repairLog.length);
-    finalCode = healed.code;
-    runResult = healed.runResult;
+    // Optimization: skip redundant executeWithAutoRepair pass in Free mode when deterministic repair has nothing left to change
+    const needsRepairPass = Boolean(params.callLlm) || deterministicRepairPythonDsl(finalCode).appliedFixes.length > 0;
+    if (needsRepairPass) {
+      const healed = await executeWithAutoRepair({
+        code: finalCode,
+        candles: params.candles,
+        symbol: params.symbol,
+        timeframe: params.timeframe,
+        initialCapital: 100_000,
+        feeBps: 0,
+        slippageBps: 0,
+        callLlm: params.callLlm,
+        maxRepairRounds: 2,
+        signal: params.signal,
+      });
+      usedLlmRepair = healed.repairLog.some((r) => r.source === 'llm_repair');
+      repairCount = healed.repairLog.length;
+      finalCode = healed.code;
+      runResult = healed.runResult;
+    }
 
-    // Fallback to relaxed verified blueprint if custom/strict version still generated 0 trades
+    // Fallback to relaxed verified blueprint if custom/strict version still failed or generated 0 trades
     if ((!runResult.ok || !runResult.backtest || runResult.backtest.metrics.totalTrades === 0) && !params.signal?.aborted) {
+      if (usedLlmCustomCode) {
+        fellBackFromCustomAiReason = failedReason;
+      }
       usedLlmCustomCode = false;
+      usedRelaxedFallback = true;
+      repairCount = Math.max(1, repairCount);
       finalCode = spec.relaxedCode;
       runResult = runLocalPythonStrategy({
         code: finalCode,
@@ -822,9 +1023,10 @@ export async function runLiveStrategyBuilderPipeline(params: {
   const finalLines = finalCode.split('\n').length;
   const finalElapsed = elapsed();
   const plotNames = runResult.plots.map((p) => p.name).filter(Boolean);
-  const resolvedScriptName = usedLlmCustomCode ? `AI Custom Strategy (${params.symbol})` : spec.scriptName;
+  const resolvedScriptName = usedLlmCustomCode ? activeScriptName : spec.scriptName;
+  const useDynamicSummary = (usedLlmCustomCode || usedRelaxedFallback) && Boolean(runResult.backtest);
   const resolvedSummaryBullets =
-    usedLlmCustomCode && runResult.backtest
+    useDynamicSummary && runResult.backtest
       ? [
           `**Backtest Result:** Executed **${runResult.backtest.metrics.totalTrades} trades** on **${params.symbol} (${params.timeframe})** with Win Rate \`${runResult.backtest.metrics.winRatePct.toFixed(1)}%\` and Profit Factor \`${runResult.backtest.metrics.profitFactor.toFixed(2)}\`.`,
           plotNames.length > 0
@@ -850,6 +1052,34 @@ export async function runLiveStrategyBuilderPipeline(params: {
   };
   emit(finalState);
 
+  const notes: string[] = [];
+  if (cloudFallbackNotice) {
+    notes.push(cloudFallbackNotice);
+  }
+  if (usedLlmCustomCode) {
+    notes.push(
+      `Custom Python-DSL rules synthesized with ${synthesisSourceLabel || 'AI'} and verified locally on your live bars.`,
+    );
+  } else {
+    if (fellBackFromCustomAiReason === 'zero_trades') {
+      notes.push(
+        `Custom AI rules triggered 0 trades on this ${params.candles.length}-bar window, so an adaptive local strategy fallback was plotted.`,
+      );
+    } else if (fellBackFromCustomAiReason === 'compile_error') {
+      notes.push(
+        'Custom AI output had a syntax/DSL error and was automatically replaced with a verified local strategy fallback.',
+      );
+    }
+    notes.push(...spec.notesBullets);
+  }
+  if (repairCount > 0) {
+    notes.push(
+      usedLlmRepair
+        ? `${repairCount} auto-repair pass${repairCount > 1 ? 'es' : ''} applied.`
+        : `${repairCount} local auto-repair pass${repairCount > 1 ? 'es' : ''} applied (0 extra quota charged).`,
+    );
+  }
+
   return {
     ok: compiledOk,
     scriptName: resolvedScriptName,
@@ -857,20 +1087,14 @@ export async function runLiveStrategyBuilderPipeline(params: {
     runResult,
     summaryTitle: resolvedScriptName,
     summaryBullets: resolvedSummaryBullets,
-    notesBullets:
-      repairCount > 0
-        ? [
-            ...(usedLlmCustomCode
-              ? ['Custom Python-DSL rules synthesized in API mode and verified locally on your live bars.']
-              : spec.notesBullets),
-            `${repairCount} auto-repair pass${repairCount > 1 ? 'es' : ''} applied cleanly (0 quota charged for compile fixes).`,
-          ]
-        : usedLlmCustomCode
-          ? ['Custom Python-DSL rules synthesized in API mode and verified locally on your live bars.']
-          : spec.notesBullets,
+    notesBullets: notes,
     followUps: spec.followUps,
     repairCount,
     elapsedSec: finalElapsed,
     finalState,
+    quotaExceeded: cloudQuotaExceeded || undefined,
+    rateLimited: cloudRateLimited || undefined,
+    synthesisSourceLabel: usedLlmCustomCode ? synthesisSourceLabel : undefined,
+    consumedFrom: usedLlmCustomCode ? consumedFrom : undefined,
   };
 }

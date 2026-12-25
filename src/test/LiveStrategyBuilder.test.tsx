@@ -3,7 +3,12 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { AiAssistantModal, resetAiChatSessionCache } from '../components/ai/AiAssistantModal';
 import { BottomTradingPanel } from '../components/layout/BottomTradingPanel';
 import { runLocalPythonStrategy } from '../chart-engine/local-python-strategy-engine';
-import { isDirectStrategyBuildPrompt } from '../services/ai-strategy-builder';
+import {
+  isDirectStrategyBuildPrompt,
+  needsCustomAiStrategySynthesis,
+  runLiveStrategyBuilderPipeline,
+} from '../services/ai-strategy-builder';
+import { deterministicRepairPythonDsl } from '../services/quant-agent-engine';
 import { backendClient } from '../services/backend-client';
 import { useAppStore } from '../store/useAppStore';
 import type { CanonicalCandle } from '../types/market';
@@ -154,6 +159,102 @@ describe('Vela-Style 1-Prompt Live Strategy Builder + Zero-Click Auto-Plot + Bot
     expect(useAppStore.getState().activeStrategyTester).toBeNull();
     expect(useAppStore.getState().bottomTradingMode).toBe('paper');
     expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(false);
+  });
+
+  it('Level 1 Upgrade: routes custom multi-indicator strategy prompts to Cloudflare Qwen 2.5 Coder 32B in Free mode while keeping bare templates & generic prompts 0-quota instant, repairs Qwen DSL quirks, and surfaces security/quota blocks cleanly', async () => {
+    // 0-quota instant templates & bare generic prompts
+    expect(needsCustomAiStrategySynthesis('create volume profile strategy')).toBe(false);
+    expect(needsCustomAiStrategySynthesis('supertrend strategy banao')).toBe(false);
+    expect(needsCustomAiStrategySynthesis('create a strategy with vwap')).toBe(false);
+    expect(needsCustomAiStrategySynthesis('create a strategy')).toBe(false);
+    expect(needsCustomAiStrategySynthesis('strategy banao')).toBe(false);
+
+    // Custom multi-indicator, parameterized, direction-locked, or novel prompts -> Qwen 2.5 Coder 32B
+    expect(needsCustomAiStrategySynthesis('create a VWAP + RSI 55 filter strategy with 1.5% SL')).toBe(true);
+    expect(needsCustomAiStrategySynthesis('create bollinger and vwap strategy')).toBe(true);
+    expect(needsCustomAiStrategySynthesis('vwap rsi strategy banao')).toBe(true);
+    expect(needsCustomAiStrategySynthesis('create a 200 ema strategy')).toBe(true);
+    expect(needsCustomAiStrategySynthesis('long only vwap strategy')).toBe(true);
+    expect(needsCustomAiStrategySynthesis('supertrend 1:3 rr strategy')).toBe(true);
+    expect(needsCustomAiStrategySynthesis('create an opening range breakout strategy')).toBe(true);
+
+    // Zero-quota deterministic repairs for common Qwen/LLM Python quirks
+    const repaired = deterministicRepairPythonDsl(
+      'v = ta.vwap(close, volume)\na = ta.atr(14)\nprev = close.shift(1)\nplot("V", v)\nbacktest(long_entry=close > prev)',
+    );
+    expect(repaired.code).toContain('ta.vwap(high, low, close, volume)');
+    expect(repaired.code).toContain('ta.atr(high, low, close, 14)');
+    expect(repaired.code).toContain('ta.shift(close, 1)');
+
+    const coderSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      modelUsed: '@cf/qwen/qwen2.5-coder-32b-instruct',
+      consumedFrom: 'free_daily',
+      code: [
+        '# Custom Qwen VWAP + EMA + RSI Strategy',
+        'vwap_l = ta.vwap(high, low, close, volume)',
+        'ema_fast = ta.ema(close, 9)',
+        'rsi = ta.rsi(close, 14)',
+        'long_entry = ta.crossover(ema_fast, vwap_l) & (rsi > 45)',
+        'short_entry = ta.crossunder(ema_fast, vwap_l) & (rsi < 55)',
+        'plot("VWAP", vwap_l, color="#38BDF8")',
+        'plot("EMA 9", ema_fast, color="#F59E0B")',
+        'backtest(long_entry=long_entry, long_exit=short_entry, short_entry=short_entry, short_exit=long_entry, stop_loss_pct=1.5, take_profit_pct=3.0)',
+      ].join('\n'),
+    });
+
+    const candles = makeTrendingSwingCandles(160);
+    const res = await runLiveStrategyBuilderPipeline({
+      prompt: 'create a VWAP + EMA 9 + RSI filter strategy with 1.5% SL',
+      candles,
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      callCloudStrategyCoder: coderSpy,
+      stepDelayMs: 0,
+      onState: () => undefined,
+    });
+
+    expect(coderSpy).toHaveBeenCalledTimes(1);
+    expect(res.ok).toBe(true);
+    expect(res.code).toContain('ta.vwap');
+    expect(res.runResult.backtest?.metrics.totalTrades).toBeGreaterThan(0);
+    expect(res.notesBullets.join(' ')).toContain('Qwen 2.5 Coder 32B');
+    expect(res.consumedFrom).toBe('free_daily');
+
+    // Security block from cloud coder MUST NOT silently plot a fallback strategy
+    const secBlocked = await runLiveStrategyBuilderPipeline({
+      prompt: 'create a custom strategy with rsi 55',
+      candles,
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      callCloudStrategyCoder: vi.fn().mockResolvedValue({
+        ok: true,
+        blockedBySecurity: true,
+        reply: '### Security Policy Notice',
+      }),
+      stepDelayMs: 0,
+      onState: () => undefined,
+    });
+    expect(secBlocked.ok).toBe(false);
+    expect(secBlocked.blockedBySecurity).toBe(true);
+    expect(secBlocked.code).toBe('');
+
+    // Quota exhaustion surfaces clear notice in notesBullets while plotting verified local blueprint
+    const quotaFallback = await runLiveStrategyBuilderPipeline({
+      prompt: 'create bollinger and vwap strategy',
+      candles,
+      symbol: 'BTCUSDT',
+      timeframe: '1h',
+      callCloudStrategyCoder: vi.fn().mockResolvedValue({
+        ok: false,
+        quotaExceeded: true,
+      }),
+      stepDelayMs: 0,
+      onState: () => undefined,
+    });
+    expect(quotaFallback.ok).toBe(true);
+    expect(quotaFallback.quotaExceeded).toBe(true);
+    expect(quotaFallback.notesBullets.join(' ')).toContain('Daily Free AI quota reached');
   });
 
   it('runs end-to-end: "create volume profile strategy" -> compiles Live Script Card -> zero-click plots POC/VAH/VAL & arrows -> auto-opens Bottom Equity Curve Tester -> switches to Trades -> removes cleanly', async () => {

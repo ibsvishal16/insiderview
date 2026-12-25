@@ -161,9 +161,11 @@ import {
   getAiQuotaStatus,
   inspectSecurityFirewall,
   inspectTapeSnapshotSecurity,
+  isValidStrategyCoderPrompt,
   pruneExpiredAiQuotaRows,
   refundAiQuotaOrCredit,
   resolveDailyFreeAiLimit,
+  runIsolatedStrategyCoderAi,
   runIsolatedTapeAi,
   sanitizeMarketTapeSnapshot,
 } from './tapeAiAnalyst';
@@ -3033,6 +3035,7 @@ export async function handleWorkerRequest(
       message?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
       tapeSnapshot?: unknown;
+      depth?: 'fast' | 'deep';
     };
     let body: TapeReqBody | null = null;
     try {
@@ -3110,7 +3113,15 @@ export async function handleWorkerRequest(
     }
 
     // Layer 5: Tamper-Proof Server-Side Daily Free Quota + Paid Wallet Credits Check
-    const budget = await consumeAiQuotaOrCredit(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+    const tapeDepth = body?.depth === 'deep' ? 'deep' : 'fast';
+    const budget = await consumeAiQuotaOrCredit(
+      env.DB,
+      subjectKey,
+      claims?.sub ?? null,
+      dailyLimit,
+      Date.now(),
+      tapeDepth === 'deep' ? 'tape_ai_deep' : 'tape_ai_chat',
+    );
     if (budget.storageError) {
       return jsonResponse(
         {
@@ -3146,6 +3157,7 @@ export async function handleWorkerRequest(
         message: safeMessage,
         history: Array.isArray(body?.history) ? body.history : undefined,
         tapeSnapshot: sanitizedTape,
+        depth: tapeDepth,
       });
     } catch (err) {
       aiRes = {
@@ -3193,6 +3205,263 @@ export async function handleWorkerRequest(
         modelUsed: aiRes.modelUsed,
         consumedFrom: budget.consumedFrom,
         redacted: aiRes.redacted,
+        quota: budget.quota,
+      },
+      200,
+      cors,
+      { 'Cache-Control': 'no-store' },
+    );
+  }
+
+  // Isolated Cloudflare Qwen 2.5 Coder 32B Strategy Synthesizer (Free quota + 5-Layer Security)
+  if (pathname === '/api/ai/strategy' && request.method === 'POST') {
+    const hasBearer = Boolean(extractBearerToken(request));
+    const claims = await authenticateRequest(request, env);
+    if (hasBearer && !claims) {
+      return jsonResponse(
+        { ok: false, code: 'AUTH_TOKEN_INVALID', error: 'Session expired. Please sign in again.' },
+        401,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const ipHash = await getHashedClientIp(request);
+    const subjectKey = claims ? `user:${claims.sub}` : `ip:${ipHash}`;
+    const dailyLimit = resolveDailyFreeAiLimit(env.AI_DAILY_FREE_LIMIT);
+
+    const burstRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `ai:strategy:burst:${subjectKey}`,
+      maxAttempts: 4,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!burstRl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many AI strategy requests. Please wait a few seconds.' },
+        429,
+        cors,
+        { 'Retry-After': String(burstRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    const rawBodyText = await readBoundedText(request, 16 * 1024);
+    if (rawBodyText === null) {
+      return jsonResponse({ ok: false, error: 'Payload too large (max 16 KB).' }, 413, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    type StrategyReqBody = {
+      prompt?: string;
+      symbol?: string;
+      timeframe?: string;
+      avgAtrPct?: number;
+      brokenCode?: string;
+      errorHint?: string;
+    };
+    let body: StrategyReqBody | null = null;
+    try {
+      body = JSON.parse(rawBodyText) as StrategyReqBody;
+    } catch {
+      return jsonResponse({ ok: false, error: 'Invalid JSON body.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    const rawPrompt = typeof body?.prompt === 'string' ? body.prompt.trim() : '';
+    if (!rawPrompt) {
+      return jsonResponse({ ok: false, error: 'Missing prompt field.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    const safePrompt = rawPrompt.slice(0, MAX_AI_MESSAGE_CHARS);
+    const brokenCode = typeof body?.brokenCode === 'string' ? body.brokenCode.slice(0, 3000) : undefined;
+    const errorHint = typeof body?.errorHint === 'string' ? body.errorHint.slice(0, 350) : undefined;
+
+    // Layer 2: Pre-LLM Security Firewall on prompt, brokenCode, errorHint AND cross-field concatenation (0 neurons, 0 quota)
+    const fwPrompt = inspectSecurityFirewall(safePrompt);
+    const fwCode = !fwPrompt.blocked && brokenCode ? inspectSecurityFirewall(brokenCode) : { blocked: false, category: null };
+    const fwErr = !fwPrompt.blocked && !fwCode.blocked && errorHint ? inspectSecurityFirewall(errorHint) : { blocked: false, category: null };
+    const fwCombined =
+      !fwPrompt.blocked && !fwCode.blocked && !fwErr.blocked && (brokenCode || errorHint)
+        ? inspectSecurityFirewall(`${safePrompt} ${brokenCode || ''} ${errorHint || ''}`)
+        : { blocked: false, category: null };
+    const effectiveFw = fwPrompt.blocked
+      ? fwPrompt
+      : fwCode.blocked
+        ? fwCode
+        : fwErr.blocked
+          ? fwErr
+          : fwCombined;
+    if (effectiveFw.blocked) {
+      const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: true,
+          blockedBySecurity: true,
+          securityCategory: effectiveFw.category,
+          reply: effectiveFw.refusalText || SECURITY_REFUSAL_REPLY,
+          quota,
+        },
+        200,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    // Domain gate: reject non-trading coding/prose abuse before consuming Neurons or quota
+    if (!isValidStrategyCoderPrompt(safePrompt, Boolean(brokenCode))) {
+      const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'Please describe a trading strategy or technical indicator rule (e.g. VWAP, RSI, EMA, Bollinger, Supertrend).',
+          quota,
+        },
+        400,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    if (!env.AI) {
+      const quota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: false,
+          aiUnavailable: true,
+          error: 'Cloudflare Workers AI binding is not configured on this edge node yet.',
+          quota,
+        },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    // Layer 5: Shared Tamper-Proof Server-Side Daily Free Quota + Paid Wallet
+    const budget = await consumeAiQuotaOrCredit(
+      env.DB,
+      subjectKey,
+      claims?.sub ?? null,
+      dailyLimit,
+      Date.now(),
+      'strategy_coder_ai',
+    );
+    if (budget.storageError) {
+      return jsonResponse(
+        { ok: false, error: 'AI quota service temporarily unavailable.', quota: budget.quota },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    if (!budget.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          quotaExceeded: true,
+          error: `Daily free limit (${budget.quota.dailyLimit}/day) reached.`,
+          quota: budget.quota,
+        },
+        402,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    let coderRes: {
+      ok: boolean;
+      code: string;
+      modelUsed: string;
+      redacted: boolean;
+      failureKind?: 'upstream_error' | 'invalid_output' | 'redacted';
+      error?: string;
+    };
+    try {
+      coderRes = await runIsolatedStrategyCoderAi({
+        ai: env.AI,
+        prompt: safePrompt,
+        symbol: typeof body?.symbol === 'string' ? body.symbol : 'CHART',
+        timeframe: typeof body?.timeframe === 'string' ? body.timeframe : '15m',
+        avgAtrPct: typeof body?.avgAtrPct === 'number' ? body.avgAtrPct : undefined,
+        brokenCode,
+        errorHint,
+      });
+    } catch (err) {
+      coderRes = {
+        ok: false,
+        code: '',
+        modelUsed: 'workers-ai-coder',
+        redacted: false,
+        failureKind: 'upstream_error',
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (coderRes.failureKind === 'redacted') {
+      return jsonResponse(
+        {
+          ok: true,
+          blockedBySecurity: true,
+          securityCategory: 'output_redacted',
+          reply: SECURITY_REFUSAL_REPLY,
+          quota: budget.quota,
+        },
+        200,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    if (coderRes.failureKind === 'invalid_output') {
+      return jsonResponse(
+        {
+          ok: false,
+          error: coderRes.error || 'Could not synthesize valid Insiderview Python-DSL strategy code.',
+          quota: budget.quota,
+        },
+        422,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    if (!coderRes.ok || !coderRes.code) {
+      console.error(
+        JSON.stringify({
+          event: 'strategy_coder_ai_failed',
+          model: coderRes.modelUsed,
+          reason: coderRes.error || 'upstream_error',
+        }),
+      );
+      // Refund ONLY on genuine upstream model outage/error (never on abuse/refusal!)
+      await refundAiQuotaOrCredit(
+        env.DB,
+        subjectKey,
+        claims?.sub ?? null,
+        budget.consumedFrom,
+        budget.quota.dayUtc,
+      );
+      const refundedQuota = await getAiQuotaStatus(env.DB, subjectKey, claims?.sub ?? null, dailyLimit);
+      return jsonResponse(
+        {
+          ok: false,
+          error: 'Strategy Coder AI is temporarily unavailable. Please try again.',
+          quota: refundedQuota,
+        },
+        502,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    return jsonResponse(
+      {
+        ok: true,
+        code: coderRes.code,
+        modelUsed: coderRes.modelUsed,
+        consumedFrom: budget.consumedFrom,
+        redacted: coderRes.redacted,
         quota: budget.quota,
       },
       200,

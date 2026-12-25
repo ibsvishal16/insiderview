@@ -645,10 +645,13 @@ export function deterministicRepairPythonDsl(rawCode: string): {
     .replace(/\bta\.bband\b/g, 'ta.bollinger')
     .replace(/\bta\.std\b/g, 'ta.stdev')
     .replace(/\bta\.rma\b/g, 'ta.ema')
-    .replace(/\bta\.wma\b/g, 'ta.ema');
+    .replace(/\bta\.wma\b/g, 'ta.ema')
+    .replace(/\b([a-zA-Z_]\w*)\.shift\(\s*([^)]+?)\s*\)/g, 'ta.shift($1, $2)')
+    .replace(/\bta\.vwap\(\s*(?:close\s*,\s*volume\s*)?\)/g, 'ta.vwap(high, low, close, volume)')
+    .replace(/\bta\.atr\(\s*(\d+)\s*\)/g, 'ta.atr(high, low, close, $1)');
   if (taNormalized !== code) {
     code = taNormalized;
-    appliedFixes.push('Mapped TA function aliases to Insiderview DSL');
+    appliedFixes.push('Mapped TA function aliases & argument signatures to Insiderview DSL');
   }
 
   const noSemi = code.replace(/;\s*$/gm, '');
