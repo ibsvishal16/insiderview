@@ -1647,6 +1647,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const targetIdentifier = effectiveInstrumentId || selectedSymbol;
     const switchAbort = new AbortController();
 
+    // Two-Stage Instant Paint: on a truly cold uncached large load (>= 500 bars) for standard candles,
+    // request a fast 260-bar visible viewport slice first so canvas paints in < 50ms, then silently
+    // hydrate the remaining off-screen left buffer in Stage 2 without blocking zoom/pan!
+    const useTwoStageInstantPaint =
+      !cachedWindow &&
+      !isDerivedLogicalChart &&
+      !isFootprintActive &&
+      typeof initialLimitOverride === 'number' &&
+      initialLimitOverride >= 500;
+    const stage1Limit = useTwoStageInstantPaint ? 260 : initialLimitOverride;
+
     // Overlap WS subscription with initial historical load (eliminates serial waterfall)
     if (window.insiderview?.stream) {
       void backendClient
@@ -1691,7 +1702,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         instrumentId: effectiveInstrumentId,
         symbol: selectedSymbol,
         timeframe: activeTimeframe,
-        limit: initialLimitOverride,
+        limit: stage1Limit,
         staleWhileRevalidate: true,
         ownerId,
         signal: switchAbort.signal,
@@ -1723,6 +1734,45 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 Math.max(Date.now(), latestLoaded.openTimeMs),
                 effectiveInstrumentId || selectedSymbol,
               );
+            }
+            // Stage 2 Silent Left-Buffer Hydration: top up full off-screen buffer after instant viewport paint
+            if (
+              useTwoStageInstantPaint &&
+              !result.error &&
+              result.hasMoreBefore &&
+              typeof initialLimitOverride === 'number' &&
+              result.candles.length < initialLimitOverride
+            ) {
+              const remainingLeftBars = Math.max(120, initialLimitOverride - result.candles.length);
+              void historicalDataManager
+                .loadOlderPage({
+                  instrumentId: effectiveInstrumentId,
+                  symbol: selectedSymbol,
+                  timeframe: activeTimeframe,
+                  pageSize: remainingLeftBars,
+                  maxActiveCandles: Math.max(initialLimitOverride + 200, profileBudgets.maxActiveCandles),
+                })
+                .then((stage2) => {
+                  if (
+                    stage2 &&
+                    !isCancelled &&
+                    !switchAbort.signal.aborted &&
+                    activeSeriesKeyRef.current === reqSeriesKey &&
+                    !useAppStore.getState().isReplayActive &&
+                    stage2.addedCount > 0 &&
+                    stage2.candles.length > result.candles.length
+                  ) {
+                    setCandlesAndGaps(
+                      stage2.candles,
+                      stage2.gaps,
+                      stage2.coverage ?? null,
+                      stage2.error ?? null,
+                    );
+                  }
+                })
+                .catch(() => {
+                  // Non-fatal: Stage 1 viewport already painted cleanly
+                });
             }
             if (!result.error && typeof window !== 'undefined' && window.insiderview?.candles) {
               cancelIdlePrewarm = historicalDataManager.scheduleIdleAdjacentPrewarm({

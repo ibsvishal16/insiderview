@@ -820,11 +820,13 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
     };
 
     const minFullBars = tab.timeframe === '1M' || tab.timeframe === '3M' ? 5 : 20;
-    const cached = historicalDataManager.getSeriesWindow(
-      tab.instrumentId || tab.symbol,
-      tab.timeframe,
-    );
-    if (cached && cached.candles.length >= minFullBars) {
+    const cached =
+      historicalDataManager.getSeriesWindow(tab.instrumentId || tab.symbol, tab.timeframe) ??
+      historicalDataManager.peekSwrSeriesWindow(tab.instrumentId || tab.symbol, tab.timeframe);
+    const hasFullExactCache =
+      Boolean(historicalDataManager.getSeriesWindow(tab.instrumentId || tab.symbol, tab.timeframe)) &&
+      Boolean(cached && cached.candles.length >= minFullBars);
+    if (hasFullExactCache && cached) {
       initialLoadSettledRef.current = true;
       applySlotCandles(cached.candles);
     } else {

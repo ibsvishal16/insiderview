@@ -7,8 +7,20 @@
  * - Bounded LRU eviction prevents unbounded memory growth across multi-symbol browsing.
  */
 
-import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
-import { isForexCrypto247Symbol, isGapPurelyForexWeekend } from '../feeds/forex-session-utils';
+import {
+  alignTimeframeBucketOpenMs,
+  computeTimeframeBucketCloseMs,
+  getTimeframeDurationMs,
+  parseCanonicalTimeframe,
+  resampleStoredCandles,
+  resolveCanonicalBaseTimeframe,
+  resolveScheduleModeForInstrument,
+} from '../feeds/timeframe-utils';
+import {
+  isForexCrypto247Symbol,
+  isGapPurelyForexWeekend,
+  sanitizeForexSeriesCandles,
+} from '../feeds/forex-session-utils';
 import type {
   LargeOrderEvent,
   QuoteSnapshot,
@@ -20,7 +32,11 @@ function shouldReplaceCachedCandle(existing: StoredCandle, incoming: StoredCandl
   if (existing.isComplete && !incoming.isComplete) {
     return false;
   }
-  return incoming.updatedAtMs >= existing.updatedAtMs || (Boolean(incoming.isComplete) && !existing.isComplete);
+  // Authoritative finalized candle always supersedes an incomplete forming candle
+  if (!existing.isComplete && incoming.isComplete) {
+    return true;
+  }
+  return incoming.updatedAtMs >= existing.updatedAtMs;
 }
 
 function hasInteriorRangeGap(
@@ -196,6 +212,7 @@ export function normalizeStreamKey(instrumentId: string): string {
 export class MarketHotCache {
   private readonly maxCandleSeries: number;
   private readonly candleRingCapacity: number;
+  private readonly hasExplicitCandleCapacity: boolean;
   private readonly maxTickStreams: number;
   private readonly tickRingCapacity: number;
   private readonly maxLargeOrderStreams: number;
@@ -211,9 +228,11 @@ export class MarketHotCache {
 
   public cacheHits = 0;
   public cacheMisses = 0;
+  public ramResampleHits = 0;
 
   constructor(options?: MarketHotCacheOptions) {
     this.maxCandleSeries = Math.max(1, options?.maxCandleSeries ?? 64);
+    this.hasExplicitCandleCapacity = typeof options?.candleRingCapacity === 'number';
     this.candleRingCapacity = Math.max(10, options?.candleRingCapacity ?? 4_500);
     this.maxTickStreams = Math.max(1, options?.maxTickStreams ?? 64);
     this.tickRingCapacity = Math.max(10, options?.tickRingCapacity ?? 1_000);
@@ -221,6 +240,17 @@ export class MarketHotCache {
     this.largeOrderRingCapacity = Math.max(10, options?.largeOrderRingCapacity ?? 500);
     this.maxQuotes = Math.max(32, options?.maxQuotes ?? 512);
     this.globalLargeOrders = new CircularRingBuffer<LargeOrderEvent>(this.largeOrderRingCapacity * 2);
+  }
+
+  private resolveRingCapacityForTimeframe(timeframe: string): number {
+    if (this.hasExplicitCandleCapacity) {
+      return this.candleRingCapacity;
+    }
+    const tf = timeframe.trim();
+    if (tf === '1m') return Math.max(this.candleRingCapacity, 15_000);
+    if (tf === '1h') return Math.max(this.candleRingCapacity, 8_000);
+    if (tf === '1D' || tf === '1d') return Math.max(this.candleRingCapacity, 4_000);
+    return this.candleRingCapacity;
   }
 
   private touchLru<V>(map: Map<string, V>, key: string, maxEntries: number, factory: () => V): V {
@@ -253,7 +283,7 @@ export class MarketHotCache {
       this.candleSeries,
       key,
       this.maxCandleSeries,
-      () => new CircularRingBuffer<StoredCandle>(this.candleRingCapacity),
+      () => new CircularRingBuffer<StoredCandle>(this.resolveRingCapacityForTimeframe(candle.timeframe)),
     );
 
     const last = ring.peekLast();
@@ -325,11 +355,12 @@ export class MarketHotCache {
     }
 
     for (const [key, batch] of bySeries.entries()) {
+      const sampleTf = batch[0]?.timeframe ?? '1m';
       const ring = this.touchLru(
         this.candleSeries,
         key,
         this.maxCandleSeries,
-        () => new CircularRingBuffer<StoredCandle>(this.candleRingCapacity),
+        () => new CircularRingBuffer<StoredCandle>(this.resolveRingCapacityForTimeframe(sampleTf)),
       );
 
       // Fast append path: empty ring or all incoming candles are strictly newer than existing tail
@@ -479,9 +510,168 @@ export class MarketHotCache {
       this.candleSeries,
       key,
       this.maxCandleSeries,
-      () => new CircularRingBuffer<StoredCandle>(this.candleRingCapacity),
+      () => new CircularRingBuffer<StoredCandle>(this.resolveRingCapacityForTimeframe(timeframe)),
     );
     ring.hydratedFromDisk = true;
+  }
+
+  /**
+   * Zero-disk, zero-network Tier-1 RAM local resampling from canonical base resolutions
+   * (`1m` -> sub-hour, `1h` -> multi-hour, `1D` -> multi-day/W/M).
+   *
+   * Returns `null` when the base series is not hydrated/continuous in RAM or cannot
+   * satisfy the requested bar count/window so callers transparently fall back to DuckDB.
+   */
+  public resampleFromBaseInRam(
+    instrumentId: string,
+    targetTimeframe: string,
+    limit = 500,
+    startTimeMs?: number,
+    endTimeMs?: number,
+    symbol?: string,
+  ): StoredCandle[] | null {
+    const baseTf = resolveCanonicalBaseTimeframe(targetTimeframe);
+    if (!baseTf) return null;
+
+    const baseKey = normalizeSeriesKey(instrumentId, baseTf);
+    const baseRing = this.candleSeries.get(baseKey);
+    if (!baseRing || baseRing.size === 0 || !baseRing.hydratedFromDisk) {
+      return null;
+    }
+
+    const oldestBase = baseRing.peekFirst();
+    const newestBase = baseRing.peekLast();
+    if (!oldestBase || !newestBase) return null;
+
+    const targetTfMs = getTimeframeDurationMs(targetTimeframe);
+    if (targetTfMs <= 0) return null;
+
+    // For bounded historical queries, verify RAM base covers the requested time span
+    if (typeof startTimeMs === 'number' && startTimeMs > 0 && oldestBase.openTimeMs > startTimeMs + targetTfMs) {
+      return null;
+    }
+    if (typeof endTimeMs === 'number' && endTimeMs > 0 && newestBase.openTimeMs < endTimeMs - targetTfMs) {
+      return null;
+    }
+
+    const baseBars = baseRing.toRecentArray();
+    if (baseBars.length < 2) return null;
+    if (hasInteriorRangeGap(baseBars, instrumentId, baseTf)) {
+      return null;
+    }
+
+    const resolvedSym = symbol || oldestBase.symbol || instrumentId.split(':').pop() || instrumentId;
+    const { scheduleMode, tzOffsetMs } = resolveScheduleModeForInstrument(instrumentId, resolvedSym);
+    const nowMs = Date.now();
+    let derived = resampleStoredCandles(
+      baseBars,
+      targetTimeframe,
+      targetTfMs,
+      nowMs,
+      tzOffsetMs,
+      scheduleMode,
+    );
+    // Preserve active forming state if the newest constituent base bar is still incomplete
+    if (derived.length > 0 && !newestBase.isComplete) {
+      const lastIdx = derived.length - 1;
+      derived[lastIdx] = { ...derived[lastIdx], isComplete: false };
+    }
+    if (scheduleMode === 'FOREX_NY') {
+      derived = sanitizeForexSeriesCandles(derived, targetTimeframe, targetTfMs, resolvedSym).candles;
+    }
+
+    if (typeof startTimeMs === 'number' && startTimeMs > 0) {
+      derived = derived.filter((c) => c.openTimeMs >= startTimeMs);
+    }
+    if (typeof endTimeMs === 'number' && endTimeMs > 0) {
+      derived = derived.filter((c) => c.openTimeMs <= endTimeMs);
+    }
+
+    // Require enough derived bars to meaningfully satisfy the request (avoid returning 3 bars when user needs 300)
+    const minAcceptable = Math.min(limit, Math.max(10, Math.floor(limit * 0.5)));
+    if (derived.length === 0) return null;
+    if (
+      (typeof startTimeMs !== 'number' || startTimeMs <= 0) &&
+      baseRing.size >= baseRing.capacity &&
+      derived.length < minAcceptable
+    ) {
+      return null;
+    }
+
+    // Promote base ring in LRU so active symbol stays hot during rapid TF switching
+    this.candleSeries.delete(baseKey);
+    this.candleSeries.set(baseKey, baseRing);
+    this.ramResampleHits += 1;
+    this.cacheHits += 1;
+    return derived.length > limit ? derived.slice(derived.length - limit) : derived;
+  }
+
+  /**
+   * Mathematically rolls up a single live base-resolution bar (`1m` or `1h`) into every
+   * cached derived timeframe ring-buffer of the same `instrumentId` so all panes/tabs
+   * stay tick-synchronized in O(cached_tfs) with zero extra fetches.
+   */
+  public rollUpLiveCandleToCachedDerived(baseCandle: StoredCandle): StoredCandle[] {
+    const baseTf = baseCandle.timeframe.trim();
+    if (baseTf !== '1m' && baseTf !== '1h') return [];
+
+    const normInst = baseCandle.instrumentId.trim().toUpperCase();
+    const prefix = `${normInst}::`;
+    const { scheduleMode, tzOffsetMs } = resolveScheduleModeForInstrument(normInst, baseCandle.symbol);
+    const nowMs = Math.max(Date.now(), baseCandle.updatedAtMs || 0);
+    const updatedDerived: StoredCandle[] = [];
+
+    for (const [key, ring] of this.candleSeries.entries()) {
+      if (!key.startsWith(prefix) || ring.size === 0) continue;
+      const targetTf = key.slice(prefix.length);
+      if (targetTf === baseTf) continue;
+      const canonicalBase = resolveCanonicalBaseTimeframe(targetTf);
+      // 1m rolls into sub-hour + 1h + multi-hour + 1D; 1h rolls into multi-hour + 1D
+      const eligible =
+        baseTf === '1m'
+          ? canonicalBase === '1m' || targetTf === '1h' || canonicalBase === '1h' || targetTf === '1D'
+          : canonicalBase === '1h' || targetTf === '1D';
+      if (!eligible) continue;
+
+      const targetTfMs = getTimeframeDurationMs(targetTf);
+      if (targetTfMs <= 0) continue;
+      const bucketOpen = alignTimeframeBucketOpenMs(
+        baseCandle.openTimeMs,
+        targetTf,
+        targetTfMs,
+        tzOffsetMs,
+        scheduleMode,
+      );
+      const closeMs = computeTimeframeBucketCloseMs(bucketOpen, targetTf, targetTfMs, scheduleMode);
+      const last = ring.peekLast();
+      if (!last || bucketOpen < last.openTimeMs) continue;
+
+      if (bucketOpen === last.openTimeMs) {
+        if (last.isComplete) continue;
+        const nextBar: StoredCandle = {
+          ...last,
+          high: Math.max(last.high, baseCandle.high, baseCandle.close),
+          low: Math.min(last.low, baseCandle.low, baseCandle.close),
+          close: baseCandle.close,
+          isComplete: closeMs <= nowMs,
+          updatedAtMs: nowMs,
+        };
+        ring.setAt(ring.size - 1, nextBar);
+        updatedDerived.push(nextBar);
+      } else if (bucketOpen > last.openTimeMs) {
+        const nextBar: StoredCandle = {
+          ...baseCandle,
+          timeframe: targetTf,
+          openTimeMs: bucketOpen,
+          isComplete: closeMs <= nowMs,
+          updatedAtMs: nowMs,
+        };
+        ring.push(nextBar);
+        updatedDerived.push(nextBar);
+      }
+    }
+
+    return updatedDerived;
   }
 
   public isTickStreamHydrated(instrumentId: string): boolean {

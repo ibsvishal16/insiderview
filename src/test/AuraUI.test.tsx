@@ -7,6 +7,7 @@ import { StatusBar } from '../components/layout/StatusBar';
 import { TitleBar } from '../components/layout/TitleBar';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
 import { CommandPaletteModal } from '../components/layout/CommandPaletteModal';
+import { CandlestickChartController, DEFAULT_CHART_SETTINGS } from '../chart-engine';
 import { useAppStore, DEFAULT_WORKSPACE_LAYOUT } from '../store/useAppStore';
 
 describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Telemetry', () => {
@@ -188,5 +189,41 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
     expect(useAppStore.getState().isZenMode).toBe(true);
     fireEvent.click(screen.getByTestId('statusbar-zen-mode-btn'));
     expect(useAppStore.getState().isZenMode).toBe(false);
+  });
+
+  it('switches chart canvas background cleanly to #FFFFFF in Light theme even when saved settings contain legacy dark defaults (#0C0E14 / #0F131C)', () => {
+    const host = document.createElement('div');
+    Object.defineProperty(host, 'clientWidth', { value: 800, configurable: true });
+    Object.defineProperty(host, 'clientHeight', { value: 500, configurable: true });
+    document.body.appendChild(host);
+
+    const ctrl = new CandlestickChartController({
+      container: host,
+      appTheme: 'dark',
+      settings: { ...DEFAULT_CHART_SETTINGS, backgroundColor: '#0C0E14' },
+    });
+
+    const resolveBg = () =>
+      (ctrl as unknown as { resolveThemePalette: () => { backgroundColor: string } }).resolveThemePalette()
+        .backgroundColor;
+
+    // Legacy #0C0E14 upgrades to new deep Obsidian Dark #090C12
+    expect(resolveBg()).toBe('#090C12');
+
+    // Switching to Light theme MUST switch canvas to pure white #FFFFFF (not stay dark #0C0E14!)
+    ctrl.setAppTheme('light');
+    expect(resolveBg()).toBe('#FFFFFF');
+
+    // Switching to Midnight resolves pitch OLED #05070C
+    ctrl.setAppTheme('midnight');
+    expect(resolveBg()).toBe('#05070C');
+
+    // Truly custom user canvas background is preserved across theme switches
+    ctrl.applySettings({ ...DEFAULT_CHART_SETTINGS, backgroundColor: '#1B2838' });
+    ctrl.setAppTheme('light');
+    expect(resolveBg()).toBe('#1B2838');
+
+    ctrl.dispose();
+    host.remove();
   });
 });

@@ -320,6 +320,20 @@ export function isNseMarketOpenIst(tsMs = Date.now()): boolean {
   return mins >= NSE_OPEN_UTC_MIN_IN_IST_DAY && mins < NSE_CLOSE_UTC_MIN_IN_IST_DAY;
 }
 
+export function isForexHolidayClosedUtcForAlign(tsMs = Date.now()): boolean {
+  const d = new Date(tsMs);
+  const todayMidUtcMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  const rolloverHour = getForexNyRolloverUtcHour(tsMs);
+  const tradingDateMs =
+    tsMs >= todayMidUtcMs + rolloverHour * 3_600_000
+      ? todayMidUtcMs + 86_400_000
+      : todayMidUtcMs;
+  const td = new Date(tradingDateMs);
+  const m = td.getUTCMonth() + 1;
+  const day = td.getUTCDate();
+  return (m === 12 && day === 25) || (m === 1 && day === 1);
+}
+
 export function isForexWeekendClosedUtcForAlign(tsMs = Date.now()): boolean {
   const d = new Date(tsMs);
   const day = d.getUTCDay();
@@ -328,6 +342,7 @@ export function isForexWeekendClosedUtcForAlign(tsMs = Date.now()): boolean {
   if (day === 6) return true;
   if (day === 5 && hr >= rolloverHour) return true;
   if (day === 0 && hr < rolloverHour) return true;
+  if (isForexHolidayClosedUtcForAlign(tsMs)) return true;
   return false;
 }
 
@@ -834,10 +849,19 @@ export function sanitizeAndAlignMobileCandles(
     .sort((a, b) => a.openTimeMs - b.openTimeMs);
 
   const alignTfMs = timeframeToMobileMs(timeframe);
+  const nonClosed =
+    kind === 'FOREX_NY' && alignTfMs > 0 && alignTfMs < 86_400_000
+      ? aligned.filter((bar) => {
+          const openClosed = isForexWeekendClosedUtcForAlign(bar.openTimeMs);
+          if (!openClosed) return true;
+          const endClosed = isForexWeekendClosedUtcForAlign(bar.openTimeMs + alignTfMs - 1);
+          return !endClosed;
+        })
+      : aligned;
   const cleaned =
     kind === 'FOREX_NY' && alignTfMs > 0 && alignTfMs <= 4 * 3_600_000
-      ? repairMobileForexRolloverSpikes(aligned, alignTfMs)
-      : aligned;
+      ? repairMobileForexRolloverSpikes(nonClosed, alignTfMs)
+      : nonClosed;
 
   return normalizeMobileCandleContinuity(cleaned, entry, timeframe);
 }
@@ -912,13 +936,24 @@ export function repairMobileForexRolloverSpikes(
     if (!(bridgeMid > 0)) continue;
 
     const downExcursion = bridgeRefLow - bar.low;
-    const minSpikeThreshold = Math.max(medRange * 2.8, bridgeMid * 0.001);
+    const bodySize = Math.abs(bar.close - bar.open);
+    const bodyBottom = Math.min(bar.open, bar.close);
+    const lowerWick = bodyBottom - bar.low;
+    const neighborLowFloor = Math.min(prevBar.low, nextBar.low);
+    const isClassicHourlyRolloverWick =
+      tfMs >= 3_600_000 &&
+      bodySize <= medRange * 1.15 &&
+      bar.low < neighborLowFloor - medRange * 0.55 &&
+      lowerWick > Math.max(medRange * 1.5, bridgeMid * 0.0012);
+    const minSpikeThreshold = isClassicHourlyRolloverWick
+      ? Math.max(medRange * 1.5, bridgeMid * 0.0012)
+      : Math.max(medRange * 2.8, bridgeMid * 0.001);
     if (downExcursion <= minSpikeThreshold) continue;
 
     const netDirectionalMove = Math.abs(nextBar.close - prevBar.close);
     if (netDirectionalMove > downExcursion * 0.45) continue;
 
-    const floorLow = Math.min(prevBar.low, nextBar.low) - medRange * 0.45;
+    const floorLow = neighborLowFloor - medRange * (isClassicHourlyRolloverWick ? 0.35 : 0.45);
     const clampedLow = Math.max(bar.low, floorLow);
     const clampedOpen = bar.open < floorLow ? Math.max(bar.open, bridgeRefLow - medRange * 0.25) : bar.open;
     const clampedClose = bar.close < floorLow ? Math.max(bar.close, bridgeRefLow - medRange * 0.25) : bar.close;

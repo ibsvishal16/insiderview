@@ -232,16 +232,30 @@ function formatMmDdWithOffset(tsMs: number, offsetMs: number): string {
   return `${m < 10 ? `0${m}` : String(m)}-${d < 10 ? `0${d}` : String(d)}`;
 }
 
+function formatForexNyTradingMmDd(tsMs: number): string {
+  const dt = new Date(tsMs);
+  const todayMidUtcMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  const rolloverHour = getForexNyRolloverUtcHour(tsMs);
+  const tradingDateUtcMs =
+    tsMs >= todayMidUtcMs + rolloverHour * 3_600_000
+      ? todayMidUtcMs + 86_400_000
+      : todayMidUtcMs;
+  const td = new Date(tradingDateUtcMs);
+  const m = td.getUTCMonth() + 1;
+  const d = td.getUTCDate();
+  return `${m < 10 ? `0${m}` : String(m)}-${d < 10 ? `0${d}` : String(d)}`;
+}
+
 /**
- * Returns true if `tsMs` falls on a major global Forex / CFD exchange holiday
- * (Christmas Dec 25, New Year's Day Jan 1 in NY local timezone). Always false for 24/7 crypto.
+ * Returns true if `tsMs` falls on a major global Forex / CFD exchange holiday trading day
+ * aligned to the institutional NY 17:00 rollover session boundary (e.g. Christmas Dec 25 runs
+ * from Dec 24 22:00 UTC [Dec 25 03:30 IST] to Dec 25 22:00 UTC; New Year's Day Jan 1 runs
+ * from Dec 31 22:00 UTC to Jan 1 22:00 UTC). Always false for 24/7 crypto.
  */
 export function isForexHolidayAtMs(tsMs: number, symbolOrId: string): boolean {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return false;
   if (isForexCrypto247Symbol(symbolOrId)) return false;
-  const rolloverHour = getForexNyRolloverUtcHour(tsMs);
-  const nyOffsetMs = (rolloverHour === 21 ? -4 : -5) * 3_600_000;
-  return FOREX_FIXED_HOLIDAY_MMDD.has(formatMmDdWithOffset(tsMs, nyOffsetMs));
+  return FOREX_FIXED_HOLIDAY_MMDD.has(formatForexNyTradingMmDd(tsMs));
 }
 
 /**
@@ -331,8 +345,10 @@ export function isGapPurelyForexWeekend(
 }
 
 /**
- * Returns true if a sub-daily Forex bar lies entirely inside the closed weekend window,
- * or is a zero-volume flat stub sitting on the weekend closure boundary.
+ * Returns true if a sub-daily Forex bar lies entirely inside a closed weekend window OR a
+ * major global Forex exchange holiday (Christmas Dec 25 / New Year's Day Jan 1 NY-rollover day,
+ * where thin-book Dukascopy raw BID quotes produce 100–250 pip barcode spikes), or is a
+ * zero-volume flat stub sitting on a closure boundary.
  */
 export function isForexWeekendSubDailyBar(
   candle: Pick<StoredCandle, 'openTimeMs' | 'open' | 'high' | 'low' | 'close' | 'volume'>,
@@ -342,19 +358,19 @@ export function isForexWeekendSubDailyBar(
   if (isForexCrypto247Symbol(symbolOrId)) return false;
   if (tfMs <= 0 || tfMs >= 86_400_000) return false;
 
-  const openClosed = isForexMarketClosedAtMs(candle.openTimeMs, symbolOrId);
+  const openClosed = isForexClosedOrHolidayAtMs(candle.openTimeMs, symbolOrId);
   if (!openClosed) return false;
 
-  // Bar opens inside closed weekend. Check if the bar's end extends past Sunday open
+  // Bar opens inside closed weekend/holiday. Check if the bar's end extends past reopen
   // (e.g. a 4h bar opening Sun 20:00 UTC spans 20:00-24:00, which covers the 21:00/22:00 Sunday open).
   const endMinus1Ms = candle.openTimeMs + tfMs - 1;
-  const endClosed = isForexMarketClosedAtMs(endMinus1Ms, symbolOrId);
+  const endClosed = isForexClosedOrHolidayAtMs(endMinus1Ms, symbolOrId);
   if (endClosed) {
-    // Entire bar is inside weekend closure -> strictly invalid!
+    // Entire bar is inside weekend/holiday closure -> strictly invalid!
     return true;
   }
 
-  // Bar straddles Sunday open: keep ONLY if it has genuine market movement or volume (drop flat 0-vol stubs)
+  // Bar straddles session reopen: keep ONLY if it has genuine market movement or volume (drop flat 0-vol stubs)
   const isFlatZeroVol =
     candle.open === candle.high &&
     candle.high === candle.low &&
@@ -387,6 +403,11 @@ export function normalizeForexDailyCandlesNoSunday(
 
     if (dow === 6) {
       // Saturday daily bar is pure weekend artifact -> drop
+      continue;
+    }
+
+    if (isForexHolidayAtMs(dayStartMs + 12 * 3_600_000, symbolOrId)) {
+      // Major global Forex holiday (Christmas Dec 25 / New Year's Day Jan 1) -> drop thin-book holiday artifact
       continue;
     }
 
@@ -535,14 +556,26 @@ export function repairForexRolloverSpreadSpikes(
     const prevBar = out[prevIdx];
     const nextBar = out[nextIdx];
     const bar = out[i];
+    if (bar.source === 'dukascopy_ecn_midpoint') continue;
 
     const bridgeRefLow = Math.min(prevBar.close, nextBar.open, nextBar.close);
     const bridgeMid = (prevBar.close + nextBar.close) * 0.5;
     if (!(bridgeMid > 0)) continue;
 
     const downExcursion = bridgeRefLow - bar.low;
-    // Spike must be abnormally deep (>= 2.8x typical bar range AND >= 0.10% of price)
-    const minSpikeThreshold = Math.max(medRange * 2.8, bridgeMid * 0.001);
+    const bodySize = Math.abs(bar.close - bar.open);
+    const bodyBottom = Math.min(bar.open, bar.close);
+    const lowerWick = bodyBottom - bar.low;
+    const neighborLowFloor = Math.min(prevBar.low, nextBar.low);
+    const isClassicHourlyRolloverWick =
+      tfMs >= 3_600_000 &&
+      bodySize <= medRange * 1.15 &&
+      bar.low < neighborLowFloor - medRange * 0.55 &&
+      lowerWick > Math.max(medRange * 1.5, bridgeMid * 0.0012);
+    // Spike must be abnormally deep (either >= 2.8x typical range OR a classic isolated 1h/4h NY rollover BID wick)
+    const minSpikeThreshold = isClassicHourlyRolloverWick
+      ? Math.max(medRange * 1.5, bridgeMid * 0.0012)
+      : Math.max(medRange * 2.8, bridgeMid * 0.001);
     if (downExcursion <= minSpikeThreshold) continue;
 
     // Post-rollover price must snap back near pre-rollover level (proves temporary Bid-spread blowout, not a real crash!)
@@ -550,7 +583,7 @@ export function repairForexRolloverSpreadSpikes(
     if (netDirectionalMove > downExcursion * 0.45) continue;
 
     // Clamp distorted downward Bid-spread excursion smoothly into the bridged liquid envelope
-    const floorLow = Math.min(prevBar.low, nextBar.low) - medRange * 0.45;
+    const floorLow = neighborLowFloor - medRange * (isClassicHourlyRolloverWick ? 0.35 : 0.45);
     const clampedLow = Math.max(bar.low, floorLow);
     const clampedOpen = bar.open < floorLow ? Math.max(bar.open, bridgeRefLow - medRange * 0.25) : bar.open;
     const clampedClose = bar.close < floorLow ? Math.max(bar.close, bridgeRefLow - medRange * 0.25) : bar.close;

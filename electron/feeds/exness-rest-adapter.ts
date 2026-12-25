@@ -17,13 +17,14 @@
  */
 
 import type { StoredCandle, TimeSalesTick } from '../storage/types';
+import { pairDukascopyBidAskToMidpoint } from '../storage/candle-quality-gate';
 import { DukascopyBi5TickClient } from './dukascopy-bi5-ticks';
 import {
   alignForexMultiHourBucketOpenMs,
   getForexNyTradingDayStartMs,
   isAlignedForexMultiHourOpenMs,
+  isForexClosedOrHolidayAtMs,
   isForexCrypto247Symbol,
-  isForexMarketClosedAtMs,
   isForexMultiHourIntervalMs,
   isGapPurelyForexWeekend,
   sanitizeForexSeriesCandles,
@@ -134,6 +135,34 @@ const DEFAULT_CHART_BASE_URLS = [
 const DEFAULT_BINANCE_SPOT_BASE_URL = 'https://data-api.binance.vision';
 const DEFAULT_SWISSQUOTE_BBO_BASE_URL = 'https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument';
 const DEFAULT_MIN_POLL_INTERVAL_MS = 4_000;
+/** Reject illiquid holiday/rollover spread blowouts (> 50 bps = 0.5% bid/ask spread) before polluting candles. */
+const MAX_FOREX_LIVE_SPREAD_RATIO = 0.005;
+
+function pickTightestValidSwissquoteBbo(
+  payload: unknown,
+): { bid: number; ask: number } | null {
+  if (!Array.isArray(payload) || payload.length === 0) return null;
+  let best: { bid: number; ask: number; spread: number } | null = null;
+  for (const entry of payload) {
+    const profiles = (entry as { spreadProfilePrices?: Array<{ bid?: number; ask?: number }> })?.spreadProfilePrices;
+    if (!Array.isArray(profiles)) continue;
+    for (const p of profiles) {
+      const b = typeof p?.bid === 'number' && Number.isFinite(p.bid) && p.bid > 0 ? p.bid : null;
+      const a = typeof p?.ask === 'number' && Number.isFinite(p.ask) && p.ask > 0 ? p.ask : null;
+      if (b === null || a === null || a < b) continue;
+      const spread = a - b;
+      if (!best || spread < best.spread) {
+        best = { bid: b, ask: a, spread };
+      }
+    }
+  }
+  if (!best) return null;
+  const mid = (best.bid + best.ask) * 0.5;
+  if (!(mid > 0) || best.spread / mid > MAX_FOREX_LIVE_SPREAD_RATIO) {
+    return null;
+  }
+  return { bid: best.bid, ask: best.ask };
+}
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -939,7 +968,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       const isDukaRateLimited = this.getDukascopyRateLimitRemainingMs() > 0;
       const nowPollMs = Date.now();
       const expectedDailyOpenMs =
-        plan.targetBucketMs === 86_400_000 && !isForexMarketClosedAtMs(nowPollMs, target.symbol)
+        plan.targetBucketMs === 86_400_000 && !isForexClosedOrHolidayAtMs(nowPollMs, target.symbol)
           ? alignTimeframeBucketOpenMs(
               nowPollMs,
               req.timeframe,
@@ -1033,7 +1062,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     existingCandles: StoredCandle[],
   ): Promise<StoredCandle[] | null> {
     if (def.swissquotePair || def.binanceSpotSymbol || existingCandles.length === 0) return null;
-    if (isForexMarketClosedAtMs(Date.now(), target.symbol)) {
+    if (isForexClosedOrHolidayAtMs(Date.now(), target.symbol)) {
       return null;
     }
     if (this.getDukascopyRateLimitRemainingMs() > 0) {
@@ -1068,8 +1097,16 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
               const ts = Number(top[0]);
               const bid = Number(top[1]);
               const ask = Number(top[2]);
-              // Strictly require real positive non-inverted L1 spread (ask > bid) so we never fabricate 0-spread BBO
-              if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= bid) {
+              // Strictly require real positive non-inverted L1 spread (ask > bid) and reject >50 bps holiday blowouts
+              const mid = (bid + ask) * 0.5;
+              if (
+                !Number.isFinite(bid) ||
+                !Number.isFinite(ask) ||
+                bid <= 0 ||
+                ask <= bid ||
+                !(mid > 0) ||
+                (ask - bid) / mid > MAX_FOREX_LIVE_SPREAD_RATIO
+              ) {
                 return null;
               }
               const parsed = { bid, ask, tsMs: Number.isFinite(ts) && ts > 0 ? ts : Date.now() };
@@ -1087,7 +1124,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         if (!bbo) return null;
 
         const nowMs = Date.now();
-        if (isForexMarketClosedAtMs(nowMs, target.symbol)) {
+        if (isForexClosedOrHolidayAtMs(nowMs, target.symbol)) {
           return null;
         }
         const roundFactor = 10 ** def.pricePrecision;
@@ -1213,8 +1250,8 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
     existingCandles: StoredCandle[],
   ): Promise<StoredCandle[] | null> {
     if (!def.swissquotePair || existingCandles.length === 0) return null;
-    // Never synthesize fake flat weekend candles while Forex market is closed (Fri 17:00 NY -> Sun 17:00 NY)
-    if (isForexMarketClosedAtMs(Date.now(), target.symbol)) {
+    // Never synthesize fake weekend or major holiday candles while global Forex banks are closed
+    if (isForexClosedOrHolidayAtMs(Date.now(), target.symbol)) {
       return null;
     }
     const sqKey = `${target.instrumentId}::${timeframe}`;
@@ -1233,14 +1270,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
             spreadProfilePrices?: Array<{ bid?: number; ask?: number }>;
           }>
         >(`${DEFAULT_SWISSQUOTE_BBO_BASE_URL}/${pairKey}`, {}, 2_500)
-          .then((payload) => {
-            const first = Array.isArray(payload) ? payload[0] : null;
-            const profile = first?.spreadProfilePrices?.[0];
-            const b = typeof profile?.bid === 'number' && Number.isFinite(profile.bid) && profile.bid > 0 ? profile.bid : null;
-            const a = typeof profile?.ask === 'number' && Number.isFinite(profile.ask) && profile.ask > 0 ? profile.ask : null;
-            if (b === null || a === null) return null;
-            return { bid: b, ask: a };
-          })
+          .then((payload) => pickTightestValidSwissquoteBbo(payload))
           .catch(() => null)
           .finally(() => {
             this.swissquoteBboInFlight.delete(pairKey);
@@ -1252,7 +1282,7 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       const { bid, ask } = bbo;
 
       const nowMs = Date.now();
-      if (isForexMarketClosedAtMs(nowMs, target.symbol)) {
+      if (isForexClosedOrHolidayAtMs(nowMs, target.symbol)) {
         return null;
       }
       const roundFactor = 10 ** def.pricePrecision;
@@ -2114,14 +2144,14 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
         : alignTimeframeBucketOpenMs(nowMs, req.timeframe, plan.targetBucketMs, 0, scheduleMode);
     const canParallelSubDailyStitch =
       (!req.endTimeMs || req.endTimeMs <= 0) &&
-      !isForexMarketClosedAtMs(nowMs, target.symbol) &&
+      !isForexClosedOrHolidayAtMs(nowMs, target.symbol) &&
       plan.targetBucketMs > 60_000 &&
       plan.targetBucketMs < 86_400_000 &&
       plan.sourceBucketMs > 60_000 &&
       plan.sourceBucketMs <= 3_600_000;
     const canParallelDailySynth =
       (!req.endTimeMs || req.endTimeMs <= 0) &&
-      !isForexMarketClosedAtMs(nowMs, target.symbol) &&
+      !isForexClosedOrHolidayAtMs(nowMs, target.symbol) &&
       plan.targetBucketMs === 86_400_000;
 
     // Kick off optimistic forming-bar 1MIN stitch (or shared 1HOUR+1MIN daily session bars) in parallel
@@ -2697,9 +2727,29 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
       priority: 'low',
       offerSide: 'B',
     });
-    // Only fetch secondary Ask side (2x HTTP cost) for the 6 core liquid majors (or custom test fetchFn)
-    // and only when streak is completely clean — cuts background Dukascopy requests by ~50% on exotic crosses!
-    const CORE_BIDASK_MAJORS = new Set(['XAUUSD', 'EURUSD', 'GBPUSD', 'USDJPY', 'GBPAUD', 'XAGUSD']);
+    // Fetch secondary Ask side for liquid FX/Metals/Oil crosses whenever pacing is clean
+    // so canonical 1m bars store TRUE Midpoint `(Bid + Ask) / 2` OHLC (eliminating raw-BID rollover wicks)
+    // alongside real Ask/Bid volume splits for 30-day Footprint & Delta.
+    const CORE_BIDASK_MAJORS = new Set([
+      'XAUUSD',
+      'EURUSD',
+      'GBPUSD',
+      'USDJPY',
+      'GBPAUD',
+      'XAGUSD',
+      'USOIL',
+      'AUDUSD',
+      'USDCAD',
+      'USDCHF',
+      'GBPJPY',
+      'EURJPY',
+      'NZDUSD',
+      'EURGBP',
+      'CADCHF',
+      'NZDCHF',
+      'CADJPY',
+      'AUDCAD',
+    ]);
     const shouldFetchAskSide =
       (this.hasCustomFetchFn || CORE_BIDASK_MAJORS.has(target.symbol)) &&
       !hadRecentRateLimit &&
@@ -2715,62 +2765,46 @@ export class ExnessRestAdapter implements MarketFeedAdapter {
           offerSide: 'A',
         }).catch(() => [] as Array<[number, number, number, number, number, number]>);
 
-    const askVolByBucket = new Map<number, number>();
-    for (const row of askRows) {
-      if (!Array.isArray(row) || row.length < 6) continue;
-      const rawTs = Number(row[0]);
-      const v = Number(row[5] ?? 0);
-      if (!Number.isFinite(rawTs) || rawTs <= 0 || !Number.isFinite(v) || v < 0) continue;
-      const openTimeMs = rawTs < 1e12 ? rawTs * 1000 : rawTs;
-      const bucketOpenMs = Math.floor(openTimeMs / 60_000) * 60_000;
-      askVolByBucket.set(bucketOpenMs, v);
-    }
-
-    const baseBars = this.parseDukascopyRowsToCandles(
+    const pairedMap = pairDukascopyBidAskToMidpoint({
       bidRows,
-      target,
-      def,
-      plan,
-      '1m',
-      nowMs,
-      'dukascopy_ecn_bidask',
-    );
-    const hasAskData = askVolByBucket.size > 0;
-    return baseBars.map((bar) => {
-      const totalBidVol = Number.isFinite(bar.volume) && bar.volume > 0 ? bar.volume : 0;
-      if (hasAskData) {
-        const askVol = askVolByBucket.get(bar.openTimeMs) ?? 0;
-        if (askVol > 0 || totalBidVol > 0) {
-          return {
-            ...bar,
-            buyVolume: askVol,
-            sellVolume: totalBidVol,
-            volume: askVol + totalBidVol,
-          };
-        }
-        return bar;
-      }
-      // When secondary Ask call was skipped (exotic cross / post-429 pacing), keep balanced directional split
-      // instead of setting buyVolume = 0 (which would skew Delta/CVD 100% negative).
-      if (totalBidVol > 0) {
-        const range = bar.high - bar.low;
-        const buyRatio =
-          range > 0
-            ? Math.max(0.15, Math.min(0.85, (bar.close - bar.low) / range))
-            : bar.close >= bar.open
-              ? 0.55
-              : 0.45;
-        const buyVol = Number((totalBidVol * buyRatio).toFixed(4));
-        const sellVol = Number(Math.max(0, totalBidVol - buyVol).toFixed(4));
-        return {
-          ...bar,
-          buyVolume: buyVol,
-          sellVolume: sellVol,
-          volume: totalBidVol,
-        };
-      }
-      return bar;
+      askRows,
+      symbol: target.symbol,
+      bucketMs: 60_000,
+      pricePrecision: def.pricePrecision,
     });
+
+    const isForexNy = !isForexCrypto247Symbol(target.symbol);
+    const midpointBars: StoredCandle[] = [];
+    for (const row of pairedMap.values()) {
+      const { bucketOpenMs, isComplete } = resolveDukascopySourceBucketTiming(
+        row.openTimeMs,
+        '1m',
+        60_000,
+        nowMs,
+        isForexNy,
+      );
+      midpointBars.push({
+        instrumentId: target.instrumentId,
+        symbol: target.symbol,
+        provider: target.provider,
+        productType: target.productType,
+        timeframe: '1m',
+        openTimeMs: bucketOpenMs,
+        open: row.open,
+        high: row.high,
+        low: row.low,
+        close: row.close,
+        volume: row.volume,
+        buyVolume: row.buyVolume,
+        sellVolume: row.sellVolume,
+        tradeCount: 0,
+        isComplete,
+        source: row.usedMidpoint ? 'dukascopy_ecn_midpoint' : 'dukascopy_ecn_bidask',
+        updatedAtMs: nowMs,
+      });
+    }
+    midpointBars.sort((a, b) => a.openTimeMs - b.openTimeMs);
+    return sanitizeForexSeriesCandles(midpointBars, '1m', 60_000, target.symbol).candles;
   }
 
   private parseDukascopyRowsToCandles(

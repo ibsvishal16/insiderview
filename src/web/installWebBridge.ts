@@ -41,6 +41,7 @@ import {
   mergeAndDedupeCandles,
   saveCachedWebCandles,
 } from '../mobile/webHistoryCache';
+import { sanitizeAndAlignMobileCandles } from '../mobile/mobileTimeframeAlign';
 import type {
   AiChatResponse,
   AiConfigStatus,
@@ -1598,10 +1599,11 @@ export function createWebBridge(): InsiderviewBridge {
                 productType: inst.productType,
               }));
               const prev = getCachedCandleSeries(cacheKey) || [];
-              const { merged } = mergeAndDedupeCandles(normalized, prev, 8_000, {
+              const { merged: rawMerged } = mergeAndDedupeCandles(normalized, prev, 8_000, {
                 timeframe: tf,
                 instrumentId: inst.id,
               });
+              const merged = sanitizeAndAlignMobileCandles(rawMerged, entry, tf);
               setCachedCandleSeries(cacheKey, merged);
               void saveCachedWebCandles(inst.id, tf, merged);
               return {
@@ -1677,7 +1679,8 @@ export function createWebBridge(): InsiderviewBridge {
           }
 
           // Initial or refresh candle load: combine IndexedDB cache + fresh network fetch
-          const cached = await loadCachedWebCandles(inst.id, tf).catch(() => [] as CanonicalCandle[]);
+          const rawCached = await loadCachedWebCandles(inst.id, tf).catch(() => [] as CanonicalCandle[]);
+          const cached = rawCached.length > 0 ? sanitizeAndAlignMobileCandles(rawCached, entry, tf) : [];
           try {
             const fresh = await fetchMobileOhlcCandles(entry, tf, getWorkerUrl(), limit);
             const normalizedFresh = fresh.candles.map((c) => ({
@@ -1687,10 +1690,21 @@ export function createWebBridge(): InsiderviewBridge {
               provider: inst.dataProvider,
               productType: inst.productType,
             }));
-            const { merged } = mergeAndDedupeCandles(cached, normalizedFresh, 8_000, {
+            // Drop any stale cached tail bars strictly newer than fresh's latest timestamp
+            // (prevents old zombie holiday/bad-quote bars in IndexedDB from outliving clean fresh history)
+            const freshLatestMs =
+              normalizedFresh.length > 0
+                ? normalizedFresh[normalizedFresh.length - 1].openTimeMs
+                : Number.POSITIVE_INFINITY;
+            const trimmedCached =
+              normalizedFresh.length > 0
+                ? cached.filter((c) => c.openTimeMs <= freshLatestMs)
+                : cached;
+            const { merged: rawMerged } = mergeAndDedupeCandles(trimmedCached, normalizedFresh, 8_000, {
               timeframe: tf,
               instrumentId: inst.id,
             });
+            const merged = sanitizeAndAlignMobileCandles(rawMerged, entry, tf);
             setCachedCandleSeries(cacheKey, merged);
             void saveCachedWebCandles(inst.id, tf, merged);
             const sliced = merged.slice(-Math.max(limit, 500));

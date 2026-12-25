@@ -309,15 +309,29 @@ export class LiveQuotesService {
         if (Array.isArray(rows) && rows.length > 0) {
           let bid = 0;
           let ask = 0;
+          let bestSpread = Infinity;
           for (const entry of rows) {
-            const tier = entry.spreadProfilePrices?.[0];
-            if (tier && typeof tier.bid === 'number' && typeof tier.ask === 'number' && tier.bid > 0 && tier.ask > 0) {
-              bid = tier.bid;
-              ask = tier.ask;
-              break;
+            const tiers = entry.spreadProfilePrices;
+            if (!Array.isArray(tiers)) continue;
+            for (const tier of tiers) {
+              if (
+                tier &&
+                typeof tier.bid === 'number' &&
+                typeof tier.ask === 'number' &&
+                tier.bid > 0 &&
+                tier.ask >= tier.bid
+              ) {
+                const sp = tier.ask - tier.bid;
+                if (sp < bestSpread) {
+                  bestSpread = sp;
+                  bid = tier.bid;
+                  ask = tier.ask;
+                }
+              }
             }
           }
-          if (bid > 0 && ask > 0) {
+          const midCheck = (bid + ask) * 0.5;
+          if (bid > 0 && ask >= bid && midCheck > 0 && (ask - bid) / midCheck <= 0.005) {
             const mid = Number(((bid + ask) / 2).toFixed(5));
             const prevClose = await prevClosePromise;
             const ref = prevClose && prevClose > 0 ? prevClose : mid;

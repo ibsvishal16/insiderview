@@ -19,6 +19,12 @@ import { backendClient } from './backend-client';
 import { isSameInstrumentId } from './cloudSyncClient';
 import type { HardwareProfileBudgets } from '../utils/frameRateLimiter';
 import { mergeCandlePreservingRange } from '../utils/candle-merge';
+import {
+  alignLocalCandleBucketOpenMs,
+  getCandidateFinerSourceTimeframes,
+  resampleCanonicalCandlesLocally,
+  resolveLocalResampleSchedule,
+} from '../utils/local-candle-resampler';
 
 export interface HistoricalDataManagerConfig {
   initialLimit: number;
@@ -237,38 +243,90 @@ export class HistoricalDataManager {
 
   /**
    * Stale-While-Revalidate non-destructive read for instant timeframe switching.
-   * Returns continuous warm cached candles so UI renders in 0ms while MarketFeedManager
-   * refreshes the tail in the background — without resetting `lastAccessedAtMs` (so
-   * `loadInitialWindow` always revalidates stale series) and never flashing multi-bar stale tails.
+   *
+   * 1. Direct RAM hit (`0ms`): returns warm continuous cached candles for exact `(instrumentId, timeframe)`.
+   * 2. Local RAM Base Resample (`< 3ms`): if the exact TF is not cached yet, derives an immediate
+   *    SWR preview directly from any warm, fresh, continuous finer timeframe (`1m`/`5m`/`15m`/`1h`/`1D`)
+   *    already resident in RAM — zero IPC, zero spinner, zero flicker — while `loadInitialWindow`
+   *    silently hydrates full historical depth in the background!
    */
   public peekSwrSeriesWindow(
     instrumentIdOrSymbol: string,
     timeframe: string,
   ): HistoricalSeriesWindow | null {
-    const key = this.makeSeriesKey(instrumentIdOrSymbol, timeframe);
-    const entry = this.seriesMap.get(key);
-    if (!entry || entry.candles.length === 0) return null;
-    const isContinuous = isCandleSeriesContinuous(
-      entry.candles,
-      timeframe,
-      instrumentIdOrSymbol,
-      entry.gaps,
-    );
-    if (!isContinuous) return null;
-    const tfSec = getNominalTimeframeDurationSec(timeframe) ?? 60;
-    const tfMs = tfSec * 1000;
-    const nowMs = Date.now();
-    const latestCandleMs = entry.candles[entry.candles.length - 1].openTimeMs;
-    const isForex =
-      instrumentIdOrSymbol.toUpperCase().startsWith('EXNESS') ||
-      instrumentIdOrSymbol.toUpperCase().includes('FOREX');
-    const isClosedForex =
-      isForex && isForexMarketClosedAt(nowMs, latestCandleMs, instrumentIdOrSymbol);
-    const maxSwrLagMs = Math.min(Math.max(12 * tfMs, 90 * 60_000), 3 * 86_400_000);
-    if (latestCandleMs > 0 && !isClosedForex && nowMs - latestCandleMs > maxSwrLagMs) {
+    const isWindowFreshAndContinuous = (
+      candidate: HistoricalSeriesWindow | undefined,
+      candidateTf: string,
+    ): candidate is HistoricalSeriesWindow => {
+      if (!candidate || candidate.candles.length === 0) return false;
+      const isContinuous = isCandleSeriesContinuous(
+        candidate.candles,
+        candidateTf,
+        instrumentIdOrSymbol,
+        candidate.gaps,
+      );
+      if (!isContinuous) return false;
+      const tfSec = getNominalTimeframeDurationSec(candidateTf) ?? 60;
+      const tfMs = tfSec * 1000;
+      const nowMs = Date.now();
+      const latestCandleMs = candidate.candles[candidate.candles.length - 1].openTimeMs;
+      const isForex =
+        instrumentIdOrSymbol.toUpperCase().startsWith('EXNESS') ||
+        instrumentIdOrSymbol.toUpperCase().includes('FOREX');
+      const isClosedForex =
+        isForex && isForexMarketClosedAt(nowMs, latestCandleMs, instrumentIdOrSymbol);
+      const maxSwrLagMs = Math.min(Math.max(12 * tfMs, 90 * 60_000), 3 * 86_400_000);
+      if (latestCandleMs > 0 && !isClosedForex && nowMs - latestCandleMs > maxSwrLagMs) {
+        return false;
+      }
+      return true;
+    };
+
+    // 1. Direct exact-timeframe RAM SWR hit
+    const exactEntry = this.peekSeriesWindow(instrumentIdOrSymbol, timeframe);
+    if (isWindowFreshAndContinuous(exactEntry ?? undefined, timeframe)) {
+      return exactEntry;
+    }
+
+    // 2. Zero-IPC Renderer RAM Base Resample fallback (`< 3ms` instant TF switch preview)
+    const finerCandidates = getCandidateFinerSourceTimeframes(timeframe);
+    if (finerCandidates.length === 0) return null;
+
+    let bestDerived: CanonicalCandle[] | null = null;
+    let bestSourceEntry: HistoricalSeriesWindow | null = null;
+    for (const srcTf of finerCandidates) {
+      const srcEntry = this.peekSeriesWindow(instrumentIdOrSymbol, srcTf);
+      if (!srcEntry || !isWindowFreshAndContinuous(srcEntry, srcTf)) continue;
+      const derived = resampleCanonicalCandlesLocally(
+        srcEntry.candles,
+        timeframe as Timeframe,
+        instrumentIdOrSymbol,
+      );
+      if (derived.length >= 5 && (!bestDerived || derived.length > bestDerived.length)) {
+        bestDerived = derived;
+        bestSourceEntry = srcEntry;
+      }
+    }
+
+    if (!bestDerived || !bestSourceEntry) {
       return null;
     }
-    return entry;
+
+    return {
+      key: this.makeSeriesKey(instrumentIdOrSymbol, timeframe),
+      instrumentId: bestSourceEntry.instrumentId,
+      symbol: bestSourceEntry.symbol,
+      timeframe: timeframe as Timeframe,
+      candles: bestDerived,
+      gaps: [],
+      coverage: bestSourceEntry.coverage,
+      hasMoreBefore: true,
+      hasMoreAfter: false,
+      liveCandle: bestDerived[bestDerived.length - 1] ?? null,
+      isLoadingMore: false,
+      lastError: null,
+      lastAccessedAtMs: bestSourceEntry.lastAccessedAtMs,
+    };
   }
 
   public getSeriesWindow(
@@ -1338,12 +1396,71 @@ export class HistoricalDataManager {
     entry.liveCandle = mergedLive;
     this.enforceWindowBudget(entry, visibleRange);
     this.touchSeries(entry.key, entry);
+    this.rollUpLiveCandleIntoHigherCachedTimeframes(entry.instrumentId || instrumentIdOrSymbol, timeframe, mergedLive);
     return {
       updatedWindow: true,
       candles: entry.candles,
       appliedCandle: mergedLive,
       appliedCompletedCandle: mergedCompleted,
     };
+  }
+
+  /**
+   * Keeps sibling cached higher timeframes of the same symbol live-synchronized in RAM
+   * whenever a finer base timeframe ticks, so switching back to 5m/15m/1h/4h is 0ms fresh!
+   */
+  private rollUpLiveCandleIntoHigherCachedTimeframes(
+    instrumentId: string,
+    sourceTimeframe: string,
+    liveBar: CanonicalCandle,
+  ): void {
+    const srcSec = getNominalTimeframeDurationSec(sourceTimeframe);
+    if (!srcSec || srcSec <= 0) return;
+    const normInst = instrumentId.trim().toUpperCase();
+    const schedule = resolveLocalResampleSchedule(normInst);
+    const nowMs = Date.now();
+
+    for (const sibling of this.seriesMap.values()) {
+      if (sibling.timeframe === sourceTimeframe) continue;
+      if (sibling.hasMoreAfter || sibling.candles.length === 0) continue;
+      const sibInst = (sibling.instrumentId || sibling.symbol).trim().toUpperCase();
+      if (sibInst !== normInst && !isSameInstrumentId(sibInst, normInst)) continue;
+
+      const targetSec = getNominalTimeframeDurationSec(sibling.timeframe);
+      if (!targetSec || targetSec <= srcSec || targetSec % srcSec !== 0) continue;
+      const targetBucketMs = targetSec * 1000;
+      const bucketOpen = alignLocalCandleBucketOpenMs(
+        liveBar.openTimeMs,
+        sibling.timeframe,
+        targetBucketMs,
+        schedule,
+      );
+      const last = sibling.candles[sibling.candles.length - 1];
+      if (!last || bucketOpen < last.openTimeMs) continue;
+
+      if (bucketOpen === last.openTimeMs) {
+        if (last.isComplete) continue;
+        const updated: CanonicalCandle = {
+          ...last,
+          high: Math.max(last.high, liveBar.high, liveBar.close),
+          low: Math.min(last.low, liveBar.low, liveBar.close),
+          close: liveBar.close,
+          isComplete: bucketOpen + targetBucketMs <= nowMs && liveBar.isComplete,
+        };
+        sibling.candles = [...sibling.candles.slice(0, -1), updated];
+        sibling.liveCandle = updated;
+      } else if (bucketOpen > last.openTimeMs && bucketOpen <= last.openTimeMs + targetBucketMs * 2) {
+        const closedPrev: CanonicalCandle = last.isComplete ? last : { ...last, isComplete: true };
+        const rolled: CanonicalCandle = {
+          ...liveBar,
+          timeframe: sibling.timeframe,
+          openTimeMs: bucketOpen,
+          isComplete: bucketOpen + targetBucketMs <= nowMs && liveBar.isComplete,
+        };
+        sibling.candles = [...sibling.candles.slice(0, -1), closedPrev, rolled];
+        sibling.liveCandle = rolled;
+      }
+    }
   }
 
   public reconcileCandles(

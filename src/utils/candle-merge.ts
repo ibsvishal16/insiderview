@@ -96,12 +96,19 @@ export function mergeCandlePreservingRange(
       incoming.volume && incoming.volume > 0 ? incoming.volume : prev.volume;
     const mergedOpen = incoming.open;
     const mergedClose = incoming.close;
+    // Authoritative finalized exchange/historical candle cleanly overwrites temporary
+    // live-quote OHLC so a transient live bad-tick spike wick NEVER locks in permanently!
+    const authoritativeFinalReplace = Boolean(incoming.isComplete);
     return {
       ...prev,
       ...incoming,
       open: mergedOpen,
-      high: Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
-      low: Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
+      high: authoritativeFinalReplace
+        ? Math.max(mergedOpen, incoming.high, incoming.low, mergedClose)
+        : Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
+      low: authoritativeFinalReplace
+        ? Math.min(mergedOpen, incoming.high, incoming.low, mergedClose)
+        : Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
       close: mergedClose,
       volume: mergedVol,
       isComplete: Boolean(prev.isComplete || incoming.isComplete),
@@ -110,8 +117,10 @@ export function mergeCandlePreservingRange(
     };
   }
 
-  // Same-tier update or closing promotion: preserve established historical open when
-  // promoted by a live close, and allow authoritative closing bars to update OHLC/finality.
+  // Same-tier update or closing promotion: when an authoritative finalized bar promotes
+  // an incomplete forming candle, trust its official OHLC cleanly instead of locking in
+  // transient forming-state bad wicks.
+  const authoritativeClosePromotion = Boolean(incoming.isComplete) && !prev.isComplete && !incIsLive;
   const keepIncomingOpen = Boolean(incoming.isComplete) && (!incIsLive || prevIsLive);
   const mergedOpen = keepIncomingOpen ? incoming.open : prev.open;
   const mergedClose = incoming.close;
@@ -119,10 +128,16 @@ export function mergeCandlePreservingRange(
     ...prev,
     ...incoming,
     open: mergedOpen,
-    high: Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
-    low: Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
+    high: authoritativeClosePromotion
+      ? Math.max(mergedOpen, incoming.high, incoming.low, mergedClose)
+      : Math.max(mergedOpen, prev.high, incoming.high, mergedClose),
+    low: authoritativeClosePromotion
+      ? Math.min(mergedOpen, incoming.high, incoming.low, mergedClose)
+      : Math.min(mergedOpen, prev.low, incoming.low, mergedClose),
     close: mergedClose,
-    volume: Math.max(prev.volume || 0, incoming.volume || 0),
+    volume: authoritativeClosePromotion && incoming.volume > 0
+      ? incoming.volume
+      : Math.max(prev.volume || 0, incoming.volume || 0),
     buyVolume: Math.max(prev.buyVolume || 0, incoming.buyVolume || 0) || prev.buyVolume || incoming.buyVolume,
     sellVolume: Math.max(prev.sellVolume || 0, incoming.sellVolume || 0) || prev.sellVolume || incoming.sellVolume,
     tradeCount: Math.max(prev.tradeCount || 0, incoming.tradeCount || 0) || prev.tradeCount || incoming.tradeCount,

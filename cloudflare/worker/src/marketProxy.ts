@@ -629,13 +629,32 @@ const FOREX_CATALOG_BY_SYMBOL = new Map<string, CloudCatalogEntry>(
   CLOUD_MARKET_CATALOG.filter((c) => c.provider === 'EXNESS_API').map((c) => [c.symbol, c]),
 );
 
+function isForexHolidayClosedUtc(tsMs: number): boolean {
+  const d = new Date(tsMs);
+  const todayMidUtcMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+  const rolloverHour = getMobileForexNyRolloverHour(tsMs);
+  const tradingDateMs =
+    tsMs >= todayMidUtcMs + rolloverHour * 3_600_000
+      ? todayMidUtcMs + 86_400_000
+      : todayMidUtcMs;
+  const td = new Date(tradingDateMs);
+  const m = td.getUTCMonth() + 1;
+  const day = td.getUTCDate();
+  return (m === 12 && day === 25) || (m === 1 && day === 1);
+}
+
 function isForexWeekendClosedUtc(tsMs: number): boolean {
   const d = new Date(tsMs);
   const dow = d.getUTCDay();
   const hr = d.getUTCHours();
   const rolloverHour = getMobileForexNyRolloverHour(tsMs);
-  // Exact DST-aware NY 17:00 weekend gate (Fri 21/22 UTC -> Sun 21/22 UTC)
-  return dow === 6 || (dow === 5 && hr >= rolloverHour) || (dow === 0 && hr < rolloverHour);
+  // Exact DST-aware NY 17:00 weekend gate (Fri 21/22 UTC -> Sun 21/22 UTC) + major global FX holidays (Christmas / New Year)
+  return (
+    dow === 6 ||
+    (dow === 5 && hr >= rolloverHour) ||
+    (dow === 0 && hr < rolloverHour) ||
+    isForexHolidayClosedUtc(tsMs)
+  );
 }
 
 function isForexSubDailyBarWeekendClosed(bar: CloudOhlcCandle, tfMs: number): boolean {
@@ -653,6 +672,189 @@ function isForexSubDailyBarWeekendClosed(bar: CloudOhlcCandle, tfMs: number): bo
   );
 }
 
+const CLOUD_METALS_ENERGY_RE = /^(XAU|XAG|XPT|XPD|USOIL|UKOIL|WTI|BRENT|XNG|NGAS|USTEC|US500|US30|DE40|UK100|JP225)/i;
+
+function getCloudMaxHealthySpreadRatio(symbol: string): number {
+  const clean = String(symbol || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return CLOUD_METALS_ENERGY_RE.test(clean) ? 0.008 : 0.005;
+}
+
+/**
+ * Pairs Dukascopy `offer_side=B` (Bid) + `offer_side=A` (Ask) bars into canonical Midpoint
+ * `(Bid + Ask) / 2` OHLC with Ask/Bid volume split, matching Desktop & TradingView to the pip
+ * while neutralizing one-sided NY rollover spread blowouts (> 50 bps FX / > 80 bps metals & oil).
+ */
+function pairCloudDukascopyBidAskToMidpoint(
+  bidBars: readonly CloudOhlcCandle[],
+  askBars: readonly CloudOhlcCandle[],
+  symbol: string,
+  pricePrecision: number,
+): CloudOhlcCandle[] {
+  if (bidBars.length === 0 || askBars.length === 0) {
+    return [...bidBars];
+  }
+  const roundFactor = 10 ** Math.max(0, Math.min(8, pricePrecision));
+  const snap = (v: number) => Math.round(v * roundFactor) / roundFactor;
+  const maxSpreadRatio = getCloudMaxHealthySpreadRatio(symbol);
+
+  const askByTs = new Map<number, CloudOhlcCandle>();
+  for (const a of askBars) {
+    askByTs.set(a.openTimeMs, a);
+  }
+
+  return bidBars.map((b) => {
+    const a = askByTs.get(b.openTimeMs);
+    if (!a) return b;
+    const midOpen = (b.open + a.open) / 2;
+    const midClose = (b.close + a.close) / 2;
+    const closeSpreadRatio = midClose > 0 ? Math.abs(a.close - b.close) / midClose : Infinity;
+    const openSpreadRatio = midOpen > 0 ? Math.abs(a.open - b.open) / midOpen : Infinity;
+    const bodySpreadBlowout =
+      closeSpreadRatio > maxSpreadRatio || openSpreadRatio > maxSpreadRatio || a.close < b.close * 0.995;
+
+    const askVol = Number.isFinite(a.volume) && a.volume > 0 ? a.volume : 0;
+    const bidVol = Number.isFinite(b.volume) && b.volume > 0 ? b.volume : 0;
+    const totalVol = askVol + bidVol;
+
+    if (bodySpreadBlowout) {
+      const safeOpen = snap(b.open);
+      const safeClose = snap(b.close);
+      return {
+        ...b,
+        open: safeOpen,
+        high: snap(Math.max(safeOpen, safeClose)),
+        low: snap(Math.min(safeOpen, safeClose)),
+        close: safeClose,
+        volume: totalVol > 0 ? totalVol : b.volume,
+        buyVolume: askVol,
+        sellVolume: bidVol,
+      };
+    }
+
+    const safeOpen = snap(midOpen);
+    const safeClose = snap(midClose);
+    const lowSpreadRatio = midClose > 0 ? Math.abs(a.low - b.low) / midClose : Infinity;
+    const highSpreadRatio = midClose > 0 ? Math.abs(a.high - b.high) / midClose : Infinity;
+    const rawMidLow =
+      lowSpreadRatio > maxSpreadRatio && midClose > 0
+        ? Math.min(safeOpen, safeClose, a.low - (a.close - b.close) / 2)
+        : (b.low + a.low) / 2;
+    const rawMidHigh =
+      highSpreadRatio > maxSpreadRatio && midClose > 0
+        ? Math.max(safeOpen, safeClose, b.high + (a.close - b.close) / 2)
+        : (b.high + a.high) / 2;
+
+    return {
+      ...b,
+      open: safeOpen,
+      high: snap(Math.max(safeOpen, safeClose, rawMidHigh)),
+      low: snap(Math.min(safeOpen, safeClose, rawMidLow)),
+      close: safeClose,
+      volume: totalVol > 0 ? totalVol : b.volume,
+      buyVolume: askVol,
+      sellVolume: bidVol,
+    };
+  });
+}
+
+function isInCloudForexRolloverWindowMs(tsMs: number, tfMs: number): boolean {
+  if (!Number.isFinite(tsMs) || tsMs <= 0 || tfMs <= 0 || tfMs > 4 * 3_600_000) return false;
+  const rolloverHour = getMobileForexNyRolloverHour(tsMs);
+  const dt = new Date(tsMs);
+  const dayUtcMs = Date.UTC(dt.getUTCFullYear(), dt.getUTCMonth(), dt.getUTCDate());
+  const rolloverMs = dayUtcMs + rolloverHour * 3_600_000;
+  const barEndMs = tsMs + tfMs;
+  if (barEndMs >= rolloverMs - 60 * 60_000 && tsMs <= rolloverMs + 75 * 60_000) return true;
+  const prevRolloverMs = rolloverMs - 86_400_000;
+  return tsMs <= prevRolloverMs + 75 * 60_000;
+}
+
+/**
+ * Fallback NY 17:00 rollover downward-wick repair matching Desktop & Mobile identically
+ * when Dukascopy `offer_side=A` is temporarily unavailable or rate-limited.
+ */
+function repairForexCloudRolloverSpikes(
+  candles: readonly CloudOhlcCandle[],
+  tfMs: number,
+): CloudOhlcCandle[] {
+  if (candles.length < 5 || tfMs <= 0 || tfMs > 4 * 3_600_000) {
+    return candles.slice();
+  }
+  const out = candles.map((c) => ({ ...c }));
+  const inRollover = new Uint8Array(out.length);
+  for (let i = 0; i < out.length; i += 1) {
+    if (isInCloudForexRolloverWindowMs(out[i].openTimeMs, tfMs)) {
+      inRollover[i] = 1;
+    }
+  }
+  const maxAnchorLook = Math.max(4, Math.min(24, Math.ceil((270 * 60_000) / tfMs)));
+
+  for (let i = 1; i < out.length - 1; i += 1) {
+    if (!inRollover[i]) continue;
+    let prevIdx = -1;
+    for (let k = i - 1; k >= Math.max(0, i - maxAnchorLook); k -= 1) {
+      if (!inRollover[k]) {
+        prevIdx = k;
+        break;
+      }
+    }
+    let nextIdx = -1;
+    for (let k = i + 1; k <= Math.min(out.length - 1, i + maxAnchorLook); k += 1) {
+      if (!inRollover[k]) {
+        nextIdx = k;
+        break;
+      }
+    }
+    if (prevIdx < 0 || nextIdx < 0) continue;
+
+    const localRanges: number[] = [];
+    for (let k = Math.max(0, i - 16); k <= Math.min(out.length - 1, i + 16); k += 1) {
+      if (inRollover[k]) continue;
+      const r = out[k].high - out[k].low;
+      if (Number.isFinite(r) && r > 0) localRanges.push(r);
+    }
+    if (localRanges.length < 3) continue;
+    localRanges.sort((a, b) => a - b);
+    const medRange = localRanges[Math.floor(localRanges.length * 0.5)];
+    if (!Number.isFinite(medRange) || medRange <= 0) continue;
+
+    const prevBar = out[prevIdx];
+    const nextBar = out[nextIdx];
+    const bar = out[i];
+    const bridgeRefLow = Math.min(prevBar.close, nextBar.open, nextBar.close);
+    const bridgeMid = (prevBar.close + nextBar.close) * 0.5;
+    if (!(bridgeMid > 0)) continue;
+
+    const downExcursion = bridgeRefLow - bar.low;
+    const bodySize = Math.abs(bar.close - bar.open);
+    const bodyBottom = Math.min(bar.open, bar.close);
+    const lowerWick = bodyBottom - bar.low;
+    const neighborLowFloor = Math.min(prevBar.low, nextBar.low);
+    const isClassicHourlyRolloverWick =
+      tfMs >= 3_600_000 &&
+      bodySize <= medRange * 1.15 &&
+      bar.low < neighborLowFloor - medRange * 0.55 &&
+      lowerWick > Math.max(medRange * 1.5, bridgeMid * 0.0012);
+    const minSpikeThreshold = isClassicHourlyRolloverWick
+      ? Math.max(medRange * 1.5, bridgeMid * 0.0012)
+      : Math.max(medRange * 2.8, bridgeMid * 0.001);
+    if (downExcursion <= minSpikeThreshold) continue;
+
+    const netDirectionalMove = Math.abs(nextBar.close - prevBar.close);
+    if (netDirectionalMove > downExcursion * 0.45) continue;
+
+    const floorLow = neighborLowFloor - medRange * (isClassicHourlyRolloverWick ? 0.35 : 0.45);
+    const clampedLow = Math.max(bar.low, floorLow);
+    const clampedOpen = bar.open < floorLow ? Math.max(bar.open, bridgeRefLow - medRange * 0.25) : bar.open;
+    const clampedClose = bar.close < floorLow ? Math.max(bar.close, bridgeRefLow - medRange * 0.25) : bar.close;
+    bar.open = clampedOpen;
+    bar.close = clampedClose;
+    bar.low = Math.min(clampedLow, clampedOpen, clampedClose);
+    bar.high = Math.max(bar.high, clampedOpen, clampedClose);
+  }
+  return out;
+}
+
 function sanitizeForexCloudCandles(candles: CloudOhlcCandle[], timeframe: string): CloudOhlcCandle[] {
   if (timeframe === '1W' || timeframe === '1w' || timeframe === '1M' || timeframe === '12M') {
     return candles;
@@ -660,7 +862,10 @@ function sanitizeForexCloudCandles(candles: CloudOhlcCandle[], timeframe: string
   const isDaily = timeframe === '1D' || timeframe === '1d';
   if (!isDaily) {
     const tfMs = cloudTfToMs(timeframe);
-    return candles.filter((c) => !isForexSubDailyBarWeekendClosed(c, tfMs));
+    const filtered = candles.filter((c) => !isForexSubDailyBarWeekendClosed(c, tfMs));
+    return tfMs > 0 && tfMs <= 4 * 3_600_000
+      ? repairForexCloudRolloverSpikes(filtered, tfMs)
+      : filtered;
   }
   const byDay = new Map<number, CloudOhlcCandle>();
   const sundays: CloudOhlcCandle[] = [];
@@ -670,6 +875,7 @@ function sanitizeForexCloudCandles(candles: CloudOhlcCandle[], timeframe: string
     const dayMs = getMobileForexNyTradingDateMs(bar.openTimeMs);
     const dow = new Date(dayMs).getUTCDay();
     if (dow === 6) continue;
+    if (isForexHolidayClosedUtc(dayMs + 12 * 3_600_000)) continue;
     if (dow === 0) {
       sundays.push({ ...bar, openTimeMs: dayMs });
       continue;
@@ -1706,11 +1912,17 @@ export async function fetchCloudCandles(
       def?.dukascopySymbol ??
       (symbol.length === 6 ? `${symbol.slice(0, 3)}/${symbol.slice(3)}` : symbol);
 
-    const fetchDukascopyRaw = async (interval: string, tfMs: number, reqLimit: number, tsEnd?: number): Promise<CloudOhlcCandle[]> => {
+    const fetchDukascopyRaw = async (
+      interval: string,
+      tfMs: number,
+      reqLimit: number,
+      tsEnd?: number,
+      offerSide: 'B' | 'A' = 'B',
+    ): Promise<CloudOhlcCandle[]> => {
       const qs = new URLSearchParams({
         path: 'chart/json3',
         instrument: dukaSym,
-        offer_side: 'B',
+        offer_side: offerSide,
         interval,
         splits: 'true',
         stocks: 'true',
@@ -1771,6 +1983,32 @@ export async function fetchCloudCandles(
         .sort((a, b) => a.openTimeMs - b.openTimeMs);
     };
 
+    const pricePrecision = def?.pricePrecision ?? (symbol.endsWith('JPY') ? 3 : 5);
+    const fetchDukascopyMidpoint = async (
+      interval: string,
+      tfMs: number,
+      reqLimit: number,
+      tsEnd?: number,
+    ): Promise<CloudOhlcCandle[]> => {
+      // Keep tiny quote-fallback probes (`params.limit <= 5` with `skipQuoteOverlay`) to a single HTTP call
+      if (params.skipQuoteOverlay && typeof params.limit === 'number' && params.limit <= 5) {
+        return fetchDukascopyRaw(interval, tfMs, reqLimit, tsEnd, 'B');
+      }
+      const [bidSettled, askSettled] = await Promise.allSettled([
+        fetchDukascopyRaw(interval, tfMs, reqLimit, tsEnd, 'B'),
+        fetchDukascopyRaw(interval, tfMs, reqLimit, tsEnd, 'A'),
+      ]);
+      if (bidSettled.status !== 'fulfilled') {
+        throw bidSettled.reason;
+      }
+      const bidBars = bidSettled.value;
+      const askBars = askSettled.status === 'fulfilled' ? askSettled.value : [];
+      if (askBars.length === 0) {
+        return bidBars;
+      }
+      return pairCloudDukascopyBidAskToMidpoint(bidBars, askBars, symbol, pricePrecision);
+    };
+
     const plan = DUKASCOPY_INTERVAL_MAP[tf] ?? DUKASCOPY_INTERVAL_MAP['1h'];
     const nowMs = Date.now();
     const useHourlyForSubDaily = tf === '2h' || tf === '4h' || tf === '6h' || tf === '8h' || tf === '12h';
@@ -1792,7 +2030,7 @@ export async function fetchCloudCandles(
       const stitchLimit = Math.max(10, Math.min(260, Math.ceil((nowMs - stitchStartMs) / 60_000) + 5));
       let stitchBars: CloudOhlcCandle[] = [];
       try {
-        const raw1m = await fetchDukascopyRaw('1MIN', 60_000, stitchLimit);
+        const raw1m = await fetchDukascopyMidpoint('1MIN', 60_000, stitchLimit);
         stitchBars = sanitizeForexCloudCandles(
           raw1m.filter((m) => m.openTimeMs >= stitchStartMs && m.openTimeMs <= nowMs),
           '1m',
@@ -1915,7 +2153,7 @@ export async function fetchCloudCandles(
       return out;
     };
 
-    const bars = await fetchDukascopyRaw(baseInterval, baseTfMs, rawLimit, endTimeMs);
+    const bars = await fetchDukascopyMidpoint(baseInterval, baseTfMs, rawLimit, endTimeMs);
     // Dukascopy freeserv omits the currently forming 5MIN/15MIN/30MIN/1HOUR period while 1MIN streams live;
     // stitch active forming minutes cleanly so USOIL / FX 15m, 1h & 4h never stall on closed hours.
     const targetTfMs = cloudTfToMs(tf);
@@ -2223,15 +2461,35 @@ export async function fetchCloudQuote(
       ts?: number;
       spreadProfilePrices?: Array<{ bid?: number; ask?: number }>;
     }>;
-    const sp = payload?.[0]?.spreadProfilePrices?.[0];
-    const bid = typeof sp?.bid === 'number' ? sp.bid : null;
-    const ask = typeof sp?.ask === 'number' ? sp.ask : null;
+    let bid: number | null = null;
+    let ask: number | null = null;
+    let bestSpread = Infinity;
+    if (Array.isArray(payload)) {
+      for (const entry of payload) {
+        const tiers = entry?.spreadProfilePrices;
+        if (!Array.isArray(tiers)) continue;
+        for (const sp of tiers) {
+          if (typeof sp?.bid === 'number' && typeof sp?.ask === 'number' && sp.bid > 0 && sp.ask >= sp.bid) {
+            const spread = sp.ask - sp.bid;
+            if (spread < bestSpread) {
+              bestSpread = spread;
+              bid = sp.bid;
+              ask = sp.ask;
+            }
+          }
+        }
+      }
+    }
     if (bid === null || ask === null) throw new Error('Swissquote BBO missing bid/ask');
+    const mid = (bid + ask) * 0.5;
+    if (!(mid > 0) || (ask - bid) / mid > 0.005) {
+      throw new Error('Swissquote BBO spread blowout rejected');
+    }
     return {
       ok: true,
       provider: 'EXNESS_API',
       symbol,
-      price: Number(((bid + ask) / 2).toFixed(def?.pricePrecision ?? 5)),
+      price: Number(mid.toFixed(def?.pricePrecision ?? 5)),
       bid,
       ask,
       changePercent: null,

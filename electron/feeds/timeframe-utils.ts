@@ -4,9 +4,13 @@ import {
   getForexMultiHourBucketCloseMs,
   getForexNyRolloverUtcHour,
   getForexNyTradingDateUtcMs,
+  isForexCrypto247Symbol,
+  isForexNySeries,
 } from './forex-session-utils';
 
 export type BucketScheduleMode = 'UTC' | 'NSE_IST' | 'FOREX_NY';
+
+export type BaseResolutionTf = '1m' | '1h' | '1D';
 
 export type CanonicalTfUnit = 's' | 'm' | 'h' | 'D' | 'W' | 'M' | 'T';
 
@@ -88,6 +92,56 @@ export function getTimeframeDurationMs(timeframe: string): number {
   const norm = normalizeTimeframeAlias(timeframe);
   const parsed = parseCanonicalTimeframe(norm);
   return parsed ? parsed.durationMs : 60_000;
+}
+
+/**
+ * Maps any derived timeframe to its single canonical base resolution in the
+ * 3-Base-Resolution Engine (`1m` -> sub-hour, `1h` -> multi-hour, `1D` -> multi-day/W/M).
+ * Returns `null` for base resolutions themselves (`1m`, `1h`, `1D`) and sub-minute/tick series.
+ */
+export function resolveCanonicalBaseTimeframe(timeframe: string): BaseResolutionTf | null {
+  const norm = normalizeTimeframeAlias(timeframe);
+  const parsed = parseCanonicalTimeframe(norm);
+  if (!parsed) return null;
+  if (parsed.unit === 'T' || parsed.unit === 's') return null;
+  if (parsed.unit === 'm') {
+    if (parsed.count === 1) return null;
+    if (parsed.durationMs < 3_600_000) return '1m';
+    if (parsed.durationMs % 3_600_000 === 0 && parsed.durationMs < 86_400_000) return '1h';
+    return '1m';
+  }
+  if (parsed.unit === 'h') {
+    if (parsed.count === 1) return null;
+    if (parsed.durationMs < 86_400_000) return '1h';
+    return '1D';
+  }
+  if (parsed.unit === 'D') {
+    return parsed.count === 1 ? null : '1D';
+  }
+  if (parsed.unit === 'W' || parsed.unit === 'M') {
+    return '1D';
+  }
+  return null;
+}
+
+export function resolveScheduleModeForInstrument(
+  instrumentId: string,
+  symbol?: string,
+): { scheduleMode: BucketScheduleMode; tzOffsetMs: number } {
+  const upperId = String(instrumentId || '').trim().toUpperCase();
+  const upperSym = String(symbol || upperId.split(':').pop() || upperId).trim().toUpperCase();
+  if ((isForexNySeries(upperId) || isForexNySeries(upperSym)) && !isForexCrypto247Symbol(upperSym)) {
+    return { scheduleMode: 'FOREX_NY', tzOffsetMs: 0 };
+  }
+  if (
+    upperId.startsWith('FYERS:') ||
+    upperId.startsWith('NSE:') ||
+    upperId.startsWith('BSE:') ||
+    upperId.startsWith('MCX:')
+  ) {
+    return { scheduleMode: 'NSE_IST', tzOffsetMs: 19_800_000 };
+  }
+  return { scheduleMode: 'UTC', tzOffsetMs: 0 };
 }
 
 /**

@@ -16,6 +16,7 @@ import { MarketFeedManager } from '../../electron/feeds/market-feed-manager';
 import { resampleStoredCandles } from '../../electron/feeds/timeframe-utils';
 import { fetchCloudCandles } from '../../cloudflare/worker/src/marketProxy';
 import { getExchangeSpecification } from '../services/trading/ExchangeSpecEngine';
+import { sanitizeAndAlignMobileCandles } from '../mobile/mobileTimeframeAlign';
 import { buildQuoteTickerSnapshot, resolveRealtimeExecutionPrices } from '../utils/live-price';
 import {
   alignForexMultiHourBucketOpenMs,
@@ -1584,5 +1585,113 @@ describe('Forex Multi-Timeframe Alignment, Weekend Closure & No-Sunday Daily Can
     });
     expect(blockedPage.candles).toHaveLength(0);
     expect(blockedPage.hasMoreBefore).toBe(true);
+  });
+
+  it('eliminates Christmas/New Year NY-rollover Forex holiday barcode candles (NZDCHF 5m regression) and rejects >50 bps Swissquote spread blowouts', async () => {
+    // 1. Build 6 clean pre-holiday NZDCHF 5m bars (Thu Dec 24 21:30–21:55 UTC = Dec 25 03:00–03:25 IST)
+    //    followed by 12 corrupted 250-pip Christmas holiday barcode bars (Dec 24 22:00 UTC -> Dec 25 07:35 UTC)
+    const preHolidayStart = Date.UTC(2026, 11, 24, 21, 30, 0);
+    const cleanBars: StoredCandle[] = Array.from({ length: 6 }, (_, i) =>
+      mkCandle(
+        preHolidayStart + i * 300_000,
+        [0.4648, 0.4650, 0.4646, 0.4649],
+        '5m',
+        85,
+        'NZDCHF',
+      ),
+    );
+    const christmasStart = Date.UTC(2026, 11, 24, 22, 0, 0); // Exact NY 17:00 rollover (Dec 25 03:30 IST)
+    const holidayBarcodeBars: StoredCandle[] = Array.from({ length: 12 }, (_, i) =>
+      mkCandle(
+        christmasStart + i * 300_000,
+        [0.4638, 0.46493, 0.46235, 0.4649], // 250-pip thin-book holiday barcode
+        '5m',
+        2,
+        'NZDCHF',
+      ),
+    );
+    const lateChristmasBar = mkCandle(
+      Date.UTC(2026, 11, 25, 7, 35, 0), // Dec 25 13:05 IST
+      [0.46379, 0.46493, 0.46245, 0.46493],
+      '5m',
+      1,
+      'NZDCHF',
+    );
+    const combined = [...cleanBars, ...holidayBarcodeBars, lateChristmasBar];
+
+    // Desktop sanitizer MUST drop all 13 Christmas holiday barcode bars while keeping all 6 clean bars
+    const desktopRes = sanitizeForexSeriesCandles(combined, '5m', 300_000, 'NZDCHF');
+    expect(desktopRes.candles).toHaveLength(6);
+    expect(desktopRes.removedOrMergedCount).toBe(13);
+    expect(desktopRes.candles[desktopRes.candles.length - 1].openTimeMs).toBe(
+      Date.UTC(2026, 11, 24, 21, 55, 0),
+    );
+
+    // Mobile sanitizer MUST also drop all 13 Christmas holiday barcode bars
+    const mobileRes = sanitizeAndAlignMobileCandles(
+      combined.map((c) => ({
+        instrumentId: c.instrumentId,
+        symbol: c.symbol,
+        timeframe: '5m' as const,
+        openTimeMs: c.openTimeMs,
+        open: c.open,
+        high: c.high,
+        low: c.low,
+        close: c.close,
+        volume: c.volume,
+        isComplete: c.isComplete,
+        source: c.source,
+        ingestedAt: new Date(c.openTimeMs).toISOString(),
+      })),
+      { id: 'EXNESS:FOREX:NZDCHF', provider: 'EXNESS_API', symbol: 'NZDCHF' },
+      '5m',
+    );
+    expect(mobileRes).toHaveLength(6);
+
+    // 2. Swissquote live tick MUST block during Christmas NY-rollover session (Dec 24 22:05 UTC & Dec 25 07:38 UTC)
+    vi.useFakeTimers();
+    const normalFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [{ ts: Date.now(), spreadProfilePrices: [{ bid: 0.46485, ask: 0.46495 }] }],
+    });
+    const adapter = new ExnessRestAdapter({ fetchFn: normalFetch as never });
+
+    vi.setSystemTime(Date.UTC(2026, 11, 24, 22, 5, 0)); // Dec 25 03:35 IST (Christmas rollover just started)
+    expect(await adapter.tickCandleWithSwissquote('EXNESS:FOREX:NZDCHF', '5m', cleanBars)).toBeNull();
+
+    vi.setSystemTime(Date.UTC(2026, 11, 25, 7, 38, 0)); // Dec 25 13:08 IST (exact screenshot timestamp)
+    expect(await adapter.tickCandleWithSwissquote('EXNESS:FOREX:NZDCHF', '5m', cleanBars)).toBeNull();
+
+    // 3. On a regular open weekday (Tue Dec 22 14:00 UTC), Swissquote MUST reject >50 bps spread blowouts
+    //    AND select the tightest valid spread tier when multiple profiles exist
+    vi.setSystemTime(Date.UTC(2026, 11, 22, 14, 0, 0));
+    const tuesdaySeed = [
+      mkCandle(Date.UTC(2026, 11, 22, 13, 55, 0), [0.4648, 0.4650, 0.4647, 0.4649], '5m', 90, 'NZDCHF'),
+    ];
+    const blowoutFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        { ts: Date.now(), spreadProfilePrices: [{ bid: 0.4623, ask: 0.4675 }] }, // ~112 bps blowout!
+      ],
+    });
+    const blowoutAdapter = new ExnessRestAdapter({ fetchFn: blowoutFetch as never });
+    expect(await blowoutAdapter.tickCandleWithSwissquote('EXNESS:FOREX:NZDCHF', '5m', tuesdaySeed)).toBeNull();
+
+    const multiTierFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => [
+        {
+          ts: Date.now(),
+          spreadProfilePrices: [
+            { bid: 0.4610, ask: 0.4690 }, // wide broken tier
+            { bid: 0.46486, ask: 0.46496 }, // tight valid prime tier (~2 bps)
+          ],
+        },
+      ],
+    });
+    const multiTierAdapter = new ExnessRestAdapter({ fetchFn: multiTierFetch as never });
+    const goodTick = await multiTierAdapter.tickCandleWithSwissquote('EXNESS:FOREX:NZDCHF', '5m', tuesdaySeed);
+    expect(goodTick).not.toBeNull();
+    expect(goodTick![goodTick!.length - 1].close).toBeCloseTo(0.46491, 5);
   });
 });

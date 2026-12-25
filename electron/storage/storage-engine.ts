@@ -23,6 +23,18 @@ import {
 } from './hot-ring-buffer';
 import { SqliteAppStore } from './sqlite-app-store';
 import { TickTapeJournal } from './tick-tape-journal';
+import {
+  type CandleQualityGateStats,
+  sanitizeSeriesBatchBeforeStorage,
+} from './candle-quality-gate';
+import {
+  ContinuityWatermarkLedger,
+  type SeriesContinuityWatermark,
+} from './continuity-watermark';
+import {
+  getTimeframeDurationMs,
+  resolveCanonicalBaseTimeframe,
+} from '../feeds/timeframe-utils';
 import type {
   CandleQueryFilter,
   DepthSnapshotQueryFilter,
@@ -75,6 +87,7 @@ export class StorageEngine {
   public readonly appStore: SqliteAppStore;
   public readonly marketStore: DuckDbMarketStore;
   public readonly tickJournal: TickTapeJournal;
+  public readonly continuityLedger: ContinuityWatermarkLedger;
 
   private readonly flushIntervalMs: number;
   private readonly maxBatchSize: number;
@@ -91,6 +104,12 @@ export class StorageEngine {
     ticks: 0,
     largeOrders: 0,
     depthSnapshots: 0,
+  };
+  private qualityGateTotals: CandleQualityGateStats = {
+    droppedMalformed: 0,
+    droppedClosedCalendar: 0,
+    clampedSpikeWicks: 0,
+    smoothedMixedGaps: 0,
   };
   private lastBufferDropWarnAtMs: Record<PendingBufferKind, number> = {
     candles: 0,
@@ -125,6 +144,7 @@ export class StorageEngine {
 
     this.hotCache = new MarketHotCache(options.hotCache);
     this.appStore = new SqliteAppStore(sqlitePath);
+    this.continuityLedger = new ContinuityWatermarkLedger();
     this.tickJournal = new TickTapeJournal({
       baseDir: this.baseDir,
       enabled: options.enableTickJournal ?? duckPath !== ':memory:',
@@ -145,6 +165,7 @@ export class StorageEngine {
     }
     if (this.started || this.stopping) return;
     this.appStore.open();
+    this.continuityLedger.attachStore(this.appStore);
     if (this.enableBootBackup && this.appStore.shouldAllowBootBackup()) {
       const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
       if (isTestEnv) {
@@ -435,6 +456,12 @@ export class StorageEngine {
         }
 
         try {
+          this.continuityLedger.flushToDisk();
+        } catch {
+          // Non-fatal
+        }
+
+        try {
           this.appStore.close();
         } catch (err) {
           this.logAsyncError('shutdown appStore.close', err);
@@ -502,12 +529,76 @@ export class StorageEngine {
   // Write Path (Instant Ring-Buffer + Async Micro-Batch DuckDB Flush)
   // ---------------------------------------------------------------------------
 
+  public getQualityGateStats(): CandleQualityGateStats {
+    return { ...this.qualityGateTotals };
+  }
+
   public ingestCandles(candles: readonly StoredCandle[]): void {
     if (!this.isStarted() || candles.length === 0) return;
-    this.hotCache.upsertCandlesBatch(candles);
+
+    // Pre-Storage 3-Layer Quality Gate: sanitize per `(instrumentId, timeframe)` series
+    // using recent Tier-1 RAM context BEFORE any candle enters HotCache or DuckDB!
+    const grouped = new Map<string, StoredCandle[]>();
     for (const c of candles) {
+      if (!c || !c.instrumentId || !c.timeframe) {
+        this.qualityGateTotals.droppedMalformed += 1;
+        continue;
+      }
+      const key = `${c.instrumentId.trim().toUpperCase()}::${c.timeframe.trim()}`;
+      const list = grouped.get(key);
+      if (list) {
+        list.push(c);
+      } else {
+        grouped.set(key, [c]);
+      }
+    }
+
+    const sanitizedAll: StoredCandle[] = [];
+    for (const batch of grouped.values()) {
+      const sample = batch[0];
+      const contextTail =
+        this.hotCache.getRecentCandles(sample.instrumentId, sample.timeframe, 24) ?? [];
+      const gated = sanitizeSeriesBatchBeforeStorage(batch, contextTail);
+      this.qualityGateTotals.droppedMalformed += gated.stats.droppedMalformed;
+      this.qualityGateTotals.droppedClosedCalendar += gated.stats.droppedClosedCalendar;
+      this.qualityGateTotals.clampedSpikeWicks += gated.stats.clampedSpikeWicks;
+      this.qualityGateTotals.smoothedMixedGaps += gated.stats.smoothedMixedGaps;
+      for (const clean of gated.candles) {
+        sanitizedAll.push(clean);
+      }
+    }
+
+    if (sanitizedAll.length === 0) return;
+
+    this.hotCache.upsertCandlesBatch(sanitizedAll);
+    for (const c of sanitizedAll) {
       this.pendingCandles.push(c);
     }
+
+    // Live single-bar roll-up: when a live 1m or 1h bar updates, keep all warm derived
+    // timeframe ring buffers in Tier-1 RAM mathematically synchronized in < 0.1ms!
+    if (sanitizedAll.length <= 4) {
+      for (const c of sanitizedAll) {
+        if (c.timeframe === '1m' || c.timeframe === '1h') {
+          this.hotCache.rollUpLiveCandleToCachedDerived(c);
+        }
+      }
+    }
+
+    // Record verified continuity watermark per ingested series batch
+    for (const batch of grouped.values()) {
+      const sample = batch[0];
+      const recent = this.hotCache.getRecentCandles(sample.instrumentId, sample.timeframe, 120);
+      if (recent && recent.length > 0) {
+        this.continuityLedger.recordVerifiedSeries(
+          sample.instrumentId,
+          sample.symbol,
+          sample.timeframe,
+          recent,
+        );
+      }
+    }
+
     this.capPendingBuffer('candles', this.pendingCandles);
     if (this.pendingCandles.length >= this.maxBatchSize) {
       void this.flushWriteBuffer().catch((err) => {
@@ -765,6 +856,10 @@ export class StorageEngine {
     return merged.length > limit ? merged.slice(merged.length - limit) : merged;
   }
 
+  public getContinuityWatermark(instrumentId: string, timeframe: string): SeriesContinuityWatermark | null {
+    return this.continuityLedger.get(instrumentId, timeframe);
+  }
+
   public async getCandles(filter: CandleQueryFilter): Promise<{
     candles: StoredCandle[];
     source: 'ring_buffer' | 'duckdb' | 'duckdb_resampled';
@@ -775,15 +870,50 @@ export class StorageEngine {
     const limit = filter.limit ?? 500;
     const normInst = filter.instrumentId.trim().toUpperCase();
     const cleanTf = filter.timeframe.trim();
+    const canonicalBaseTf = resolveCanonicalBaseTimeframe(cleanTf);
+    const tfMs = getTimeframeDurationMs(cleanTf);
 
+    // 1. Direct Tier-1 RAM hit (O(1)) — verify derived direct cache isn't strictly staler than RAM base
     if (isUnboundedRecent && this.hotCache.hasCandleSeries(filter.instrumentId, filter.timeframe)) {
       const cached = this.hotCache.getRecentCandles(filter.instrumentId, filter.timeframe, limit);
       if (cached) {
         if (this.hotCache.isCandleSeriesHydrated(filter.instrumentId, filter.timeframe) || cached.length >= limit) {
+          if (canonicalBaseTf && cached.length > 0 && tfMs > 0) {
+            const baseTail = this.hotCache.getRecentCandles(filter.instrumentId, canonicalBaseTf, 1)?.[0];
+            const directTailMs = cached[cached.length - 1].openTimeMs;
+            if (baseTail && baseTail.openTimeMs >= directTailMs + tfMs) {
+              const ramDerived = this.hotCache.resampleFromBaseInRam(
+                filter.instrumentId,
+                cleanTf,
+                limit,
+                undefined,
+                undefined,
+                filter.symbol,
+              );
+              if (ramDerived && ramDerived.length >= Math.min(limit, cached.length)) {
+                return { candles: ramDerived, source: 'ring_buffer' };
+              }
+            }
+          }
           return { candles: cached, source: 'ring_buffer' };
         }
-        // First read on an unhydrated partial ring-buffer: check DuckDB/Parquet for any older history
-        // WITHOUT forcing a synchronous write flush, and merge if historical bars exist.
+        // First read on an unhydrated partial ring-buffer: try instant RAM base resample before disk
+        if (canonicalBaseTf) {
+          const ramDerived = this.hotCache.resampleFromBaseInRam(
+            filter.instrumentId,
+            cleanTf,
+            limit,
+            undefined,
+            undefined,
+            filter.symbol,
+          );
+          if (ramDerived && ramDerived.length >= Math.min(limit, 50)) {
+            this.hotCache.upsertCandlesBatch(ramDerived);
+            this.hotCache.markCandleSeriesHydrated(filter.instrumentId, filter.timeframe);
+            return { candles: ramDerived, source: 'ring_buffer' };
+          }
+        }
+        // Check DuckDB/Parquet for any older history WITHOUT forcing a synchronous write flush
         let historicalRows = await this.marketStore.queryCandles(filter);
         let histSource: 'duckdb' | 'duckdb_resampled' = 'duckdb';
         if (historicalRows.length === 0 && cleanTf !== '1m' && cleanTf !== '1h') {
@@ -821,35 +951,61 @@ export class StorageEngine {
       }
     }
 
-    // Read DuckDB directly without stalling on unrelated pending write flushes;
+    // 2. Zero-Disk Tier-1 RAM Base Resample (`< 2ms` TF switch when base `1m`/`1h`/`1D` is already hot!)
+    if (canonicalBaseTf) {
+      const ramDerived = this.hotCache.resampleFromBaseInRam(
+        filter.instrumentId,
+        cleanTf,
+        limit,
+        filter.startTimeMs,
+        filter.endTimeMs,
+        filter.symbol,
+      );
+      if (ramDerived && ramDerived.length > 0) {
+        if (isUnboundedRecent) {
+          this.hotCache.upsertCandlesBatch(ramDerived);
+          this.hotCache.markCandleSeriesHydrated(filter.instrumentId, filter.timeframe);
+        }
+        return { candles: ramDerived, source: 'ring_buffer' };
+      }
+    }
+
+    // 3. Read DuckDB directly without stalling on unrelated pending write flushes;
     // merge any un-flushed matching candles for this series cleanly in memory.
     let rows = this.mergeMatchingPendingCandles(await this.marketStore.queryCandles(filter), filter);
     let source: 'duckdb' | 'duckdb_resampled' = 'duckdb';
 
-    // Automatic DuckDB vectorized resampling fallback from 1h (multi-hour) or 1m (sub-hour) bars
-    if (rows.length === 0 && cleanTf !== '1m') {
+    // 4. 3-Base-Resolution DuckDB Resampling: use canonical 1h (multi-hour) or 1m (sub-hour)
+    // whenever direct TF rows are empty OR stale/sparse compared to base resolution!
+    const needsBaseResampleFallback =
+      rows.length === 0 ||
+      (isUnboundedRecent &&
+        canonicalBaseTf !== null &&
+        canonicalBaseTf !== '1D' &&
+        rows.length < Math.min(limit, 50));
+
+    if (needsBaseResampleFallback && cleanTf !== '1m') {
       const hasPendingSourceForResample = this.pendingCandles.some(
         (c) => c.instrumentId === normInst && (c.timeframe === '1h' || c.timeframe === '1m'),
       );
       if (hasPendingSourceForResample) {
         await this.flushWriteBuffer();
       }
+      let derivedRows: StoredCandle[] = [];
       if (cleanTf !== '1h') {
         const from1h = await this.marketStore.resampleCandlesFrom1h(filter);
         if (from1h.length > 0) {
-          rows = from1h;
-          source = 'duckdb_resampled';
+          derivedRows = from1h;
         } else {
-          rows = await this.marketStore.resampleCandlesFrom1m(filter);
-          if (rows.length > 0) {
-            source = 'duckdb_resampled';
-          }
+          derivedRows = await this.marketStore.resampleCandlesFrom1m(filter);
         }
       } else {
-        rows = await this.marketStore.resampleCandlesFrom1m(filter);
-        if (rows.length > 0) {
-          source = 'duckdb_resampled';
-        }
+        derivedRows = await this.marketStore.resampleCandlesFrom1m(filter);
+      }
+
+      if (derivedRows.length > rows.length) {
+        rows = derivedRows;
+        source = 'duckdb_resampled';
       }
     }
 

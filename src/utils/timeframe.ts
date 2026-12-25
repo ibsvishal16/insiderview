@@ -593,10 +593,14 @@ export function isForexMarketClosedAt(nowMs: number, latestCandleMs: number, ide
   const latestDt = new Date(latestCandleMs);
   const dow = nowDt.getUTCDay(); // 0=Sun, 5=Fri, 6=Sat
   const hr = nowDt.getUTCHours();
-  const nyOffsetMs = (rolloverHour === 21 ? -4 : -5) * 3_600_000;
-  const nyDt = new Date(nowMs + nyOffsetMs);
-  const nyMm = nyDt.getUTCMonth() + 1;
-  const nyDd = nyDt.getUTCDate();
+  const todayMidUtcMs = Date.UTC(nowDt.getUTCFullYear(), nowDt.getUTCMonth(), nowDt.getUTCDate());
+  const tradingDateMs =
+    nowMs >= todayMidUtcMs + rolloverHour * 3_600_000
+      ? todayMidUtcMs + 86_400_000
+      : todayMidUtcMs;
+  const nyTradingDt = new Date(tradingDateMs);
+  const nyMm = nyTradingDt.getUTCMonth() + 1;
+  const nyDd = nyTradingDt.getUTCDate();
   const isForexHoliday = (nyMm === 12 && nyDd === 25) || (nyMm === 1 && nyDd === 1);
   if (isForexHoliday) {
     return nowMs - latestCandleMs <= 108 * 3_600_000;

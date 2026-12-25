@@ -108,15 +108,21 @@ export function formatExchangeLocalDateKey(
   nowMs: number = Date.now(),
 ): string {
   const safeMs = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
-  let offsetMs = 0;
-  if (exchange === 'NSE' || exchange === 'BSE' || exchange === 'MCX') {
-    offsetMs = IST_OFFSET_MS;
-  } else if (exchange === 'FOREX') {
-    // NY 17:00 = 21:00 UTC in EDT (UTC-4) or 22:00 UTC in EST (UTC-5)
+  if (exchange === 'FOREX') {
+    // Institutional Forex trading day runs from 17:00 NY rollover (21:00 UTC EDT / 22:00 UTC EST)
+    // through 17:00 NY the next day (e.g. Christmas Dec 25 runs Dec 24 22:00 UTC -> Dec 25 22:00 UTC).
+    const baseDt = new Date(safeMs);
+    const todayMidUtcMs = Date.UTC(baseDt.getUTCFullYear(), baseDt.getUTCMonth(), baseDt.getUTCDate());
     const rolloverHour = getUsDstNyRolloverUtcHour(safeMs);
-    const nyOffsetHours = rolloverHour === 21 ? -4 : -5;
-    offsetMs = nyOffsetHours * 3_600_000;
+    const tradingDateMs =
+      safeMs >= todayMidUtcMs + rolloverHour * 3_600_000
+        ? todayMidUtcMs + 86_400_000
+        : todayMidUtcMs;
+    const td = new Date(tradingDateMs);
+    return `${td.getUTCFullYear()}-${pad2(td.getUTCMonth() + 1)}-${pad2(td.getUTCDate())}`;
   }
+  const offsetMs =
+    exchange === 'NSE' || exchange === 'BSE' || exchange === 'MCX' ? IST_OFFSET_MS : 0;
   const dt = new Date(safeMs + offsetMs);
   return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
 }

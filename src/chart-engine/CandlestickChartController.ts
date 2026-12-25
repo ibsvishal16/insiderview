@@ -1751,11 +1751,12 @@ export class CandlestickChartController {
     const isDefaultBg =
       !rawBgLower ||
       rawBgLower === DEFAULT_CHART_SETTINGS.backgroundColor.toLowerCase() ||
-      (this.appTheme !== 'light' &&
-        (rawBgLower === '#ffffff' ||
-          rawBgLower === '#0c0e14' ||
-          rawBgLower === '#0f131c' ||
-          rawBgLower === '#131722'));
+      rawBgLower === '#ffffff' ||
+      rawBgLower === '#090c12' ||
+      rawBgLower === '#0c0e14' ||
+      rawBgLower === '#0f131c' ||
+      rawBgLower === '#131722' ||
+      rawBgLower === '#05070c';
     const cleanBg = isDefaultBg ? themeDefaults.backgroundColor : rawBg;
 
     const rawGrid = this.currentSettings.gridColor;

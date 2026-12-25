@@ -8,7 +8,10 @@
 
 import type { CanonicalCandle, Timeframe } from '../types/market';
 import { parseTimeframeInput } from '../utils/timeframe';
-import { timeframeToMobileMs } from './mobileTimeframeAlign';
+import {
+  isForexWeekendClosedUtcForAlign,
+  timeframeToMobileMs,
+} from './mobileTimeframeAlign';
 
 const DB_NAME = 'insiderview_web_ohlc_v1';
 const DB_VERSION = 1;
@@ -305,21 +308,37 @@ export function sanitizeCachedCandlesForSeries(
   instrumentId: string,
   timeframe: Timeframe,
 ): CanonicalCandle[] {
-  const valid = candles.filter(
-    (c) =>
-      c &&
-      (!c.instrumentId || c.instrumentId === instrumentId) &&
-      (!c.timeframe || c.timeframe === timeframe) &&
-      Number.isFinite(c.openTimeMs) &&
-      Number.isFinite(c.open) &&
-      Number.isFinite(c.high) &&
-      Number.isFinite(c.low) &&
-      Number.isFinite(c.close) &&
-      c.open > 0 &&
-      c.high > 0 &&
-      c.low > 0 &&
-      c.close > 0,
-  );
+  const marketKind = classifyCacheMarketKind(instrumentId);
+  const tfMs = webCacheTfToMs(timeframe);
+  const stripClosedForexSubDaily = marketKind === 'FOREX' && tfMs > 0 && tfMs < 86_400_000;
+
+  const valid = candles.filter((c) => {
+    if (
+      !c ||
+      (c.instrumentId && c.instrumentId !== instrumentId) ||
+      (c.timeframe && c.timeframe !== timeframe) ||
+      !Number.isFinite(c.openTimeMs) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      c.open <= 0 ||
+      c.high <= 0 ||
+      c.low <= 0 ||
+      c.close <= 0
+    ) {
+      return false;
+    }
+    // Purge zombie Forex weekend / NY-rollover holiday bars (e.g. Dec 25 Christmas / Jan 1)
+    // previously persisted in IndexedDB so refresh NEVER resurrects closed-market garbage!
+    if (stripClosedForexSubDaily) {
+      const openClosed = isForexWeekendClosedUtcForAlign(c.openTimeMs);
+      if (openClosed && isForexWeekendClosedUtcForAlign(c.openTimeMs + tfMs - 1)) {
+        return false;
+      }
+    }
+    return true;
+  });
   if (valid.length < 3) return valid;
 
   const upperId = instrumentId.toUpperCase();
