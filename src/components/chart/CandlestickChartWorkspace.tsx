@@ -3307,36 +3307,82 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           setIsBrushing(false);
           return;
         }
-        if (selectedDrawingId) {
+        if (st.selectedDrawingId) {
           setSelectedDrawingId(null);
           setHoveredDrawingId(null);
           return;
         }
-        if (selectedIndicatorId) {
+        if (st.selectedIndicatorId) {
           setSelectedIndicatorId(null);
           return;
         }
-        if (selectedVolumeProfileId) {
+        if (st.selectedVolumeProfileId) {
           setSelectedVolumeProfileId(null);
           return;
         }
         if (INTERACTIVE_DRAWING_TOOLS.has(activeDrawingTool)) {
           setActiveDrawingTool('crosshair');
         }
-      } else if (e.key === 'Delete' || e.key === 'Del' || e.key === 'Backspace') {
-        if (selectedDrawingId && !drawingsLocked) {
-          const selectedObj = useAppStore.getState().drawings.find((d) => d.id === selectedDrawingId);
+      } else if ((e.key === 'Delete' || e.key === 'Del' || e.key === 'Backspace') && !hasBlockingChartModal) {
+        const liveDrawingId = st.selectedDrawingId;
+        const liveIndicatorId = st.selectedIndicatorId;
+        const liveVolumeProfileId = st.selectedVolumeProfileId;
+        if (liveDrawingId && !drawingsLocked) {
+          const selectedObj = st.drawings.find((d) => d.id === liveDrawingId);
           if (selectedObj && !selectedObj.locked) {
             e.preventDefault();
-            removeDrawing(selectedDrawingId);
+            removeDrawing(liveDrawingId);
           }
-        } else if (selectedIndicatorId) {
+        } else if (liveIndicatorId) {
           e.preventDefault();
-          removeIndicator(selectedIndicatorId);
+          if (liveIndicatorId === '__overlay:volume_bubbles') {
+            toggleVolumeBubbles();
+          } else if (liveIndicatorId === '__overlay:compare') {
+            st.updateCompareOverlayConfig({ enabled: false, hidden: false });
+          } else if (liveIndicatorId === '__overlay:htf_candles') {
+            updateChartSettings({ showHtfCandles: false, htfCandlesHidden: false });
+            void backendClient.saveChartSettings();
+          } else if (liveIndicatorId === '__overlay:economic_news') {
+            updateChartSettings({ eventsShowEconomic: false, economicNewsHidden: false });
+            void backendClient.saveChartSettings();
+          } else if (liveIndicatorId === '__overlay:periods') {
+            updateChartSettings({
+              showPeriodSeparators: false,
+              periodSeparatorAutoMode: false,
+              showDayBreak: false,
+              showWeekBreak: false,
+              showMonthBreak: false,
+              showYearBreak: false,
+              showPrevDayHighLow: false,
+              showPrevWeekHighLow: false,
+              showPrevMonthHighLow: false,
+              showPrevYearHighLow: false,
+              showYearVertical: false,
+              showYearHorizontal: false,
+            });
+            void backendClient.saveChartSettings();
+          } else if (liveIndicatorId === '__overlay:vdp') {
+            toggleVDP();
+          } else if (liveIndicatorId === '__overlay:market_profile') {
+            toggleMarketProfile();
+          } else if (liveIndicatorId === '__overlay:orderflow_markers') {
+            st.updateOrderflowMarkersSettings({
+              sweepMarkersEnabled: false,
+              divergenceMarkersEnabled: false,
+              divergenceMarkersHidden: false,
+            });
+          } else if (liveIndicatorId === '__overlay:cot') {
+            updateChartSettings({ showCotSubPane: false, cotSubPaneHidden: false });
+            void backendClient.saveChartSettings();
+          } else if (liveIndicatorId.startsWith('py:')) {
+            st.removeActivePythonOverlay(liveIndicatorId.slice(3));
+          } else {
+            removeIndicator(liveIndicatorId);
+          }
           setSelectedIndicatorId(null);
-        } else if (selectedVolumeProfileId) {
+        } else if (liveVolumeProfileId) {
           e.preventDefault();
-          removeSelectedVolumeProfile(selectedVolumeProfileId);
+          removeSelectedVolumeProfile(liveVolumeProfileId);
         }
       }
     };
@@ -3360,6 +3406,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     setSelectedIndicatorId,
     setSelectedVolumeProfileId,
     textDraftPoint,
+    toggleMarketProfile,
+    toggleVDP,
+    toggleVolumeBubbles,
+    updateChartSettings,
   ]);
 
   const parsedQuickInterval = useMemo(
@@ -4563,8 +4613,33 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           onMouseLeave={() => setHoveredDrawingId(null)}
           onMouseDown={(ev) => {
             if (ev.button === 0 && !isDrawingInteractive) {
+              const targetEl = ev.target as HTMLElement | null;
+              const clickedSelectionControl = Boolean(
+                targetEl?.closest?.(
+                  '.chart-indicator-status-row, .volume-profile-hud-pill, [data-hud-pill], [data-testid="indicator-quick-toolbar"], [data-testid="volume-profile-quick-toolbar"], [data-testid="delta-profile-quick-toolbar"], [data-testid="drawing-quick-toolbar"], [data-testid="delta-profile-quant-hud"], [data-testid="cot-subpane-overlay"]',
+                ),
+              );
+              if (clickedSelectionControl) return;
+
+              // Check if click landed inside an oscillator sub-pane (RSI, MACD, Volume, CVD, Python oscillator, etc.)
+              const wrapper = wrapperRef.current;
+              const ctrl = controllerRef.current;
+              if (wrapper && ctrl && typeof ctrl.getOscillatorPaneOwnerAtY === 'function') {
+                const rect = wrapper.getBoundingClientRect();
+                const relY = ev.clientY - rect.top;
+                const paneOwnerId = ctrl.getOscillatorPaneOwnerAtY(relY);
+                if (paneOwnerId) {
+                  setSelectedIndicatorId(paneOwnerId);
+                  setSelectedDrawingId(null);
+                  setSelectedVolumeProfileId(null);
+                  return;
+                }
+              }
+
               if (selectedDrawingId) setSelectedDrawingId(null);
               if (hoveredDrawingId) setHoveredDrawingId(null);
+              if (selectedIndicatorId) setSelectedIndicatorId(null);
+              if (selectedVolumeProfileId) setSelectedVolumeProfileId(null);
             }
           }}
           onContextMenu={(ev) => openChartContextMenu(ev, null)}
@@ -5151,6 +5226,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                     stroke="transparent"
                     strokeWidth={16}
                     style={{ pointerEvents: 'all', cursor: 'pointer' }}
+                    onMouseDown={(e) => {
+                      e.stopPropagation();
+                      setSelectedIndicatorId(line.indicatorId);
+                      setSelectedDrawingId(null);
+                      setSelectedVolumeProfileId(null);
+                    }}
                     onClick={(e) => {
                       e.stopPropagation();
                       setSelectedIndicatorId(line.indicatorId);

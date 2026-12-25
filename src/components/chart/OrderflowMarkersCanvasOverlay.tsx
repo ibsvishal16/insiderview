@@ -1,6 +1,7 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, EyeOff, Settings, X } from 'lucide-react';
+import { Eye, EyeOff, Settings } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import type {
   AppThemeId,
@@ -14,6 +15,7 @@ import {
   type ChartDeltaDivergenceMarker,
 } from '../../utils/orderflowChartMarkers';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
+import { useAppStore } from '../../store/useAppStore';
 
 export interface OrderflowMarkersCanvasHandle {
   requestDraw: () => void;
@@ -82,6 +84,11 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
 ) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const selectedIndicatorId = useAppStore((s) => s.selectedIndicatorId);
+  const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+  const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+  const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
+  const isOrderflowSelected = selectedIndicatorId === '__overlay:orderflow_markers';
 
   // Computation caches so pan/zoom & live ticks stay fast with zero O(20k) recompute
   const divCacheRef = useRef<{ key: string; markers: ChartDeltaDivergenceMarker[] }>({ key: '', markers: [] });
@@ -269,9 +276,18 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
         >
           {settings.divergenceMarkersEnabled && (
             <div
-              className={`chart-indicator-status-row${settings.divergenceMarkersHidden ? ' hidden' : ''}`}
+              className={`chart-indicator-status-row${settings.divergenceMarkersHidden ? ' hidden' : ''}${isOrderflowSelected ? ' selected' : ''}`}
               data-testid="indicator-status-sweep-divergence"
+              aria-selected={isOrderflowSelected}
+              title="Click to select (press Delete to remove), Double-click for settings"
               style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                setSelectedIndicatorId('__overlay:orderflow_markers');
+                setSelectedDrawingId(null);
+                setSelectedVolumeProfileId(null);
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 onOpenSettings?.();
@@ -291,7 +307,6 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
                 style={{
                   color: settings.divergenceMarkersHidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: settings.divergenceMarkersHidden ? 'line-through' : 'none',
                 }}
               >
                 Delta Divergence (DIV)
@@ -340,7 +355,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
                     });
                   }}
                 >
-                  <X size={12} />
+                  <SolidTrashIcon size={12} />
                 </button>
               </div>
             </div>

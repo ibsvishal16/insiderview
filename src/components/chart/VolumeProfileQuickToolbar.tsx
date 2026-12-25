@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GripVertical, Settings, Trash2, X } from 'lucide-react';
+import { GripVertical, Settings, X } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import { useAppStore } from '../../store/useAppStore';
 
 export interface VolumeProfileQuickToolbarProps {
@@ -129,7 +130,7 @@ export const VolumeProfileQuickToolbar: React.FC<VolumeProfileQuickToolbarProps>
         aria-label="Remove from chart"
         onClick={onDelete}
       >
-        <Trash2 size={14} />
+        <SolidTrashIcon size={14} />
       </button>
 
       {/* Close toolbar / Deselect */}

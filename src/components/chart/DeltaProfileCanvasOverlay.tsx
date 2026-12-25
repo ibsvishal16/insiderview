@@ -8,7 +8,8 @@ import React, {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, EyeOff, Maximize2, Minus, Settings, X } from 'lucide-react';
+import { Eye, EyeOff, Maximize2, Minus, Settings } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { getSessionDayKey } from '../../chart-engine/cvd';
 import {
@@ -97,6 +98,11 @@ export const DeltaProfileCanvasOverlay = forwardRef<
   ref,
 ) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const selectedIndicatorId = useAppStore((s) => s.selectedIndicatorId);
+  const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+  const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+  const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
+  const isVdpSelected = selectedIndicatorId === '__overlay:vdp';
   const [hudResult, setHudResult] = useState<DeltaProfileResult | null>(null);
   const [isHudMinimized, setIsHudMinimized] = useState<boolean>(() => {
     try {
@@ -856,6 +862,16 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     settings.showStats && stats && hudResult?.hasData ? (
       <div
         data-testid="delta-profile-quant-hud"
+        data-hud-pill="vdp"
+        aria-selected={isVdpSelected}
+        title="Click to select (press Delete to remove), Double-click for settings"
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation();
+          setSelectedIndicatorId('__overlay:vdp');
+          setSelectedDrawingId(null);
+          setSelectedVolumeProfileId(null);
+        }}
         onDoubleClick={(e) => {
           e.stopPropagation();
           openDeltaProfileSettingsModal('vdp');
@@ -864,8 +880,12 @@ export const DeltaProfileCanvasOverlay = forwardRef<
           position: hudPortalContainer ? 'static' : 'absolute',
           ...(hudPortalContainer ? {} : { top: 48, left: 10 }),
           pointerEvents: 'auto',
-          background: isDark ? 'rgba(15, 23, 42, 0.88)' : 'rgba(255, 255, 255, 0.92)',
-          border: `1px solid ${isDark ? 'rgba(148, 163, 184, 0.22)' : '#CBD5E1'}`,
+          background: isVdpSelected
+            ? 'rgba(41, 98, 255, 0.16)'
+            : isDark
+              ? 'rgba(15, 23, 42, 0.88)'
+              : 'rgba(255, 255, 255, 0.92)',
+          border: `1px solid ${isVdpSelected ? '#2962FF' : isDark ? 'rgba(148, 163, 184, 0.22)' : '#CBD5E1'}`,
           borderRadius: 6,
           padding: isHudMinimized || isHidden ? '4px 8px' : '6px 9px',
           minWidth: isHudMinimized || isHidden ? 'auto' : 196,
@@ -895,8 +915,12 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         >
           <button
             type="button"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => {
               e.stopPropagation();
+              setSelectedIndicatorId('__overlay:vdp');
+              setSelectedDrawingId(null);
+              setSelectedVolumeProfileId(null);
               if (isHudMinimized && !isHidden) toggleHudMinimized();
             }}
             title={isHudMinimized && !isHidden ? 'Click to expand Delta Profile stats' : 'Double-click for Settings'}
@@ -917,7 +941,6 @@ export const DeltaProfileCanvasOverlay = forwardRef<
                 fontSize: 10,
                 letterSpacing: 0.3,
                 color: '#22C55E',
-                textDecoration: isHidden ? 'line-through' : 'none',
               }}
             >
               {isHudMinimized || isHidden ? 'Δ PROFILE' : `Δ PROFILE (${scopeMode.toUpperCase()})`}
@@ -1015,7 +1038,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
                   display: 'inline-flex',
                 }}
               >
-                <X size={12} />
+                <SolidTrashIcon size={12} />
               </button>
             )}
           </div>

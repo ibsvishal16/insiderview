@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, ExternalLink, X } from 'lucide-react';
+import { BarChart3, ExternalLink } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import {
   COT_MARKETS_CATALOG,
   computeCotMarketSummary,
@@ -19,6 +20,7 @@ import {
   type CotReportMode,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
+import { useAppStore } from '../../store/useAppStore';
 import type { AppThemeId, CanonicalCandle, ChartSettings } from '../../types/market';
 import { useControllerViewportSync } from './workspace/useControllerViewportSync';
 import type { PlotBounds } from './workspace/drawingRenderTypes';
@@ -54,6 +56,11 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
     onOpenFullCotTab,
   }) => {
     const enabled = Boolean(chartSettings.showCotSubPane && !chartSettings.cotSubPaneHidden);
+    const selectedIndicatorId = useAppStore((s) => s.selectedIndicatorId);
+    const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+    const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+    const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
+    const isCotSelected = selectedIndicatorId === '__overlay:cot';
     const reportMode: CotReportMode = chartSettings.cotReportMode || 'legacy';
     const metric: CotDisplayMetric = chartSettings.cotDisplayMetric || 'net';
     const lookbackWeeks: CotLookbackWeeks = chartSettings.cotLookbackWeeks || 52;
@@ -373,13 +380,21 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
       <div
         ref={containerRef}
         data-testid="cot-subpane-overlay"
+        aria-selected={isCotSelected}
+        onMouseDown={(e) => {
+          e.stopPropagation();
+          setSelectedIndicatorId('__overlay:cot');
+          setSelectedDrawingId(null);
+          setSelectedVolumeProfileId(null);
+        }}
         style={{
           position: 'relative',
           width: '100%',
           height: `${paneHeight}px`,
           flexShrink: 0,
           backgroundColor: paneBg,
-          borderTop: `1px solid ${borderCol}`,
+          borderTop: isCotSelected ? '2px solid #2962FF' : `1px solid ${borderCol}`,
+          boxShadow: isCotSelected ? 'inset 0 0 0 1px rgba(41, 98, 255, 0.35)' : undefined,
           display: 'flex',
           flexDirection: 'column',
           userSelect: 'none',
@@ -653,7 +668,7 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
                 cursor: 'pointer',
               }}
             >
-              <X size={12} />
+              <SolidTrashIcon size={12} />
             </button>
           </div>
         </div>

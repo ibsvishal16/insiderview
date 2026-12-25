@@ -10113,6 +10113,74 @@ body.iv-reordering-watchlist {
   opacity: 0.55;
 }
 
+.chart-indicator-status-row.selected {
+  background: rgba(41, 98, 255, 0.16);
+  border-color: #2962FF;
+  box-shadow: 0 0 0 1px rgba(41, 98, 255, 0.35), 0 2px 8px rgba(41, 98, 255, 0.18);
+}
+
+[data-theme="light"] .chart-indicator-status-row.selected {
+  background: rgba(41, 98, 255, 0.1);
+  border-color: #2962FF;
+  box-shadow: 0 0 0 1px rgba(41, 98, 255, 0.3), 0 2px 6px rgba(41, 98, 255, 0.14);
+}
+
+.chart-indicator-status-row.selected .indicator-status-actions {
+  opacity: 1;
+}
+
+.chart-indicator-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 26px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(19, 23, 34, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: #9CA3AF;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--font-ui);
+  line-height: 1;
+  cursor: pointer;
+  pointer-events: auto;
+  user-select: none;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.chart-indicator-collapse-btn:hover {
+  background: rgba(30, 34, 45, 0.96);
+  border-color: rgba(255, 255, 255, 0.22);
+  color: #F0F3FA;
+}
+
+.chart-indicator-collapse-btn.collapsed {
+  background: rgba(19, 23, 34, 0.86);
+  border-color: rgba(255, 255, 255, 0.14);
+  color: #D1D4DC;
+}
+
+[data-theme="light"] .chart-indicator-collapse-btn {
+  background: rgba(241, 245, 249, 0.9);
+  border-color: #CBD5E1;
+  color: #475569;
+}
+
+[data-theme="light"] .chart-indicator-collapse-btn:hover {
+  background: #E2E8F0;
+  border-color: #94A3B8;
+  color: #0F172A;
+}
+
+[data-theme="light"] .chart-indicator-collapse-btn.collapsed {
+  background: rgba(241, 245, 249, 0.96);
+  border-color: #CBD5E1;
+  color: #1E293B;
+}
+
 .indicator-status-actions {
   display: inline-flex;
   align-items: center;
@@ -10153,7 +10221,7 @@ body.iv-reordering-watchlist {
 
 .ind-action-btn.danger:hover {
   color: #F23645;
-  background: rgba(242, 54, 69, 0.14);
+  background: transparent;
 }
 
 /* --------------------------------------------------------------------------

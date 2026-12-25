@@ -1,6 +1,7 @@
 import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Columns, Eye, EyeOff, Layers, Settings as LucideSettings, X } from 'lucide-react';
+import { Columns, Eye, EyeOff, Layers, Settings as LucideSettings } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import {
   computeMarketProfile,
@@ -688,10 +689,25 @@ export const MarketProfileCanvasOverlay = forwardRef<
     }
   };
 
+  const selectedIndicatorId = useAppStore((s) => s.selectedIndicatorId);
+  const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+  const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+  const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
+  const isMarketProfileSelected = selectedIndicatorId === '__overlay:market_profile';
+
   const hudPill = (
     <div
       data-testid="market-profile-hud"
       data-hud-pill="market-profile"
+      aria-selected={isMarketProfileSelected}
+      title="Click to select (press Delete to remove), Double-click for settings"
+      onMouseDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        setSelectedIndicatorId('__overlay:market_profile');
+        setSelectedDrawingId(null);
+        setSelectedVolumeProfileId(null);
+      }}
       onDoubleClick={(e) => {
         e.stopPropagation();
         if (onOpenSettings) onOpenSettings();
@@ -704,8 +720,8 @@ export const MarketProfileCanvasOverlay = forwardRef<
         alignItems: 'center',
         gap: '6px',
         padding: '3px 8px',
-        background: 'rgba(19, 23, 34, 0.88)',
-        border: '1px solid rgba(255, 255, 255, 0.12)',
+        background: isMarketProfileSelected ? 'rgba(41, 98, 255, 0.16)' : 'rgba(19, 23, 34, 0.88)',
+        border: isMarketProfileSelected ? '1px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.12)',
         borderRadius: '6px',
         backdropFilter: 'blur(8px)',
         zIndex: 20,
@@ -722,7 +738,6 @@ export const MarketProfileCanvasOverlay = forwardRef<
           color: '#FF9800',
           letterSpacing: '0.04em',
           marginRight: '2px',
-          textDecoration: isHidden ? 'line-through' : 'none',
         }}
       >
         TPO Profile
@@ -824,7 +839,7 @@ export const MarketProfileCanvasOverlay = forwardRef<
           placeItems: 'center',
         }}
       >
-        <X size={13} />
+        <SolidTrashIcon size={13} />
       </button>
     </div>
   );

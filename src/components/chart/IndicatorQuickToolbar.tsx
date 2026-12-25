@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Eye, EyeOff, GripVertical, Settings, Trash2, X } from 'lucide-react';
+import { Eye, EyeOff, GripVertical, Settings, X } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import type { IndicatorConfig } from '../../types/market';
 import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
 import { useAppStore } from '../../store/useAppStore';
@@ -306,7 +307,7 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
         aria-label="Remove from chart"
         onClick={onDelete}
       >
-        <Trash2 size={14} />
+        <SolidTrashIcon size={14} />
       </button>
 
       {/* Close toolbar / Deselect */}

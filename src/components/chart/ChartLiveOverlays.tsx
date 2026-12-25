@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, Settings, X as LucideX } from 'lucide-react';
+import { Eye, EyeOff, Settings } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import {
   computeIndicatorSeries,
   isValidCanonicalCandle,
@@ -359,6 +360,10 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
     const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
     const updateCompareOverlayConfig = useAppStore((s) => s.updateCompareOverlayConfig);
     const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
+    const selectedIndicatorId = useAppStore((s) => s.selectedIndicatorId);
+    const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+    const setSelectedDrawingId = useAppStore((s) => s.setSelectedDrawingId);
+    const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
 
     const indicatorStatusRows = useMemo(() => {
       if (!showTitle && !showInputs && !showValues) return [];
@@ -455,13 +460,27 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
           fontFamily: 'var(--font-ui)',
         }}
       >
-        {indicatorStatusRows.map((row) => (
+        {indicatorStatusRows.map((row) => {
+          const isSelected = selectedIndicatorId === row.id;
+          return (
           <div
             key={row.id}
-            className={`chart-indicator-status-row ${!row.enabled ? 'hidden' : ''}`}
+            className={`chart-indicator-status-row${!row.enabled ? ' hidden' : ''}${isSelected ? ' selected' : ''}`}
             data-testid={`indicator-status-${row.id}`}
+            aria-selected={isSelected}
+            title="Click to select (press Delete to remove), Double-click for settings"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedIndicatorId(row.id);
+              setSelectedDrawingId(null);
+              setSelectedVolumeProfileId(null);
+            }}
             onDoubleClick={(e) => {
               e.stopPropagation();
+              setSelectedIndicatorId(row.id);
+              setSelectedDrawingId(null);
+              setSelectedVolumeProfileId(null);
               onOpenSettings(row.id);
             }}
           >
@@ -480,7 +499,6 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
                 style={{
                   color: row.enabled ? 'var(--text-primary)' : 'var(--text-muted)',
                   fontWeight: 600,
-                  textDecoration: row.enabled ? 'none' : 'line-through',
                 }}
               >
                 {row.title}
@@ -532,16 +550,26 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
                 }}
                 onDoubleClick={(e) => e.stopPropagation()}
               >
-                <LucideX size={12} />
+                <SolidTrashIcon size={12} />
               </button>
             </div>
           </div>
-        ))}
+          );
+        })}
 
         {compareOverlayConfig.enabled && (
           <div
-            className="indicator-status-row"
+            className={`chart-indicator-status-row${compareOverlayConfig.hidden ? ' hidden' : ''}${selectedIndicatorId === '__overlay:compare' ? ' selected' : ''}`}
             data-testid="indicator-status-compare-overlay"
+            aria-selected={selectedIndicatorId === '__overlay:compare'}
+            title="Click to select (press Delete to remove), Double-click for settings"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              setSelectedIndicatorId('__overlay:compare');
+              setSelectedDrawingId(null);
+              setSelectedVolumeProfileId(null);
+            }}
             onDoubleClick={(e) => {
               e.stopPropagation();
               setCompareModalOpen(true);
@@ -561,7 +589,6 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
               style={{
                 color: compareOverlayConfig.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                 fontWeight: 600,
-                textDecoration: compareOverlayConfig.hidden ? 'line-through' : 'none',
               }}
             >
               Compare ({compareOverlayConfig.benchmarkSymbol} · {compareOverlayConfig.mode === 'percent' ? '%' : 'Rebased'})
@@ -604,7 +631,7 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
                   updateCompareOverlayConfig({ enabled: false, hidden: false });
                 }}
               >
-                <LucideX size={12} />
+                <SolidTrashIcon size={12} />
               </button>
             </div>
           </div>

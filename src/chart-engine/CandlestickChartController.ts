@@ -2325,6 +2325,16 @@ export class CandlestickChartController {
     return 0;
   }
 
+  /**
+   * Returns the owning indicator ID (or `py:<scriptId>`) for the oscillator sub-pane at `relY`,
+   * or `null` when `relY` falls inside the main price pane (pane 0).
+   */
+  public getOscillatorPaneOwnerAtY(relY?: number): string | null {
+    const paneIdx = this.getPaneIndexAtY(relY);
+    if (paneIdx <= 0) return null;
+    return this.oscillatorPaneOwners.get(paneIdx) ?? null;
+  }
+
   private getOscillatorPaneInitialRange(targetPane: number): { from: number; to: number } | null {
     if (this.isDisposed || !this.chart || targetPane <= 0) {
       return null;

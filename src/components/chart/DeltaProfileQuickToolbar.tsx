@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GripVertical, Settings, Trash2, X } from 'lucide-react';
+import { GripVertical, Settings, X } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import { useAppStore } from '../../store/useAppStore';
 
 export interface DeltaProfileQuickToolbarProps {
@@ -234,7 +235,7 @@ export const DeltaProfileQuickToolbar: React.FC<DeltaProfileQuickToolbarProps> =
         aria-label="Delete"
         onClick={onDelete}
       >
-        <Trash2 size={14} />
+        <SolidTrashIcon size={14} />
       </button>
 
       <div className="dqt-separator" />

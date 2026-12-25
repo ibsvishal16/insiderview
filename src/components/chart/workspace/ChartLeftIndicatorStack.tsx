@@ -1,16 +1,19 @@
 import React, { useState } from 'react';
 import {
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   Settings,
-  X,
 } from 'lucide-react';
+import { SolidTrashIcon } from '../../icons/SolidTrashIcon';
 import {
   formatHtfTimeframeLabel,
   resolveEffectiveHtfTimeframes,
   type ChartDrawingObject,
 } from '../../../chart-engine';
 import { backendClient } from '../../../services/backend-client';
+import { useAppStore } from '../../../store/useAppStore';
 import type {
   CanonicalCandle,
   ChartSettings,
@@ -110,6 +113,49 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   setSelectedDrawingId,
   setLeftIndicatorStackEl,
 }) => {
+  const selectedIndicatorId = useAppStore((s) => s.selectedIndicatorId);
+  const selectedVolumeProfileId = useAppStore((s) => s.selectedVolumeProfileId);
+  const setSelectedIndicatorId = useAppStore((s) => s.setSelectedIndicatorId);
+  const setSelectedVolumeProfileId = useAppStore((s) => s.setSelectedVolumeProfileId);
+  const compareOverlayEnabled = useAppStore((s) => s.compareOverlayConfig.enabled);
+  const vrvpEnabled = useAppStore((s) => s.volumeProfileSettings.enabled);
+  const vdpEnabled = useAppStore((s) => s.vdpSettings.enabled);
+  const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
+  const divergenceMarkersEnabled = useAppStore((s) => s.orderflowMarkersSettings.divergenceMarkersEnabled);
+
+  const [isStackCollapsed, setIsStackCollapsed] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage.getItem('insiderview.indicatorStackCollapsed') === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleStackCollapsed = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setIsStackCollapsed((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('insiderview.indicatorStackCollapsed', next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
+
+  const selectBuiltInOverlay = (overlayToken: string) => {
+    setSelectedIndicatorId(overlayToken);
+    setSelectedDrawingId(null);
+    setSelectedVolumeProfileId(null);
+  };
+
+  const selectVolumeProfileOverlay = (target: 'svp' | 'pvp') => {
+    setSelectedVolumeProfileId(target);
+    setSelectedIndicatorId(null);
+    setSelectedDrawingId(null);
+  };
+
   const [hiddenPeriodSnapshot, setHiddenPeriodSnapshot] = useState<{
     showPeriodSeparators: boolean;
     showDayBreak: boolean;
@@ -144,6 +190,30 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
       ? periodTokens.slice(0, 4).join(' · ') + (periodTokens.length > 4 ? ` +${periodTokens.length - 4}` : '')
       : 'Active';
 
+  const hasStandardLegend =
+    chartSettings.statusShowIndicatorTitles ||
+    chartSettings.statusShowIndicatorInputs ||
+    chartSettings.statusShowIndicatorValues;
+  const totalActiveIndicatorRows =
+    (hasStandardLegend ? indicators.length : 0) +
+    (compareOverlayEnabled ? 1 : 0) +
+    (svpSettings.enabled ? 1 : 0) +
+    (pvpSettings.enabled ? 1 : 0) +
+    (volumeBubbleSettings.enabled ? 1 : 0) +
+    (visibleDrawings.some((d) => d.tool === 'frdp') ? 1 : 0) +
+    (visibleDrawings.some((d) => d.tool === 'adp') ? 1 : 0) +
+    (visibleDrawings.some((d) => d.tool === 'avp') ? 1 : 0) +
+    (chartSettings.showHtfCandles ? 1 : 0) +
+    (chartSettings.eventsShowEconomic ? 1 : 0) +
+    (showPeriodsChip ? 1 : 0) +
+    (vrvpEnabled ? 1 : 0) +
+    (vdpEnabled ? 1 : 0) +
+    (isMarketProfileActive ? 1 : 0) +
+    (divergenceMarkersEnabled ? 1 : 0);
+
+  const effectiveCollapsed = isStackCollapsed && totalActiveIndicatorRows >= 1;
+  const showCollapseToggle = totalActiveIndicatorRows >= 1;
+
   return (
         <div
           className="chart-left-indicator-stack"
@@ -165,6 +235,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
             pointerEvents: 'none',
           }}
         >
+          <div
+            data-testid="indicator-stack-items"
+            style={{
+              display: effectiveCollapsed ? 'none' : 'flex',
+              flexDirection: 'column',
+              alignItems: 'flex-start',
+              gap: 4,
+              pointerEvents: 'none',
+            }}
+          >
           <ChartIndicatorStatusList
             indicators={indicators}
             precomputedIndicators={precomputedIndicatorMap}
@@ -183,9 +263,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
 
           {svpSettings.enabled && (
             <div
-              className={`chart-indicator-status-row${svpSettings.hidden ? ' hidden' : ''}`}
+              className={`chart-indicator-status-row${svpSettings.hidden ? ' hidden' : ''}${selectedVolumeProfileId === 'svp' ? ' selected' : ''}`}
               data-testid="indicator-status-svp"
+              aria-selected={selectedVolumeProfileId === 'svp'}
+              title="Click to select (press Delete to remove), Double-click for settings"
               style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                selectVolumeProfileOverlay('svp');
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 openFRVPSettingsModal('svp');
@@ -205,7 +292,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 style={{
                   color: svpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: svpSettings.hidden ? 'line-through' : 'none',
+                  textDecoration: 'none',
                 }}
               >
                 Session Volume Profile
@@ -256,7 +343,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
-                  <X size={12} />
+                  <SolidTrashIcon size={12} />
                 </button>
               </div>
             </div>
@@ -264,9 +351,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
 
           {pvpSettings.enabled && (
             <div
-              className={`chart-indicator-status-row${pvpSettings.hidden ? ' hidden' : ''}`}
+              className={`chart-indicator-status-row${pvpSettings.hidden ? ' hidden' : ''}${selectedVolumeProfileId === 'pvp' ? ' selected' : ''}`}
               data-testid="indicator-status-pvp"
+              aria-selected={selectedVolumeProfileId === 'pvp'}
+              title="Click to select (press Delete to remove), Double-click for settings"
               style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                selectVolumeProfileOverlay('pvp');
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 openFRVPSettingsModal('pvp');
@@ -286,7 +380,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 style={{
                   color: pvpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: pvpSettings.hidden ? 'line-through' : 'none',
+                  textDecoration: 'none',
                 }}
               >
                 Periodic Volume Profile ({formatPeriodicPeriodLabel(pvpSettings)})
@@ -342,7 +436,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
-                  <X size={12} />
+                  <SolidTrashIcon size={12} />
                 </button>
               </div>
             </div>
@@ -350,9 +444,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
 
           {volumeBubbleSettings.enabled && (
             <div
-              className={`chart-indicator-status-row${volumeBubbleSettings.hidden ? ' hidden' : ''}`}
+              className={`chart-indicator-status-row${volumeBubbleSettings.hidden ? ' hidden' : ''}${selectedIndicatorId === '__overlay:volume_bubbles' ? ' selected' : ''}`}
               data-testid="indicator-status-volume-bubbles"
+              aria-selected={selectedIndicatorId === '__overlay:volume_bubbles'}
+              title="Click to select (press Delete to remove), Double-click for settings"
               style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                selectBuiltInOverlay('__overlay:volume_bubbles');
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 setVolumeBubbleSettingsModalOpen(true);
@@ -372,7 +473,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 style={{
                   color: volumeBubbleSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: volumeBubbleSettings.hidden ? 'line-through' : 'none',
+                  textDecoration: 'none',
                 }}
               >
                 Big Trade Bubbles (
@@ -419,7 +520,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
-                  <X size={12} />
+                  <SolidTrashIcon size={12} />
                 </button>
               </div>
             </div>
@@ -432,9 +533,20 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 : visibleDrawings.find((d) => d.tool === 'frdp');
             return (
               <div
-                className={`chart-indicator-status-row${frdpSettings.hidden ? ' hidden' : ''}`}
+                className={`chart-indicator-status-row${frdpSettings.hidden ? ' hidden' : ''}${selectedDrawing?.tool === 'frdp' ? ' selected' : ''}`}
                 data-testid="indicator-status-frdp"
+                aria-selected={selectedDrawing?.tool === 'frdp'}
+                title="Click to select (press Delete to remove), Double-click for settings"
                 style={{ pointerEvents: 'auto' }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (targetFrdp) {
+                    setSelectedDrawingId(targetFrdp.id);
+                    setSelectedIndicatorId(null);
+                    setSelectedVolumeProfileId(null);
+                  }
+                }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   openDeltaProfileSettingsModal('frdp', targetFrdp?.id);
@@ -454,7 +566,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   style={{
                     color: frdpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                     fontWeight: 600,
-                    textDecoration: frdpSettings.hidden ? 'line-through' : 'none',
+                    textDecoration: 'none',
                   }}
                 >
                   Fixed Range Δ Profile
@@ -502,7 +614,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                     }}
                     onDoubleClick={(e) => e.stopPropagation()}
                   >
-                    <X size={12} />
+                    <SolidTrashIcon size={12} />
                   </button>
                 </div>
               </div>
@@ -516,9 +628,20 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 : visibleDrawings.find((d) => d.tool === 'adp');
             return (
               <div
-                className={`chart-indicator-status-row${adpSettings.hidden ? ' hidden' : ''}`}
+                className={`chart-indicator-status-row${adpSettings.hidden ? ' hidden' : ''}${selectedDrawing?.tool === 'adp' ? ' selected' : ''}`}
                 data-testid="indicator-status-adp"
+                aria-selected={selectedDrawing?.tool === 'adp'}
+                title="Click to select (press Delete to remove), Double-click for settings"
                 style={{ pointerEvents: 'auto' }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (targetAdp) {
+                    setSelectedDrawingId(targetAdp.id);
+                    setSelectedIndicatorId(null);
+                    setSelectedVolumeProfileId(null);
+                  }
+                }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   openDeltaProfileSettingsModal('adp', targetAdp?.id);
@@ -538,7 +661,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   style={{
                     color: adpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                     fontWeight: 600,
-                    textDecoration: adpSettings.hidden ? 'line-through' : 'none',
+                    textDecoration: 'none',
                   }}
                 >
                   Anchored Δ Profile
@@ -586,7 +709,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                     }}
                     onDoubleClick={(e) => e.stopPropagation()}
                   >
-                    <X size={12} />
+                    <SolidTrashIcon size={12} />
                   </button>
                 </div>
               </div>
@@ -604,9 +727,20 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
             };
             return (
             <div
-              className={`chart-indicator-status-row${avpSettings.hidden ? ' hidden' : ''}`}
+              className={`chart-indicator-status-row${avpSettings.hidden ? ' hidden' : ''}${selectedDrawing?.tool === 'avp' ? ' selected' : ''}`}
               data-testid="indicator-status-avp"
+              aria-selected={selectedDrawing?.tool === 'avp'}
+              title="Click to select (press Delete to remove), Double-click for settings"
               style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (targetAvp) {
+                  setSelectedDrawingId(targetAvp.id);
+                  setSelectedIndicatorId(null);
+                  setSelectedVolumeProfileId(null);
+                }
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 openAvpSettings();
@@ -626,7 +760,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 style={{
                   color: avpSettings.hidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: avpSettings.hidden ? 'line-through' : 'none',
+                  textDecoration: 'none',
                 }}
               >
                 Anchored Volume Profile
@@ -674,7 +808,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
-                  <X size={12} />
+                  <SolidTrashIcon size={12} />
                 </button>
               </div>
             </div>
@@ -690,9 +824,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
             const htfHidden = Boolean(chartSettings.htfCandlesHidden);
             return (
               <div
-                className={`chart-indicator-status-row${htfHidden ? ' hidden' : ''}`}
+                className={`chart-indicator-status-row${htfHidden ? ' hidden' : ''}${selectedIndicatorId === '__overlay:htf_candles' ? ' selected' : ''}`}
                 data-testid="indicator-status-htf-candles"
+                aria-selected={selectedIndicatorId === '__overlay:htf_candles'}
+                title="Click to select (press Delete to remove), Double-click for settings"
                 style={{ pointerEvents: 'auto' }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  selectBuiltInOverlay('__overlay:htf_candles');
+                }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   window.dispatchEvent(new CustomEvent('insiderview:open-htf-settings'));
@@ -712,7 +853,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   style={{
                     color: htfHidden ? 'var(--text-muted)' : 'var(--text-primary)',
                     fontWeight: 600,
-                    textDecoration: htfHidden ? 'line-through' : 'none',
+                    textDecoration: 'none',
                   }}
                 >
                   HTF Candles
@@ -769,7 +910,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                     }}
                     onDoubleClick={(e) => e.stopPropagation()}
                   >
-                    <X size={12} />
+                    <SolidTrashIcon size={12} />
                   </button>
                 </div>
               </div>
@@ -786,9 +927,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   : 'High';
             return (
               <div
-                className={`chart-indicator-status-row${econHidden ? ' hidden' : ''}`}
+                className={`chart-indicator-status-row${econHidden ? ' hidden' : ''}${selectedIndicatorId === '__overlay:economic_news' ? ' selected' : ''}`}
                 data-testid="indicator-status-economic-news"
+                aria-selected={selectedIndicatorId === '__overlay:economic_news'}
+                title="Click to select (press Delete to remove), Double-click for settings"
                 style={{ pointerEvents: 'auto' }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  selectBuiltInOverlay('__overlay:economic_news');
+                }}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   window.dispatchEvent(new CustomEvent('insiderview:open-economic-news-settings'));
@@ -808,7 +956,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   style={{
                     color: econHidden ? 'var(--text-muted)' : 'var(--text-primary)',
                     fontWeight: 600,
-                    textDecoration: econHidden ? 'line-through' : 'none',
+                    textDecoration: 'none',
                   }}
                 >
                   Economic News ({tierLabel})
@@ -858,7 +1006,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                     }}
                     onDoubleClick={(e) => e.stopPropagation()}
                   >
-                    <X size={12} />
+                    <SolidTrashIcon size={12} />
                   </button>
                 </div>
               </div>
@@ -867,9 +1015,16 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
 
           {showPeriodsChip && (
             <div
-              className={`chart-indicator-status-row${isPeriodsHidden ? ' hidden' : ''}`}
+              className={`chart-indicator-status-row${isPeriodsHidden ? ' hidden' : ''}${selectedIndicatorId === '__overlay:periods' ? ' selected' : ''}`}
               data-testid="indicator-status-periods"
+              aria-selected={selectedIndicatorId === '__overlay:periods'}
+              title="Click to select (press Delete to remove), Double-click for settings"
               style={{ pointerEvents: 'auto' }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                selectBuiltInOverlay('__overlay:periods');
+              }}
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 window.dispatchEvent(new CustomEvent('insiderview:open-periods-flyout'));
@@ -889,7 +1044,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                 style={{
                   color: isPeriodsHidden ? 'var(--text-muted)' : 'var(--text-primary)',
                   fontWeight: 600,
-                  textDecoration: isPeriodsHidden ? 'line-through' : 'none',
+                  textDecoration: 'none',
                 }}
               >
                 Periods ({periodChipSummary})
@@ -975,7 +1130,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                   }}
                   onDoubleClick={(e) => e.stopPropagation()}
                 >
-                  <X size={12} />
+                  <SolidTrashIcon size={12} />
                 </button>
               </div>
             </div>
@@ -992,6 +1147,35 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
               pointerEvents: 'none',
             }}
           />
+          </div>
+
+          {showCollapseToggle && (
+            <button
+              type="button"
+              className={`chart-indicator-collapse-btn${effectiveCollapsed ? ' collapsed' : ''}`}
+              data-testid="indicator-stack-collapse-toggle"
+              aria-expanded={!effectiveCollapsed}
+              title={
+                effectiveCollapsed
+                  ? totalActiveIndicatorRows > 1
+                    ? `Show indicator legend (${totalActiveIndicatorRows})`
+                    : 'Show indicator legend'
+                  : 'Hide indicator legend'
+              }
+              aria-label={
+                effectiveCollapsed
+                  ? 'Show indicator legend'
+                  : 'Hide indicator legend'
+              }
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={toggleStackCollapsed}
+            >
+              {effectiveCollapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
+              {effectiveCollapsed && totalActiveIndicatorRows > 1 && (
+                <span data-testid="indicator-stack-count">{totalActiveIndicatorRows}</span>
+              )}
+            </button>
+          )}
         </div>
   );
 };

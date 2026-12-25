@@ -18,7 +18,8 @@ import type {
   Instrument,
   VolumeProfileSettings,
 } from '../../types/market';
-import { Eye, EyeOff, Settings, X } from 'lucide-react';
+import { Eye, EyeOff, Settings } from 'lucide-react';
+import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 
@@ -745,8 +746,11 @@ export const VolumeProfileCanvasOverlay = forwardRef<
 
   const hudPill = profileResult ? (
     <div
-      className={`volume-profile-hud-pill${isHidden ? ' hidden' : ''}`}
+      className={`volume-profile-hud-pill${isHidden ? ' hidden' : ''}${selectedVolumeProfileId === 'vrvp' ? ' selected' : ''}`}
       data-testid="volume-profile-hud"
+      aria-selected={selectedVolumeProfileId === 'vrvp'}
+      title="Click to select (press Delete to remove), Double-click for settings"
+      onMouseDown={(e) => e.stopPropagation()}
       onClick={(e) => {
         e.stopPropagation();
         setSelectedVolumeProfileId('vrvp');
@@ -760,8 +764,8 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       style={{
         position: hudPortalContainer ? 'static' : 'absolute',
         ...(hudPortalContainer ? {} : { top: 48, left: 12 }),
-        background: badgeBg,
-        border: `1px solid ${badgeBorder}`,
+        background: selectedVolumeProfileId === 'vrvp' ? 'rgba(41, 98, 255, 0.16)' : badgeBg,
+        border: `1px solid ${selectedVolumeProfileId === 'vrvp' ? '#2962FF' : badgeBorder}`,
         borderRadius: 4,
         padding: '3px 8px',
         display: 'inline-flex',
@@ -770,7 +774,9 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         fontSize: 11,
         fontWeight: 600,
         color: badgeText,
-        boxShadow: '0 2px 6px rgba(0, 0, 0, 0.15)',
+        boxShadow: selectedVolumeProfileId === 'vrvp'
+          ? '0 0 0 1px rgba(41, 98, 255, 0.35), 0 2px 8px rgba(41, 98, 255, 0.2)'
+          : '0 2px 6px rgba(0, 0, 0, 0.15)',
         pointerEvents: 'auto',
         backdropFilter: 'blur(4px)',
         userSelect: 'none',
@@ -789,7 +795,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
             opacity: isHidden ? 0.45 : 1,
           }}
         />
-        <span style={{ fontWeight: 600, textDecoration: isHidden ? 'line-through' : 'none' }}>
+        <span style={{ fontWeight: 600 }}>
           {profileResult.usedFootprintData
             ? 'Footprint Real Vol'
             : profileResult.volumeType === 'INTRA_CANDLE_VOLUME'
@@ -919,7 +925,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         }}
         onDoubleClick={(e) => e.stopPropagation()}
       >
-        <X size={12} />
+        <SolidTrashIcon size={12} />
       </button>
     </div>
   ) : null;
