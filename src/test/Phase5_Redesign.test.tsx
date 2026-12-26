@@ -723,6 +723,8 @@ describe('Phase 5 — TradingView-Inspired UI Redesign, Real Indicators & Drawin
     );
     expect(buttons).toEqual([
       'right-dock-tab-watchlist',
+      'right-dock-tab-orderbook',
+      'right-dock-tab-timesales',
       'right-dock-tab-alerts',
       'right-dock-tab-calendar',
       'right-dock-tab-cot',

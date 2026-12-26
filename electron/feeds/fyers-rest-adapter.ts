@@ -2306,20 +2306,50 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         return null;
       }
       const nowMs = Date.now();
-      let cumBid = 0;
-      const bids: OrderBookLevelDTO[] = (payload.bids ?? []).map((b) => {
-        cumBid += b.qty;
-        return { price: b.price, quantity: b.qty, total: cumBid };
-      });
-      let cumAsk = 0;
-      const asks: OrderBookLevelDTO[] = (payload.asks ?? []).map((a) => {
-        cumAsk += a.qty;
-        return { price: a.price, quantity: a.qty, total: cumAsk };
-      });
+      const aggStep = typeof req.aggregationStep === 'number' && Number.isFinite(req.aggregationStep) && req.aggregationStep > 0 ? req.aggregationStep : 0;
+      const effectiveTick = aggStep > 0 ? aggStep : tickSize;
+      const bucketCloudSide = (
+        rows: Array<{ price: number; qty: number; orders?: number }>,
+        side: 'BID' | 'ASK',
+      ): OrderBookLevelDTO[] => {
+        const map = new Map<number, { qty: number; ord: number; hasOrd: boolean }>();
+        for (let i = 0; i < rows.length; i += 1) {
+          const p = Number(rows[i].price);
+          const q = Number(rows[i].qty);
+          if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(q) || q <= 0) continue;
+          const bp =
+            aggStep > 0
+              ? Number(((side === 'BID' ? Math.floor(p / aggStep + 1e-9) : Math.ceil(p / aggStep - 1e-9)) * aggStep).toFixed(6))
+              : p;
+          const ord = typeof rows[i].orders === 'number' && Number.isFinite(rows[i].orders) ? Math.trunc(rows[i].orders!) : 0;
+          const cur = map.get(bp);
+          if (cur) {
+            cur.qty += q;
+            cur.ord += ord;
+            if (rows[i].orders !== undefined) cur.hasOrd = true;
+          } else {
+            map.set(bp, { qty: q, ord, hasOrd: rows[i].orders !== undefined });
+          }
+        }
+        const sorted = Array.from(map.entries()).sort((a, b) => (side === 'BID' ? b[0] - a[0] : a[0] - b[0]));
+        let cum = 0;
+        return sorted.map(([price, entry]) => {
+          cum += entry.qty;
+          return entry.hasOrd
+            ? { price, quantity: entry.qty, total: cum, orderCount: entry.ord }
+            : { price, quantity: entry.qty, total: cum };
+        });
+      };
+      const bids = bucketCloudSide(payload.bids ?? [], 'BID');
+      const asks = bucketCloudSide(payload.asks ?? [], 'ASK');
+      const cumBid = bids.length > 0 ? bids[bids.length - 1].total : 0;
+      const cumAsk = asks.length > 0 ? asks[asks.length - 1].total : 0;
       const bestBid = bids[0]?.price ?? null;
       const bestAsk = asks[0]?.price ?? null;
       const spread = bestBid !== null && bestAsk !== null ? Math.max(0, bestAsk - bestBid) : null;
       const midpoint = bestBid !== null && bestAsk !== null ? (bestBid + bestAsk) / 2 : payload.ltp ?? null;
+      const windowMinBidIdx = bids.length > 0 && effectiveTick > 0 ? Math.round(bids[bids.length - 1].price / effectiveTick) : 0;
+      const windowMaxAskIdx = asks.length > 0 && effectiveTick > 0 ? Math.round(asks[asks.length - 1].price / effectiveTick) : 0;
       if (midpoint !== null) {
         this.lastQuotes.set(target.instrumentId, {
           price: payload.ltp ?? midpoint,
@@ -2333,7 +2363,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         symbol: target.symbol,
         provider: 'FYERS',
         productType: target.productType,
-        tickSize,
+        tickSize: effectiveTick,
         status: 'SYNCHRONIZED',
         statusReason: null,
         sequence: null,
@@ -2341,7 +2371,7 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         updatedAtMs: nowMs,
         requestedDepth: Math.max(5, Math.min(50, Math.floor(req.depth ?? 5))),
         supportedMaxDepth: 5,
-        aggregationStep: req.aggregationStep ?? 0,
+        aggregationStep: aggStep,
         rawBidCount: bids.length,
         rawAskCount: asks.length,
         bestBid,
@@ -2353,6 +2383,9 @@ export class FyersRestAdapter implements MarketFeedAdapter {
         totalAskQty: payload.totalAskQty ?? cumAsk,
         bids,
         asks,
+        depthCapability: 'SHALLOW_5',
+        windowMinBidIdx,
+        windowMaxAskIdx,
         metrics: { snapshotCount: 1, updateCount: 0, gapResyncCount: 0, staleEventsCount: 0 },
       };
     } catch {
@@ -2560,26 +2593,45 @@ export class FyersRestAdapter implements MarketFeedAdapter {
             (a) => typeof a.price === 'number' && a.price > 0 && typeof a.volume === 'number' && a.volume > 0,
           );
 
-          const effectiveTick = entry.tick_Size && entry.tick_Size > 0 ? entry.tick_Size : tickSize;
-          let cumBid = 0;
-          const bids: OrderBookLevelDTO[] = rawBids
-            .sort((a, b) => (b.price ?? 0) - (a.price ?? 0))
-            .map((b) => {
-              cumBid += b.volume ?? 0;
-              return typeof b.ord === 'number' && Number.isFinite(b.ord) && b.ord >= 0
-                ? { price: b.price!, quantity: b.volume!, total: cumBid, orderCount: Math.trunc(b.ord) }
-                : { price: b.price!, quantity: b.volume!, total: cumBid };
+          const aggStep = typeof req.aggregationStep === 'number' && Number.isFinite(req.aggregationStep) && req.aggregationStep > 0 ? req.aggregationStep : 0;
+          const baseTick = entry.tick_Size && entry.tick_Size > 0 ? entry.tick_Size : tickSize;
+          const effectiveTick = aggStep > 0 ? aggStep : baseTick;
+          const bucketDirectSide = (
+            rows: Array<{ price?: number; volume?: number; ord?: number }>,
+            side: 'BID' | 'ASK',
+          ): OrderBookLevelDTO[] => {
+            const map = new Map<number, { qty: number; ord: number; hasOrd: boolean }>();
+            for (let i = 0; i < rows.length; i += 1) {
+              const p = rows[i].price ?? 0;
+              const q = rows[i].volume ?? 0;
+              if (p <= 0 || q <= 0) continue;
+              const bp =
+                aggStep > 0
+                  ? Number(((side === 'BID' ? Math.floor(p / aggStep + 1e-9) : Math.ceil(p / aggStep - 1e-9)) * aggStep).toFixed(6))
+                  : p;
+              const ord = typeof rows[i].ord === 'number' && Number.isFinite(rows[i].ord) && rows[i].ord! >= 0 ? Math.trunc(rows[i].ord!) : 0;
+              const cur = map.get(bp);
+              if (cur) {
+                cur.qty += q;
+                cur.ord += ord;
+                if (typeof rows[i].ord === 'number') cur.hasOrd = true;
+              } else {
+                map.set(bp, { qty: q, ord, hasOrd: typeof rows[i].ord === 'number' });
+              }
+            }
+            const sorted = Array.from(map.entries()).sort((a, b) => (side === 'BID' ? b[0] - a[0] : a[0] - b[0]));
+            let cum = 0;
+            return sorted.map(([price, item]) => {
+              cum += item.qty;
+              return item.hasOrd
+                ? { price, quantity: item.qty, total: cum, orderCount: item.ord }
+                : { price, quantity: item.qty, total: cum };
             });
-
-          let cumAsk = 0;
-          const asks: OrderBookLevelDTO[] = rawAsks
-            .sort((a, b) => (a.price ?? 0) - (b.price ?? 0))
-            .map((a) => {
-              cumAsk += a.volume ?? 0;
-              return typeof a.ord === 'number' && Number.isFinite(a.ord) && a.ord >= 0
-                ? { price: a.price!, quantity: a.volume!, total: cumAsk, orderCount: Math.trunc(a.ord) }
-                : { price: a.price!, quantity: a.volume!, total: cumAsk };
-            });
+          };
+          const bids = bucketDirectSide(rawBids, 'BID');
+          const asks = bucketDirectSide(rawAsks, 'ASK');
+          const cumBid = bids.length > 0 ? bids[bids.length - 1].total : 0;
+          const cumAsk = asks.length > 0 ? asks[asks.length - 1].total : 0;
 
           const bestBid = bids[0]?.price ?? null;
           const bestAsk = asks[0]?.price ?? null;

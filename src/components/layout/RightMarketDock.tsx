@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   BarChart3,
@@ -26,6 +27,8 @@ import {
   X,
 } from 'lucide-react';
 import { AlertsPanel } from './AlertsPanel';
+import { OrderBookDockPanel } from './OrderBookDockPanel';
+import { TimeSalesDockPanel } from './TimeSalesDockPanel';
 import { ObjectTreePanel } from './ObjectTreePanel';
 import { InsiderPulsePanel } from '../pulse/InsiderPulsePanel';
 import { TradingSessionsSettingsModal } from '../settings/TradingSessionsSettingsModal';
@@ -54,6 +57,28 @@ import {
 } from '../../utils/instrument-discovery';
 import { buildQuoteTickerSnapshot } from '../../utils/live-price';
 
+const OrderBookLadderIcon: React.FC<{ size?: number; strokeWidth?: number }> = ({
+  size = 22,
+  strokeWidth = 1.35,
+}) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth={strokeWidth}
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <rect x="3" y="4" width="18" height="16" rx="2.5" />
+    <line x1="7" y1="8.5" x2="17" y2="8.5" />
+    <line x1="10.5" y1="12" x2="17" y2="12" />
+    <line x1="7" y1="15.5" x2="14.5" y2="15.5" />
+  </svg>
+);
+
 const DOCK_TABS: Array<{
   id: Exclude<RightDockTab, 'profile' | 'indicators' | 'papertrading' | 'calendar'>;
   label: string;
@@ -61,6 +86,8 @@ const DOCK_TABS: Array<{
   Icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
 }> = [
   { id: 'watchlist', label: 'List', title: 'Watchlist', Icon: List },
+  { id: 'orderbook', label: 'Book', title: 'Order Book (L2 DOM & Spoof Radar)', Icon: OrderBookLadderIcon },
+  { id: 'timesales', label: 'Tape', title: 'Time & Sales (Live Tape)', Icon: Activity },
   { id: 'alerts', label: 'Alerts', title: 'Alerts', Icon: Bell },
   { id: 'pulse', label: 'Pulse', title: 'Insider Pulse — Live Institutional Orderflow', Icon: Radio },
   { id: 'objects', label: 'Objects', title: 'Object Tree', Icon: ListTree },
@@ -421,6 +448,9 @@ export const RightMarketDock: React.FC = () => {
   const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
   const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
   const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
+  const liquidityRadarSettings = useAppStore((s) => s.liquidityRadarSettings);
+  const toggleLiquidityRadar = useAppStore((s) => s.toggleLiquidityRadar);
+  const openLiquidityRadarSettingsModal = useAppStore((s) => s.openLiquidityRadarSettingsModal);
   const drawings = useAppStore((s) => s.drawings);
   const hasActiveFrvdt = useMemo(() => {
     if (activeDrawingTool === 'frvdt') return true;
@@ -2081,6 +2111,8 @@ export const RightMarketDock: React.FC = () => {
   );
 
   const effectiveRightDockTab: RightDockTab =
+    rightDockTab === 'orderbook' ||
+    rightDockTab === 'timesales' ||
     rightDockTab === 'alerts' ||
     rightDockTab === 'pulse' ||
     rightDockTab === 'objects' ||
@@ -2179,6 +2211,8 @@ export const RightMarketDock: React.FC = () => {
               <span>{panelTitle}</span>
             </div>
             {effectiveRightDockTab === 'watchlist' && renderWatchlistContent()}
+            {effectiveRightDockTab === 'orderbook' && <OrderBookDockPanel />}
+            {effectiveRightDockTab === 'timesales' && <TimeSalesDockPanel />}
             {effectiveRightDockTab === 'alerts' && <AlertsPanel />}
             {effectiveRightDockTab === 'pulse' && <InsiderPulsePanel variant="dock" />}
             {effectiveRightDockTab === 'objects' && <ObjectTreePanel />}
@@ -2411,6 +2445,55 @@ export const RightMarketDock: React.FC = () => {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setVolumeBubbleSettingsModalOpen(true);
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
+
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${liquidityRadarSettings.enabled ? 'active' : ''}`}
+                              data-testid="layer-toggle-liquidity-radar"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                toggleLiquidityRadar();
+                                void backendClient.saveChartSettings();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: liquidityRadarSettings.enabled ? '#22D3EE' : '#505664',
+                                    boxShadow: liquidityRadarSettings.enabled ? '0 0 6px rgba(34, 211, 238, 0.72)' : 'none',
+                                  }}
+                                />
+                                <span>Liquidity Radar</span>
+                              </div>
+                              <span className={`layer-status-badge ${liquidityRadarSettings.enabled ? 'on' : 'off'}`}>
+                                {liquidityRadarSettings.enabled ? 'ON' : 'OFF'}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-liquidity-radar-settings-btn"
+                              title="Liquidity Radar Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!liquidityRadarSettings.enabled) toggleLiquidityRadar();
+                                openLiquidityRadarSettingsModal();
                               }}
                               style={{
                                 background: 'none',

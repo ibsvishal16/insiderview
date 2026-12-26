@@ -68,6 +68,7 @@ import { DrawingQuickToolbar } from './DrawingQuickToolbar';
 import { FavoriteDrawingFloatingBar } from './FavoriteDrawingFloatingBar';
 import type { MarketProfileCanvasHandle } from './MarketProfileCanvasOverlay';
 import type { VdtTripleProfileCanvasHandle } from './VdtTripleProfileCanvasOverlay';
+import type { LiquidityRadarCanvasHandle } from './LiquidityRadarCanvasOverlay';
 import type { FootprintCanvasHandle } from './FootprintCanvasOverlay';
 import {
   CandleCloseCountdownBadge,
@@ -178,6 +179,12 @@ const VdtTripleProfileSettingsModal = React.lazy(() =>
 );
 const VdtTripleProfileCanvasOverlay = React.lazy(() =>
   import('./VdtTripleProfileCanvasOverlay').then((m) => ({ default: m.VdtTripleProfileCanvasOverlay })),
+);
+const LiquidityRadarSettingsModal = React.lazy(() =>
+  import('./LiquidityRadarSettingsModal').then((m) => ({ default: m.LiquidityRadarSettingsModal })),
+);
+const LiquidityRadarCanvasOverlay = React.lazy(() =>
+  import('./LiquidityRadarCanvasOverlay').then((m) => ({ default: m.LiquidityRadarCanvasOverlay })),
 );
 const VolumeProfileCanvasOverlay = React.lazy(() =>
   import('./VolumeProfileCanvasOverlay').then((m) => ({ default: m.VolumeProfileCanvasOverlay })),
@@ -339,6 +346,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const volumeBubbleOverlayRef = useRef<InstitutionalVolumeBubbleHandle | null>(null);
   const marketProfileOverlayRef = useRef<MarketProfileCanvasHandle | null>(null);
   const vdtProfileOverlayRef = useRef<VdtTripleProfileCanvasHandle | null>(null);
+  const liquidityRadarOverlayRef = useRef<LiquidityRadarCanvasHandle | null>(null);
   const avpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const frvpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const adpProfileCacheRef = useRef<Map<string, { key: string; result: DeltaProfileResult; pHigh: number; pLow: number }>>(new Map());
@@ -448,6 +456,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
   const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
   const closeVdtProfileSettingsModal = useAppStore((s) => s.closeVdtProfileSettingsModal);
+  const liquidityRadarSettings = useAppStore((s) => s.liquidityRadarSettings);
+  const isLiquidityRadarSettingsOpen = useAppStore((s) => s.isLiquidityRadarSettingsOpen);
+  const updateLiquidityRadarSettings = useAppStore((s) => s.updateLiquidityRadarSettings);
+  const resetLiquidityRadarSettings = useAppStore((s) => s.resetLiquidityRadarSettings);
+  const toggleLiquidityRadar = useAppStore((s) => s.toggleLiquidityRadar);
+  const openLiquidityRadarSettingsModal = useAppStore((s) => s.openLiquidityRadarSettingsModal);
+  const closeLiquidityRadarSettingsModal = useAppStore((s) => s.closeLiquidityRadarSettingsModal);
   const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
 
@@ -1094,6 +1109,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       volumeBubbleOverlayRef.current?.requestDraw();
       marketProfileOverlayRef.current?.requestDraw();
       vdtProfileOverlayRef.current?.requestDraw();
+      liquidityRadarOverlayRef.current?.requestDraw();
       svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
     };
@@ -1116,6 +1132,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       volumeBubbleOverlayRef.current?.requestDraw();
         marketProfileOverlayRef.current?.requestDraw();
       vdtProfileOverlayRef.current?.requestDraw();
+      liquidityRadarOverlayRef.current?.requestDraw();
         svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
         tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       }
@@ -1257,6 +1274,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         state.isOrderflowMarkersSettingsModalOpen ||
         state.isMarketProfileSettingsOpen ||
         state.isVdtProfileSettingsOpen ||
+        state.isLiquidityRadarSettingsOpen ||
         Boolean(state.editingDrawingId)
       ) {
         return;
@@ -3316,6 +3334,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         st.isDeltaProfileSettingsModalOpen ||
         st.isFRVPSettingsModalOpen ||
         st.isVdtProfileSettingsOpen ||
+        st.isLiquidityRadarSettingsOpen ||
         st.isVolumeBubbleSettingsModalOpen ||
         st.isOrderflowMarkersSettingsModalOpen ||
         st.isExnessSettingsModalOpen ||
@@ -5113,6 +5132,22 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             />
           )}
 
+          {liquidityRadarSettings.enabled && (
+            <LiquidityRadarCanvasOverlay
+              ref={liquidityRadarOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              instrument={activeInstrument ?? null}
+              settings={liquidityRadarSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateSettings={updateLiquidityRadarSettings}
+              onToggleOff={toggleLiquidityRadar}
+              onOpenSettings={openLiquidityRadarSettingsModal}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
           {svpSettings.enabled && (
             <MultiSessionVolumeProfileOverlay
               ref={multiSessionProfileOverlayRef}
@@ -5875,6 +5910,16 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             onReset={resetVdtProfileSettings}
             onClose={closeVdtProfileSettingsModal}
             onActivateFixedRangeTool={() => setActiveDrawingTool('frvdt')}
+          />
+        )}
+        {isLiquidityRadarSettingsOpen && (
+          <LiquidityRadarSettingsModal
+            open={isLiquidityRadarSettingsOpen}
+            settings={liquidityRadarSettings}
+            appTheme={appTheme}
+            onUpdate={updateLiquidityRadarSettings}
+            onReset={resetLiquidityRadarSettings}
+            onClose={closeLiquidityRadarSettingsModal}
           />
         )}
       </React.Suspense>

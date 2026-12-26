@@ -2933,7 +2933,7 @@ export class MarketFeedManager {
           ? fyersIndex
             ? 'NSE/BSE cash indices are quote-only without executed tape. Select a Stock or Futures contract.'
             : fyersUnauthed
-              ? 'Connect FYERS App ID & Access Token in Account â†’ FYERS Settings for live NSE/BSE Quote-Rule Time & Sales.'
+              ? 'Connect FYERS App ID & Access Token in Account → FYERS Settings for live NSE/BSE Quote-Rule Time & Sales.'
               : 'Exness OTC Forex/CFD is a quote-only feed without exchange trade tape.'
           : null,
       count: trades.length,

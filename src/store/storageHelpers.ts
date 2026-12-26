@@ -480,6 +480,7 @@ export function persistUiSessionSnapshot(state: AppState): void {
       isMarketProfileActive: state.isMarketProfileActive,
       marketProfileSettings: state.marketProfileSettings,
       vdtProfileSettings: state.vdtProfileSettings,
+      liquidityRadarSettings: state.liquidityRadarSettings,
       footprintSettings: state.footprintSettings,
       volumeProfileSettings: state.volumeProfileSettings,
       frvpSettings: state.frvpSettings,

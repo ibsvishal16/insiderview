@@ -1208,12 +1208,27 @@ export class BinanceRestAdapter implements MarketFeedAdapter {
     this.snapshotCounters.set(key, snapCount);
 
     const nowMs = Date.now();
+    // Infer actual exchange tick size from adjacent levels so sub-dollar coins (DOGE/XRP/SHIB) never collapse into 0.01 buckets
+    let inferredTick = aggStep > 0 ? aggStep : 0;
+    if (inferredTick <= 0) {
+      const samplePrices: number[] = [];
+      for (let i = 0; i < Math.min(bids.length, 20); i++) samplePrices.push(bids[i].price);
+      for (let i = 0; i < Math.min(asks.length, 20); i++) samplePrices.push(asks[i].price);
+      samplePrices.sort((a, b) => a - b);
+      let minDiff = Infinity;
+      for (let i = 1; i < samplePrices.length; i++) {
+        const d = samplePrices[i] - samplePrices[i - 1];
+        if (d > 1e-10 && d < minDiff) minDiff = d;
+      }
+      inferredTick = Number.isFinite(minDiff) && minDiff > 0 ? Number(minDiff.toPrecision(4)) : 0.01;
+    }
+
     return {
       instrumentId: req.instrumentId ? req.instrumentId.trim().toUpperCase() : target.instrumentId,
       symbol: target.symbol,
       provider: target.provider,
       productType: target.productType,
-      tickSize: aggStep > 0 ? aggStep : 0.01,
+      tickSize: inferredTick,
       status: bids.length > 0 || asks.length > 0 ? 'SYNCHRONIZED' : 'UNAVAILABLE',
       statusReason: null,
       sequence: typeof raw.lastUpdateId === 'number' ? raw.lastUpdateId : null,

@@ -1304,40 +1304,90 @@ export function createWebBridge(): InsiderviewBridge {
           typeof fetch === 'function' &&
           (provUpper === 'FYERS' || provUpper === 'NSE' || provUpper === 'BSE');
 
+        const inferTickFromLevels = (
+          bRows: ReadonlyArray<{ price: number }>,
+          aRows: ReadonlyArray<{ price: number }>,
+          fallback: number,
+        ): number => {
+          const prices: number[] = [];
+          for (let i = 0; i < Math.min(bRows.length, 20); i += 1) prices.push(bRows[i].price);
+          for (let i = 0; i < Math.min(aRows.length, 20); i += 1) prices.push(aRows[i].price);
+          if (prices.length >= 2) {
+            prices.sort((a, b) => a - b);
+            let minDiff = Infinity;
+            for (let i = 1; i < prices.length; i += 1) {
+              const d = prices[i] - prices[i - 1];
+              if (d > 1e-10 && d < minDiff) minDiff = d;
+            }
+            if (Number.isFinite(minDiff) && minDiff > 0) {
+              return Number(minDiff.toPrecision(4));
+            }
+          }
+          return fallback > 0 ? fallback : 0.01;
+        };
+
         if (isIndianNse) {
           const depthUrl = `${getWorkerUrl().replace(/\/+$/, '')}/api/market/depth?symbol=${encodeURIComponent(inst.symbol)}`;
           const rawNse = await fetchJsonWithTimeout<{
             ok?: boolean;
-            bids?: Array<{ price: number; qty?: number; quantity?: number }>;
-            asks?: Array<{ price: number; qty?: number; quantity?: number }>;
+            bids?: Array<{ price: number; qty?: number; quantity?: number; orders?: number }>;
+            asks?: Array<{ price: number; qty?: number; quantity?: number; orders?: number }>;
           }>(depthUrl, 4_000);
           if (rawNse?.ok && (Array.isArray(rawNse.bids) || Array.isArray(rawNse.asks))) {
-            const toLevels = (rows: Array<{ price: number; qty?: number; quantity?: number }>) => {
+            const toLevels = (
+              rows: Array<{ price: number; qty?: number; quantity?: number; orders?: number }>,
+              side: 'BID' | 'ASK',
+            ) => {
+              const map = new Map<number, { qty: number; ord: number; hasOrd: boolean }>();
+              for (let i = 0; i < rows.length; i += 1) {
+                const p = Number(rows[i].price);
+                const q = Number(rows[i].quantity ?? rows[i].qty ?? 0);
+                if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(q) || q <= 0) continue;
+                const bp =
+                  aggStep > 0
+                    ? Number(
+                        ((side === 'BID' ? Math.floor(p / aggStep + 1e-9) : Math.ceil(p / aggStep - 1e-9)) * aggStep).toFixed(6),
+                      )
+                    : p;
+                const ord = typeof rows[i].orders === 'number' && Number.isFinite(rows[i].orders) ? Math.trunc(rows[i].orders!) : 0;
+                const cur = map.get(bp);
+                if (cur) {
+                  cur.qty += q;
+                  cur.ord += ord;
+                  if (rows[i].orders !== undefined) cur.hasOrd = true;
+                } else {
+                  map.set(bp, { qty: q, ord, hasOrd: rows[i].orders !== undefined });
+                }
+              }
+              const sorted = Array.from(map.entries())
+                .sort((a, b) => (side === 'BID' ? b[0] - a[0] : a[0] - b[0]))
+                .slice(0, requestedDepth);
               let cum = 0;
-              return rows
-                .filter((r) => Number.isFinite(Number(r.price)) && Number(r.price) > 0)
-                .slice(0, requestedDepth)
-                .map((r) => {
-                  const quantity = Number(r.quantity ?? r.qty ?? 0);
-                  cum += quantity;
-                  return { price: Number(r.price), quantity, total: cum };
-                });
+              return sorted.map(([price, entry]) => {
+                cum += entry.qty;
+                return entry.hasOrd
+                  ? { price, quantity: entry.qty, total: cum, orderCount: entry.ord }
+                  : { price, quantity: entry.qty, total: cum };
+              });
             };
-            const bids = toLevels(Array.isArray(rawNse.bids) ? rawNse.bids : []);
-            const asks = toLevels(Array.isArray(rawNse.asks) ? rawNse.asks : []);
+            const bids = toLevels(Array.isArray(rawNse.bids) ? rawNse.bids : [], 'BID');
+            const asks = toLevels(Array.isArray(rawNse.asks) ? rawNse.asks : [], 'ASK');
             if (bids.length > 0 || asks.length > 0) {
               const nowMs = Date.now();
+              const effectiveTick = aggStep > 0 ? aggStep : inferTickFromLevels(bids, asks, inst.pipSize || 0.05);
               const bestBid = bids[0]?.price ?? null;
               const bestAsk = asks[0]?.price ?? null;
-              const spread = bestBid !== null && bestAsk !== null ? Number((bestAsk - bestBid).toFixed(4)) : null;
+              const spread = bestBid !== null && bestAsk !== null ? Number(Math.max(0, bestAsk - bestBid).toFixed(4)) : null;
               const midpoint = bestBid !== null && bestAsk !== null ? Number(((bestAsk + bestBid) * 0.5).toFixed(4)) : null;
               const spreadPct = spread !== null && midpoint && midpoint > 0 ? Number(((spread / midpoint) * 100).toFixed(6)) : null;
+              const windowMinBidIdx = bids.length > 0 ? Math.round(bids[bids.length - 1].price / effectiveTick) : 0;
+              const windowMaxAskIdx = asks.length > 0 ? Math.round(asks[asks.length - 1].price / effectiveTick) : 0;
               return {
                 instrumentId: inst.id,
                 symbol: inst.symbol,
                 provider: 'FYERS',
                 productType: inst.productType || 'SPOT',
-                tickSize: aggStep > 0 ? aggStep : inst.pipSize || 0.05,
+                tickSize: effectiveTick,
                 status: 'SYNCHRONIZED',
                 statusReason: null,
                 sequence: null,
@@ -1358,6 +1408,8 @@ export function createWebBridge(): InsiderviewBridge {
                 bids,
                 asks,
                 depthCapability: 'SHALLOW_5',
+                windowMinBidIdx,
+                windowMaxAskIdx,
                 metrics: { snapshotCount: 1, updateCount: 1, gapResyncCount: 0, staleEventsCount: 0 },
               };
             }
@@ -1366,8 +1418,11 @@ export function createWebBridge(): InsiderviewBridge {
 
         if (isBinanceCrypto) {
           const cleanSym = inst.symbol.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+          // Binance Futures /fapi/v1/depth ONLY accepts [5, 10, 20, 50, 100, 500, 1000] (other values return HTTP 400!)
+          const snapFuturesLimit = (d: number): number =>
+            d <= 5 ? 5 : d <= 10 ? 10 : d <= 20 ? 20 : d <= 50 ? 50 : d <= 100 ? 100 : d <= 500 ? 500 : 1_000;
           const limitsToTry = isBinanceFutures
-            ? [Math.min(1_000, requestedDepth), 500, 100]
+            ? Array.from(new Set([snapFuturesLimit(requestedDepth), 100, 50]))
             : requestedDepth > 1_000
               ? [Math.min(5_000, requestedDepth), 1_000, 200]
               : [Math.min(1_000, requestedDepth), 200];
@@ -1416,12 +1471,14 @@ export function createWebBridge(): InsiderviewBridge {
                 const spread = bestBid !== null && bestAsk !== null ? Number((bestAsk - bestBid).toFixed(8)) : null;
                 const midpoint = bestBid !== null && bestAsk !== null ? Number(((bestAsk + bestBid) * 0.5).toFixed(8)) : null;
                 const spreadPct = spread !== null && midpoint && midpoint > 0 ? Number(((spread / midpoint) * 100).toFixed(6)) : null;
+                const effectiveTick =
+                  aggStep > 0 ? aggStep : inferTickFromLevels(bids, asks, inst.pipSize || 0.01);
                 return {
                   instrumentId: inst.id,
                   symbol: inst.symbol,
                   provider: inst.productType === 'FUTURES' ? 'BINANCE_FUTURES' : 'BINANCE_SPOT',
                   productType: inst.productType || 'SPOT',
-                  tickSize: aggStep > 0 ? aggStep : inst.pipSize || 0.01,
+                  tickSize: effectiveTick,
                   status: 'SYNCHRONIZED',
                   statusReason: null,
                   sequence: typeof raw.lastUpdateId === 'number' ? raw.lastUpdateId : null,
@@ -1484,13 +1541,83 @@ export function createWebBridge(): InsiderviewBridge {
     timesales: {
       get: async (params): Promise<TimeSalesResponse> => {
         const inst = resolveInstrument(params.instrumentId, params.symbol);
+        const provUpper = String(inst.dataProvider || '').toUpperCase();
+        const isBinanceCrypto =
+          !isTestEnv &&
+          typeof fetch === 'function' &&
+          (provUpper === 'BINANCE' || provUpper === 'BINANCE_SPOT' || provUpper === 'BINANCE_FUTURES');
+        const isBinanceFutures = provUpper === 'BINANCE_FUTURES' || inst.productType === 'FUTURES';
+        const safeLimit = Math.max(1, Math.min(500, Math.floor(params.limit ?? 100)));
+
+        if (isBinanceCrypto) {
+          const cleanSym = inst.symbol.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+          const baseUrl = isBinanceFutures
+            ? 'https://fapi.binance.com/fapi/v1/aggTrades'
+            : 'https://data-api.binance.vision/api/v3/aggTrades';
+          const rawTrades = await fetchJsonWithTimeout<
+            Array<{
+              a?: number; // Aggregate tradeId
+              p?: string; // Price
+              q?: string; // Quantity
+              T?: number; // Timestamp ms
+              m?: boolean; // True = buyer is maker -> aggressor is SELL
+            }>
+          >(`${baseUrl}?symbol=${encodeURIComponent(cleanSym)}&limit=${safeLimit}`, 3_500);
+
+          if (Array.isArray(rawTrades)) {
+            const nowMs = Date.now();
+            const providerTag = isBinanceFutures ? 'BINANCE_FUTURES' : 'BINANCE_SPOT';
+            const trades = rawTrades
+              .map((t) => {
+                const price = Number(t.p);
+                const quantity = Number(t.q);
+                const ts = Number(t.T);
+                if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(ts)) {
+                  return null;
+                }
+                return {
+                  tradeId: String(t.a ?? `${ts}:${price}:${quantity}`),
+                  hasExplicitTradeId: typeof t.a === 'number',
+                  instrumentId: inst.id,
+                  symbol: inst.symbol,
+                  provider: providerTag,
+                  productType: inst.productType || (isBinanceFutures ? 'FUTURES' : 'SPOT'),
+                  price,
+                  quantity,
+                  timestampMs: ts,
+                  receiveTimestampMs: nowMs,
+                  aggressorSide: (t.m ? 'SELL' : 'BUY') as 'BUY' | 'SELL',
+                  isOutOfOrder: false,
+                  isDelayed: false,
+                  source: 'BINANCE_AGG_TRADES',
+                };
+              })
+              .filter((x): x is NonNullable<typeof x> => x !== null)
+              .sort((a, b) => b.timestampMs - a.timestampMs);
+
+            return {
+              instrumentId: inst.id,
+              symbol: inst.symbol,
+              provider: providerTag,
+              productType: inst.productType || (isBinanceFutures ? 'FUTURES' : 'SPOT'),
+              available: true,
+              reason: null,
+              count: trades.length,
+              trades,
+            };
+          }
+        }
+
         return {
           instrumentId: inst.id,
           symbol: inst.symbol,
           provider: inst.dataProvider,
           productType: inst.productType || 'SPOT',
           available: false,
-          reason: 'Time & Sales tick stream requires Insiderview Desktop.',
+          reason:
+            provUpper === 'EXNESS' || provUpper === 'EXNESS_API'
+              ? 'Exness OTC Forex/CFD is a quote-only feed without exchange trade tape.'
+              : 'Live tick-by-tick Time & Sales for this feed requires Insiderview Desktop.',
           count: 0,
           trades: [],
         };

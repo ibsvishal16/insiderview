@@ -1093,6 +1093,7 @@ export class BackendCommunicationClient {
       isMarketProfileActive: s.isMarketProfileActive,
       marketProfileSettings: s.marketProfileSettings,
       vdtProfileSettings: s.vdtProfileSettings,
+      liquidityRadarSettings: s.liquidityRadarSettings,
       volumeProfileSettings: s.volumeProfileSettings,
       frvpSettings: s.frvpSettings,
       svpSettings: s.svpSettings,

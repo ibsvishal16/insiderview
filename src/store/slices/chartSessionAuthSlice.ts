@@ -34,6 +34,7 @@ import {
   DEFAULT_VDP_SETTINGS,
   DEFAULT_MARKET_PROFILE_SETTINGS,
   DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS,
+  DEFAULT_LIQUIDITY_RADAR_SETTINGS,
 } from '../../types/market';
 import {
   buildIntraBarTicks,
@@ -92,6 +93,7 @@ import {
   sanitizeIndicatorTemplates,
   normalizeVolumeProfilePocColor,
   sanitizeVdtTripleProfileSettings,
+  sanitizeLiquidityRadarSettings,
   sanitizeVolumeBubbleSettings,
   sanitizeUserWorkspacePreferences,
   sanitizeWorkspaceLayout,
@@ -162,6 +164,11 @@ export type ChartSessionAuthSlice = Pick<
   | 'toggleVdtProfile'
   | 'openVdtProfileSettingsModal'
   | 'closeVdtProfileSettingsModal'
+  | 'updateLiquidityRadarSettings'
+  | 'resetLiquidityRadarSettings'
+  | 'toggleLiquidityRadar'
+  | 'openLiquidityRadarSettingsModal'
+  | 'closeLiquidityRadarSettingsModal'
   | 'updateFootprintSettings'
   | 'resetFootprintSettings'
   | 'toggleFootprintMode'
@@ -1457,6 +1464,30 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     })),
   openVdtProfileSettingsModal: () => set({ isVdtProfileSettingsOpen: true }),
   closeVdtProfileSettingsModal: () => set({ isVdtProfileSettingsOpen: false }),
+  updateLiquidityRadarSettings: (partial) =>
+    set((prev) => ({
+      liquidityRadarSettings: sanitizeLiquidityRadarSettings(
+        { ...prev.liquidityRadarSettings, ...partial },
+        prev.liquidityRadarSettings,
+      ),
+    })),
+  resetLiquidityRadarSettings: () =>
+    set((prev) => ({
+      liquidityRadarSettings: {
+        ...DEFAULT_LIQUIDITY_RADAR_SETTINGS,
+        enabled: prev.liquidityRadarSettings.enabled,
+      },
+    })),
+  toggleLiquidityRadar: () =>
+    set((prev) => ({
+      liquidityRadarSettings: {
+        ...prev.liquidityRadarSettings,
+        enabled: !prev.liquidityRadarSettings.enabled,
+        hidden: false,
+      },
+    })),
+  openLiquidityRadarSettingsModal: () => set({ isLiquidityRadarSettingsOpen: true }),
+  closeLiquidityRadarSettingsModal: () => set({ isLiquidityRadarSettingsOpen: false }),
   updateFootprintSettings: (partial) =>
     set((prev) => ({
       footprintSettings: sanitizeFootprintSettings(partial, prev.footprintSettings),
@@ -1977,6 +2008,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       vdpSettings: { ...prev.vdpSettings, enabled: false },
       isMarketProfileActive: false,
       vdtProfileSettings: { ...prev.vdtProfileSettings, enabled: false },
+      liquidityRadarSettings: { ...prev.liquidityRadarSettings, enabled: false },
       volumeBubbleSettings: { ...prev.volumeBubbleSettings, enabled: false },
       orderflowMarkersSettings: (() => {
         const nextOfm = {
@@ -2665,6 +2697,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
         vdtProfileSettings: sanitizeVdtTripleProfileSettings(profile.vdtProfileSettings),
         isVdtProfileSettingsOpen: false,
+        liquidityRadarSettings: sanitizeLiquidityRadarSettings(profile.liquidityRadarSettings),
+        isLiquidityRadarSettingsOpen: false,
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
@@ -2825,6 +2859,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
         vdtProfileSettings: sanitizeVdtTripleProfileSettings(profile.vdtProfileSettings),
         isVdtProfileSettingsOpen: false,
+        liquidityRadarSettings: sanitizeLiquidityRadarSettings(profile.liquidityRadarSettings),
+        isLiquidityRadarSettingsOpen: false,
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
@@ -2986,6 +3022,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
   vdtProfileSettings: { ...DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS },
   isVdtProfileSettingsOpen: false,
+  liquidityRadarSettings: { ...DEFAULT_LIQUIDITY_RADAR_SETTINGS },
+  isLiquidityRadarSettingsOpen: false,
   isFRVPSettingsModalOpen: false,
   frvpSettingsModalTarget: 'frvp',
   isDeltaProfileSettingsModalOpen: false,

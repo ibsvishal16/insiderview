@@ -79,6 +79,7 @@ import {
   DeltaProfileSettings,
   MarketProfileSettings,
   VdtTripleProfileSettings,
+  type LiquidityRadarSettings,
   type OrderflowMarkersSettings,
   type CompareOverlayConfig,
   type TelegramAlertConfig,
@@ -133,6 +134,7 @@ export interface UiSessionSnapshot {
   isMarketProfileActive?: boolean;
   marketProfileSettings?: MarketProfileSettings;
   vdtProfileSettings?: VdtTripleProfileSettings;
+  liquidityRadarSettings?: LiquidityRadarSettings;
   footprintSettings?: FootprintDisplaySettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
@@ -260,6 +262,13 @@ export interface AppState {
   toggleVdtProfile: () => void;
   openVdtProfileSettingsModal: () => void;
   closeVdtProfileSettingsModal: () => void;
+  liquidityRadarSettings: LiquidityRadarSettings;
+  isLiquidityRadarSettingsOpen: boolean;
+  updateLiquidityRadarSettings: (partial: Partial<LiquidityRadarSettings>) => void;
+  resetLiquidityRadarSettings: () => void;
+  toggleLiquidityRadar: () => void;
+  openLiquidityRadarSettingsModal: () => void;
+  closeLiquidityRadarSettingsModal: () => void;
   footprintSettings: FootprintDisplaySettings;
   volumeProfileSettings: VolumeProfileSettings;
   frvpSettings: VolumeProfileSettings;

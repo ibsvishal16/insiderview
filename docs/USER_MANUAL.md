@@ -51,6 +51,11 @@ Available in **Chart Overlay** (Desktop & Web) and **Overlays** (Mobile).
 
 ## 4. Footprint, Periodic Volume Profile, ATAS Orderflow Trio & V·D·T Triple Profile
 
+- **Liquidity Radar — Spoof-Aware Ghost-Shadow DOM & Whale Rails (`Indicators` / `Chart Overlays` → Liquidity Radar):**
+  - Keeps **95% of your candlestick chart completely clean** while exposing institutional spoofing and hidden absorption in real time:
+  - **Ghost-Shadow DOM (Right Edge):** Live resting Bid/Ask bars overlaid on translucent fading Ghost Shadows of recent peak walls (`30s–3m` window) plus stacking (`+`) / pulling (`-`) micro-ticks.
+  - **Whale-Only Laser Rails:** Only top P95 / `3×` median institutional walls render as thin glowing horizontal rails with wall age timers (`14m`).
+  - **Zero-False-Positive Spoof vs Fill Math:** Cross-checks sharp resting drops near price against real executed Time & Sales volume — walls pulled with `<20%` fill trigger fading Amber `⚡ PULLED` alerts, genuinely filled walls (`≥65%` executed) are ignored, and walls absorbing `>115%` of visible peak while reloading highlight as Cyan `❄ ICEBERG`.
 - **V·D·T Triple Profile (`v0.2.0-beta.59` — `Indicators` → V·D·T Triple Profile):**
   - Synchronizes **Volume × Delta × Time** profiles across configurable periods (`15m`, `1h`, `4h`, `1D`, `1W`, `1M`, `3M`) with automatic **Triple Confluence** scoring, Low-Volume Node (`LVN`) detection, Volume POC & Time POC markers, and live Footprint delta hydration.
 - **ATAS Institutional Orderflow Trio (`v0.2.0-beta.58`):**

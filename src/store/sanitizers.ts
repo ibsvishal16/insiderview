@@ -61,6 +61,10 @@ import {
   type VdtPeriodicPeriod,
   type VdtTripleProfileScopeMode,
   type VdtTripleProfileSettings,
+  DEFAULT_LIQUIDITY_RADAR_SETTINGS,
+  type LiquidityRadarGhostWindowSec,
+  type LiquidityRadarSensitivity,
+  type LiquidityRadarSettings,
 } from '../types/market';
 import {
   cloneDefaultFibLevels,
@@ -759,6 +763,52 @@ export function sanitizeVdtTripleProfileSettings(
   };
 }
 
+export function sanitizeLiquidityRadarSettings(
+  raw: unknown,
+  fallback: LiquidityRadarSettings = DEFAULT_LIQUIDITY_RADAR_SETTINGS,
+): LiquidityRadarSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...fallback };
+  }
+  const r = raw as Record<string, unknown>;
+  const sensitivity: LiquidityRadarSensitivity =
+    r.sensitivity === 'conservative' ||
+    r.sensitivity === 'balanced' ||
+    r.sensitivity === 'aggressive'
+      ? r.sensitivity
+      : fallback.sensitivity;
+  const ghostWindowSec: LiquidityRadarGhostWindowSec =
+    r.ghostWindowSec === 30 ||
+    r.ghostWindowSec === 60 ||
+    r.ghostWindowSec === 90 ||
+    r.ghostWindowSec === 180
+      ? r.ghostWindowSec
+      : fallback.ghostWindowSec;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    showGhostDom:
+      typeof r.showGhostDom === 'boolean' ? r.showGhostDom : fallback.showGhostDom,
+    showWhaleRails:
+      typeof r.showWhaleRails === 'boolean' ? r.showWhaleRails : fallback.showWhaleRails,
+    showSpoofAlerts:
+      typeof r.showSpoofAlerts === 'boolean' ? r.showSpoofAlerts : fallback.showSpoofAlerts,
+    showIcebergBadges:
+      typeof r.showIcebergBadges === 'boolean'
+        ? r.showIcebergBadges
+        : fallback.showIcebergBadges,
+    sensitivity,
+    ghostWindowSec,
+    domWidthPx: clampInt(r.domWidthPx, 52, 130, fallback.domWidthPx),
+    maxRailsPerSide: clampInt(r.maxRailsPerSide, 2, 10, fallback.maxRailsPerSide),
+  };
+}
+
 export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   theme: 'dark',
   watchlists: DEFAULT_WATCHLISTS,
@@ -798,6 +848,7 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
   vdtProfileSettings: { ...DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS },
+  liquidityRadarSettings: { ...DEFAULT_LIQUIDITY_RADAR_SETTINGS },
   chartVisibleLogicalRange: null,
   savedLogicalRanges: {},
   scannerPreferences: cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES),
@@ -818,6 +869,8 @@ export const ALLOWED_CHART_TYPES_SET = new Set<ChartType>([
 
 export const VALID_RIGHT_DOCK_TABS = new Set<RightDockTab>([
   'watchlist',
+  'orderbook',
+  'timesales',
   'alerts',
   'pulse',
   'calendar',
@@ -1872,6 +1925,7 @@ export function sanitizeUserWorkspacePreferences(
           }
         : { ...DEFAULT_MARKET_PROFILE_SETTINGS },
     vdtProfileSettings: sanitizeVdtTripleProfileSettings(raw.vdtProfileSettings),
+    liquidityRadarSettings: sanitizeLiquidityRadarSettings(raw.liquidityRadarSettings),
     chartTabs: Array.isArray(raw.chartTabs)
       ? (raw.chartTabs as unknown[])
           .filter(

@@ -343,7 +343,7 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     expect(st.drawings.map((d) => d.id)).toEqual(['d-trend-keep']);
   });
 
-  it('keeps Volume Bubbles, L2 Heatmap, Order Book (DOM), and Time & Sales completely removed from IndicatorsModal and RightMarketDock', () => {
+  it('keeps legacy L2 Heatmap removed from IndicatorsModal while exposing dedicated Order Book and Time & Sales right-dock tabs', () => {
     act(() => {
       useAppStore.setState({ isIndicatorsModalOpen: true });
     });
@@ -355,13 +355,23 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     indRender.unmount();
 
     act(() => {
-      useAppStore.getState().setRightDockTab('orderbook' as unknown as 'watchlist');
+      useAppStore.getState().setRightDockTab('unknown_legacy_tab' as unknown as 'watchlist');
     });
     expect(useAppStore.getState().rightDockTab).toBe('watchlist');
 
+    act(() => {
+      useAppStore.getState().setRightDockTab('orderbook');
+    });
+    expect(useAppStore.getState().rightDockTab).toBe('orderbook');
+
+    act(() => {
+      useAppStore.getState().setRightDockTab('timesales');
+    });
+    expect(useAppStore.getState().rightDockTab).toBe('timesales');
+
     const dockRender = render(<RightMarketDock />);
-    expect(screen.queryByTestId('right-dock-tab-orderbook')).toBeNull();
-    expect(screen.queryByTestId('right-dock-tab-timesales')).toBeNull();
+    expect(screen.getByTestId('right-dock-tab-orderbook')).toBeInTheDocument();
+    expect(screen.getByTestId('right-dock-tab-timesales')).toBeInTheDocument();
     expect(screen.getByTestId('right-dock-tab-watchlist')).toBeInTheDocument();
     expect(screen.getByTestId('right-dock-tab-alerts')).toBeInTheDocument();
     expect(screen.getByTestId('right-dock-tab-objects')).toBeInTheDocument();

@@ -890,6 +890,35 @@ export const DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS: VdtTripleProfileSettings = {
   dimLvnRows: true,
 };
 
+export type LiquidityRadarSensitivity = 'conservative' | 'balanced' | 'aggressive';
+export type LiquidityRadarGhostWindowSec = 30 | 60 | 90 | 180;
+
+export interface LiquidityRadarSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  showGhostDom: boolean;
+  showWhaleRails: boolean;
+  showSpoofAlerts: boolean;
+  showIcebergBadges: boolean;
+  sensitivity: LiquidityRadarSensitivity;
+  ghostWindowSec: LiquidityRadarGhostWindowSec;
+  domWidthPx: number;
+  maxRailsPerSide: number;
+}
+
+export const DEFAULT_LIQUIDITY_RADAR_SETTINGS: LiquidityRadarSettings = {
+  enabled: false,
+  hidden: false,
+  showGhostDom: true,
+  showWhaleRails: true,
+  showSpoofAlerts: true,
+  showIcebergBadges: true,
+  sensitivity: 'balanced',
+  ghostWindowSec: 90,
+  domWidthPx: 76,
+  maxRailsPerSide: 6,
+};
+
 export type DeltaProfileCalculationMode = 'real_volume' | 'intrabar_1m' | 'auto';
 export type DeltaProfileScopeMode = 'visible' | 'session' | 'periodic';
 export type DeltaProfileDisplayMode =
@@ -1557,6 +1586,8 @@ export interface IndicatorTemplate {
 export type AppThemeId = 'dark' | 'light' | 'midnight' | 'nebula';
 export type RightDockTab =
   | 'watchlist'
+  | 'orderbook'
+  | 'timesales'
   | 'alerts'
   | 'pulse'
   | 'calendar'
@@ -2101,6 +2132,7 @@ export interface UserWorkspacePreferences {
   isMarketProfileActive?: boolean;
   marketProfileSettings?: MarketProfileSettings;
   vdtProfileSettings?: VdtTripleProfileSettings;
+  liquidityRadarSettings?: LiquidityRadarSettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;

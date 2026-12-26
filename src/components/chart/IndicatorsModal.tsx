@@ -43,6 +43,7 @@ interface ScriptItem {
     | 'tpo'
     | 'vdt_profile'
     | 'frvdt'
+    | 'liquidity_radar'
     | 'avwap'
     | 'volume_bubbles'
     | 'hvn_profile'
@@ -68,6 +69,16 @@ const ALL_SCRIPTS: ScriptItem[] = [
       'Quantitative Delta Profile with Z-Score/MAD climax detection, 300% diagonal & stacked imbalances, passive absorption, Δ-VA 70%, entropy & centroids',
   },
   // VOLUME PROFILES (Volume & Market Profiles)
+  {
+    id: 'liquidity_radar',
+    name: 'Liquidity Radar (Spoof-Aware DOM & Whale Rails)',
+    category: 'profiles',
+    alsoInIndicators: true,
+    alsoInDeltaProfiles: true,
+    isAction: 'liquidity_radar',
+    description:
+      'Ultra-clean institutional liquidity radar: Right-edge Ghost-Shadow DOM, top Whale-Only Laser Rails with age timers, real Spoof Pull alerts (⚡ PULLED) cross-checked vs executed tape volume, and Iceberg absorption badges (❄ ICEBERG)',
+  },
   {
     id: 'vdt_triple_profile',
     name: 'V·D·T Triple Profile (Volume · Delta · Time)',
@@ -333,6 +344,9 @@ export const IndicatorsModal: React.FC = () => {
   const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
   const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
   const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
+  const liquidityRadarSettings = useAppStore((s) => s.liquidityRadarSettings);
+  const toggleLiquidityRadar = useAppStore((s) => s.toggleLiquidityRadar);
+  const openLiquidityRadarSettingsModal = useAppStore((s) => s.openLiquidityRadarSettingsModal);
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
@@ -641,6 +655,10 @@ export const IndicatorsModal: React.FC = () => {
       toggleVdtProfile();
       return;
     }
+    if (item.isAction === 'liquidity_radar') {
+      toggleLiquidityRadar();
+      return;
+    }
     if (item.isAction === 'hvn_profile') {
       updateOrderflowMarkersSettings({
         hvnProfileEnabled: !orderflowMarkersSettings.hvnProfileEnabled,
@@ -695,6 +713,14 @@ export const IndicatorsModal: React.FC = () => {
       }
       setIndicatorsModalOpen(false);
       openVdtProfileSettingsModal();
+      return;
+    }
+    if (item.isAction === 'liquidity_radar') {
+      if (!liquidityRadarSettings.enabled) {
+        toggleLiquidityRadar();
+      }
+      setIndicatorsModalOpen(false);
+      openLiquidityRadarSettingsModal();
       return;
     }
     if (item.isAction === 'frvdt') {
@@ -852,6 +878,9 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'vdt_profile') {
       return Boolean(vdtProfileSettings.enabled);
+    }
+    if (item.isAction === 'liquidity_radar') {
+      return Boolean(liquidityRadarSettings.enabled);
     }
     if (item.isAction === 'hvn_profile') {
       return Boolean(orderflowMarkersSettings.hvnProfileEnabled);
