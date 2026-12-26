@@ -84,7 +84,7 @@ jobs:
 
       - name: Setup Java 21 (for Android Java CodeQL)
         if: matrix.language == 'java-kotlin'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: "temurin"
           java-version: "21"
