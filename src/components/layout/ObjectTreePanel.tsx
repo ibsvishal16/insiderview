@@ -55,6 +55,10 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const marketProfileSettings = useAppStore((s) => s.marketProfileSettings);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
+  const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
+  const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
+  const updateVdtProfileSettings = useAppStore((s) => s.updateVdtProfileSettings);
+  const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
   const activePythonOverlays = useAppStore((s) => s.activePythonOverlays);
   const removeActivePythonOverlay = useAppStore((s) => s.removeActivePythonOverlay);
 
@@ -100,6 +104,8 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
       openFRVPSettingsModal(d.tool);
     } else if (d.tool === 'frdp' || d.tool === 'adp') {
       openDeltaProfileSettingsModal(d.tool, d.id);
+    } else if (d.tool === 'frvdt') {
+      useAppStore.getState().openVdtProfileSettingsModal();
     } else {
       setEditingDrawingId(d.id);
     }
@@ -256,6 +262,20 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
         onRemove: () => toggleMarketProfile(),
       });
     }
+    if (vdtProfileSettings.enabled) {
+      list.push({
+        id: 'overlay-vdt-profile',
+        name:
+          vdtProfileSettings.scope === 'periodic'
+            ? `V·D·T Triple Profile (${vdtProfileSettings.periodicPeriod ?? '1D'})`
+            : 'V·D·T Triple Profile (Vol · Delta · Time)',
+        color: '#22D3EE',
+        visible: !vdtProfileSettings.hidden,
+        onToggle: () => updateVdtProfileSettings({ hidden: !vdtProfileSettings.hidden }),
+        onSettings: () => openVdtProfileSettingsModal(),
+        onRemove: () => toggleVdtProfile(),
+      });
+    }
     for (const py of activePythonOverlays) {
       list.push({
         id: `overlay-py-${py.scriptId}`,
@@ -288,6 +308,10 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     pvpSettings.enabled,
     vdpSettings.enabled,
     marketProfileSettings.enabled,
+    vdtProfileSettings.enabled,
+    vdtProfileSettings.hidden,
+    vdtProfileSettings.scope,
+    vdtProfileSettings.periodicPeriod,
     activePythonOverlays,
     toggleVolumeBubbles,
     setVolumeBubbleSettingsModalOpen,
@@ -296,6 +320,10 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     toggleSVP,
     togglePVP,
     toggleVDP,
+    toggleMarketProfile,
+    toggleVdtProfile,
+    updateVdtProfileSettings,
+    openVdtProfileSettingsModal,
     toggleMarketProfile,
     openFRVPSettingsModal,
     openDeltaProfileSettingsModal,

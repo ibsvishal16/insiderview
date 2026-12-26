@@ -959,6 +959,7 @@ const AppContent: React.FC = () => {
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
         state.vdpSettings !== prev.vdpSettings ||
+        state.vdtProfileSettings !== prev.vdtProfileSettings ||
         state.chartTabs !== prev.chartTabs ||
         state.activeTabId !== prev.activeTabId ||
         state.multiChartLayout !== prev.multiChartLayout ||
@@ -1036,6 +1037,7 @@ const AppContent: React.FC = () => {
         state.adpSettings !== prev.adpSettings ||
         state.frdpSettings !== prev.frdpSettings ||
         state.vdpSettings !== prev.vdpSettings ||
+        state.vdtProfileSettings !== prev.vdtProfileSettings ||
         state.isPaperBottomPanelOpen !== prev.isPaperBottomPanelOpen ||
         state.bottomTradingMode !== prev.bottomTradingMode ||
         state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||

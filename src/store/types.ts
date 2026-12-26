@@ -77,6 +77,7 @@ import {
   type MultiChartLayoutMode,
   DeltaProfileSettings,
   MarketProfileSettings,
+  VdtTripleProfileSettings,
   type OrderflowMarkersSettings,
   type CompareOverlayConfig,
   type TelegramAlertConfig,
@@ -130,6 +131,7 @@ export interface UiSessionSnapshot {
   drawingsHidden?: boolean;
   isMarketProfileActive?: boolean;
   marketProfileSettings?: MarketProfileSettings;
+  vdtProfileSettings?: VdtTripleProfileSettings;
   footprintSettings?: FootprintDisplaySettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
@@ -250,6 +252,13 @@ export interface AppState {
   toggleMarketProfile: () => void;
   openMarketProfileSettingsModal: () => void;
   closeMarketProfileSettingsModal: () => void;
+  vdtProfileSettings: VdtTripleProfileSettings;
+  isVdtProfileSettingsOpen: boolean;
+  updateVdtProfileSettings: (partial: Partial<VdtTripleProfileSettings>) => void;
+  resetVdtProfileSettings: () => void;
+  toggleVdtProfile: () => void;
+  openVdtProfileSettingsModal: () => void;
+  closeVdtProfileSettingsModal: () => void;
   footprintSettings: FootprintDisplaySettings;
   volumeProfileSettings: VolumeProfileSettings;
   frvpSettings: VolumeProfileSettings;

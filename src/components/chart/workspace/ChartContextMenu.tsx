@@ -39,6 +39,7 @@ export interface ChartContextMenuAndModalsProps {
   setEditingDrawingId: AppState['setEditingDrawingId'];
   openFRVPSettingsModal: AppState['openFRVPSettingsModal'];
   openDeltaProfileSettingsModal: AppState['openDeltaProfileSettingsModal'];
+  openVdtProfileSettingsModal?: AppState['openVdtProfileSettingsModal'];
   removeDrawing: AppState['removeDrawing'];
   toggleDrawingsHidden: AppState['toggleDrawingsHidden'];
   clearDrawings: AppState['clearDrawings'];
@@ -52,6 +53,7 @@ export interface ChartContextMenuAndModalsProps {
   volumeBubbleSettings: InstitutionalVolumeBubbleSettings;
   vdpSettings: DeltaProfileSettings;
   isMarketProfileActive: boolean;
+  vdtProfileEnabled?: boolean;
   indicators: IndicatorConfig[];
   selectedIndicatorId: string | null;
   removeIndicator: AppState['removeIndicator'];
@@ -87,6 +89,7 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
   setEditingDrawingId,
   openFRVPSettingsModal,
   openDeltaProfileSettingsModal,
+  openVdtProfileSettingsModal,
   removeDrawing,
   toggleDrawingsHidden,
   clearDrawings,
@@ -100,6 +103,7 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
   volumeBubbleSettings,
   vdpSettings,
   isMarketProfileActive,
+  vdtProfileEnabled,
   indicators,
   selectedIndicatorId,
   removeIndicator,
@@ -259,6 +263,8 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
                   openDeltaProfileSettingsModal('adp', hitId);
                 } else if (hitObj?.tool === 'frdp') {
                   openDeltaProfileSettingsModal('frdp', hitId);
+                } else if (hitObj?.tool === 'frvdt') {
+                  openVdtProfileSettingsModal?.();
                 } else {
                   setEditingDrawingId(hitId);
                 }
@@ -323,6 +329,16 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
               volumeBubbleSettings.enabled ||
               vdpSettings.enabled ||
               isMarketProfileActive ||
+              Boolean(vdtProfileEnabled) ||
+              visibleDrawings.some(
+                (d) =>
+                  d.tool === 'avwap' ||
+                  d.tool === 'frvp' ||
+                  d.tool === 'avp' ||
+                  d.tool === 'frdp' ||
+                  d.tool === 'adp' ||
+                  d.tool === 'frvdt',
+              ) ||
               Boolean(chartSettings.showOiLevels) ||
               Boolean(chartSettings.showGexLevels) ||
               Boolean(chartSettings.showVolume) ||

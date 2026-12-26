@@ -315,6 +315,7 @@ export const INTERACTIVE_DRAWING_TOOLS = new Set<DrawingToolId>([
   'avwap',
   'adp',
   'frdp',
+  'frvdt',
 ]);
 
 export function formatFriendlyFeedMessage(raw?: string | null): string {

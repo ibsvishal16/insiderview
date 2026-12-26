@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { X, RotateCcw, CalendarClock, RefreshCw } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import {
   abbreviateEconomicEventTitle,
   buildOfficialMacroSchedule,
@@ -38,6 +39,7 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const mountedRef = useRef(true);
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -179,6 +181,8 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
       }}
     >
       <div
+        ref={cardRef}
+        data-testid="economic-news-settings-card"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '450px',
@@ -196,16 +200,20 @@ export const EconomicNewsSettingsModal: React.FC<EconomicNewsSettingsModalProps>
           overflow: 'hidden',
           fontSize: '12px',
           fontFamily: 'var(--font-ui)',
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="economic-news-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 16px',
             borderBottom: `1px solid ${borderCol}`,
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13px' }}>

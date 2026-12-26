@@ -67,6 +67,7 @@ import {
   DEFAULT_USER_WORKSPACE_PREFERENCES,
   normalizeVolumeProfilePocColor,
   sanitizeIndicatorTemplates,
+  sanitizeVdtTripleProfileSettings,
   sanitizeVolumeBubbleSettings,
   sanitizeWorkspaceLayout,
 } from './sanitizers';
@@ -112,6 +113,7 @@ export {
   sanitizeChartTemplates,
   sanitizeIndicatorTemplates,
   normalizeVolumeProfilePocColor,
+  sanitizeVdtTripleProfileSettings,
   sanitizeVolumeBubbleSettings,
   sanitizeUserWorkspacePreferences,
   sanitizeWorkspaceLayout,
@@ -250,6 +252,8 @@ export const useAppStore = create<AppState>((set, get) => {
     ...(initialUiSnapshot?.marketProfileSettings ?? {}),
   },
   isMarketProfileSettingsOpen: false,
+  vdtProfileSettings: sanitizeVdtTripleProfileSettings(initialUiSnapshot?.vdtProfileSettings),
+  isVdtProfileSettingsOpen: false,
   footprintSettings: sanitizeFootprintSettings(
     (initialUiSnapshot?.footprintSettings ?? null) as Partial<Record<keyof FootprintDisplaySettings, unknown>>,
     DEFAULT_FOOTPRINT_SETTINGS,

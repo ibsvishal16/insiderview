@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { GitCompareArrows, Search, X } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useAppStore } from '../../store/useAppStore';
 
 const QUICK_BENCHMARKS = [
@@ -25,6 +26,7 @@ export const CompareSymbolModal: React.FC = () => {
   const isLight = appTheme === 'light';
 
   const [query, setQuery] = useState('');
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   const activeProvider = useMemo(() => {
     const active = instruments.find(
@@ -93,6 +95,7 @@ export const CompareSymbolModal: React.FC = () => {
       }}
     >
       <div
+        ref={cardRef}
         data-testid="compare-symbol-modal"
         style={{
           width: 480,
@@ -108,10 +111,13 @@ export const CompareSymbolModal: React.FC = () => {
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="compare-symbol-modal-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -119,6 +125,7 @@ export const CompareSymbolModal: React.FC = () => {
             padding: '14px 18px',
             borderBottom: `1px solid ${borderCol}`,
             background: isLight ? '#F8FAFC' : undefined,
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

@@ -855,6 +855,41 @@ export const DEFAULT_MARKET_PROFILE_SETTINGS: MarketProfileSettings = {
   placement: 'left',
 };
 
+export type VdtTripleProfileScopeMode = 'visible' | 'session' | 'periodic' | 'last_n';
+export type VdtPeriodicPeriod = '15m' | '1h' | '4h' | '1D' | '1W' | '1M' | '3M';
+
+export interface VdtTripleProfileSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  scope: VdtTripleProfileScopeMode;
+  periodicPeriod: VdtPeriodicPeriod;
+  lookbackBars: number;
+  rowCount: number;
+  widthPercent: number;
+  confluenceThreshold: number;
+  showTopHud: boolean;
+  showConfluenceZones: boolean;
+  showTimeBracket: boolean;
+  showVwapLine: boolean;
+  dimLvnRows: boolean;
+}
+
+export const DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS: VdtTripleProfileSettings = {
+  enabled: false,
+  hidden: false,
+  scope: 'visible',
+  periodicPeriod: '1D',
+  lookbackBars: 200,
+  rowCount: 44,
+  widthPercent: 24,
+  confluenceThreshold: 0.58,
+  showTopHud: true,
+  showConfluenceZones: true,
+  showTimeBracket: true,
+  showVwapLine: true,
+  dimLvnRows: true,
+};
+
 export type DeltaProfileCalculationMode = 'real_volume' | 'intrabar_1m' | 'auto';
 export type DeltaProfileScopeMode = 'visible' | 'session' | 'periodic';
 export type DeltaProfileDisplayMode =
@@ -1477,6 +1512,7 @@ export interface IndicatorTemplateOverlaySnapshot {
   pvpEnabled: boolean;
   vdpEnabled: boolean;
   marketProfileEnabled: boolean;
+  vdtProfileEnabled?: boolean;
   volumeBubblesEnabled: boolean;
   htfCandlesEnabled: boolean;
   economicNewsEnabled: boolean;
@@ -2023,6 +2059,7 @@ export interface UserWorkspacePreferences {
   footprintSettings?: FootprintDisplaySettings;
   isMarketProfileActive?: boolean;
   marketProfileSettings?: MarketProfileSettings;
+  vdtProfileSettings?: VdtTripleProfileSettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;

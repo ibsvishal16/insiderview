@@ -36,6 +36,7 @@ import {
   resolveEffectiveHtfTimeframes,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
+import { matchesInstrumentDrawing } from '../../services/cloudSyncClient';
 import {
   WATCHLIST_COLLAPSED_WIDTH,
   WATCHLIST_MAX_WIDTH,
@@ -417,6 +418,20 @@ export const RightMarketDock: React.FC = () => {
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
+  const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
+  const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
+  const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
+  const drawings = useAppStore((s) => s.drawings);
+  const hasActiveFrvdt = useMemo(() => {
+    if (activeDrawingTool === 'frvdt') return true;
+    const instKey = selectedInstrumentId || `SYM:${selectedSymbol}`;
+    return drawings.some(
+      (d) =>
+        d.tool === 'frvdt' &&
+        d.visible !== false &&
+        matchesInstrumentDrawing(d.instrumentId, instKey, selectedSymbol),
+    );
+  }, [activeDrawingTool, drawings, selectedInstrumentId, selectedSymbol]);
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
   const chartSettings = useAppStore((s) => s.chartSettings);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
@@ -2300,6 +2315,8 @@ export const RightMarketDock: React.FC = () => {
                               svpSettings.enabled,
                               pvpSettings.enabled,
                               isMarketProfileActive,
+                              vdtProfileSettings.enabled,
+                              hasActiveFrvdt,
                             ].filter(Boolean).length}
                             onHoverEnter={handleFlyoutHoverEnter}
                             onHoverLeave={scheduleFlyoutClose}
@@ -2855,6 +2872,107 @@ export const RightMarketDock: React.FC = () => {
                                 <Settings size={14} />
                               </button>
                             </div>
+
+                          {/* V·D·T Triple Profile (VOLUME · DELTA · TIME) Toggle */}
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${vdtProfileSettings.enabled ? 'active' : ''}`}
+                              data-testid="layer-toggle-vdt-profile"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                toggleVdtProfile();
+                                void backendClient.saveUserWorkspaceProfile();
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: vdtProfileSettings.enabled
+                                      ? 'linear-gradient(135deg, #22D3EE, #34D399, #A78BFA)'
+                                      : '#505664',
+                                    boxShadow: vdtProfileSettings.enabled
+                                      ? '0 0 6px rgba(34, 211, 238, 0.7)'
+                                      : 'none',
+                                  }}
+                                />
+                                <span>V·D·T Profile (Vol · Delta · Time)</span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-vdt-profile-settings-btn"
+                              title="V·D·T Triple Profile Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!vdtProfileSettings.enabled) toggleVdtProfile();
+                                openVdtProfileSettingsModal();
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
+
+                          {/* Fixed Range V·D·T Profile (Drag on Chart) */}
+                          <div style={{ display: 'flex', alignItems: 'center', width: '100%' }}>
+                            <button
+                              type="button"
+                              className={`menu-option-row layer-master-toggle ${hasActiveFrvdt ? 'active' : ''}`}
+                              data-testid="layer-toggle-frvdt"
+                              style={{ flex: 1 }}
+                              onClick={() => {
+                                setActiveDrawingTool('frvdt');
+                                setLayersOpen(false);
+                              }}
+                            >
+                              <div className="layer-row-label">
+                                <span
+                                  className="layer-color-dot"
+                                  style={{
+                                    background: hasActiveFrvdt
+                                      ? 'linear-gradient(135deg, #22D3EE, #34D399, #A78BFA)'
+                                      : '#505664',
+                                    boxShadow: hasActiveFrvdt
+                                      ? '0 0 6px rgba(34, 211, 238, 0.7)'
+                                      : 'none',
+                                  }}
+                                />
+                                <span>Fixed Range V·D·T (Drag)</span>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              className="layer-settings-icon-btn"
+                              data-testid="layer-frvdt-settings-btn"
+                              title="V·D·T Profile Settings"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openVdtProfileSettingsModal();
+                              }}
+                              style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#848E9C',
+                                cursor: 'pointer',
+                                padding: 6,
+                                display: 'flex',
+                                alignItems: 'center',
+                              }}
+                            >
+                              <Settings size={14} />
+                            </button>
+                          </div>
                           </div>
                               )}
 

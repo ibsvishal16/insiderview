@@ -36,6 +36,7 @@ function hexToRgba(hex: string, alpha: number): string {
 
 export interface OrderflowMarkersCanvasHandle {
   requestDraw: () => void;
+  hitTestPoint: (plotX: number, plotY: number) => boolean;
 }
 
 export interface OrderflowMarkersCanvasOverlayProps {
@@ -116,6 +117,12 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     key: '',
     result: { hvnZones: [], imbalanceLevels: [], absorptionCircles: [] },
   });
+  const hitBoxesRef = useRef<
+    Array<
+      | { kind: 'rect'; x1: number; y1: number; x2: number; y2: number }
+      | { kind: 'circle'; cx: number; cy: number; r: number }
+    >
+  >([]);
 
   const anyAtasTrioActive = Boolean(
     settings.hvnProfileEnabled || settings.imbalanceLevelsEnabled || settings.heavyAbsorptionEnabled,
@@ -155,7 +162,15 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    if (!anyVisible || candles.length === 0) return;
+    const nextHitBoxes: Array<
+      | { kind: 'rect'; x1: number; y1: number; x2: number; y2: number }
+      | { kind: 'circle'; cx: number; cy: number; r: number }
+    > = [];
+
+    if (!anyVisible || candles.length === 0) {
+      hitBoxesRef.current = [];
+      return;
+    }
 
     const isLight = appTheme === 'light';
     const maxIdx = candles.length - 1;
@@ -307,6 +322,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
           if (yTop + barH < -10 || yTop > h + 10) continue;
 
           const barW = x2 - x1;
+          nextHitBoxes.push({ kind: 'rect', x1, y1: yTop - 3, x2, y2: yTop + barH + 3 });
           const isBuy = z.dominantSide === 'BUY';
           const domFrac = Math.max(0.5, Math.min(1, z.dominantPct / 100));
           const splitStartX = x1 + barW * domFrac;
@@ -388,6 +404,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
 
           const isBuy = lv.side === 'BUY';
           const ribbonH = lv.mitigated ? 3 : 5;
+          nextHitBoxes.push({ kind: 'rect', x1, y1: y - 7, x2, y2: y + 7 });
 
           // Subtle translucent ribbon + crisp glowing ray core
           ctx.fillStyle = isBuy ? (lv.mitigated ? imbBuyRibMit : imbBuyRibAct) : (lv.mitigated ? imbSellRibMit : imbSellRibAct);
@@ -467,6 +484,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
           ctx.font = `800 ${baseRadius >= 15 ? 9.5 : 8.5}px ui-monospace, "JetBrains Mono", Consolas, monospace`;
           const textW = ctx.measureText(ab.label).width;
           const radius = Math.min(24, Math.max(baseRadius, Math.ceil(textW * 0.5 + 4)));
+          nextHitBoxes.push({ kind: 'circle', cx: x, cy: y, r: radius + 5 });
 
           // Outer glow halo (stronger double ring when confluent with an active HVN or Imbalance zone!)
           ctx.fillStyle = isBuyAbs ? (ab.onZoneConfluence ? buyHaloConf : buyHaloBase) : (ab.onZoneConfluence ? sellHaloConf : sellHaloBase);
@@ -551,11 +569,19 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
           ctx.stroke();
           ctx.fillStyle = color;
           ctx.fillText(label, x, pillY + 0.5);
+          nextHitBoxes.push({
+            kind: 'rect',
+            x1: x - bw * 0.5 - 3,
+            y1: pillY - 9,
+            x2: x + bw * 0.5 + 3,
+            y2: pillY + 9,
+          });
         }
         ctx.restore();
       }
     }
 
+    hitBoxesRef.current = nextHitBoxes;
     ctx.restore(); // End plot rect clip
   }, [
     anyAtasTrioVisible,
@@ -585,7 +611,26 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     }
   }, [draw, instrument?.id]);
 
-  useImperativeHandle(ref, () => ({ requestDraw }), [requestDraw]);
+  const hitTestPoint = useCallback(
+    (plotX: number, plotY: number): boolean => {
+      if (!anyVisible) return false;
+      const boxes = hitBoxesRef.current;
+      for (let i = boxes.length - 1; i >= 0; i -= 1) {
+        const b = boxes[i];
+        if (b.kind === 'circle') {
+          const dx = plotX - b.cx;
+          const dy = plotY - b.cy;
+          if (dx * dx + dy * dy <= b.r * b.r) return true;
+        } else if (plotX >= b.x1 && plotX <= b.x2 && plotY >= b.y1 && plotY <= b.y2) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [anyVisible],
+  );
+
+  useImperativeHandle(ref, () => ({ requestDraw, hitTestPoint }), [requestDraw, hitTestPoint]);
 
   useEffect(() => {
     requestDraw();

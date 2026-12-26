@@ -9,6 +9,160 @@ import type { DrawingRenderInput, DrawingRenderContext, DrawingRenderFrame } fro
 import { renderBasicDrawing } from './renderBasicDrawings';
 import { renderVolumeProfileDrawing } from './renderVolumeProfileDrawings';
 import { renderDeltaProfileDrawing } from './renderDeltaProfileDrawings';
+import { computeRangePriceBounds } from './chartWorkspaceHelpers';
+
+function renderFixedRangeVdtDrawing(
+  drawing: DrawingRenderInput,
+  isDraft: boolean,
+  ctx: DrawingRenderContext,
+  frame: DrawingRenderFrame,
+): React.ReactNode {
+  const { controller, w, h, p0, isSelected, showHandles, selectHandlers, renderHandle, groupCursor } = frame;
+  const { drawingsLocked, appTheme, candles } = ctx;
+  const pt0 = drawing.points[0];
+  const pt1 = drawing.points[1];
+  if (!pt0 || !pt1) return null;
+
+  const x0Raw = controller.timeToCoordinate(pt0.timeSec);
+  const x1Raw = controller.timeToCoordinate(pt1.timeSec);
+  const y1Raw = controller.priceToCoordinate(pt1.price);
+
+  const isDark = appTheme !== 'light';
+  const accentColor = '#22D3EE';
+  const guideColor = isDark ? 'rgba(103, 232, 249, 0.72)' : 'rgba(2, 132, 199, 0.72)';
+
+  const formatAxisDate = (sec: number) => {
+    const d = new Date(sec * 1000);
+    const day = String(d.getUTCDate()).padStart(2, '0');
+    const month = d.toLocaleDateString('en-US', { month: 'short' });
+    const yr = String(d.getUTCFullYear()).slice(-2);
+    return `${day} ${month} '${yr}`;
+  };
+
+  if (isDraft) {
+    if (x1Raw === null || !Number.isFinite(x1Raw)) return null;
+    const p1 = { x: x1Raw, y: y1Raw !== null && Number.isFinite(y1Raw) ? y1Raw : p0.y };
+    return (
+      <g key={drawing.id} data-testid={`frvdt-draft-${drawing.id}`} style={{ pointerEvents: 'none' }}>
+        <rect
+          x={Math.min(p0.x, p1.x)}
+          y={h - 22}
+          width={Math.max(2, Math.abs(p1.x - p0.x))}
+          height={20}
+          fill={accentColor}
+          fillOpacity={0.22}
+        />
+        <line x1={p0.x} y1={0} x2={p0.x} y2={h} stroke={guideColor} strokeWidth={1.2} strokeDasharray="3 3" />
+        <line x1={p1.x} y1={0} x2={p1.x} y2={h} stroke={guideColor} strokeWidth={1.2} strokeDasharray="3 3" />
+        <line
+          x1={p0.x}
+          y1={p0.y}
+          x2={p1.x}
+          y2={p1.y}
+          stroke={accentColor}
+          strokeWidth={1.2}
+          data-testid="frvdt-draft-line"
+        />
+        <rect x={p0.x - 42} y={h - 22} width={84} height={20} rx={3} fill="#0891B2" />
+        <text
+          x={p0.x}
+          y={h - 11}
+          fill="#FFFFFF"
+          textAnchor="middle"
+          dominantBaseline="central"
+          fontSize={10}
+          fontWeight={600}
+        >
+          {formatAxisDate(pt0.timeSec)}
+        </text>
+        <rect x={p1.x - 42} y={h - 22} width={84} height={20} rx={3} fill="#0E7490" />
+        <text
+          x={p1.x}
+          y={h - 11}
+          fill="#FFFFFF"
+          textAnchor="middle"
+          dominantBaseline="central"
+          fontSize={10}
+          fontWeight={600}
+        >
+          {formatAxisDate(pt1.timeSec)}
+        </text>
+      </g>
+    );
+  }
+
+  const minT = Math.min(pt0.timeSec, pt1.timeSec);
+  const maxT = Math.max(pt0.timeSec, pt1.timeSec);
+  const pt0IsLeft = pt0.timeSec <= pt1.timeSec;
+  const leftRaw = pt0IsLeft ? x0Raw : x1Raw;
+  const rightRaw = pt0IsLeft ? x1Raw : x0Raw;
+  if (
+    (leftRaw === null || !Number.isFinite(leftRaw)) &&
+    (rightRaw === null || !Number.isFinite(rightRaw))
+  ) {
+    return null;
+  }
+  const resolvedLeftX = leftRaw !== null && Number.isFinite(leftRaw) ? leftRaw : 0;
+  const resolvedRightX = rightRaw !== null && Number.isFinite(rightRaw) ? rightRaw : w;
+  const minX = Math.min(resolvedLeftX, resolvedRightX);
+  const maxX = Math.max(resolvedLeftX, resolvedRightX);
+  if (maxX < 0 || minX > w) return null;
+
+  const { pHigh, pLow } = computeRangePriceBounds(
+    candles,
+    minT,
+    maxT,
+    Math.max(pt0.price, pt1.price),
+    Math.min(pt0.price, pt1.price),
+  );
+
+  const yHighRaw = controller.priceToCoordinate(pHigh);
+  const yLowRaw = controller.priceToCoordinate(pLow);
+  const minY = Math.min(yHighRaw ?? p0.y, yLowRaw ?? (y1Raw ?? p0.y)) - 4;
+  const maxY = Math.max(yHighRaw ?? p0.y, yLowRaw ?? (y1Raw ?? p0.y)) + 4;
+  const rectW = Math.max(12, maxX - minX);
+  const rectH = Math.max(16, maxY - minY);
+  const midY = (minY + maxY) * 0.5;
+
+  const leftIdx = pt0IsLeft ? 0 : 1;
+  const rightIdx = pt0IsLeft ? 1 : 0;
+
+  return (
+    <g
+      key={drawing.id}
+      data-testid={`drawing-shape-${drawing.id}`}
+      data-selected={isSelected ? 'true' : 'false'}
+      {...selectHandlers}
+      style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
+    >
+      <rect
+        data-testid={`frvdt-hit-area-${drawing.id}`}
+        x={minX}
+        y={minY}
+        width={rectW}
+        height={rectH}
+        fill="rgba(0, 0, 0, 0.001)"
+        style={{ pointerEvents: drawingsLocked ? 'none' : 'all', cursor: groupCursor }}
+      />
+      <rect
+        data-testid={`frvdt-box-${drawing.id}`}
+        x={minX}
+        y={minY}
+        width={rectW}
+        height={rectH}
+        rx={3}
+        fill="none"
+        stroke={accentColor}
+        strokeWidth={isSelected ? 1.6 : 1}
+        strokeOpacity={isSelected ? 0.85 : 0.36}
+        strokeDasharray={isSelected ? undefined : '4 3'}
+        style={{ pointerEvents: 'none' }}
+      />
+      {showHandles && renderHandle({ x: minX, y: midY }, leftIdx)}
+      {showHandles && renderHandle({ x: maxX, y: midY }, rightIdx)}
+    </g>
+  );
+}
 
 export function renderDrawingElement(
   drawing: DrawingRenderInput,
@@ -30,8 +184,10 @@ export function renderDrawingElement(
     magnetEnabled,
     resolveCanvasPoint,
     openChartContextMenu,
+    openCreateAlertModal: _openCreateAlertModal,
     openFRVPSettingsModal,
     openDeltaProfileSettingsModal,
+    openVdtProfileSettingsModal,
     setSelectedDrawingId,
     setEditingDrawingId,
     setHoveredDrawingId,
@@ -142,6 +298,7 @@ export function renderDrawingElement(
                 (!magnetEnabled &&
                   drawing.tool !== 'frvp' &&
                   drawing.tool !== 'frdp' &&
+                  drawing.tool !== 'frvdt' &&
                   drawing.tool !== 'avp' &&
                   drawing.tool !== 'adp' &&
                   drawing.tool !== 'avwap' &&
@@ -173,6 +330,8 @@ export function renderDrawingElement(
               openDeltaProfileSettingsModal('adp', drawing.id);
             } else if (drawing.tool === 'frdp') {
               openDeltaProfileSettingsModal('frdp', drawing.id);
+            } else if (drawing.tool === 'frvdt') {
+              openVdtProfileSettingsModal();
             } else {
               setEditingDrawingId(drawing.id);
             }
@@ -245,6 +404,9 @@ export function renderDrawingElement(
   }
   if (drawing.tool === 'adp' || drawing.tool === 'frdp') {
     return renderDeltaProfileDrawing(drawing, isDraft, ctx, frame);
+  }
+  if (drawing.tool === 'frvdt') {
+    return renderFixedRangeVdtDrawing(drawing, isDraft, ctx, frame);
   }
   return renderBasicDrawing(drawing, isDraft, ctx, frame);
 }

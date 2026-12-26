@@ -1,5 +1,6 @@
 import React from 'react';
 import { X, RotateCcw, CandlestickChart } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import {
   HTF_CANDLE_TIMEFRAMES,
   formatHtfTimeframeLabel,
@@ -25,6 +26,7 @@ export const HtfCandlesSettingsModal: React.FC<HtfCandlesSettingsModalProps> = (
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   if (!isOpen) return null;
 
@@ -110,6 +112,8 @@ export const HtfCandlesSettingsModal: React.FC<HtfCandlesSettingsModalProps> = (
       }}
     >
       <div
+        ref={cardRef}
+        data-testid="htf-candles-settings-card"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '430px',
@@ -124,16 +128,20 @@ export const HtfCandlesSettingsModal: React.FC<HtfCandlesSettingsModalProps> = (
           overflow: 'hidden',
           fontSize: '12px',
           fontFamily: 'var(--font-ui)',
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="htf-candles-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 16px',
             borderBottom: `1px solid ${borderCol}`,
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13px' }}>

@@ -13,5 +13,50 @@
         "**/android/**"
     ],
     "gradle.autoDetect": "off",
-    "gradle.nestedProjects": false
+    "gradle.nestedProjects": false,
+    "files.watcherExclude": {
+        "**/.git/objects/**": true,
+        "**/.git/subtree-cache/**": true,
+        "**/node_modules/**": true,
+        "**/cloudflare/worker/node_modules/**": true,
+        "**/cloudflare/worker/.wrangler/**": true,
+        "**/release/**": true,
+        "**/data/**": true,
+        "**/logs/**": true,
+        "**/dist/**": true,
+        "**/dist-electron/**": true,
+        "**/dist-mobile/**": true,
+        "**/android/**": true,
+        "**/*.duckdb*": true,
+        "**/*.parquet": true
+    },
+    "search.exclude": {
+        "**/node_modules": true,
+        "**/cloudflare/worker/node_modules": true,
+        "**/cloudflare/worker/.wrangler": true,
+        "**/release": true,
+        "**/data": true,
+        "**/logs": true,
+        "**/dist": true,
+        "**/dist-electron": true,
+        "**/dist-mobile": true,
+        "**/android": true,
+        "**/package-lock.json": true
+    },
+    "typescript.tsserver.watchOptions": {
+        "watchFile": "useFsEvents",
+        "watchDirectory": "useFsEvents",
+        "fallbackPolling": "dynamicPriority",
+        "excludeDirectories": [
+            "**/node_modules",
+            "cloudflare/worker/node_modules",
+            "release",
+            "data",
+            "logs",
+            "dist",
+            "dist-electron",
+            "dist-mobile",
+            "android"
+        ]
+    }
 }

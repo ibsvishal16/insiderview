@@ -66,6 +66,7 @@ import { matchHotkeyAction } from '../../utils/hotkeyManager';
 import { DrawingQuickToolbar } from './DrawingQuickToolbar';
 import { FavoriteDrawingFloatingBar } from './FavoriteDrawingFloatingBar';
 import type { MarketProfileCanvasHandle } from './MarketProfileCanvasOverlay';
+import type { VdtTripleProfileCanvasHandle } from './VdtTripleProfileCanvasOverlay';
 import type { FootprintCanvasHandle } from './FootprintCanvasOverlay';
 import {
   CandleCloseCountdownBadge,
@@ -170,6 +171,12 @@ const MarketProfileSettingsModal = React.lazy(() =>
 );
 const MarketProfileCanvasOverlay = React.lazy(() =>
   import('./MarketProfileCanvasOverlay').then((m) => ({ default: m.MarketProfileCanvasOverlay })),
+);
+const VdtTripleProfileSettingsModal = React.lazy(() =>
+  import('./VdtTripleProfileSettingsModal').then((m) => ({ default: m.VdtTripleProfileSettingsModal })),
+);
+const VdtTripleProfileCanvasOverlay = React.lazy(() =>
+  import('./VdtTripleProfileCanvasOverlay').then((m) => ({ default: m.VdtTripleProfileCanvasOverlay })),
 );
 const VolumeProfileCanvasOverlay = React.lazy(() =>
   import('./VolumeProfileCanvasOverlay').then((m) => ({ default: m.VolumeProfileCanvasOverlay })),
@@ -330,6 +337,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const periodicProfileOverlayRef = useRef<MultiSessionVolumeProfileHandle | null>(null);
   const volumeBubbleOverlayRef = useRef<InstitutionalVolumeBubbleHandle | null>(null);
   const marketProfileOverlayRef = useRef<MarketProfileCanvasHandle | null>(null);
+  const vdtProfileOverlayRef = useRef<VdtTripleProfileCanvasHandle | null>(null);
   const avpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const frvpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const adpProfileCacheRef = useRef<Map<string, { key: string; result: DeltaProfileResult; pHigh: number; pLow: number }>>(new Map());
@@ -432,6 +440,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const updateMarketProfileSettings = useAppStore((s) => s.updateMarketProfileSettings);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
+  const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
+  const isVdtProfileSettingsOpen = useAppStore((s) => s.isVdtProfileSettingsOpen);
+  const updateVdtProfileSettings = useAppStore((s) => s.updateVdtProfileSettings);
+  const resetVdtProfileSettings = useAppStore((s) => s.resetVdtProfileSettings);
+  const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
+  const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
+  const closeVdtProfileSettingsModal = useAppStore((s) => s.closeVdtProfileSettingsModal);
   const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
 
@@ -1077,6 +1092,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       periodicProfileOverlayRef.current?.requestDraw();
       volumeBubbleOverlayRef.current?.requestDraw();
       marketProfileOverlayRef.current?.requestDraw();
+      vdtProfileOverlayRef.current?.requestDraw();
       svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
     };
@@ -1098,6 +1114,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       periodicProfileOverlayRef.current?.requestDraw();
       volumeBubbleOverlayRef.current?.requestDraw();
         marketProfileOverlayRef.current?.requestDraw();
+      vdtProfileOverlayRef.current?.requestDraw();
         svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
         tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       }
@@ -1234,7 +1251,11 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         e.defaultPrevented ||
         state.isSettingsModalOpen ||
         state.isFRVPSettingsModalOpen ||
+        state.isDeltaProfileSettingsModalOpen ||
         state.isVolumeBubbleSettingsModalOpen ||
+        state.isOrderflowMarkersSettingsModalOpen ||
+        state.isMarketProfileSettingsOpen ||
+        state.isVdtProfileSettingsOpen ||
         Boolean(state.editingDrawingId)
       ) {
         return;
@@ -1263,6 +1284,27 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           const targetPane = controller.getPaneIndexAtY?.(relY) ?? 0;
           controller.resetPriceScale(targetPane);
           return;
+        }
+        // Double-click inside an oscillator sub-pane (RSI, MACD, CVD, ATR, Stoch, etc.) opens its settings
+        const timeAxisReserve = state.chartSettings.timeScaleVisible !== false ? 28 : 0;
+        if (
+          relX >= bounds.left &&
+          relX <= bounds.left + bounds.width &&
+          relY > bounds.top + bounds.height &&
+          relY <= hostRect.height - timeAxisReserve &&
+          typeof controller.getOscillatorPaneOwnerAtY === 'function'
+        ) {
+          const paneOwnerId = controller.getOscillatorPaneOwnerAtY(relY);
+          if (paneOwnerId) {
+            const matchedInd = state.indicators.find((ind) => ind.id === paneOwnerId);
+            if (matchedInd) {
+              state.setSelectedIndicatorId(matchedInd.id);
+              state.setSelectedDrawingId(null);
+              state.setSelectedVolumeProfileId(null);
+              state.openIndicatorSettingsModal(matchedInd.id);
+              return;
+            }
+          }
         }
         const isOverTimeScale =
           relY > bounds.top + bounds.height &&
@@ -1293,6 +1335,33 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         volumeBubbleOverlayRef.current?.hitTestBubble(plotX, plotY)
       ) {
         state.setVolumeBubbleSettingsModalOpen(true);
+        return;
+      }
+
+      // Check V·D·T Triple Profile (Visible / Session / Periodic / Last N) double-click hit test
+      if (
+        state.vdtProfileSettings?.enabled &&
+        !state.vdtProfileSettings.hidden &&
+        vdtProfileOverlayRef.current?.hitTestPoint(plotX, plotY)
+      ) {
+        state.openVdtProfileSettingsModal();
+        return;
+      }
+
+      // Check ATAS Orderflow Trio (HVN Profile · Imbalance Levels · Heavy Absorption) & Divergence double-click hit test
+      if (orderflowMarkersOverlayRef.current?.hitTestPoint(plotX, plotY)) {
+        state.setOrderflowMarkersSettingsModalOpen(true);
+        return;
+      }
+
+      // Check Market Profile (TPO) double-click hit test
+      if (
+        state.isMarketProfileActive &&
+        state.marketProfileSettings?.enabled &&
+        !state.marketProfileSettings.hidden &&
+        marketProfileOverlayRef.current?.hitTestPoint(plotX, plotY)
+      ) {
+        state.openMarketProfileSettingsModal();
         return;
       }
 
@@ -1353,9 +1422,24 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           }
         }
       }
-      // Anchored Volume Profile & Anchored Delta Profile double-click hit-test (works even when drawingsLocked)
+      // Anchored Volume Profile, Anchored Delta Profile & Fixed Range V·D·T double-click hit-test (works even when drawingsLocked)
       for (let di = state.drawings.length - 1; di >= 0; di--) {
         const d = state.drawings[di];
+        if (d.tool === 'frvdt' && d.visible !== false && d.points.length >= 2) {
+          const x0 = controller.timeToCoordinate(d.points[0].timeSec);
+          const x1 = controller.timeToCoordinate(d.points[1].timeSec);
+          const totalW = bounds && bounds.width > 0 ? bounds.width : lastPlotBoundsRef.current.width;
+          if (x0 !== null || x1 !== null) {
+            const minX = Math.min(x0 ?? 0, x1 ?? totalW);
+            const maxX = Math.max(x0 ?? 0, x1 ?? totalW);
+            if (plotX >= minX - 6 && plotX <= maxX + 6) {
+              state.setSelectedDrawingId(d.id);
+              state.openVdtProfileSettingsModal();
+              return;
+            }
+          }
+          continue;
+        }
         if ((d.tool !== 'avp' && d.tool !== 'adp') || d.points.length === 0) continue;
         if (d.tool === 'avp' && state.avpSettings?.hidden) continue;
         if (d.tool === 'adp' && state.adpSettings?.hidden) continue;
@@ -2022,6 +2106,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     footprintSummaryTimerRef,
     lastLiveFootprintSyncMsRef,
     orderflowMarkersOverlayRef,
+    vdtProfileOverlayRef,
     svgViewportHostRef,
     activeSeriesKeyRef,
     drawingsRef,
@@ -2100,10 +2185,12 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   const hasDeltaProfileTool = useMemo(
     () =>
-      drawings.some((d) => d.tool === 'adp' || d.tool === 'frdp') ||
+      drawings.some((d) => d.tool === 'adp' || d.tool === 'frdp' || d.tool === 'frvdt') ||
       activeDrawingTool === 'adp' ||
-      activeDrawingTool === 'frdp',
-    [drawings, activeDrawingTool],
+      activeDrawingTool === 'frdp' ||
+      activeDrawingTool === 'frvdt' ||
+      Boolean(vdtProfileSettings.enabled),
+    [drawings, activeDrawingTool, vdtProfileSettings.enabled],
   );
 
 
@@ -2208,6 +2295,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 } else {
                   footprintOverlayRef.current?.setCandles(sorted);
                 }
+                setFootprintVersion((v) => (v + 1) % 1_000_000_000);
+                vdtProfileOverlayRef.current?.requestDraw();
               });
           }
         }
@@ -2291,6 +2380,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                   } else {
                     footprintOverlayRef.current?.setCandles(sorted);
                   }
+                  setFootprintVersion((v) => (v + 1) % 1_000_000_000);
+                  vdtProfileOverlayRef.current?.requestDraw();
                 });
             }
           }
@@ -2766,6 +2857,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         : null,
     [visibleDrawings, selectedDrawingId],
   );
+  const visibleFixedRangeVdtDrawings = useMemo(
+    () => visibleDrawings.filter((d) => d.tool === 'frvdt'),
+    [visibleDrawings],
+  );
+  const draftFixedRangeVdtPoints = useMemo(
+    () =>
+      activeDrawingTool === 'frvdt' && draftPoints.length === 1 && hoverPoint
+        ? [draftPoints[0], hoverPoint]
+        : null,
+    [activeDrawingTool, draftPoints, hoverPoint],
+  );
   const createDrawingForTool = useCallback(
     (
       tool: DrawingToolType,
@@ -2943,7 +3045,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
     const isBrushTool = activeDrawingTool === 'brush';
     const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
-    const usePreciseTime = isBrushTool || (!magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp' && activeDrawingTool !== 'avp' && activeDrawingTool !== 'adp' && activeDrawingTool !== 'avwap' && activeDrawingTool !== 'vline');
+    const usePreciseTime = isBrushTool || (!magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp' && activeDrawingTool !== 'frvdt' && activeDrawingTool !== 'avp' && activeDrawingTool !== 'adp' && activeDrawingTool !== 'avwap' && activeDrawingTool !== 'vline');
     const hit = resolveCanvasPoint(e.clientX, e.clientY, false, usePreciseTime, isBrushTool, ctrlOrMeta);
     if (!hit) return;
 
@@ -3085,18 +3187,27 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       activeDrawingTool === 'fibRetracement' ||
       activeDrawingTool === 'rectangle' ||
       activeDrawingTool === 'frvp' ||
-      activeDrawingTool === 'frdp'
+      activeDrawingTool === 'frdp' ||
+      activeDrawingTool === 'frvdt'
     ) {
       if (draftPoints.length === 0) {
         setDraftPoints([hit.pt]);
         setHoverPoint(hit.pt);
         draftDragStartRef.current = { clientX: e.clientX, clientY: e.clientY, pt: hit.pt };
       } else {
-        if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
+        if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp' || activeDrawingTool === 'frvdt') {
           const t0 = draftPoints[0].timeSec;
           const t1 = hit.pt.timeSec;
-          const minT = Math.min(t0, t1);
-          const maxT = Math.max(t0, t1);
+          let minT = Math.min(t0, t1);
+          let maxT = Math.max(t0, t1);
+          if (activeDrawingTool === 'frvdt' && minT === maxT && candles.length >= 2) {
+            const clickedIdx = candles.findIndex((c) => Math.floor(c.openTimeMs / 1000) >= minT);
+            if (clickedIdx >= 0 && clickedIdx + 1 < candles.length) {
+              maxT = Math.floor(candles[clickedIdx + 1].openTimeMs / 1000);
+            } else if (clickedIdx > 0) {
+              minT = Math.floor(candles[clickedIdx - 1].openTimeMs / 1000);
+            }
+          }
           const { pHigh, pLow } = computeRangePriceBounds(
             candles,
             minT,
@@ -3203,6 +3314,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         st.isSymbolSearchModalOpen ||
         st.isDeltaProfileSettingsModalOpen ||
         st.isFRVPSettingsModalOpen ||
+        st.isVdtProfileSettingsOpen ||
         st.isVolumeBubbleSettingsModalOpen ||
         st.isOrderflowMarkersSettingsModalOpen ||
         st.isExnessSettingsModalOpen ||
@@ -3657,6 +3769,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       (!magnetEnabled &&
         targetDrawing.tool !== 'frvp' &&
         targetDrawing.tool !== 'frdp' &&
+        targetDrawing.tool !== 'frvdt' &&
         targetDrawing.tool !== 'avp' &&
         targetDrawing.tool !== 'adp' &&
         targetDrawing.tool !== 'avwap' &&
@@ -3683,6 +3796,29 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (!hit) return;
       const dt = hit.pt.timeSec - dragMove.startPt.timeSec;
       const dp = hit.pt.price - dragMove.startPt.price;
+      if (
+        (targetDrawing.tool === 'frvp' ||
+          targetDrawing.tool === 'frdp' ||
+          targetDrawing.tool === 'frvdt') &&
+        dragMove.originalPoints.length >= 2
+      ) {
+        const orig0 = dragMove.originalPoints[0];
+        const orig1 = dragMove.originalPoints[1];
+        const minT = Math.min(orig0.timeSec + dt, orig1.timeSec + dt);
+        const maxT = Math.max(orig0.timeSec + dt, orig1.timeSec + dt);
+        const { pHigh, pLow } = computeRangePriceBounds(
+          useAppStore.getState().candles,
+          minT,
+          maxT,
+          Math.max(orig0.price, orig1.price),
+          Math.min(orig0.price, orig1.price),
+        );
+        updateDrawing(dragMove.drawingId, [
+          { timeSec: minT, price: pHigh },
+          { timeSec: maxT, price: pLow },
+        ]);
+        return;
+      }
       const nextPoints = dragMove.originalPoints.map((orig) => {
         if (targetDrawing.tool === 'hline') {
           return { timeSec: orig.timeSec, price: orig.price + dp };
@@ -3739,9 +3875,18 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       (!magnetEnabled &&
         targetDrawing.tool !== 'frvp' &&
         targetDrawing.tool !== 'frdp' &&
+        targetDrawing.tool !== 'frvdt' &&
         targetDrawing.tool !== 'avp' &&
         targetDrawing.tool !== 'adp' &&
         targetDrawing.tool !== 'avwap');
+
+    const pinnedRangeOtherPt =
+      (targetDrawing.tool === 'frvp' ||
+        targetDrawing.tool === 'frdp' ||
+        targetDrawing.tool === 'frvdt') &&
+      targetDrawing.points.length >= 2
+        ? { ...targetDrawing.points[dragAnchor.pointIndex === 0 ? 1 : 0] }
+        : null;
 
     let rafId: number | null = null;
     let pendingEv: { clientX: number; clientY: number; ctrlOrMeta: boolean } | null = null;
@@ -3777,9 +3922,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           return;
         }
       }
-      if ((latest.tool === 'frvp' || latest.tool === 'frdp') && latest.points.length >= 2) {
-        const otherIdx = dragAnchor.pointIndex === 0 ? 1 : 0;
-        const otherPt = latest.points[otherIdx];
+      if ((latest.tool === 'frvp' || latest.tool === 'frdp' || latest.tool === 'frvdt') && latest.points.length >= 2) {
+        const otherPt =
+          pinnedRangeOtherPt ?? latest.points[dragAnchor.pointIndex === 0 ? 1 : 0];
         const newTimeSec = hit.pt.timeSec;
         const minT = Math.min(otherPt.timeSec, newTimeSec);
         const maxT = Math.max(otherPt.timeSec, newTimeSec);
@@ -3953,6 +4098,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       !ctrlOrMeta &&
       activeDrawingTool !== 'frvp' &&
       activeDrawingTool !== 'frdp' &&
+      activeDrawingTool !== 'frvdt' &&
       activeDrawingTool !== 'avp' &&
       activeDrawingTool !== 'adp' &&
       activeDrawingTool !== 'avwap' &&
@@ -4076,6 +4222,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     if (
       (activeDrawingTool === 'frvp' ||
         activeDrawingTool === 'frdp' ||
+        activeDrawingTool === 'frvdt' ||
         activeDrawingTool === 'trendline' ||
         activeDrawingTool === 'ray' ||
         activeDrawingTool === 'measure' ||
@@ -4093,11 +4240,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (dist >= 6) {
         const ctrlOrMeta = Boolean(e && (e.ctrlKey || e.metaKey));
         const usePrecise =
-          !magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
+          !magnetEnabled &&
+          !ctrlOrMeta &&
+          activeDrawingTool !== 'frvp' &&
+          activeDrawingTool !== 'frdp' &&
+          activeDrawingTool !== 'frvdt';
         const hit = resolveCanvasPoint(clientX, clientY, true, usePrecise, false, ctrlOrMeta);
         const endPt = hit?.pt ?? hoverPointRef.current ?? hoverPoint;
         if (endPt) {
-          if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
+          if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp' || activeDrawingTool === 'frvdt') {
             const t0 = draftPoints[0].timeSec;
             const t1 = endPt.timeSec;
             const minT = Math.min(t0, t1);
@@ -4141,6 +4292,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       if (
         (activeDrawingTool === 'frvp' ||
           activeDrawingTool === 'frdp' ||
+          activeDrawingTool === 'frvdt' ||
           activeDrawingTool === 'trendline' ||
           activeDrawingTool === 'ray' ||
           activeDrawingTool === 'measure' ||
@@ -4156,11 +4308,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         if (dist >= 6) {
           const ctrlOrMeta = Boolean(e.ctrlKey || e.metaKey);
           const usePrecise =
-            !magnetEnabled && !ctrlOrMeta && activeDrawingTool !== 'frvp' && activeDrawingTool !== 'frdp';
+            !magnetEnabled &&
+            !ctrlOrMeta &&
+            activeDrawingTool !== 'frvp' &&
+            activeDrawingTool !== 'frdp' &&
+            activeDrawingTool !== 'frvdt';
           const hit = resolveCanvasPoint(e.clientX, e.clientY, true, usePrecise, false, ctrlOrMeta);
           const endPt = hit?.pt ?? hoverPointRef.current;
           if (endPt) {
-            if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') {
+            if (activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp' || activeDrawingTool === 'frvdt') {
               const t0 = draftPoints[0].timeSec;
               const t1 = endPt.timeSec;
               const minT = Math.min(t0, t1);
@@ -4248,6 +4404,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     openCreateAlertModal,
     openFRVPSettingsModal,
     openDeltaProfileSettingsModal,
+    openVdtProfileSettingsModal,
     setSelectedDrawingId,
     setEditingDrawingId,
     setHoveredDrawingId,
@@ -4928,6 +5085,31 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             />
           )}
 
+          {(vdtProfileSettings.enabled ||
+            visibleFixedRangeVdtDrawings.length > 0 ||
+            activeDrawingTool === 'frvdt') && (
+            <VdtTripleProfileCanvasOverlay
+              ref={vdtProfileOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              footprintCandlesMapRef={footprintCandlesMapRef}
+              footprintVersion={footprintVersion}
+              instrument={activeInstrument ?? null}
+              settings={vdtProfileSettings}
+              appTheme={appTheme}
+              timeframe={activeTimeframe}
+              svgTick={svgTick}
+              onUpdateSettings={updateVdtProfileSettings}
+              onToggleOff={toggleVdtProfile}
+              onOpenSettings={openVdtProfileSettingsModal}
+              hudPortalContainer={leftIndicatorStackEl}
+              fixedRangeDrawings={visibleFixedRangeVdtDrawings}
+              draftFixedRangePoints={draftFixedRangeVdtPoints}
+              selectedDrawingId={selectedDrawingId}
+            />
+          )}
+
           {svpSettings.enabled && (
             <MultiSessionVolumeProfileOverlay
               ref={multiSessionProfileOverlayRef}
@@ -5460,6 +5642,8 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                 openFRVPSettingsModal('frvp');
               } else if (selectedDrawing.tool === 'avp') {
                 openFRVPSettingsModal('avp');
+              } else if (selectedDrawing.tool === 'frvdt') {
+                openVdtProfileSettingsModal();
               } else {
                 setEditingDrawingId(selectedDrawing.id);
               }
@@ -5515,7 +5699,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           />
         )}
         <FavoriteDrawingFloatingBar />
-        {(activeDrawingTool === 'frvp' || activeDrawingTool === 'avp' || activeDrawingTool === 'adp' || activeDrawingTool === 'frdp' || activeDrawingTool === 'avwap') && (
+        {(activeDrawingTool === 'frvp' || activeDrawingTool === 'avp' || activeDrawingTool === 'adp' || activeDrawingTool === 'frdp' || activeDrawingTool === 'frvdt' || activeDrawingTool === 'avwap') && (
           <div
             data-testid="frvp-instruction-pill"
             style={{
@@ -5546,13 +5730,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                   ? 'Click on chart to anchor Delta Profile'
                   : activeDrawingTool === 'avwap'
                     ? 'Click on chart to anchor VWAP (±σ Bands)'
-                    : activeDrawingTool === 'frdp'
-                    ? draftPoints.length === 0
-                      ? 'Click to set start point for Fixed Range Delta Profile'
-                      : 'Click to set end point for Fixed Range Delta Profile'
-                    : draftPoints.length === 0
-                      ? 'Click to set a point'
-                      : 'Click to set end point'}
+                    : activeDrawingTool === 'frvdt'
+                      ? draftPoints.length === 0
+                        ? 'Click & drag on chart to draw Fixed Range V·D·T Profile'
+                        : 'Release or click end bar to place Fixed Range V·D·T Profile'
+                      : activeDrawingTool === 'frdp'
+                        ? draftPoints.length === 0
+                          ? 'Click to set start point for Fixed Range Delta Profile'
+                          : 'Click to set end point for Fixed Range Delta Profile'
+                        : draftPoints.length === 0
+                          ? 'Click to set a point'
+                          : 'Click to set end point'}
             </span>
             <button
               type="button"
@@ -5675,6 +5863,17 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         <CompareSymbolModal />
         <IndicatorSettingsModal />
         {isMarketProfileSettingsOpen && <MarketProfileSettingsModal />}
+        {isVdtProfileSettingsOpen && (
+          <VdtTripleProfileSettingsModal
+            open={isVdtProfileSettingsOpen}
+            settings={vdtProfileSettings}
+            isLight={appTheme === 'light'}
+            onUpdate={updateVdtProfileSettings}
+            onReset={resetVdtProfileSettings}
+            onClose={closeVdtProfileSettingsModal}
+            onActivateFixedRangeTool={() => setActiveDrawingTool('frvdt')}
+          />
+        )}
       </React.Suspense>
 
 
@@ -5704,6 +5903,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         setEditingDrawingId={setEditingDrawingId}
         openFRVPSettingsModal={openFRVPSettingsModal}
         openDeltaProfileSettingsModal={openDeltaProfileSettingsModal}
+        openVdtProfileSettingsModal={openVdtProfileSettingsModal}
         removeDrawing={removeDrawing}
         toggleDrawingsHidden={toggleDrawingsHidden}
         clearDrawings={clearDrawings}
@@ -5717,6 +5917,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         volumeBubbleSettings={volumeBubbleSettings}
         vdpSettings={vdpSettings}
         isMarketProfileActive={isMarketProfileActive}
+        vdtProfileEnabled={vdtProfileSettings.enabled}
         indicators={indicators}
         selectedIndicatorId={selectedIndicatorId}
         removeIndicator={removeIndicator}

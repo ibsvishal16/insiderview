@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useAppStore } from '../../store/useAppStore';
 import { DEFAULT_ORDERFLOW_MARKERS_SETTINGS } from '../../types/market';
 
@@ -78,6 +79,7 @@ export const OrderflowMarkersSettingsModal: React.FC = () => {
 
   const isDark = appTheme !== 'light';
   const isMidnight = appTheme === 'midnight';
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -178,6 +180,8 @@ export const OrderflowMarkersSettingsModal: React.FC = () => {
       }}
     >
       <div
+        ref={cardRef}
+        data-testid="orderflow-markers-settings-card"
         role="dialog"
         aria-modal="true"
         aria-label="Orderflow Indicators Settings"
@@ -194,16 +198,20 @@ export const OrderflowMarkersSettingsModal: React.FC = () => {
           flexDirection: 'column',
           overflow: 'hidden',
           color: colors.text,
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="orderflow-markers-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 16px',
             borderBottom: `1px solid ${colors.border}`,
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

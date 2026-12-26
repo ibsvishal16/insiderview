@@ -145,7 +145,8 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
     drawing.tool === 'frvp' ||
     drawing.tool === 'avp' ||
     drawing.tool === 'adp' ||
-    drawing.tool === 'frdp';
+    drawing.tool === 'frdp' ||
+    drawing.tool === 'frvdt';
   const isFibTool = drawing.tool === 'fibRetracement';
   const isHorizontalLineTool = drawing.tool === 'hline' || drawing.tool === 'hray';
   const isSlopedLineTool = drawing.tool === 'trendline' || drawing.tool === 'ray';
@@ -272,7 +273,8 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
         <GripVertical size={13} />
       </button>
 
-      {/* TradingView-style Quick Drawing Templates Dropdown */}
+      {/* TradingView-style Quick Drawing Templates Dropdown (hidden for Volume/Delta/V·D·T Profiles) */}
+      {!isProfileTool && (
       <div className="dqt-template-wrap" ref={templateWrapRef}>
         <button
           type="button"
@@ -401,6 +403,7 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
           </div>
         )}
       </div>
+      )}
 
       <span
         className="dqt-tool-badge"
@@ -522,7 +525,12 @@ export const DrawingQuickToolbar: React.FC<DrawingQuickToolbarProps> = ({
         </div>
       )}
 
-      <div className="dqt-divider" />
+      {(hasStrokeColorControl ||
+        isPositionTool ||
+        hasFillControl ||
+        hasTextBgControl ||
+        hasTextColorControl ||
+        hasLineControls) && <div className="dqt-divider" />}
 
       {/* Stroke / Primary color */}
       {hasStrokeColorControl && (

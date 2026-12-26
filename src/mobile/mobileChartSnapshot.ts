@@ -669,7 +669,7 @@ function renderDrawingsOnSnapshotCanvas(
       }
       continue;
     }
-    if ((d.tool === 'frvp' || d.tool === 'frdp') && d.points.length >= 2) {
+    if ((d.tool === 'frvp' || d.tool === 'frdp' || d.tool === 'frvdt') && d.points.length >= 2) {
       if (
         drawProfileDrawingOnSnapshot(
           ctx,

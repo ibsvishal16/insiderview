@@ -25,6 +25,7 @@ import { rendererFrameCapController } from '../../../utils/frameRateLimiter';
 import { buildQuoteTickerSnapshot } from '../../../utils/live-price';
 import type { FootprintCanvasHandle } from '../FootprintCanvasOverlay';
 import type { OrderflowMarkersCanvasHandle } from '../OrderflowMarkersCanvasOverlay';
+import type { VdtTripleProfileCanvasHandle } from '../VdtTripleProfileCanvasOverlay';
 import { isForexInstrument } from '../../../utils/orderflowTarget';
 import type { ChartViewportSvgHostHandle } from '../ChartViewportSvgHost';
 import type { AppState } from '../../../store/types';
@@ -50,6 +51,7 @@ export interface UseRealtimeChartStreamParams {
   footprintSummaryTimerRef: React.MutableRefObject<ReturnType<typeof setTimeout> | null>;
   lastLiveFootprintSyncMsRef: React.MutableRefObject<number>;
   orderflowMarkersOverlayRef: React.MutableRefObject<OrderflowMarkersCanvasHandle | null>;
+  vdtProfileOverlayRef?: React.MutableRefObject<VdtTripleProfileCanvasHandle | null>;
   svgViewportHostRef: React.MutableRefObject<ChartViewportSvgHostHandle | null>;
   activeSeriesKeyRef: React.MutableRefObject<string>;
   drawingsRef: React.MutableRefObject<ChartDrawingObject[]>;
@@ -83,6 +85,7 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
     footprintSummaryTimerRef,
     lastLiveFootprintSyncMsRef,
     orderflowMarkersOverlayRef,
+    vdtProfileOverlayRef,
     svgViewportHostRef,
     activeSeriesKeyRef,
     drawingsRef,
@@ -172,7 +175,8 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             isTradeFootprintActive ||
             isOrderflowBarFootprintActiveRef.current ||
             wantsOrderflowMarkersRec ||
-            drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
+            Boolean(useAppStore.getState().vdtProfileSettings?.enabled) ||
+            drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp' || d.tool === 'frvdt');
           if (isMatch && needsFootprintClusters) {
             const tfSec = Math.max(1, getNominalTimeframeDurationSec(activeTimeframe) ?? 60);
             const reconciledStartMs = rawCandles[0].openTimeMs;
@@ -392,11 +396,20 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
                 .catch(() => {});
             }
           }
-          if (drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')) {
+          const hasVdtLiveTarget =
+            Boolean(useAppStore.getState().vdtProfileSettings?.enabled) ||
+            drawingsRef.current.some((d) => d.tool === 'frvdt');
+          if (
+            hasVdtLiveTarget ||
+            drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')
+          ) {
             const now = Date.now();
             if (now - lastSvgTickTimeRef.current >= 80) {
               lastSvgTickTimeRef.current = now;
               svgViewportHostRef.current?.syncNow(false);
+              if (hasVdtLiveTarget) {
+                vdtProfileOverlayRef?.current?.requestDraw();
+              }
             }
           }
         } else if (!isActiveMatch && rawCandle && isValidCanonicalCandle(rawCandle) && isSameTimeframe(eventTf, activeTimeframe)) {
@@ -598,11 +611,20 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
         ) {
           controllerRef.current?.updateCandle(partialCandle);
           recordLiveCandleUpdate(partialCandle);
-          if (drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')) {
+          const hasVdtLiveTarget =
+            Boolean(useAppStore.getState().vdtProfileSettings?.enabled) ||
+            drawingsRef.current.some((d) => d.tool === 'frvdt');
+          if (
+            hasVdtLiveTarget ||
+            drawingsRef.current.some((d) => d.tool === 'avp' || d.tool === 'frvp' || d.tool === 'adp' || d.tool === 'frdp')
+          ) {
             const now = Date.now();
             if (now - lastSvgTickTimeRef.current >= 80) {
               lastSvgTickTimeRef.current = now;
               svgViewportHostRef.current?.syncNow(false);
+              if (hasVdtLiveTarget) {
+                vdtProfileOverlayRef?.current?.requestDraw();
+              }
             }
           }
         }
@@ -618,7 +640,8 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             (!effectiveInstrumentId &&
               String(fpEvent?.symbol || '').toUpperCase() === selectedSymbol.toUpperCase()));
 
-        const hasDeltaProfile = drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp');
+        const hasDeltaProfile = drawingsRef.current.some((d) => d.tool === 'adp' || d.tool === 'frdp' || d.tool === 'frvdt');
+        const wantsVdtFp = Boolean(useAppStore.getState().vdtProfileSettings?.enabled);
         const ofm = useAppStore.getState().orderflowMarkersSettings;
         const wantsOrderflowMarkersFp = Boolean(
           ofm?.divergenceMarkersEnabled ||
@@ -627,7 +650,7 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             ofm?.heavyAbsorptionEnabled,
         );
         const wantsLiveFp = isTradeFootprintActive || isOrderflowBarFootprintActiveRef.current;
-        if ((wantsLiveFp || hasDeltaProfile || wantsOrderflowMarkersFp) && isActiveFpMatch && fpEvent?.candle) {
+        if ((wantsLiveFp || hasDeltaProfile || wantsVdtFp || wantsOrderflowMarkersFp) && isActiveFpMatch && fpEvent?.candle) {
           historicalDataManager.applyLiveFootprint(eventInstId, eventTf, fpEvent);
           const merged = mergeLiveFootprintUpdate(footprintCandlesMapRef.current, fpEvent, {
             expectedInstrumentId: effectiveInstrumentId,
@@ -645,12 +668,15 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             } else if (isTradeFootprintActive) {
               footprintOverlayRef.current?.applyLiveUpdate(fpEvent);
             }
-            if (hasDeltaProfile || wantsOrderflowMarkersFp) {
+            if (hasDeltaProfile || wantsVdtFp || wantsOrderflowMarkersFp) {
               const now = Date.now();
               if (now - lastSvgTickTimeRef.current >= 80) {
                 lastSvgTickTimeRef.current = now;
                 svgViewportHostRef.current?.syncNow(false);
                 orderflowMarkersOverlayRef.current?.requestDraw();
+                if (wantsVdtFp || drawingsRef.current.some((d) => d.tool === 'frvdt')) {
+                  vdtProfileOverlayRef?.current?.requestDraw();
+                }
               }
             }
             if (!footprintSummaryTimerRef.current) {

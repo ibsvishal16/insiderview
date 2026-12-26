@@ -46,6 +46,7 @@ export function summarizeIndicatorTemplate(tpl: IndicatorTemplate): string[] {
   if (ov.pvpEnabled) tags.push('PVP');
   if (ov.vdpEnabled) tags.push('Delta');
   if (ov.marketProfileEnabled) tags.push('TPO');
+  if (ov.vdtProfileEnabled) tags.push('V·D·T');
   if (ov.volumeBubblesEnabled) tags.push('Bubbles');
   if (ov.hvnProfileEnabled) tags.push('HVN');
   if (ov.imbalanceLevelsEnabled) tags.push('Imbalance');
@@ -83,6 +84,7 @@ export const IndicatorTemplatesModal: React.FC<IndicatorTemplatesModalProps> = (
   const pvpSettings = useAppStore((s) => s.pvpSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
+  const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
   const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
   const activeChartType = useAppStore((s) => s.activeChartType);
@@ -131,6 +133,7 @@ export const IndicatorTemplatesModal: React.FC<IndicatorTemplatesModalProps> = (
     if (pvpSettings.enabled) chips.push('PVP');
     if (vdpSettings.enabled) chips.push('Delta Profile');
     if (isMarketProfileActive) chips.push('Market Profile (TPO)');
+    if (vdtProfileSettings.enabled) chips.push('V·D·T Profile');
     if (volumeBubbleSettings.enabled) chips.push('Big Trade Bubbles');
     if (chartSettings.showHtfCandles) {
       const tfs = resolveEffectiveHtfTimeframes(
@@ -161,6 +164,7 @@ export const IndicatorTemplatesModal: React.FC<IndicatorTemplatesModalProps> = (
     pvpSettings.enabled,
     vdpSettings.enabled,
     isMarketProfileActive,
+    vdtProfileSettings.enabled,
     volumeBubbleSettings.enabled,
     activeTimeframe,
   ]);

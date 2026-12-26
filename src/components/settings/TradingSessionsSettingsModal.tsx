@@ -1,5 +1,6 @@
 import React from 'react';
 import { X, Clock, RotateCcw } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useAppStore } from '../../store/useAppStore';
 import { backendClient } from '../../services/backend-client';
 
@@ -35,6 +36,7 @@ export const TradingSessionsSettingsModal: React.FC<TradingSessionsSettingsModal
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   if (!isOpen) return null;
 
@@ -121,6 +123,8 @@ export const TradingSessionsSettingsModal: React.FC<TradingSessionsSettingsModal
       }}
     >
       <div
+        ref={cardRef}
+        data-testid="trading-sessions-settings-card"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: '430px',
@@ -132,16 +136,20 @@ export const TradingSessionsSettingsModal: React.FC<TradingSessionsSettingsModal
           color: isDark ? '#E0E3EB' : '#131722',
           overflow: 'hidden',
           fontSize: '12px',
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="trading-sessions-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 16px',
             borderBottom: isDark ? '1px solid #2A2E39' : '1px solid #E0E3EB',
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '13px' }}>

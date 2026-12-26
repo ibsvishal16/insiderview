@@ -371,6 +371,26 @@ export const TrashToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth 
   </svg>
 );
 
+/* 26. Fixed Range V·D·T Profile (Volume · Delta · Time synchronized columns inside range brackets) */
+export const FRVDTToolIcon: React.FC<ToolIconProps> = ({ size = 24, strokeWidth = 1.25, className }) => (
+  <svg {...baseSvgProps(size, strokeWidth, className)}>
+    <line x1="3.5" y1="4.5" x2="3.5" y2="19.5" strokeDasharray="2 1.5" />
+    <line x1="20.5" y1="4.5" x2="20.5" y2="19.5" strokeDasharray="2 1.5" />
+    {/* Volume column (left) */}
+    <rect x="6" y="7" width="3.2" height="2" rx="0.4" fill="currentColor" stroke="none" />
+    <rect x="6" y="10.5" width="4.4" height="2.4" rx="0.4" fill="currentColor" stroke="none" />
+    <rect x="6" y="14.5" width="2.6" height="2" rx="0.4" fill="currentColor" stroke="none" />
+    {/* Delta column (middle) */}
+    <rect x="11.5" y="7" width="2.2" height="2" rx="0.4" fill="#34D399" stroke="none" />
+    <rect x="11.5" y="10.5" width="3" height="2.4" rx="0.4" fill="#34D399" stroke="none" />
+    <rect x="11.5" y="14.5" width="2" height="2" rx="0.4" fill="#FB7185" stroke="none" />
+    {/* Time column (right) */}
+    <rect x="15.7" y="7" width="2.2" height="2" rx="0.4" fill="#A78BFA" stroke="none" />
+    <rect x="15.7" y="10.5" width="2.8" height="2.4" rx="0.4" fill="#A78BFA" stroke="none" />
+    <rect x="15.7" y="14.5" width="2" height="2" rx="0.4" fill="#A78BFA" stroke="none" />
+  </svg>
+);
+
 /* TOOL COLLECTIONS */
 export const PRIMARY_DRAWING_TOOLS: readonly DrawingToolItemMeta[] = [
   { id: 'crosshair', label: 'Crosshair', Icon: CrosshairToolIcon },
@@ -392,6 +412,7 @@ export const POSITION_DRAWING_TOOLS: readonly DrawingToolItemMeta[] = [
   { id: 'dateRange', label: 'Date Range', Icon: DateRangeToolIcon },
   { id: 'path', label: 'Path', Icon: PathToolIcon },
   { id: 'frvp', label: 'Fixed Range Volume Profile', Icon: FRVPToolIcon },
+  { id: 'frvdt', label: 'Fixed Range V·D·T Profile', Icon: FRVDTToolIcon },
   { id: 'avp', label: 'Anchored Volume Profile', Icon: AVPToolIcon },
   { id: 'avwap', label: 'Anchored VWAP (±σ Bands)', Icon: AVWAPToolIcon },
   { id: 'adp', label: 'Anchored Delta Profile', Icon: ADPToolIcon },

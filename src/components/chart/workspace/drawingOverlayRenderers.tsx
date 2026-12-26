@@ -626,9 +626,10 @@ export function renderVolumeProfileCursorGuideline(ctx: DrawingOverlayContext): 
   } = ctx;
     const isVp = activeDrawingTool === 'frvp' || activeDrawingTool === 'avp';
     const isDp = activeDrawingTool === 'frdp' || activeDrawingTool === 'adp';
+    const isVdt = activeDrawingTool === 'frvdt';
     const isAvwap = activeDrawingTool === 'avwap';
-    if (!isVp && !isDp && !isAvwap) return null;
-    if ((activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp') && draftPoints.length > 0) return null;
+    if (!isVp && !isDp && !isVdt && !isAvwap) return null;
+    if ((activeDrawingTool === 'frvp' || activeDrawingTool === 'frdp' || activeDrawingTool === 'frvdt') && draftPoints.length > 0) return null;
     if (!hoverPoint) return null;
 
     const controller = controllerRef.current;
@@ -655,16 +656,18 @@ export function renderVolumeProfileCursorGuideline(ctx: DrawingOverlayContext): 
     const dateLabel = formatAxisDate(hoverPoint.timeSec);
     const priceLabel = hoverPoint.price.toFixed(effectivePrecision);
     const isAnchorTool = activeDrawingTool === 'avp' || activeDrawingTool === 'adp' || activeDrawingTool === 'avwap';
-    const themeColor = isDp ? '#22C55E' : '#2962FF';
+    const themeColor = isVdt ? '#22D3EE' : isDp ? '#22C55E' : '#2962FF';
     const toolTitle = activeDrawingTool === 'adp'
       ? 'Anchored Delta Profile'
       : activeDrawingTool === 'frdp'
         ? 'Fixed Range Delta Profile (Start)'
-        : activeDrawingTool === 'avp'
-          ? 'Anchored Volume Profile'
-          : activeDrawingTool === 'avwap'
-            ? 'Anchored VWAP (±σ Bands)'
-            : 'Fixed Range Volume Profile (Start)';
+        : activeDrawingTool === 'frvdt'
+          ? 'Fixed Range V·D·T (Drag)'
+          : activeDrawingTool === 'avp'
+            ? 'Anchored Volume Profile'
+            : activeDrawingTool === 'avwap'
+              ? 'Anchored VWAP (±σ Bands)'
+              : 'Fixed Range Volume Profile (Start)';
 
     return (
       <g

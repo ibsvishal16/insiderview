@@ -1092,6 +1092,7 @@ export class BackendCommunicationClient {
       footprintSettings: s.footprintSettings,
       isMarketProfileActive: s.isMarketProfileActive,
       marketProfileSettings: s.marketProfileSettings,
+      vdtProfileSettings: s.vdtProfileSettings,
       volumeProfileSettings: s.volumeProfileSettings,
       frvpSettings: s.frvpSettings,
       svpSettings: s.svpSettings,

@@ -63,7 +63,7 @@ type ActiveDragState =
 
 const FIB_RATIOS = [0, 0.236, 0.382, 0.5, 0.618, 0.786, 1];
 const SINGLE_TAP_TOOLS = new Set<DrawingToolId>(['hline', 'vline', 'hray', 'text', 'avwap', 'avp', 'adp']);
-const CANDLE_SNAP_TOOLS = new Set<string>(['vline', 'avwap', 'avp', 'adp', 'frvp', 'frdp']);
+const CANDLE_SNAP_TOOLS = new Set<string>(['vline', 'avwap', 'avp', 'adp', 'frvp', 'frdp', 'frvdt']);
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function formatDurationSpan(secDiff: number): string {
@@ -1400,7 +1400,7 @@ export const MobileDrawingOverlay: React.FC<MobileDrawingOverlayProps> = memo(({
     const p2 = toSvgPoint(d.points[1].timeSec, d.points[1].price);
     if (!p1 || !p2) return null;
 
-    if (d.tool === 'frvp' || d.tool === 'frdp') {
+    if (d.tool === 'frvp' || d.tool === 'frdp' || d.tool === 'frvdt') {
       return renderProfileOverlay(d, d.points[0].timeSec, d.points[1].timeSec, d.tool === 'frdp', isSelected);
     }
 

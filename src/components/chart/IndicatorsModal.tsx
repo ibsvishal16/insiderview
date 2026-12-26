@@ -41,6 +41,8 @@ interface ScriptItem {
     | 'avp'
     | 'vdp'
     | 'tpo'
+    | 'vdt_profile'
+    | 'frvdt'
     | 'avwap'
     | 'volume_bubbles'
     | 'hvn_profile'
@@ -66,6 +68,24 @@ const ALL_SCRIPTS: ScriptItem[] = [
       'Quantitative Delta Profile with Z-Score/MAD climax detection, 300% diagonal & stacked imbalances, passive absorption, Δ-VA 70%, entropy & centroids',
   },
   // VOLUME PROFILES (Volume & Market Profiles)
+  {
+    id: 'vdt_triple_profile',
+    name: 'V·D·T Triple Profile (Volume · Delta · Time)',
+    category: 'profiles',
+    alsoInDeltaProfiles: true,
+    isAction: 'vdt_profile',
+    description:
+      'Synchronized 3-column Volume, Net Delta & Time (TPO) profile with Visible, Session & Periodic (15m–3M) modes, Auto Triple-Confluence Zones & dashed POC',
+  },
+  {
+    id: 'fixed_range_vdt',
+    name: 'Fixed Range V·D·T Profile (Drag on Chart)',
+    category: 'profiles',
+    alsoInDeltaProfiles: true,
+    isAction: 'frvdt',
+    description:
+      'Drag across any chart range to plot synchronized Volume · Delta · Time columns, Triple-Confluence Zones, dashed POC & Context tag',
+  },
   {
     id: 'market_profile_tpo',
     name: 'Market Profile (TPO Profile)',
@@ -309,6 +329,9 @@ export const IndicatorsModal: React.FC = () => {
   const toggleVDP = useAppStore((s) => s.toggleVDP);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const toggleMarketProfile = useAppStore((s) => s.toggleMarketProfile);
+  const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
+  const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
+  const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
   const setActiveDrawingTool = useAppStore((s) => s.setActiveDrawingTool);
   const openMarketProfileSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
   const openFRVPSettingsModal = useAppStore((s) => s.openFRVPSettingsModal);
@@ -550,6 +573,11 @@ export const IndicatorsModal: React.FC = () => {
       setIndicatorsModalOpen(false);
       return;
     }
+    if (item.isAction === 'frvdt') {
+      setActiveDrawingTool('frvdt');
+      setIndicatorsModalOpen(false);
+      return;
+    }
     if (item.isAction === 'avp') {
       setActiveDrawingTool('avp');
       setIndicatorsModalOpen(false);
@@ -608,6 +636,10 @@ export const IndicatorsModal: React.FC = () => {
       toggleMarketProfile();
       return;
     }
+    if (item.isAction === 'vdt_profile') {
+      toggleVdtProfile();
+      return;
+    }
     if (item.isAction === 'hvn_profile') {
       updateOrderflowMarkersSettings({
         hvnProfileEnabled: !orderflowMarkersSettings.hvnProfileEnabled,
@@ -654,6 +686,19 @@ export const IndicatorsModal: React.FC = () => {
         toggleMarketProfile();
       }
       openMarketProfileSettingsModal();
+      return;
+    }
+    if (item.isAction === 'vdt_profile') {
+      if (!vdtProfileSettings.enabled) {
+        toggleVdtProfile();
+      }
+      setIndicatorsModalOpen(false);
+      openVdtProfileSettingsModal();
+      return;
+    }
+    if (item.isAction === 'frvdt') {
+      setIndicatorsModalOpen(false);
+      openVdtProfileSettingsModal();
       return;
     }
     if (item.isAction === 'vrvp' || item.isAction === 'svp' || item.isAction === 'pvp') {
@@ -804,6 +849,9 @@ export const IndicatorsModal: React.FC = () => {
     if (item.isAction === 'tpo') {
       return Boolean(isMarketProfileActive);
     }
+    if (item.isAction === 'vdt_profile') {
+      return Boolean(vdtProfileSettings.enabled);
+    }
     if (item.isAction === 'hvn_profile') {
       return Boolean(orderflowMarkersSettings.hvnProfileEnabled);
     }
@@ -821,6 +869,9 @@ export const IndicatorsModal: React.FC = () => {
     }
     if (item.isAction === 'frvp') {
       return drawings.some((d) => d.tool === 'frvp');
+    }
+    if (item.isAction === 'frvdt') {
+      return drawings.some((d) => d.tool === 'frvdt');
     }
     if (item.isAction === 'avp') {
       return drawings.some((d) => d.tool === 'avp');

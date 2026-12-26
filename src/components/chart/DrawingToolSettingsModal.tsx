@@ -30,6 +30,7 @@ import {
   type FibLevelConfig,
 } from '../../chart-engine';
 import { backendClient } from '../../services/backend-client';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useAppStore } from '../../store/useAppStore';
 import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
 
@@ -119,6 +120,7 @@ export const DrawingToolSettingsModal: React.FC = () => {
   const [renameDraft, setRenameDraft] = useState('');
   const [pendingApplyTplId, setPendingApplyTplId] = useState<string | null>(null);
   const [defaultSavedToast, setDefaultSavedToast] = useState(false);
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(Boolean(editingDrawingId));
 
   const snapshotRef = useRef<ChartDrawingObject | null>(null);
   const prevEditIdRef = useRef<string | null>(null);
@@ -357,15 +359,22 @@ export const DrawingToolSettingsModal: React.FC = () => {
       onClick={handleCancel}
     >
       <div
+        ref={cardRef}
         role="dialog"
         aria-modal="true"
         aria-label={`${toolLabel} Settings`}
         className="drawing-tool-settings-modal"
         data-testid="drawing-tool-settings-modal"
         onClick={(e) => e.stopPropagation()}
+        style={dragStyle}
       >
-        {/* Header */}
-        <div className="dts-header">
+        {/* Header (Movable) */}
+        <div
+          className="dts-header"
+          data-testid="drawing-tool-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
+          style={headerDragProps.style}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <h3 className="dts-title" data-testid="drawing-settings-title">
               {toolLabel}

@@ -33,6 +33,7 @@ import {
   DEFAULT_FRDP_SETTINGS,
   DEFAULT_VDP_SETTINGS,
   DEFAULT_MARKET_PROFILE_SETTINGS,
+  DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS,
 } from '../../types/market';
 import {
   buildIntraBarTicks,
@@ -90,6 +91,7 @@ import {
   sanitizeChartTemplates,
   sanitizeIndicatorTemplates,
   normalizeVolumeProfilePocColor,
+  sanitizeVdtTripleProfileSettings,
   sanitizeVolumeBubbleSettings,
   sanitizeUserWorkspacePreferences,
   sanitizeWorkspaceLayout,
@@ -155,6 +157,11 @@ export type ChartSessionAuthSlice = Pick<
   | 'toggleMarketProfile'
   | 'openMarketProfileSettingsModal'
   | 'closeMarketProfileSettingsModal'
+  | 'updateVdtProfileSettings'
+  | 'resetVdtProfileSettings'
+  | 'toggleVdtProfile'
+  | 'openVdtProfileSettingsModal'
+  | 'closeVdtProfileSettingsModal'
   | 'updateFootprintSettings'
   | 'resetFootprintSettings'
   | 'toggleFootprintMode'
@@ -1429,6 +1436,27 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     }),
   openMarketProfileSettingsModal: () => set({ isMarketProfileSettingsOpen: true }),
   closeMarketProfileSettingsModal: () => set({ isMarketProfileSettingsOpen: false }),
+  updateVdtProfileSettings: (partial) =>
+    set((prev) => ({
+      vdtProfileSettings: sanitizeVdtTripleProfileSettings(
+        { ...prev.vdtProfileSettings, ...partial },
+        prev.vdtProfileSettings,
+      ),
+    })),
+  resetVdtProfileSettings: () =>
+    set((prev) => ({
+      vdtProfileSettings: { ...DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS, enabled: prev.vdtProfileSettings.enabled },
+    })),
+  toggleVdtProfile: () =>
+    set((prev) => ({
+      vdtProfileSettings: {
+        ...prev.vdtProfileSettings,
+        enabled: !prev.vdtProfileSettings.enabled,
+        hidden: false,
+      },
+    })),
+  openVdtProfileSettingsModal: () => set({ isVdtProfileSettingsOpen: true }),
+  closeVdtProfileSettingsModal: () => set({ isVdtProfileSettingsOpen: false }),
   updateFootprintSettings: (partial) =>
     set((prev) => ({
       footprintSettings: sanitizeFootprintSettings(partial, prev.footprintSettings),
@@ -1667,6 +1695,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         pvpEnabled: Boolean(prev.pvpSettings.enabled),
         vdpEnabled: Boolean(prev.vdpSettings.enabled),
         marketProfileEnabled: Boolean(prev.isMarketProfileActive),
+        vdtProfileEnabled: Boolean(prev.vdtProfileSettings.enabled),
         volumeBubblesEnabled: Boolean(prev.volumeBubbleSettings.enabled),
         htfCandlesEnabled: Boolean(prev.chartSettings.showHtfCandles),
         economicNewsEnabled: Boolean(prev.chartSettings.eventsShowEconomic),
@@ -1831,6 +1860,11 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           hidden: false,
         },
         isMarketProfileActive: Boolean(ov.marketProfileEnabled),
+        vdtProfileSettings: {
+          ...prev.vdtProfileSettings,
+          enabled: Boolean(ov.vdtProfileEnabled),
+          hidden: false,
+        },
         volumeBubbleSettings: {
           ...prev.volumeBubbleSettings,
           enabled: Boolean(ov.volumeBubblesEnabled),
@@ -1942,6 +1976,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       pvpSettings: { ...prev.pvpSettings, enabled: false },
       vdpSettings: { ...prev.vdpSettings, enabled: false },
       isMarketProfileActive: false,
+      vdtProfileSettings: { ...prev.vdtProfileSettings, enabled: false },
       volumeBubbleSettings: { ...prev.volumeBubbleSettings, enabled: false },
       orderflowMarkersSettings: (() => {
         const nextOfm = {
@@ -2628,6 +2663,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         footprintSettings: sanitizeFootprintSettings(profile.footprintSettings, DEFAULT_FOOTPRINT_SETTINGS),
         isMarketProfileActive: Boolean(profile.isMarketProfileActive),
         marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+        vdtProfileSettings: sanitizeVdtTripleProfileSettings(profile.vdtProfileSettings),
+        isVdtProfileSettingsOpen: false,
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
@@ -2786,6 +2823,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         footprintSettings: sanitizeFootprintSettings(profile.footprintSettings, DEFAULT_FOOTPRINT_SETTINGS),
         isMarketProfileActive: Boolean(profile.isMarketProfileActive),
         marketProfileSettings: profile.marketProfileSettings ?? { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+        vdtProfileSettings: sanitizeVdtTripleProfileSettings(profile.vdtProfileSettings),
+        isVdtProfileSettingsOpen: false,
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
@@ -2912,6 +2951,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
+  vdtProfileSettings: { ...DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS },
+  isVdtProfileSettingsOpen: false,
   isFRVPSettingsModalOpen: false,
   frvpSettingsModalTarget: 'frvp',
   isDeltaProfileSettingsModalOpen: false,

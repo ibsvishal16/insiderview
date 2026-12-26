@@ -38,6 +38,9 @@ export function getTimeframeDurationMinutes(tf: string = '1D'): number {
   if (clean.endsWith('mo')) {
     return (parseInt(clean, 10) || 1) * 43200;
   }
+  if (clean.endsWith('t')) {
+    return 0.01;
+  }
   if (clean.endsWith('s')) {
     const sec = parseInt(clean, 10) || 1;
     return sec / 60;

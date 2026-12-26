@@ -20,6 +20,7 @@ import { useAppStore } from '../../store/useAppStore';
 
 export interface MarketProfileCanvasHandle {
   requestDraw: () => void;
+  hitTestPoint: (plotX: number, plotY: number) => boolean;
 }
 
 export interface MarketProfileSessionLayout {
@@ -217,6 +218,7 @@ export const MarketProfileCanvasOverlay = forwardRef<
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const cachedProfileRef = useRef<MarketProfileResult | null>(null);
   const lastCacheKeyRef = useRef<string>('');
+  const hitBoxesRef = useRef<Array<{ left: number; right: number; top: number; bottom: number }>>([]);
   const openSettingsModal = useAppStore((s) => s.openMarketProfileSettingsModal);
 
   // Compute profile results with intelligent windowing & caching
@@ -275,6 +277,7 @@ export const MarketProfileCanvasOverlay = forwardRef<
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     if (!active || !settings.enabled || settings.hidden || !profileResult || profileResult.sessions.length === 0) {
+      hitBoxesRef.current = [];
       return;
     }
 
@@ -301,7 +304,26 @@ export const MarketProfileCanvasOverlay = forwardRef<
       timeToCoordinate: (timeSec) => controller.timeToCoordinate(timeSec),
     });
 
-    if (layouts.length === 0) return;
+    if (layouts.length === 0) {
+      hitBoxesRef.current = [];
+      return;
+    }
+
+    const nextHitBoxes: Array<{ left: number; right: number; top: number; bottom: number }> = [];
+    for (let i = 0; i < layouts.length; i += 1) {
+      const ly = layouts[i];
+      if (ly.session.rows.length === 0) continue;
+      const yHi = priceToY(ly.session.highPrice);
+      const yLo = priceToY(ly.session.lowPrice);
+      if (yHi === null || yLo === null) continue;
+      nextHitBoxes.push({
+        left: ly.sessionStartX - 6,
+        right: Math.max(ly.sessionStartX + ly.availableWidth + 6, ly.lineEndX),
+        top: Math.min(yHi, yLo) - 6,
+        bottom: Math.max(yHi, yLo) + 6,
+      });
+    }
+    hitBoxesRef.current = nextHitBoxes;
 
     const isLight = appTheme === 'light';
     const prec = Math.max(0, Math.min(8, instrument?.pricePrecision ?? 2));
@@ -641,8 +663,19 @@ export const MarketProfileCanvasOverlay = forwardRef<
       requestDraw: () => {
         drawRef.current();
       },
+      hitTestPoint: (plotX: number, plotY: number) => {
+        if (!active || !settings.enabled || settings.hidden) return false;
+        const boxes = hitBoxesRef.current;
+        for (let i = 0; i < boxes.length; i += 1) {
+          const b = boxes[i];
+          if (plotX >= b.left && plotX <= b.right && plotY >= b.top && plotY <= b.bottom) {
+            return true;
+          }
+        }
+        return false;
+      },
     }),
-    [],
+    [active, settings.enabled, settings.hidden],
   );
 
   useEffect(() => {

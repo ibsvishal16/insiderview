@@ -179,6 +179,7 @@ export interface DrawingRenderContext {
   openCreateAlertModal: AppState['openCreateAlertModal'];
   openFRVPSettingsModal: AppState['openFRVPSettingsModal'];
   openDeltaProfileSettingsModal: AppState['openDeltaProfileSettingsModal'];
+  openVdtProfileSettingsModal: AppState['openVdtProfileSettingsModal'];
   setSelectedDrawingId: AppState['setSelectedDrawingId'];
   setEditingDrawingId: AppState['setEditingDrawingId'];
   setHoveredDrawingId: React.Dispatch<React.SetStateAction<string | null>>;

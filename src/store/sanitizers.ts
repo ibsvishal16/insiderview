@@ -57,6 +57,10 @@ import {
   DEFAULT_VDP_SETTINGS,
   DEFAULT_MARKET_PROFILE_SETTINGS,
   MarketProfileSettings,
+  DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS,
+  type VdtPeriodicPeriod,
+  type VdtTripleProfileScopeMode,
+  type VdtTripleProfileSettings,
 } from '../types/market';
 import {
   cloneDefaultFibLevels,
@@ -700,6 +704,61 @@ export function mergeHydratedScannerAndWorkspace(
   return patch;
 }
 
+export function sanitizeVdtTripleProfileSettings(
+  raw: unknown,
+  fallback: VdtTripleProfileSettings = DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS,
+): VdtTripleProfileSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...fallback };
+  }
+  const r = raw as Record<string, unknown>;
+  const scope: VdtTripleProfileScopeMode =
+    r.scope === 'visible' ||
+    r.scope === 'session' ||
+    r.scope === 'periodic' ||
+    r.scope === 'last_n'
+      ? r.scope
+      : fallback.scope;
+  const periodicPeriod: VdtPeriodicPeriod =
+    r.periodicPeriod === '15m' ||
+    r.periodicPeriod === '1h' ||
+    r.periodicPeriod === '4h' ||
+    r.periodicPeriod === '1D' ||
+    r.periodicPeriod === '1W' ||
+    r.periodicPeriod === '1M' ||
+    r.periodicPeriod === '3M'
+      ? r.periodicPeriod
+      : fallback.periodicPeriod;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    scope,
+    periodicPeriod,
+    lookbackBars: clampInt(r.lookbackBars, 40, 600, fallback.lookbackBars),
+    rowCount: clampInt(r.rowCount, 16, 96, fallback.rowCount),
+    widthPercent: clampInt(r.widthPercent, 14, 40, fallback.widthPercent),
+    confluenceThreshold: clampFloat(r.confluenceThreshold, 0.35, 0.9, fallback.confluenceThreshold),
+    showTopHud: typeof r.showTopHud === 'boolean' ? r.showTopHud : fallback.showTopHud,
+    showConfluenceZones:
+      typeof r.showConfluenceZones === 'boolean'
+        ? r.showConfluenceZones
+        : fallback.showConfluenceZones,
+    showTimeBracket:
+      typeof r.showTimeBracket === 'boolean' ? r.showTimeBracket : fallback.showTimeBracket,
+    showVwapLine: typeof r.showVwapLine === 'boolean' ? r.showVwapLine : fallback.showVwapLine,
+    dimLvnRows: typeof r.dimLvnRows === 'boolean' ? r.dimLvnRows : fallback.dimLvnRows,
+  };
+}
+
 export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   theme: 'dark',
   watchlists: DEFAULT_WATCHLISTS,
@@ -738,6 +797,7 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   adpSettings: { ...DEFAULT_ADP_SETTINGS },
   frdpSettings: { ...DEFAULT_FRDP_SETTINGS },
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
+  vdtProfileSettings: { ...DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS },
   chartVisibleLogicalRange: null,
   savedLogicalRanges: {},
   scannerPreferences: cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES),
@@ -862,6 +922,7 @@ export const ALLOWED_DRAWING_TOOLS = new Set<ChartDrawingObject['tool']>([
   'avwap',
   'adp',
   'frdp',
+  'frvdt',
 ]);
 
 export const ALLOWED_LINE_STYLES = new Set<DrawingLineStyle>(['solid', 'dashed', 'dotted']);
@@ -1235,6 +1296,7 @@ export function sanitizeIndicatorTemplates(raw: unknown): IndicatorTemplate[] {
       pvpEnabled: Boolean(rawOv.pvpEnabled),
       vdpEnabled: Boolean(rawOv.vdpEnabled),
       marketProfileEnabled: Boolean(rawOv.marketProfileEnabled),
+      vdtProfileEnabled: Boolean(rawOv.vdtProfileEnabled),
       volumeBubblesEnabled: Boolean(rawOv.volumeBubblesEnabled),
       htfCandlesEnabled: Boolean(rawOv.htfCandlesEnabled),
       economicNewsEnabled: Boolean(rawOv.economicNewsEnabled),
@@ -1807,6 +1869,7 @@ export function sanitizeUserWorkspacePreferences(
             ...(raw.marketProfileSettings as Partial<MarketProfileSettings>),
           }
         : { ...DEFAULT_MARKET_PROFILE_SETTINGS },
+    vdtProfileSettings: sanitizeVdtTripleProfileSettings(raw.vdtProfileSettings),
     chartTabs: Array.isArray(raw.chartTabs)
       ? (raw.chartTabs as unknown[])
           .filter(

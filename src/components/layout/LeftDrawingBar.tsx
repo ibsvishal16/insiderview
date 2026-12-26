@@ -7,6 +7,7 @@ import {
   DrawLockToolIcon,
   FibBarsToolIcon,
   FRVPToolIcon,
+  FRVDTToolIcon,
   AVPToolIcon,
   AVWAPToolIcon,
   HideDrawingsToolIcon,
@@ -131,6 +132,7 @@ export const LeftDrawingBar: React.FC = () => {
   const pvpSettings = useAppStore((s) => s.pvpSettings);
   const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
+  const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
   const compareEnabled = useAppStore((s) => s.compareOverlayConfig.enabled);
@@ -168,6 +170,7 @@ export const LeftDrawingBar: React.FC = () => {
     pvpSettings.enabled ||
     volumeBubbleSettings.enabled ||
     vdpSettings.enabled ||
+    vdtProfileSettings.enabled ||
     isMarketProfileActive ||
     showOiLevels ||
     showGexLevels ||
@@ -274,6 +277,7 @@ export const LeftDrawingBar: React.FC = () => {
   // 5. Prediction & Measurement / Trade Position
   const posTools: DrawingToolItemMeta[] = [
     { id: 'frvp', label: 'Fixed Range Profile (Volume & Delta)', Icon: FRVPToolIcon },
+    { id: 'frvdt', label: 'Fixed Range V·D·T Profile (Vol · Delta · Time)', Icon: FRVDTToolIcon },
     { id: 'avp', label: 'Anchored Profile (Volume & Delta)', Icon: AVPToolIcon },
     { id: 'avwap', label: 'Anchored VWAP (±σ Bands)', Icon: AVWAPToolIcon },
     { id: 'longPosition', label: 'Long Position', Icon: LongPositionToolIcon },

@@ -32,6 +32,9 @@ export default defineConfig({
       '@': path.resolve(__dirname, './src'),
     },
   },
+  optimizeDeps: {
+    include: ['react', 'react-dom', 'react-dom/client', 'zustand', 'lucide-react'],
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,
@@ -81,6 +84,7 @@ export default defineConfig({
         '**/dist-electron/**',
         '**/release/**',
         '**/android/**',
+        '**/cloudflare/worker/node_modules/**',
         '**/coverage/**',
         '**/.wrangler/**',
         '**/tauri_terminal/**',

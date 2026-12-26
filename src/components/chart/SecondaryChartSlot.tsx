@@ -2328,6 +2328,45 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
                     );
                   }
 
+                  if (d.tool === 'frvp' || d.tool === 'frdp' || d.tool === 'frvdt') {
+                    const bx = Math.min(x1, x2);
+                    const by = Math.min(y1, y2);
+                    const bw = Math.max(8, Math.abs(x2 - x1));
+                    const bh = Math.max(12, Math.abs(y2 - y1));
+                    const accent =
+                      d.tool === 'frvdt' ? '#22D3EE' : d.tool === 'frdp' ? '#22C55E' : '#2962FF';
+                    const tag = d.tool === 'frvdt' ? 'V·D·T' : d.tool === 'frdp' ? 'FRDP' : 'FRVP';
+                    return (
+                      <g key={d.id}>
+                        <rect
+                          x={bx}
+                          y={by}
+                          width={bw}
+                          height={bh}
+                          rx={2}
+                          fill={accent}
+                          fillOpacity={0.07}
+                          stroke={accent}
+                          strokeOpacity={0.55}
+                          strokeWidth={1}
+                          strokeDasharray="4 3"
+                        />
+                        {bw >= 38 && (
+                          <text
+                            x={bx + 4}
+                            y={by + 11}
+                            fill={accent}
+                            fontSize={9}
+                            fontWeight={700}
+                            fontFamily="ui-monospace, monospace"
+                          >
+                            {tag}
+                          </text>
+                        )}
+                      </g>
+                    );
+                  }
+
                   const isRay = d.tool === 'ray';
                   const { ax1, ay1, ax2, ay2 } = extendLineSegment(
                     x1,

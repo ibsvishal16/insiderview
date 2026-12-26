@@ -5,6 +5,8 @@
     "moduleResolution": "node",
     "outDir": "dist-electron",
     "rootDir": "electron",
+    "incremental": true,
+    "tsBuildInfoFile": "dist-electron/.tsbuildinfo",
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,

@@ -26,7 +26,8 @@ export type DrawingToolId =
   | 'avp'
   | 'avwap'
   | 'adp'
-  | 'frdp';
+  | 'frdp'
+  | 'frvdt';
 
 export type DrawingToolType = Exclude<DrawingToolId, 'cursor' | 'crosshair'>;
 export type DrawingLineStyle = 'solid' | 'dashed' | 'dotted';
@@ -340,9 +341,11 @@ export function getDefaultDrawingStyleForTool(tool: DrawingToolType): Required<
         ? '#F59E0B'
         : tool === 'rectangle'
           ? '#9C27B0'
-          : tool === 'longPosition' || tool === 'shortPosition'
-            ? '#787B86'
-            : '#2962FF',
+          : tool === 'frvdt'
+            ? '#22D3EE'
+            : tool === 'longPosition' || tool === 'shortPosition'
+              ? '#787B86'
+              : '#2962FF',
     opacity: 1,
     lineWidth: (tool === 'longPosition' || tool === 'shortPosition' ? 1 : 2) as 1 | 2 | 3 | 4,
     lineStyle: 'solid' as DrawingLineStyle,
@@ -487,6 +490,7 @@ export const DRAWING_TOOLS_META: ReadonlyArray<{
   { id: 'avwap', label: 'Anchored VWAP', group: 'annotate', pointsRequired: 1, description: 'Volume-weighted average price anchored to a bar with optional ±σ bands' },
   { id: 'adp', label: 'Anchored Delta Profile', group: 'annotate', pointsRequired: 1, description: 'Analyze net delta order flow profile anchored from a specific bar to the latest bar' },
   { id: 'frdp', label: 'Fixed Range Delta Profile', group: 'annotate', pointsRequired: 2, description: 'Analyze net delta order flow profile over a fixed bar range' },
+  { id: 'frvdt', label: 'Fixed Range V·D·T Profile', group: 'annotate', pointsRequired: 2, description: 'Drag across any bar range to plot synchronized Volume · Delta · Time profile with Triple-Confluence zones' },
 ] as const;
 
 export function getDrawingToolLabel(tool: DrawingToolId | string): string {

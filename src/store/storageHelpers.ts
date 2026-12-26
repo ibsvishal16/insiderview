@@ -479,6 +479,7 @@ export function persistUiSessionSnapshot(state: AppState): void {
       drawingsHidden: state.drawingsHidden,
       isMarketProfileActive: state.isMarketProfileActive,
       marketProfileSettings: state.marketProfileSettings,
+      vdtProfileSettings: state.vdtProfileSettings,
       footprintSettings: state.footprintSettings,
       volumeProfileSettings: state.volumeProfileSettings,
       frvpSettings: state.frvpSettings,

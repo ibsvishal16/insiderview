@@ -78,14 +78,14 @@ async function waitForViteReady(timeoutMs = 20000) {
       throw new Error(`Vite dev server exited unexpectedly (code=${viteProc.exitCode})`);
     }
     try {
-      const res = await fetch(DEV_URL);
+      const res = await fetch(DEV_URL, { method: 'HEAD' });
       if (res.ok) {
         return;
       }
     } catch {
       // Not ready yet
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await new Promise((r) => setTimeout(r, 100));
   }
   throw new Error(`Timed out waiting for Vite dev server at ${DEV_URL}`);
 }
@@ -263,19 +263,14 @@ async function shutdownAll(exitCode = 0) {
 }
 
 async function main() {
+  const startMs = Date.now();
   if (await isPortOpen(DEV_HOST, DEV_PORT)) {
     throw new Error(
       `Port ${DEV_PORT} is already in use on ${DEV_HOST}. Stop the existing Vite server before running \`npm.cmd run dev\`.`,
     );
   }
 
-  logDev('Building initial Electron main/preload bundle (dist-electron/)...');
-  execFileSync(process.execPath, [TSC_BIN, '-p', 'tsconfig.node.json'], {
-    cwd: PROJECT_ROOT,
-    stdio: 'inherit',
-  });
-
-  logDev(`Starting Vite HMR server at ${DEV_URL}...`);
+  logDev(`Starting Vite HMR (${DEV_URL}) + incremental Electron TypeScript watch in parallel...`);
   viteProc = spawn(
     process.execPath,
     [VITE_BIN, '--host', DEV_HOST, '--port', String(DEV_PORT), '--strictPort'],
@@ -288,11 +283,7 @@ async function main() {
   prefixPipe(viteProc.stdout, 'vite');
   prefixPipe(viteProc.stderr, 'vite');
 
-  await waitForViteReady();
-  logDev('Vite HMR server is ready.');
-
-  logDev('Starting TypeScript watch compiler for electron/**/*.ts...');
-  await new Promise((resolve, reject) => {
+  const tscReadyPromise = new Promise((resolve, reject) => {
     tscWatchProc = spawn(
       process.execPath,
       [TSC_BIN, '-p', 'tsconfig.node.json', '--watch', '--preserveWatchOutput'],
@@ -321,6 +312,9 @@ async function main() {
       }
     });
   });
+
+  await Promise.all([waitForViteReady(), tscReadyPromise]);
+  logDev(`Vite HMR + dist-electron ready in ${((Date.now() - startMs) / 1000).toFixed(1)}s.`);
 
   startDistElectronWatcher();
   spawnElectron();

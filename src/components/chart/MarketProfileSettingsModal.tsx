@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Layers, RotateCcw, X } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useAppStore } from '../../store/useAppStore';
 import {
   DEFAULT_MARKET_PROFILE_SETTINGS,
@@ -23,6 +24,7 @@ export const MarketProfileSettingsModal: React.FC = () => {
     ...DEFAULT_MARKET_PROFILE_SETTINGS,
   });
   const [activeTab, setActiveTab] = useState<MarketProfileTabId>('inputs');
+  const { cardRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   useEffect(() => {
     if (isOpen) {
@@ -62,6 +64,8 @@ export const MarketProfileSettingsModal: React.FC = () => {
       }}
     >
       <div
+        ref={cardRef}
+        data-testid="market-profile-settings-card"
         style={{
           width: '520px',
           maxHeight: '90vh',
@@ -73,17 +77,20 @@ export const MarketProfileSettingsModal: React.FC = () => {
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
-          animation: 'fadeInScale 0.15s ease-out',
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="market-profile-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 18px',
             borderBottom: `1px solid ${isDark ? '#2a2e39' : '#e2e8f0'}`,
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>

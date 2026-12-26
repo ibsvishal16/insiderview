@@ -521,9 +521,9 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         ...prev.compareOverlayConfig,
         enabled: false,
       };
-      // Also remove indicator-anchored tools added from IndicatorsModal (AVWAP / FRVP / AVP / FRDP / ADP)
+      // Also remove indicator-anchored tools added from IndicatorsModal (AVWAP / FRVP / AVP / FRDP / ADP / FRVDT)
       // on the active chart while preserving regular user drawings (trendlines, rectangles, etc.).
-      const INDICATOR_ANCHORED_TOOLS = new Set(['avwap', 'frvp', 'avp', 'frdp', 'adp']);
+      const INDICATOR_ANCHORED_TOOLS = new Set(['avwap', 'frvp', 'avp', 'frdp', 'adp', 'frvdt']);
       const activeId = prev.selectedInstrumentId?.trim().toUpperCase() || '';
       const activeSym = prev.selectedSymbol?.trim().toUpperCase() || '';
       const matchesLegacyTwoPart = (a: string, b: string): boolean => {
@@ -596,6 +596,7 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         vdpSettings: { ...prev.vdpSettings, enabled: false },
         isMarketProfileActive: false,
         marketProfileSettings: { ...prev.marketProfileSettings, enabled: false },
+        vdtProfileSettings: { ...prev.vdtProfileSettings, enabled: false },
         chartSettings: {
           ...prev.chartSettings,
           showOiLevels: false,

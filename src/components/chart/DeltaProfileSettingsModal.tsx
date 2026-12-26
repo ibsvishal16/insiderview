@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
+import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useAppStore } from '../../store/useAppStore';
 import {
   DEFAULT_ADP_SETTINGS,
@@ -81,7 +82,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
     }
   }, [isOpen, globalSettings, isVdp, selectedDrawing?.id]);
 
-  const modalRef = useRef<HTMLDivElement | null>(null);
+  const { cardRef: modalRef, dragStyle, headerDragProps } = useDraggableModal(isOpen);
 
   if (!isOpen) return null;
 
@@ -186,6 +187,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
     >
       <div
         ref={modalRef}
+        data-testid="delta-profile-settings-card"
         style={{
           width: 480,
           maxHeight: '85vh',
@@ -199,10 +201,13 @@ export const DeltaProfileSettingsModal: React.FC = () => {
           color: themeColors.text,
           fontFamily: 'var(--font-ui)',
           fontSize: 13,
+          ...dragStyle,
         }}
       >
-        {/* Header */}
+        {/* Header (Movable) */}
         <div
+          data-testid="delta-profile-settings-header"
+          onMouseDown={headerDragProps.onMouseDown}
           style={{
             display: 'flex',
             alignItems: 'center',
@@ -210,6 +215,7 @@ export const DeltaProfileSettingsModal: React.FC = () => {
             padding: '12px 18px',
             backgroundColor: themeColors.headerBg,
             borderBottom: `1px solid ${themeColors.border}`,
+            ...headerDragProps.style,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

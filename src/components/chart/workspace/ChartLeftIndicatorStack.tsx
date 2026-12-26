@@ -166,6 +166,10 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
     showMonthBreak: boolean;
   } | null>(null);
 
+  const vdtProfileEnabled = useAppStore((s) => s.vdtProfileSettings.enabled);
+  const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
+  const updateDrawingObject = useAppStore((s) => s.updateDrawingObject);
+
   const hasLivePeriods = Boolean(
     chartSettings.showPeriodSeparators ||
       chartSettings.showDayBreak ||
@@ -204,6 +208,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
     (pvpSettings.enabled ? 1 : 0) +
     (volumeBubbleSettings.enabled ? 1 : 0) +
     (visibleDrawings.some((d) => d.tool === 'frdp') ? 1 : 0) +
+    (visibleDrawings.some((d) => d.tool === 'frvdt') ? 1 : 0) +
     (visibleDrawings.some((d) => d.tool === 'adp') ? 1 : 0) +
     (visibleDrawings.some((d) => d.tool === 'avp') ? 1 : 0) +
     (chartSettings.showHtfCandles ? 1 : 0) +
@@ -211,6 +216,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
     (showPeriodsChip ? 1 : 0) +
     (vrvpEnabled ? 1 : 0) +
     (vdpEnabled ? 1 : 0) +
+    (vdtProfileEnabled ? 1 : 0) +
     (isMarketProfileActive ? 1 : 0) +
     (divergenceMarkersEnabled ? 1 : 0) +
     (hvnProfileEnabled ? 1 : 0) +
@@ -617,6 +623,102 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
                       drawings
                         .filter((d) => d.tool === 'frdp')
                         .forEach((d) => removeDrawing(d.id));
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <SolidTrashIcon size={12} />
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {visibleDrawings.some((d) => d.tool === 'frvdt') && (() => {
+            const activeFrvdtList = visibleDrawings.filter((d) => d.tool === 'frvdt');
+            const targetFrvdt =
+              selectedDrawing?.tool === 'frvdt'
+                ? selectedDrawing
+                : activeFrvdtList[0];
+            const frvdtCount = activeFrvdtList.length;
+            const allHidden = activeFrvdtList.length > 0 && activeFrvdtList.every((d) => d.visible === false);
+            return (
+              <div
+                className={`chart-indicator-status-row${allHidden ? ' hidden' : ''}${selectedDrawing?.tool === 'frvdt' ? ' selected' : ''}`}
+                data-testid="indicator-status-frvdt"
+                aria-selected={selectedDrawing?.tool === 'frvdt'}
+                title="Click to select (press Delete to remove), Double-click for V·D·T settings"
+                style={{ pointerEvents: 'auto' }}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (targetFrvdt) {
+                    setSelectedDrawingId(targetFrvdt.id);
+                    setSelectedIndicatorId(null);
+                    setSelectedVolumeProfileId(null);
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  openVdtProfileSettingsModal();
+                }}
+              >
+                <span
+                  style={{
+                    width: 7,
+                    height: 7,
+                    borderRadius: '50%',
+                    background: 'linear-gradient(135deg, #22D3EE, #34D399, #A78BFA)',
+                    flexShrink: 0,
+                    opacity: allHidden ? 0.4 : 1,
+                  }}
+                />
+                <span
+                  style={{
+                    color: allHidden ? 'var(--text-muted)' : 'var(--text-primary)',
+                    fontWeight: 600,
+                  }}
+                >
+                  Fixed Range V·D·T{frvdtCount > 1 ? ` (${frvdtCount})` : ''}
+                </span>
+                <div className="indicator-status-actions">
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="frvdt-hide-btn"
+                    title={allHidden ? 'Show Fixed Range V·D·T Profile' : 'Hide Fixed Range V·D·T Profile'}
+                    aria-label={allHidden ? 'Show Fixed Range V·D·T Profile' : 'Hide Fixed Range V·D·T Profile'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const nextVisible = allHidden;
+                      activeFrvdtList.forEach((d) => updateDrawingObject(d.id, { visible: nextVisible }));
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    {allHidden ? <EyeOff size={12} /> : <Eye size={12} />}
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn"
+                    data-testid="frvdt-settings-btn"
+                    title="V·D·T Profile Settings"
+                    aria-label="V·D·T Profile Settings"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openVdtProfileSettingsModal();
+                    }}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                  >
+                    <Settings size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ind-action-btn danger"
+                    data-testid="frvdt-remove-btn"
+                    title="Remove Fixed Range V·D·T Profile"
+                    aria-label="Remove Fixed Range V·D·T Profile"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      activeFrvdtList.forEach((d) => removeDrawing(d.id));
                     }}
                     onDoubleClick={(e) => e.stopPropagation()}
                   >
