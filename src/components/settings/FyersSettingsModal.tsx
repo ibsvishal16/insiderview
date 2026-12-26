@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -73,6 +73,13 @@ export const FyersSettingsModal: React.FC = () => {
 
   const cloudSyncState = sharedCloudSyncClient.getState();
   const centralWorkerUrl = (cloudSyncState.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const loadCentralHubStatus = async () => {
     const status = await fetchFyersCentralStatus(centralWorkerUrl);
@@ -367,24 +374,21 @@ export const FyersSettingsModal: React.FC = () => {
         return;
       }
       setCentralOAuthUrl(start.authUrl);
-      const desktopBridge = (window as unknown as {
-        insiderviewDesktop?: { openExternalUrl?: (url: string) => Promise<unknown> };
-      }).insiderviewDesktop;
-      if (desktopBridge?.openExternalUrl) {
-        await desktopBridge.openExternalUrl(start.authUrl).catch(() => window.open(start.authUrl, '_blank', 'noopener'));
-      } else {
-        window.open(start.authUrl, '_blank', 'noopener');
+      if (typeof window !== 'undefined') {
+        window.open(start.authUrl, '_blank', 'noopener,noreferrer');
       }
       if (start.isWorkerCallback) {
         setShowCentralAuthPaste(false);
         setTestResult({
           success: true,
-          message: 'Browser me FYERS login approve karein — auto-connect hote hi tab close ho jayega...',
+          message: 'Approve FYERS login in your browser — it will auto-connect as soon as authorization completes...',
         });
-        // Poll status for up to 90s until callback completes
+        // Poll status for up to 90s until callback completes (aborts immediately on modal unmount/close)
         for (let i = 0; i < 45; i += 1) {
           await new Promise((r) => setTimeout(r, 2_000));
+          if (!mountedRef.current) return;
           const latest = await fetchFyersCentralStatus(baseUrl);
+          if (!mountedRef.current) return;
           if (latest) {
             setCentralStatus(latest);
             if (latest.connected) {
@@ -401,7 +405,7 @@ export const FyersSettingsModal: React.FC = () => {
         setShowCentralAuthPaste(true);
         setTestResult({
           success: true,
-          message: 'Browser me FYERS login complete karein, fir address bar ka Redirect URL neeche paste karke Activate karein (ek baar karte hi 15 din auto-refresh chalega!).',
+          message: 'Complete FYERS login in your browser, then paste the redirected URL below to activate 15-day auto-refresh.',
         });
       }
     } finally {

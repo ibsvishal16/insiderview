@@ -2883,6 +2883,31 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     clearUserScopedBoolPref(PAPER_HISTORICAL_LEVELS_STORAGE_KEY);
     clearUserScopedBoolPref(TRADING_SHOW_BUYSELL_STORAGE_KEY);
     clearUiSessionSnapshot();
+    // Wipe all user-local trading, journal, alert, live-order & Telegram keys on logout
+    // so User A's data never leaks to User B on shared Desktop/Web installations.
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        const sensitiveUserKeys = [
+          'insiderview_paper_trading',
+          'insiderview_trading_journal_v1',
+          'insiderview_journal_autolog_v1',
+          'insiderview_price_alerts',
+          'insiderview_live_orders_v1',
+          'insiderview_connected_trading_account_v1',
+          'insiderview_telegram_alerts_v1',
+          'insiderview_custom_scripts',
+          'insiderview_smartdom_atm_v1',
+          'insiderview_risk_mgr_cfg_v1',
+          'insiderview_risk_mgr_state_v1',
+          'insiderview_paper_broker_profile_v1',
+        ];
+        for (const key of sensitiveUserKeys) {
+          window.localStorage.removeItem(key);
+        }
+      }
+    } catch {
+      // Non-fatal in headless/restricted storage environments
+    }
     const defaultTab = createDefaultChartTab();
     persistChartTabs([defaultTab], defaultTab.id);
     set({
@@ -2892,6 +2917,14 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       authSessionExpiresAt: null,
       legacyImportAvailable: false,
       cloudSyncActive: false,
+      connectedTradingAccount: 'NONE',
+      liveOrders: [],
+      journalEntries: [],
+      alerts: [],
+      unifiedAlerts: [],
+      paperPositions: [],
+      telegramAlertConfig: { enabled: false, botToken: '', chatId: '' },
+      customScripts: [],
       chartTabs: [defaultTab],
       activeTabId: defaultTab.id,
       appTheme: DEFAULT_USER_WORKSPACE_PREFERENCES.theme,

@@ -76,6 +76,8 @@ import {
   type UserBrokerConnectionItem,
 } from '../services/userBrokerClient';
 import { MobileBrokerConnectModal } from './MobileBrokerConnectModal';
+import { MobileBrokerHubModal } from './MobileBrokerHubModal';
+import { UNIFIED_BROKER_CATALOG } from '../services/trading/brokerCatalog';
 import { MobileCoinDcxLivePanel } from './MobileCoinDcxLivePanel';
 import {
   fetchSecurityAuditLog,
@@ -86,7 +88,7 @@ import {
 } from '../services/coindcxLiveClient';
 
 export type MobilePrimaryTab = 'watchlist' | 'chart' | 'options' | 'scanner' | 'trade' | 'menu';
-export type MobileThemeMode = 'dark' | 'light' | 'midnight';
+export type MobileThemeMode = 'dark' | 'light' | 'midnight' | 'nebula';
 
 export interface MobilePalette {
   bg: string;
@@ -2463,6 +2465,9 @@ export const MobileMenuScreen: React.FC<{
   allowCoinDcxRealTrading?: boolean;
   coinDcxLiveStatus?: CoinDcxLiveStatus | null;
   onOpenCoinDcxConnect?: () => void;
+  activeSymbol?: string;
+  activeProvider?: string;
+  onSelectPaperTrading?: () => void;
   biometricAvailable?: boolean;
   biometricAppLockEnabled?: boolean;
   onToggleBiometricAppLock?: () => void;
@@ -2499,6 +2504,9 @@ export const MobileMenuScreen: React.FC<{
   allowCoinDcxRealTrading = false,
   coinDcxLiveStatus = null,
   onOpenCoinDcxConnect,
+  activeSymbol,
+  activeProvider,
+  onSelectPaperTrading,
   biometricAvailable = false,
   biometricAppLockEnabled = false,
   onToggleBiometricAppLock,
@@ -2514,6 +2522,7 @@ export const MobileMenuScreen: React.FC<{
   const [brokerConnections, setBrokerConnections] = useState<UserBrokerConnectionItem[]>([]);
   const [cloudPushStatus, setCloudPushStatus] = useState<CloudPushStatusResult | null>(null);
   const [brokersOpen, setBrokersOpen] = useState(false);
+  const [brokerHubOpen, setBrokerHubOpen] = useState(false);
   const [selectedBrokerId, setSelectedBrokerId] = useState<IndianBrokerId | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleteConfirmInput, setDeleteConfirmInput] = useState('');
@@ -2587,11 +2596,11 @@ export const MobileMenuScreen: React.FC<{
   };
 
   useEffect(() => {
-    onSensitiveModalChange?.(Boolean(selectedBrokerId || deleteModalOpen || auditLogOpen));
+    onSensitiveModalChange?.(Boolean(selectedBrokerId || brokerHubOpen || deleteModalOpen || auditLogOpen));
     return () => {
       onSensitiveModalChange?.(false);
     };
-  }, [selectedBrokerId, deleteModalOpen, auditLogOpen, onSensitiveModalChange]);
+  }, [selectedBrokerId, brokerHubOpen, deleteModalOpen, auditLogOpen, onSensitiveModalChange]);
   const legalUrls = useMemo(() => getLegalUrls(workerUrl), [workerUrl]);
 
   useEffect(() => {
@@ -2878,7 +2887,7 @@ export const MobileMenuScreen: React.FC<{
         </div>
       )}
 
-      {/* 3. Indian Brokers — Connect Broker for NSE Live Data Feed */}
+      {/* 3. Unified Trade with Your Broker Hub + NSE Live Data Feed */}
       <div style={{ display: 'flex', flexDirection: 'column', gap: 7, flexShrink: 0 }}>
         <span
           style={{
@@ -2890,8 +2899,78 @@ export const MobileMenuScreen: React.FC<{
             padding: '0 2px',
           }}
         >
-          NSE Live Data Feed
+          Trade with your broker
         </span>
+        <button
+          type="button"
+          data-testid="mobile-menu-broker-hub-btn"
+          onClick={() => setBrokerHubOpen(true)}
+          style={{
+            width: '100%',
+            minHeight: 58,
+            padding: '12px',
+            borderRadius: 14,
+            backgroundColor: P.surface,
+            border: `1px solid ${P.accent}`,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            textAlign: 'left',
+            cursor: 'pointer',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <div
+              style={{
+                width: 34,
+                height: 34,
+                borderRadius: 9,
+                background: 'linear-gradient(135deg, rgba(41,98,255,0.22), rgba(56,189,248,0.18))',
+                border: `1px solid ${P.accent}`,
+                color: P.accentText,
+                display: 'grid',
+                placeItems: 'center',
+                flexShrink: 0,
+              }}
+            >
+              <Briefcase size={16} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 800, color: P.textStrong }}>
+                Trade with your broker
+              </div>
+              <div
+                style={{
+                  fontSize: 11,
+                  color: P.muted,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                }}
+              >
+                {UNIFIED_BROKER_CATALOG.length} Brokers + Paper · FYERS, Dhan, Zerodha, CoinDCX, MT5…
+              </div>
+            </div>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <span
+              style={{
+                fontSize: 10,
+                fontWeight: 800,
+                padding: '3px 7px',
+                borderRadius: 999,
+                backgroundColor: P.accentSoft,
+                border: `1px solid ${P.accent}`,
+                color: P.accentText,
+              }}
+            >
+              {UNIFIED_BROKER_CATALOG.length}
+            </span>
+            <ChevronRight size={15} color={P.accentText} />
+          </div>
+        </button>
+
         <div
           data-testid="mobile-menu-indian-brokers"
           style={{
@@ -3171,11 +3250,12 @@ export const MobileMenuScreen: React.FC<{
           {/* Theme Switcher */}
           <div style={{ padding: 12, borderBottom: `1px solid ${P.border}` }}>
             <div style={{ fontSize: 12, fontWeight: 700, color: P.textStrong, marginBottom: 8 }}>Theme</div>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 7 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 7 }}>
               {(
                 [
                   { id: 'dark', label: 'Dark Pro', icon: Moon },
                   { id: 'midnight', label: 'AMOLED', icon: Sparkles },
+                  { id: 'nebula', label: 'Nebula', icon: Sparkles },
                   { id: 'light', label: 'Light', icon: Sun },
                 ] as const
               ).map((t) => {
@@ -4108,6 +4188,24 @@ export const MobileMenuScreen: React.FC<{
       </div>
       </div>
     </div>
+
+      {/* Unified 13-Broker + Paper Hub Bottom Sheet */}
+      <MobileBrokerHubModal
+        open={brokerHubOpen}
+        palette={P}
+        workerUrl={workerUrl}
+        authToken={cloudState.token}
+        activeSymbol={activeSymbol}
+        activeProvider={activeProvider}
+        brokerConnections={brokerConnections}
+        allowCoinDcxRealTrading={allowCoinDcxRealTrading}
+        coinDcxLiveStatus={coinDcxLiveStatus}
+        hapticsEnabled={hapticsEnabled}
+        onSelectPaperTrading={onSelectPaperTrading}
+        onSelectIndianBroker={(id) => setSelectedBrokerId(id)}
+        onOpenCoinDcxConnect={onOpenCoinDcxConnect}
+        onClose={() => setBrokerHubOpen(false)}
+      />
 
       {/* 8-Broker Direct Connect Bottom Sheet */}
       <MobileBrokerConnectModal

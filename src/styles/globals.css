@@ -1374,6 +1374,20 @@ body.iv-reordering-watchlist {
   --border-subtle: #1f293d;
 }
 
+/* Nebula Cosmic Indigo Theme Override */
+.app-shell[data-theme='nebula'] {
+  --bg-canvas: #060917;
+  --bg-panel: #090d1f;
+  --bg-panel-elevated: #10162e;
+  --bg-hover: #182040;
+  --border-subtle: #1b2342;
+}
+
+.app-shell[data-theme='nebula'] .chart-workspace {
+  background-color: #060917;
+  background-image: radial-gradient(circle at 52% 28%, rgba(28, 39, 88, 0.34), rgba(6, 9, 23, 0) 64%);
+}
+
 /* TitleBar User Controls */
 .titlebar-user-group {
   display: inline-flex;
@@ -8684,6 +8698,57 @@ body.iv-reordering-watchlist {
   background-color: #06080D;
 }
 
+/* Nebula Cosmic Indigo Overrides for Dropdowns and Popovers */
+[data-theme="nebula"] .header-popover,
+[data-theme="nebula"] .chart-type-popover,
+[data-theme="nebula"] .menu-popover,
+[data-theme="nebula"] .timeframe-popover {
+  background-color: #0B1026;
+  border-color: rgba(124, 92, 255, 0.22);
+  box-shadow: 0 20px 52px rgba(3, 5, 16, 0.82);
+  color: #D9E2F5;
+}
+
+[data-theme="nebula"] .chart-type-popover .popover-section-title,
+[data-theme="nebula"] .timeframe-popover .popover-section-title {
+  color: #7C89AC;
+}
+
+[data-theme="nebula"] .menu-option-main,
+[data-theme="nebula"] .timeframe-popover .tf-cell-btn {
+  color: #D9E2F5;
+}
+
+[data-theme="nebula"] .menu-option-row:hover:not(.disabled) {
+  background-color: rgba(124, 92, 255, 0.14);
+}
+
+[data-theme="nebula"] .timeframe-popover .tf-grid-cell {
+  background-color: rgba(124, 92, 255, 0.06);
+  border-color: rgba(124, 92, 255, 0.12);
+}
+
+[data-theme="nebula"] .timeframe-popover .tf-grid-cell:hover:not(.unavailable) {
+  background-color: rgba(124, 92, 255, 0.16);
+  border-color: rgba(124, 92, 255, 0.34);
+}
+
+[data-theme="nebula"] .custom-tf-num-input,
+[data-theme="nebula"] .custom-tf-unit-select {
+  background-color: #070B1C;
+  border-color: rgba(124, 92, 255, 0.2);
+  color: #E5ECFF;
+}
+
+[data-theme="nebula"] .symbol-popover.symbol-search-modal {
+  background-color: #0D132B;
+  border-color: #232D52;
+}
+
+[data-theme="nebula"] .symbol-search-modal .popover-search-row {
+  background-color: #070B1C;
+}
+
 
 /* Chart Indicator Status List (Top Left of Chart) */
 .chart-indicator-status-list {
@@ -9063,6 +9128,10 @@ a[href*="tradingview.com"] {
 [data-theme='dark'] .chart-insiderview-logo-text,
 [data-theme='midnight'] .chart-insiderview-logo-text {
   color: #9598a1;
+}
+
+[data-theme='nebula'] .chart-insiderview-logo-text {
+  color: #7c89ac;
 }
 
 /* ==========================================================================

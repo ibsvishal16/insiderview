@@ -449,7 +449,7 @@ export const MobileTopHeaderBar: React.FC<{ ctx: MobileAppViewContext }> = ({ ct
             <button
               type="button"
               data-testid="web-theme-toggle-btn"
-              onClick={() => setAppTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              onClick={() => setAppTheme((t) => (t === 'light' ? 'dark' : 'light'))}
               title={`Switch to ${isLight ? 'Dark' : 'Light'} Theme`}
               style={{
                 display: 'inline-flex',

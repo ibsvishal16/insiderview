@@ -23,6 +23,9 @@ export interface BrokerOrderRequest {
   stopLoss?: number | null;
   takeProfit?: number | null;
   productType?: 'INTRADAY' | 'CNC' | 'MARGIN' | 'BO' | 'CO';
+  marketType?: 'SPOT' | 'FUTURES';
+  leverage?: number;
+  marginCurrency?: 'INR' | 'USDT';
   clientOrderId?: string;
   allowDuplicateTap?: boolean;
 }
@@ -30,6 +33,7 @@ export interface BrokerOrderRequest {
 export type BrokerOrderErrorCode =
   | 'ORDER_IN_FLIGHT'
   | 'DUPLICATE_TAP_GUARD'
+  | 'RATE_LIMITED'
   | 'AMBIGUOUS_TIMEOUT'
   | 'AUTH_EXPIRED'
   | 'VALIDATION_ERROR'
@@ -66,9 +70,59 @@ export interface BrokerOpenOrdersResult {
   message: string;
 }
 
+export interface BrokerPositionItem {
+  positionId: string;
+  broker: TradingBrokerId;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  avgPrice: number;
+  ltp?: number;
+  unrealizedPnl?: number;
+  realizedPnl?: number;
+  currency?: string;
+  productType?: string;
+  marketType?: 'SPOT' | 'FUTURES';
+  leverage?: number;
+  marginCurrency?: 'INR' | 'USDT';
+}
+
+export interface BrokerPositionsResult {
+  ok: boolean;
+  broker: TradingBrokerId;
+  code?: BrokerOrderErrorCode;
+  reauthRequired?: boolean;
+  positions: BrokerPositionItem[];
+  message: string;
+}
+
+export interface BrokerModifyOrderRequest {
+  broker: TradingBrokerId;
+  brokerOrderId: string;
+  qty?: number;
+  price?: number;
+  stopPrice?: number;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+  marketType?: 'SPOT' | 'FUTURES';
+}
+
+export interface BrokerModifyOrderResult {
+  ok: boolean;
+  broker: TradingBrokerId;
+  brokerOrderId?: string;
+  code?: BrokerOrderErrorCode;
+  ambiguous?: boolean;
+  reauthRequired?: boolean;
+  message: string;
+}
+
 const BROKER_HTTP_TIMEOUT_MS = 15_000;
 const DUPLICATE_TAP_WINDOW_MS = 1_200;
 const STALE_IN_FLIGHT_LOCK_MS = 60_000;
+const DEFAULT_ORDER_BURST_LIMIT = 6;
+const DEFAULT_ORDER_BURST_WINDOW_MS = 10_000;
 
 function generateClientOrderId(order: BrokerOrderRequest, fingerprint: string, nowMs = Date.now()): string {
   if (typeof order.clientOrderId === 'string' && order.clientOrderId.trim().length > 0) {
@@ -117,6 +171,58 @@ function isBrokerAuthExpired(status: number, json: Record<string, any>): boolean
   return /token.*expired|invalid.*token|unauthorized|re-authenticate|session.*expired/i.test(msg);
 }
 
+function isPrivateOrLinkLocalHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (h === '0.0.0.0' || h === '::' || h === 'metadata.google.internal') return true;
+  if (/^169\.254\./.test(h)) return true;
+  if (/^10\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(h)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(h)) return true;
+  if (/^(fc|fd|fe80)/i.test(h)) return true;
+  return false;
+}
+
+/**
+ * Validates MT5 / Exness execution bridge URLs against plaintext remote leaks and SSRF:
+ * - Remote hosts MUST use HTTPS and must not resolve to RFC1918/link-local/metadata IPs.
+ * - Plaintext HTTP is permitted ONLY for local loopback (`127.0.0.1` / `localhost`) MT5 EA bridges.
+ */
+export function validateExecutionBridgeUrl(rawUrl: string): { ok: true; normalizedBase: string } | { ok: false; error: string } {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'MT5 / Exness Execution Bridge URL is required.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'MT5 / Exness Execution Bridge URL is not a valid URL.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Execution Bridge URL must not embed credentials.' };
+  }
+  const host = parsed.hostname.toLowerCase();
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1';
+  if (parsed.protocol === 'http:') {
+    if (!isLoopback) {
+      return {
+        ok: false,
+        error: 'Remote MT5 / Exness Execution Bridge URLs must use HTTPS (plaintext HTTP is allowed only for local 127.0.0.1 bridges).',
+      };
+    }
+    return { ok: true, normalizedBase: trimmed.replace(/\/+$/, '') };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'MT5 / Exness Execution Bridge URL must use https:// (or http://127.0.0.1 for local MT5 EA).' };
+  }
+  if (!isLoopback && isPrivateOrLinkLocalHost(host)) {
+    return { ok: false, error: 'Private LAN / link-local / cloud metadata hosts are blocked for remote execution bridges.' };
+  }
+  return { ok: true, normalizedBase: trimmed.replace(/\/+$/, '') };
+}
+
 function validateBaseOrderRequest(order: BrokerOrderRequest): string | null {
   if (!order || typeof order.symbol !== 'string' || !order.symbol.trim()) {
     return 'Order symbol is required.';
@@ -162,6 +268,15 @@ function normalizeCoinDcxMarket(symbol: string): string {
   return `${clean}USDT`;
 }
 
+function normalizeCoinDcxFuturesPair(symbol: string, marginCurrency: 'INR' | 'USDT' = 'USDT'): string {
+  const raw = String(symbol || '').trim().toUpperCase().replace(/^COINDCX(_FUTURES)?:/, '');
+  if (/^B-[A-Z0-9]+_(USDT|INR)$/.test(raw)) return raw;
+  const stripped = raw.replace(/[^A-Z0-9]/g, '');
+  const base = stripped.replace(/(USDT|INR|USD|PERP)$/, '') || stripped;
+  const quote = marginCurrency === 'INR' ? 'INR' : 'USDT';
+  return `B-${base}_${quote}`;
+}
+
 function normalizeFyersSymbol(symbol: string, instrumentId?: string): string {
   const raw = (instrumentId || symbol || '').trim().toUpperCase();
   if (raw.startsWith('NSE:') || raw.startsWith('BSE:') || raw.startsWith('MCX:')) {
@@ -189,14 +304,24 @@ function normalizeFyersSymbol(symbol: string, instrumentId?: string): string {
  * Completely isolated from Chart Data Feed APIs (zero Python sidecars, zero WebSockets).
  * Supports FYERS (OAuth v3 + REST), CoinDCX (HMAC-SHA256 REST), and Exness (isolated Trading Desk/REST).
  */
+export interface BrokerExecutionManagerOptions extends TradingBrokerVaultOptions {
+  orderBurstLimit?: number;
+  orderBurstWindowMs?: number;
+}
+
 export class TradingBrokerExecutionManager {
   private readonly vault: TradingBrokerVault;
+  private readonly orderBurstLimit: number;
+  private readonly orderBurstWindowMs: number;
+  private readonly orderBurstTimestamps = new Map<TradingBrokerId, number[]>();
   private readonly inFlightOrders = new Map<string, { clientOrderId: string; startedAtMs: number }>();
   private readonly recentSubmittedOrders = new Map<
     string,
     { clientOrderId: string; finishedAtMs: number; ok: boolean; ambiguous?: boolean }
   >();
   private readonly inFlightCancels = new Set<string>();
+  private readonly inFlightModifies = new Set<string>();
+  private fyersRefreshInFlight: Promise<BrokerVerifyResult> | null = null;
   private readonly pendingDeepLinkStates = new Map<
     string,
     { broker: TradingBrokerId; expiresAtMs: number }
@@ -231,8 +356,23 @@ export class TradingBrokerExecutionManager {
     return false;
   }
 
-  constructor(customDir?: string, vaultOptions?: TradingBrokerVaultOptions) {
+  constructor(customDir?: string, vaultOptions?: BrokerExecutionManagerOptions) {
     this.vault = new TradingBrokerVault(customDir, vaultOptions);
+    this.orderBurstLimit = Math.max(1, vaultOptions?.orderBurstLimit ?? DEFAULT_ORDER_BURST_LIMIT);
+    this.orderBurstWindowMs = Math.max(500, vaultOptions?.orderBurstWindowMs ?? DEFAULT_ORDER_BURST_WINDOW_MS);
+  }
+
+  private checkAndRecordOrderBurst(broker: TradingBrokerId, nowMs: number): string | null {
+    const prev = this.orderBurstTimestamps.get(broker) ?? [];
+    const active = prev.filter((ts) => nowMs - ts < this.orderBurstWindowMs);
+    if (active.length >= this.orderBurstLimit) {
+      this.orderBurstTimestamps.set(broker, active);
+      const waitSec = Math.max(1, Math.ceil((this.orderBurstWindowMs - (nowMs - active[0])) / 1000));
+      return `Client-side burst throttle: max ${this.orderBurstLimit} live orders per ${Math.round(this.orderBurstWindowMs / 1000)}s for ${broker}. Wait ~${waitSec}s before placing another order.`;
+    }
+    active.push(nowMs);
+    this.orderBurstTimestamps.set(broker, active);
+    return null;
   }
 
   listAccounts(): Record<TradingBrokerId, TradingBrokerSafeSummary> {
@@ -256,6 +396,8 @@ export class TradingBrokerExecutionManager {
       ...(payload.redirectUri !== undefined ? { redirectUri: payload.redirectUri.trim() } : {}),
       ...(payload.partnerLoginUrl !== undefined ? { partnerLoginUrl: payload.partnerLoginUrl.trim() } : {}),
       ...(payload.accessToken !== undefined ? { accessToken: payload.accessToken.trim() } : {}),
+      ...(payload.refreshToken !== undefined ? { refreshToken: payload.refreshToken.trim() } : {}),
+      ...(payload.pin !== undefined ? { pin: payload.pin.trim() } : {}),
       ...(payload.apiKey !== undefined ? { apiKey: payload.apiKey.trim() } : {}),
       ...(payload.apiSecret !== undefined ? { apiSecret: payload.apiSecret.trim() } : {}),
       ...(payload.server !== undefined ? { server: payload.server.trim() } : {}),
@@ -449,8 +591,10 @@ export class TradingBrokerExecutionManager {
         return { ok: false, broker: 'FYERS', message: msg, summary: this.vault.getSafeSummary('FYERS') };
       }
 
+      const refreshedTok = typeof json.refresh_token === 'string' ? json.refresh_token.trim() : '';
       this.vault.updateRecord('FYERS', {
         accessToken,
+        ...(refreshedTok ? { refreshToken: refreshedTok } : {}),
         connectedAt: new Date().toISOString(),
         lastError: null,
       });
@@ -460,6 +604,81 @@ export class TradingBrokerExecutionManager {
     const msg = `${broker} callback did not include a usable token.`;
     this.tryRecordError(broker, msg);
     return { ok: false, broker, message: msg, summary: this.vault.getSafeSummary(broker) };
+  }
+
+  /**
+   * Refreshes an expired FYERS trading access token via official v3 `validate-refresh-token`
+   * using a single-flight lock so concurrent requests never double-exchange the token.
+   */
+  async refreshSession(broker: TradingBrokerId): Promise<BrokerVerifyResult> {
+    if (broker !== 'FYERS') {
+      return this.verifyConnection(broker);
+    }
+    if (this.fyersRefreshInFlight) {
+      return this.fyersRefreshInFlight;
+    }
+    const run = (async (): Promise<BrokerVerifyResult> => {
+      const lockErr = this.vault.getVaultLockError();
+      if (lockErr) {
+        return { ok: false, broker: 'FYERS', message: lockErr, summary: this.vault.getSafeSummary('FYERS') };
+      }
+      const rec = this.vault.getRecord('FYERS');
+      const rawAppId = (rec.appId || '').trim().toUpperCase();
+      const appId = rawAppId && !rawAppId.includes('-') ? `${rawAppId}-100` : rawAppId;
+      const appSecret = (rec.appSecret || '').trim();
+      const refreshToken = (rec.refreshToken || '').trim();
+      const pin = (rec.pin || '').trim();
+      if (!appId || !appSecret || !refreshToken || !pin) {
+        const msg =
+          'FYERS auto-refresh requires App ID, App Secret, Refresh Token, and 4-digit PIN saved in the trading vault.';
+        return { ok: false, broker: 'FYERS', message: msg, summary: this.vault.getSafeSummary('FYERS') };
+      }
+      try {
+        const appIdHash = crypto.createHash('sha256').update(`${appId}:${appSecret}`).digest('hex');
+        const resp = await fetch('https://api-t1.fyers.in/api/v3/validate-refresh-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+          body: JSON.stringify({
+            grant_type: 'refresh_token',
+            appIdHash,
+            refresh_token: refreshToken,
+            pin,
+          }),
+        });
+        const json = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        const nextAccess = typeof json.access_token === 'string' ? json.access_token.trim() : '';
+        const nextRefresh = typeof json.refresh_token === 'string' ? json.refresh_token.trim() : '';
+        if (!resp.ok || !nextAccess) {
+          const msg = String(json.message || `FYERS refresh token failed (HTTP ${resp.status})`);
+          this.tryRecordError('FYERS', msg);
+          return { ok: false, broker: 'FYERS', message: msg, summary: this.vault.getSafeSummary('FYERS') };
+        }
+        this.vault.updateRecord('FYERS', {
+          accessToken: nextAccess,
+          ...(nextRefresh ? { refreshToken: nextRefresh } : {}),
+          connectedAt: new Date().toISOString(),
+          lastError: null,
+        });
+        return {
+          ok: true,
+          broker: 'FYERS',
+          message: 'FYERS trading access token refreshed seamlessly.',
+          summary: this.vault.getSafeSummary('FYERS'),
+        };
+      } catch (err) {
+        const msg = `FYERS refresh token error: ${err instanceof Error ? err.message : String(err)}`;
+        this.tryRecordError('FYERS', msg);
+        return { ok: false, broker: 'FYERS', message: msg, summary: this.vault.getSafeSummary('FYERS') };
+      }
+    })();
+
+    this.fyersRefreshInFlight = run;
+    try {
+      return await run;
+    } finally {
+      this.fyersRefreshInFlight = null;
+    }
   }
 
   private tryRecordError(broker: TradingBrokerId, message: string): void {
@@ -640,12 +859,12 @@ export class TradingBrokerExecutionManager {
 
     let exnessBalanceSummary = rec.server ? `Server: ${rec.server}` : 'Trading Account Linked';
     if (rec.executionBaseUrl) {
-      const base = rec.executionBaseUrl.trim().replace(/\/+$/, '');
-      if (!/^https?:\/\//i.test(base)) {
-        const msg = 'Exness execution endpoint URL must start with http:// or https://';
-        this.tryRecordError('EXNESS', msg);
-        return { ok: false, broker: 'EXNESS', message: msg, summary: this.vault.getSafeSummary('EXNESS') };
+      const bridgeCheck = validateExecutionBridgeUrl(rec.executionBaseUrl);
+      if (!bridgeCheck.ok) {
+        this.tryRecordError('EXNESS', bridgeCheck.error);
+        return { ok: false, broker: 'EXNESS', message: bridgeCheck.error, summary: this.vault.getSafeSummary('EXNESS') };
       }
+      const base = bridgeCheck.normalizedBase;
       const headers = rec.apiKey ? { Authorization: `Bearer ${rec.apiKey}` } : undefined;
       try {
         const resp = await fetch(`${base}/health`, {
@@ -774,6 +993,19 @@ export class TradingBrokerExecutionManager {
     const hasStopLoss = order.stopLoss !== undefined && order.stopLoss !== null;
     const hasTakeProfit = order.takeProfit !== undefined && order.takeProfit !== null;
 
+    const burstErr = this.checkAndRecordOrderBurst(order.broker, nowMs);
+    if (burstErr) {
+      return {
+        ok: false,
+        broker: order.broker,
+        executionMode: 'BROKER_LIVE',
+        code: 'RATE_LIMITED',
+        clientOrderId,
+        error: burstErr,
+        message: burstErr,
+      };
+    }
+
     this.inFlightOrders.set(fingerprint, { clientOrderId, startedAtMs: nowMs });
     let outcome: BrokerOrderResult | undefined;
     try {
@@ -792,6 +1024,121 @@ export class TradingBrokerExecutionManager {
           error: msg,
           message: msg,
         };
+      }
+
+      // CoinDCX Perpetual Futures (supports MARKET / LIMIT / STOP + Leverage + SL/TP brackets)
+      if (order.marketType === 'FUTURES') {
+        const safeLeverage = Math.min(100, Math.max(1, Math.round(Number(order.leverage) || 5)));
+        const safeMargin: 'INR' | 'USDT' = order.marginCurrency === 'INR' ? 'INR' : 'USDT';
+        const pair = normalizeCoinDcxFuturesPair(order.symbol, safeMargin);
+        const futOrderType =
+          order.orderType === 'MARKET'
+            ? 'market_order'
+            : order.orderType === 'STOP'
+              ? 'stop_limit'
+              : 'limit_order';
+        const orderPayload: Record<string, unknown> = {
+          side: order.side.toLowerCase(),
+          pair,
+          order_type: futOrderType,
+          total_quantity: order.qty,
+          leverage: safeLeverage,
+          margin_currency_short_name: safeMargin,
+          client_order_id: clientOrderId,
+          notification: 'no_notification',
+          time_in_force: order.orderType === 'MARKET' ? 'immediate_or_cancel' : 'good_till_cancel',
+        };
+        if (order.orderType === 'LIMIT') {
+          orderPayload.price = order.price;
+        } else if (order.orderType === 'STOP') {
+          orderPayload.stop_price = order.price;
+          orderPayload.price = order.price;
+        }
+        if (hasStopLoss) orderPayload.stop_loss_price = order.stopLoss;
+        if (hasTakeProfit) orderPayload.take_profit_price = order.takeProfit;
+
+        const bodyStr = JSON.stringify({ timestamp: Date.now(), order: orderPayload });
+        const signature = crypto.createHmac('sha256', apiSecret).update(bodyStr).digest('hex');
+
+        try {
+          const resp = await fetch('https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-AUTH-APIKEY': apiKey,
+              'X-AUTH-SIGNATURE': signature,
+            },
+            signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+            body: bodyStr,
+          });
+          const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+          if (!resp.ok) {
+            if (isBrokerAuthExpired(resp.status, json)) {
+              const authMsg = String(
+                json.message || `CoinDCX Futures session expired (HTTP ${resp.status}). Re-authenticate before trading.`,
+              );
+              this.tryRecordError('COINDCX', authMsg);
+              return {
+                ok: false,
+                broker: 'COINDCX',
+                executionMode: 'BROKER_LIVE',
+                code: 'AUTH_EXPIRED',
+                reauthRequired: true,
+                clientOrderId,
+                error: authMsg,
+                message: authMsg,
+                raw: json,
+              };
+            }
+            const errMsg = String(json.message || `CoinDCX Futures order rejected (HTTP ${resp.status})`);
+            return {
+              ok: false,
+              broker: 'COINDCX',
+              executionMode: 'BROKER_LIVE',
+              code: 'BROKER_REJECTED',
+              clientOrderId,
+              error: errMsg,
+              message: errMsg,
+              raw: json,
+            };
+          }
+          const created = Array.isArray(json) ? json[0] : Array.isArray(json.orders) ? json.orders[0] : json;
+          outcome = {
+            ok: true,
+            broker: 'COINDCX',
+            executionMode: 'BROKER_LIVE',
+            brokerOrderId: created?.id ? String(created.id) : undefined,
+            clientOrderId,
+            message: `CoinDCX Futures ${order.side} ${order.qty} ${pair} (${safeLeverage}x ${safeMargin}) submitted.`,
+            raw: json,
+          };
+          return outcome;
+        } catch (err) {
+          if (isTimeoutOrDisconnectError(err)) {
+            const timeoutMsg = 'Broker response timed out — verifying order book before retrying';
+            outcome = {
+              ok: false,
+              broker: 'COINDCX',
+              executionMode: 'BROKER_LIVE',
+              code: 'AMBIGUOUS_TIMEOUT',
+              ambiguous: true,
+              clientOrderId,
+              error: timeoutMsg,
+              message: timeoutMsg,
+            };
+            return outcome;
+          }
+          const errMsg = `CoinDCX Futures order error: ${err instanceof Error ? err.message : String(err)}`;
+          return {
+            ok: false,
+            broker: 'COINDCX',
+            executionMode: 'BROKER_LIVE',
+            code: 'BROKER_REJECTED',
+            clientOrderId,
+            error: errMsg,
+            message: errMsg,
+          };
+        }
       }
 
       if (order.orderType === 'STOP') {
@@ -1002,16 +1349,30 @@ export class TradingBrokerExecutionManager {
           bodyObj.takeProfit = order.takeProfit;
         }
 
-        const resp = await fetch('https://api-t1.fyers.in/api/v3/orders/sync', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: authHeader,
-          },
-          signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
-          body: JSON.stringify(bodyObj),
-        });
-        const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+        const sendFyersOrder = async (hdr: string) => {
+          const resp = await fetch('https://api-t1.fyers.in/api/v3/orders/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: hdr,
+            },
+            signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+            body: JSON.stringify(bodyObj),
+          });
+          const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+          return { resp, json };
+        };
+
+        let { resp, json } = await sendFyersOrder(authHeader);
+        if ((!resp.ok || json.s === 'error') && isBrokerAuthExpired(resp.status, json) && rec.refreshToken && rec.pin) {
+          const refreshed = await this.refreshSession('FYERS');
+          if (refreshed.ok) {
+            const updatedRec = this.vault.getRecord('FYERS');
+            const nextTok = (updatedRec.accessToken || '').trim();
+            const nextHdr = appId && !nextTok.includes(':') ? `${appId}:${nextTok}` : nextTok;
+            ({ resp, json } = await sendFyersOrder(nextHdr));
+          }
+        }
         if (!resp.ok || json.s === 'error') {
           if (isBrokerAuthExpired(resp.status, json)) {
             const authMsg = String(
@@ -1097,21 +1458,21 @@ export class TradingBrokerExecutionManager {
       };
     }
 
-    if (!/^https?:\/\//i.test(executionBaseUrl)) {
-      const msg = 'Exness Execution Bridge URL must start with http:// or https://';
+    const bridgeCheck = validateExecutionBridgeUrl(executionBaseUrl);
+    if (!bridgeCheck.ok) {
       return {
         ok: false,
         broker: 'EXNESS',
         executionMode: 'BROKER_LIVE',
         code: 'VALIDATION_ERROR',
         clientOrderId,
-        error: msg,
-        message: msg,
+        error: bridgeCheck.error,
+        message: bridgeCheck.error,
       };
     }
 
     try {
-      const resp = await fetch(`${executionBaseUrl.replace(/\/+$/, '')}/orders`, {
+      const resp = await fetch(`${bridgeCheck.normalizedBase}/orders`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1338,9 +1699,19 @@ export class TradingBrokerExecutionManager {
       }
     }
 
-    if (broker === 'EXNESS' && rec.executionBaseUrl && /^https?:\/\//i.test(rec.executionBaseUrl)) {
+    if (broker === 'EXNESS' && rec.executionBaseUrl) {
+      const bridgeCheck = validateExecutionBridgeUrl(rec.executionBaseUrl);
+      if (!bridgeCheck.ok) {
+        return {
+          ok: false,
+          broker,
+          code: 'VALIDATION_ERROR',
+          orders: [],
+          message: bridgeCheck.error,
+        };
+      }
       try {
-        const base = rec.executionBaseUrl.trim().replace(/\/+$/, '');
+        const base = bridgeCheck.normalizedBase;
         const resp = await fetch(`${base}/orders`, {
           method: 'GET',
           headers: {
@@ -1490,8 +1861,12 @@ export class TradingBrokerExecutionManager {
       }
     }
 
-    if (broker === 'EXNESS' && rec.executionBaseUrl && /^https?:\/\//i.test(rec.executionBaseUrl)) {
-      const base = rec.executionBaseUrl.replace(/\/+$/, '');
+    if (broker === 'EXNESS' && rec.executionBaseUrl) {
+      const bridgeCheck = validateExecutionBridgeUrl(rec.executionBaseUrl);
+      if (!bridgeCheck.ok) {
+        return { ok: false, code: 'VALIDATION_ERROR', message: bridgeCheck.error };
+      }
+      const base = bridgeCheck.normalizedBase;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
         ...(rec.apiKey ? { Authorization: `Bearer ${rec.apiKey}` } : {}),
@@ -1529,6 +1904,453 @@ export class TradingBrokerExecutionManager {
     return { ok: false, code: 'AUTH_EXPIRED', reauthRequired: true, message: `${broker} credentials not configured; cannot cancel order remotely.` };
     } finally {
       this.inFlightCancels.delete(cancelKey);
+    }
+  }
+
+  /**
+   * Fetches live open broker positions directly from FYERS, CoinDCX Futures, or Exness/MT5 Bridge.
+   */
+  async fetchPositions(broker: TradingBrokerId): Promise<BrokerPositionsResult> {
+    const lockErr = this.vault.getVaultLockError();
+    if (lockErr) {
+      return { ok: false, broker, code: 'VALIDATION_ERROR', positions: [], message: lockErr };
+    }
+    const rec = this.vault.getRecord(broker);
+
+    if (broker === 'FYERS' && rec.accessToken) {
+      const rawAppId = (rec.appId || '').trim().toUpperCase();
+      const appId = rawAppId && !rawAppId.includes('-') ? `${rawAppId}-100` : rawAppId;
+      const makeAuth = (tok: string) => (appId && !tok.includes(':') ? `${appId}:${tok}` : tok);
+      try {
+        const call = async (hdr: string) => {
+          const resp = await fetch('https://api-t1.fyers.in/api/v3/positions', {
+            method: 'GET',
+            headers: { Authorization: hdr, Accept: 'application/json' },
+            signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+          });
+          const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+          return { resp, json };
+        };
+        let { resp, json } = await call(makeAuth(rec.accessToken));
+        if ((!resp.ok || json.s === 'error') && isBrokerAuthExpired(resp.status, json) && rec.refreshToken && rec.pin) {
+          const refreshed = await this.refreshSession('FYERS');
+          if (refreshed.ok) {
+            const nextTok = (this.vault.getRecord('FYERS').accessToken || '').trim();
+            ({ resp, json } = await call(makeAuth(nextTok)));
+          }
+        }
+        if (!resp.ok || json.s === 'error') {
+          const authExp = isBrokerAuthExpired(resp.status, json);
+          if (authExp) this.tryRecordError('FYERS', String(json.message || `FYERS session expired (HTTP ${resp.status}).`));
+          return {
+            ok: false,
+            broker,
+            code: authExp ? 'AUTH_EXPIRED' : 'BROKER_REJECTED',
+            reauthRequired: authExp,
+            positions: [],
+            message: String(json.message || `FYERS positions sync failed (HTTP ${resp.status})`),
+          };
+        }
+        const netRows = Array.isArray(json.netPositions) ? json.netPositions : [];
+        const positions: BrokerPositionItem[] = netRows
+          .filter((r: any) => Number(r.netQty ?? r.qty ?? 0) !== 0)
+          .map((r: any, idx: number) => {
+            const netQty = Number(r.netQty ?? r.qty ?? 0);
+            return {
+              positionId: String(r.id || `${r.symbol || 'FYERS'}-${idx}`),
+              broker: 'FYERS',
+              symbol: String(r.symbol || ''),
+              side: netQty >= 0 ? 'BUY' : 'SELL',
+              qty: Math.abs(netQty),
+              avgPrice: Number(r.netAvg ?? r.avgPrice ?? r.buyAvg ?? r.sellAvg ?? 0),
+              ltp: Number.isFinite(Number(r.ltp)) ? Number(r.ltp) : undefined,
+              unrealizedPnl: Number.isFinite(Number(r.unrealized_profit ?? r.pl))
+                ? Number(r.unrealized_profit ?? r.pl)
+                : undefined,
+              realizedPnl: Number.isFinite(Number(r.realized_profit)) ? Number(r.realized_profit) : undefined,
+              currency: 'INR',
+              productType: r.productType ? String(r.productType) : 'INTRADAY',
+            };
+          });
+        return {
+          ok: true,
+          broker,
+          positions,
+          message: `Synced ${positions.length} active FYERS position(s).`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          broker,
+          positions: [],
+          message: `FYERS positions sync error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    if (broker === 'COINDCX' && rec.apiKey && rec.apiSecret) {
+      try {
+        const bodyStr = JSON.stringify({
+          timestamp: Date.now(),
+          page: '1',
+          size: '50',
+          margin_currency_short_name: ['INR', 'USDT'],
+        });
+        const signature = crypto.createHmac('sha256', rec.apiSecret).update(bodyStr).digest('hex');
+        const resp = await fetch('https://api.coindcx.com/exchange/v1/derivatives/futures/positions', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-AUTH-APIKEY': rec.apiKey,
+            'X-AUTH-SIGNATURE': signature,
+          },
+          signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+          body: bodyStr,
+        });
+        const json = (await resp.json().catch(() => ([]))) as any;
+        if (!resp.ok) {
+          const authExp = resp.status === 401 || resp.status === 403;
+          if (authExp) this.tryRecordError('COINDCX', `CoinDCX session expired (HTTP ${resp.status}).`);
+          return {
+            ok: false,
+            broker,
+            code: authExp ? 'AUTH_EXPIRED' : 'BROKER_REJECTED',
+            reauthRequired: authExp,
+            positions: [],
+            message: `CoinDCX positions sync failed (HTTP ${resp.status})`,
+          };
+        }
+        const rows = Array.isArray(json) ? json : Array.isArray(json?.positions) ? json.positions : [];
+        const positions: BrokerPositionItem[] = rows
+          .filter((r: any) => Number(r.active_pos ?? 0) !== 0)
+          .map((r: any, idx: number) => {
+            const activePos = Number(r.active_pos ?? 0);
+            const avgPrice = Number(r.avg_price ?? 0);
+            const markPrice = Number.isFinite(Number(r.mark_price)) ? Number(r.mark_price) : undefined;
+            const marginCurr: 'INR' | 'USDT' =
+              String(r.margin_currency_short_name || '').toUpperCase() === 'INR' ? 'INR' : 'USDT';
+            return {
+              positionId: String(r.id || `coindcx-pos-${idx}`),
+              broker: 'COINDCX',
+              symbol: String(r.pair || r.symbol || ''),
+              side: activePos >= 0 ? 'BUY' : 'SELL',
+              qty: Math.abs(activePos),
+              avgPrice,
+              ltp: markPrice,
+              unrealizedPnl: Number.isFinite(Number(r.unrealized_pnl))
+                ? Number(r.unrealized_pnl)
+                : markPrice !== undefined && avgPrice > 0
+                  ? (markPrice - avgPrice) * activePos
+                  : undefined,
+              currency: marginCurr,
+              marketType: 'FUTURES',
+              leverage: Number.isFinite(Number(r.leverage)) ? Number(r.leverage) : undefined,
+              marginCurrency: marginCurr,
+            };
+          });
+        return {
+          ok: true,
+          broker,
+          positions,
+          message: `Synced ${positions.length} active CoinDCX Futures position(s).`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          broker,
+          positions: [],
+          message: `CoinDCX positions sync error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    if (broker === 'EXNESS' && rec.executionBaseUrl) {
+      const bridgeCheck = validateExecutionBridgeUrl(rec.executionBaseUrl);
+      if (!bridgeCheck.ok) {
+        return { ok: false, broker, code: 'VALIDATION_ERROR', positions: [], message: bridgeCheck.error };
+      }
+      try {
+        const resp = await fetch(`${bridgeCheck.normalizedBase}/positions`, {
+          method: 'GET',
+          headers: {
+            Accept: 'application/json',
+            ...(rec.apiKey ? { Authorization: `Bearer ${rec.apiKey}` } : {}),
+          },
+          signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+        });
+        const json = (await resp.json().catch(() => ({}))) as any;
+        if (!resp.ok) {
+          const authExp = isBrokerAuthExpired(resp.status, (json && typeof json === 'object' ? json : {}) as Record<string, any>);
+          return {
+            ok: false,
+            broker,
+            code: authExp ? 'AUTH_EXPIRED' : 'BROKER_REJECTED',
+            reauthRequired: authExp,
+            positions: [],
+            message: `Exness/MT5 positions sync failed (HTTP ${resp.status})`,
+          };
+        }
+        const rows = Array.isArray(json?.positions) ? json.positions : Array.isArray(json) ? json : [];
+        const positions: BrokerPositionItem[] = rows
+          .filter((r: any) => Number(r.qty ?? r.volume ?? 0) !== 0)
+          .map((r: any, idx: number) => ({
+            positionId: String(r.id || r.ticket || `mt5-pos-${idx}`),
+            broker: 'EXNESS',
+            symbol: String(r.symbol || ''),
+            side: String(r.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY',
+            qty: Math.abs(Number(r.qty ?? r.volume ?? 0)),
+            avgPrice: Number(r.avgPrice ?? r.openPrice ?? r.price ?? 0),
+            ltp: Number.isFinite(Number(r.ltp ?? r.currentPrice)) ? Number(r.ltp ?? r.currentPrice) : undefined,
+            unrealizedPnl: Number.isFinite(Number(r.unrealizedPnl ?? r.profit))
+              ? Number(r.unrealizedPnl ?? r.profit)
+              : undefined,
+            currency: String(r.currency || 'USD').toUpperCase(),
+          }));
+        return {
+          ok: true,
+          broker,
+          positions,
+          message: `Synced ${positions.length} active MT5 / Exness position(s).`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          broker,
+          positions: [],
+          message: `Exness/MT5 positions sync error: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+    }
+
+    return { ok: false, broker, positions: [], message: `${broker} credentials not configured.` };
+  }
+
+  /**
+   * Modifies price, quantity, stopLoss, or takeProfit on an existing open live broker order.
+   */
+  async modifyOrder(req: BrokerModifyOrderRequest): Promise<BrokerModifyOrderResult> {
+    const cleanOrderId = String(req.brokerOrderId || '').trim();
+    if (!cleanOrderId) {
+      return { ok: false, broker: req.broker, code: 'VALIDATION_ERROR', message: 'Broker order ID is required to modify.' };
+    }
+    if (req.qty !== undefined && (!Number.isFinite(req.qty) || req.qty <= 0)) {
+      return { ok: false, broker: req.broker, code: 'VALIDATION_ERROR', message: 'Modified qty must be > 0.' };
+    }
+    if (req.price !== undefined && (!Number.isFinite(req.price) || req.price <= 0)) {
+      return { ok: false, broker: req.broker, code: 'VALIDATION_ERROR', message: 'Modified price must be > 0.' };
+    }
+    if (req.stopLoss !== undefined && req.stopLoss !== null && (!Number.isFinite(req.stopLoss) || req.stopLoss <= 0)) {
+      return { ok: false, broker: req.broker, code: 'VALIDATION_ERROR', message: 'Modified stopLoss must be > 0.' };
+    }
+    if (req.takeProfit !== undefined && req.takeProfit !== null && (!Number.isFinite(req.takeProfit) || req.takeProfit <= 0)) {
+      return { ok: false, broker: req.broker, code: 'VALIDATION_ERROR', message: 'Modified takeProfit must be > 0.' };
+    }
+
+    const modKey = `${req.broker}::${cleanOrderId}`;
+    if (this.inFlightModifies.has(modKey)) {
+      return { ok: false, broker: req.broker, code: 'ORDER_IN_FLIGHT', message: 'Order modification already in flight.' };
+    }
+    const lockErr = this.vault.getVaultLockError();
+    if (lockErr) {
+      return { ok: false, broker: req.broker, code: 'VALIDATION_ERROR', message: lockErr };
+    }
+    const rec = this.vault.getRecord(req.broker);
+    this.inFlightModifies.add(modKey);
+
+    try {
+      if (req.broker === 'FYERS' && rec.accessToken) {
+        const rawAppId = (rec.appId || '').trim().toUpperCase();
+        const appId = rawAppId && !rawAppId.includes('-') ? `${rawAppId}-100` : rawAppId;
+        const makeAuth = (tok: string) => (appId && !tok.includes(':') ? `${appId}:${tok}` : tok);
+        const bodyObj: Record<string, unknown> = {
+          id: cleanOrderId,
+          ...(req.qty !== undefined ? { qty: Math.round(req.qty) } : {}),
+          ...(req.price !== undefined ? { limitPrice: req.price } : {}),
+          ...(req.stopPrice !== undefined ? { stopPrice: req.stopPrice } : {}),
+          ...(req.orderType
+            ? { type: req.orderType === 'MARKET' ? 2 : req.orderType === 'LIMIT' ? 1 : 3 }
+            : {}),
+        };
+        try {
+          const call = async (hdr: string) => {
+            const resp = await fetch('https://api-t1.fyers.in/api/v3/orders/sync', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json', Authorization: hdr },
+              signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+              body: JSON.stringify(bodyObj),
+            });
+            const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+            return { resp, json };
+          };
+          let { resp, json } = await call(makeAuth(rec.accessToken));
+          if ((!resp.ok || json.s === 'error') && isBrokerAuthExpired(resp.status, json) && rec.refreshToken && rec.pin) {
+            const refreshed = await this.refreshSession('FYERS');
+            if (refreshed.ok) {
+              const nextTok = (this.vault.getRecord('FYERS').accessToken || '').trim();
+              ({ resp, json } = await call(makeAuth(nextTok)));
+            }
+          }
+          if (!resp.ok || json.s === 'error') {
+            const authExp = isBrokerAuthExpired(resp.status, json);
+            if (authExp) this.tryRecordError('FYERS', String(json.message || `FYERS session expired (HTTP ${resp.status}).`));
+            return {
+              ok: false,
+              broker: 'FYERS',
+              brokerOrderId: cleanOrderId,
+              code: authExp ? 'AUTH_EXPIRED' : 'BROKER_REJECTED',
+              reauthRequired: authExp,
+              message: String(json.message || `FYERS modify failed (HTTP ${resp.status})`),
+            };
+          }
+          return {
+            ok: true,
+            broker: 'FYERS',
+            brokerOrderId: cleanOrderId,
+            message: `FYERS order ${cleanOrderId} modified.`,
+          };
+        } catch (err) {
+          const timedOut = isTimeoutOrDisconnectError(err);
+          return {
+            ok: false,
+            broker: 'FYERS',
+            brokerOrderId: cleanOrderId,
+            code: timedOut ? 'AMBIGUOUS_TIMEOUT' : 'BROKER_REJECTED',
+            ambiguous: timedOut,
+            message: timedOut
+              ? 'Broker response timed out — verifying order book before retrying'
+              : `FYERS modify error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+
+      if (req.broker === 'COINDCX' && rec.apiKey && rec.apiSecret) {
+        const isFutures = req.marketType === 'FUTURES';
+        const endpoint = isFutures
+          ? 'https://api.coindcx.com/exchange/v1/derivatives/futures/orders/edit'
+          : 'https://api.coindcx.com/exchange/v1/orders/edit';
+        const bodyObj: Record<string, unknown> = isFutures
+          ? {
+              timestamp: Date.now(),
+              id: cleanOrderId,
+              ...(req.qty !== undefined ? { total_quantity: req.qty } : {}),
+              ...(req.price !== undefined ? { price: req.price } : {}),
+              ...(req.stopLoss !== undefined && req.stopLoss !== null ? { stop_loss_price: req.stopLoss } : {}),
+              ...(req.takeProfit !== undefined && req.takeProfit !== null ? { take_profit_price: req.takeProfit } : {}),
+            }
+          : {
+              id: cleanOrderId,
+              ...(req.price !== undefined ? { price_per_unit: req.price } : {}),
+              timestamp: Date.now(),
+            };
+        const bodyStr = JSON.stringify(bodyObj);
+        const signature = crypto.createHmac('sha256', rec.apiSecret).update(bodyStr).digest('hex');
+        try {
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-AUTH-APIKEY': rec.apiKey,
+              'X-AUTH-SIGNATURE': signature,
+            },
+            signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+            body: bodyStr,
+          });
+          const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+          if (!resp.ok) {
+            const authExp = resp.status === 401 || resp.status === 403;
+            if (authExp) this.tryRecordError('COINDCX', `CoinDCX session expired (HTTP ${resp.status}).`);
+            return {
+              ok: false,
+              broker: 'COINDCX',
+              brokerOrderId: cleanOrderId,
+              code: authExp ? 'AUTH_EXPIRED' : 'BROKER_REJECTED',
+              reauthRequired: authExp,
+              message: String(json.message || `CoinDCX modify failed (HTTP ${resp.status})`),
+            };
+          }
+          return {
+            ok: true,
+            broker: 'COINDCX',
+            brokerOrderId: cleanOrderId,
+            message: `CoinDCX ${isFutures ? 'Futures ' : ''}order ${cleanOrderId} modified.`,
+          };
+        } catch (err) {
+          const timedOut = isTimeoutOrDisconnectError(err);
+          return {
+            ok: false,
+            broker: 'COINDCX',
+            brokerOrderId: cleanOrderId,
+            code: timedOut ? 'AMBIGUOUS_TIMEOUT' : 'BROKER_REJECTED',
+            ambiguous: timedOut,
+            message: timedOut
+              ? 'Broker response timed out — verifying order book before retrying'
+              : `CoinDCX modify error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+
+      if (req.broker === 'EXNESS' && rec.executionBaseUrl) {
+        const bridgeCheck = validateExecutionBridgeUrl(rec.executionBaseUrl);
+        if (!bridgeCheck.ok) {
+          return { ok: false, broker: 'EXNESS', code: 'VALIDATION_ERROR', message: bridgeCheck.error };
+        }
+        try {
+          const resp = await fetch(`${bridgeCheck.normalizedBase}/orders/${encodeURIComponent(cleanOrderId)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(rec.apiKey ? { Authorization: `Bearer ${rec.apiKey}` } : {}),
+            },
+            signal: AbortSignal.timeout(BROKER_HTTP_TIMEOUT_MS),
+            body: JSON.stringify({
+              ...(req.qty !== undefined ? { qty: req.qty } : {}),
+              ...(req.price !== undefined ? { price: req.price } : {}),
+              ...(req.stopLoss !== undefined ? { stopLoss: req.stopLoss } : {}),
+              ...(req.takeProfit !== undefined ? { takeProfit: req.takeProfit } : {}),
+            }),
+          });
+          const json = (await resp.json().catch(() => ({}))) as Record<string, any>;
+          if (!resp.ok) {
+            const authExp = isBrokerAuthExpired(resp.status, json);
+            return {
+              ok: false,
+              broker: 'EXNESS',
+              brokerOrderId: cleanOrderId,
+              code: authExp ? 'AUTH_EXPIRED' : 'BROKER_REJECTED',
+              reauthRequired: authExp,
+              message: String(json.message || json.error || `Exness/MT5 bridge modify failed (HTTP ${resp.status})`),
+            };
+          }
+          return {
+            ok: true,
+            broker: 'EXNESS',
+            brokerOrderId: cleanOrderId,
+            message: `Exness/MT5 order ${cleanOrderId} modified on bridge.`,
+          };
+        } catch (err) {
+          const timedOut = isTimeoutOrDisconnectError(err);
+          return {
+            ok: false,
+            broker: 'EXNESS',
+            brokerOrderId: cleanOrderId,
+            code: timedOut ? 'AMBIGUOUS_TIMEOUT' : 'BROKER_REJECTED',
+            ambiguous: timedOut,
+            message: timedOut
+              ? 'Broker response timed out — verifying order book before retrying'
+              : `Exness/MT5 modify error: ${err instanceof Error ? err.message : String(err)}`,
+          };
+        }
+      }
+
+      return {
+        ok: false,
+        broker: req.broker,
+        code: 'AUTH_EXPIRED',
+        reauthRequired: true,
+        message: `${req.broker} credentials not configured; cannot modify order remotely.`,
+      };
+    } finally {
+      this.inFlightModifies.delete(modKey);
     }
   }
 }

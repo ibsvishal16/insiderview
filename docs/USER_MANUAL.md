@@ -1,6 +1,8 @@
 # Insiderview — Complete User Manual (Desktop, Web & Mobile)
 
-Welcome to **Insiderview** — an institutional-grade multi-market charting, orderflow, options analytics, macro intelligence (CFTC COT & Economic Calendar), and journaling platform across **Windows Desktop**, **Web PWA**, and **Android Mobile**.
+> **Version:** `v0.2.0-beta.59` · Windows Desktop, Web PWA & Android Mobile
+
+Welcome to **Insiderview** — an institutional-grade multi-market charting, orderflow, options analytics, macro intelligence (CFTC COT & Economic Calendar), Quant 2.0 backtesting, live broker execution, and journaling platform across **Windows Desktop**, **Web PWA**, and **Android Mobile**.
 
 ---
 
@@ -14,7 +16,7 @@ Welcome to **Insiderview** — an institutional-grade multi-market charting, ord
   - Deleting a custom timeframe (`×`) removes it from both the dropdown and favorites with zero orphaned buttons.
 - **Timezone Selector:** Click the bottom-right clock pill to search and switch across UTC, IST (`UTC+5:30`), Exchange, New York, London, Tokyo, and global timezones.
 - **Multi-Monitor Color Linking:** Use the top-right Color dropdown (`Unlinked`, `Blue`, `Green`, `Red`, `Yellow`, `Purple`) to synchronize symbol selection across multiple chart windows/monitors.
-- **Themes & Focus Mode:** Switch between **Dark**, **Light**, and **Midnight** themes from the top-right Account menu; press `Shift + F` for Focus / Zen Mode or `Ctrl + K` for the Command Palette.
+- **Themes & Focus Mode:** Switch between **Dark**, **Light**, **Midnight**, and **Nebula** (Deep Cosmic Indigo with Mint-Teal / Electric-Violet candles & Coral-Rose price pill) themes from the top-right Account menu or Mobile Menu; press `Shift + F` for Focus / Zen Mode or `Ctrl + K` for the Command Palette.
 
 ---
 
@@ -47,8 +49,12 @@ Available in **Chart Overlay** (Desktop & Web) and **Overlays** (Mobile).
 
 ---
 
-## 4. Footprint & Advanced Periodic Volume Profile (PVP)
+## 4. Footprint, Periodic Volume Profile, ATAS Orderflow Trio & V·D·T Triple Profile
 
+- **V·D·T Triple Profile (`v0.2.0-beta.59` — `Indicators` → V·D·T Triple Profile):**
+  - Synchronizes **Volume × Delta × Time** profiles across configurable periods (`15m`, `1h`, `4h`, `1D`, `1W`, `1M`, `3M`) with automatic **Triple Confluence** scoring, Low-Volume Node (`LVN`) detection, Volume POC & Time POC markers, and live Footprint delta hydration.
+- **ATAS Institutional Orderflow Trio (`v0.2.0-beta.58`):**
+  - Combines adaptive ATR-normalized **Big Trade Clusters**, **Absorption Halos**, and **Exhaustion / Sweep Markers** directly on candlesticks without cluttering price action.
 - **Advanced Periodic Volume Profile (`Indicators` → Volume Profile → Periodic Volume Profile):**
   - Periods: `15m`, `30m`, `1h`, `2h`, `4h`, `1D`, `1W`, `1M`, `3M` with **Period Multiplier (`1×–12×`)**.
   - Boundary Alignment: `Auto`, `UTC`, `NY Close (17:00 ET)` for Forex, and `IST (09:15)` for NSE India.
@@ -101,20 +107,28 @@ Available in **Chart Overlay** (Desktop & Web) and **Overlays** (Mobile).
 
 ---
 
-## 10. Paper Trading, Live Brokers & Full-Tab Trading Journal
+## 10. Unified 13-Broker Hub, Live Trading Desk & Full-Tab Trading Journal
 
-- **Paper Trading (Bottom Bar):** Dual simulated wallets (**USD** for Crypto/Forex & **INR** for NSE India) with Account Equity and **Switch Account** neatly inside the Paper Trading panel.
-- **Live Brokers:** Connect **FYERS API v3** (NSE Equity/F&O with automated TOTP), **CoinDCX Spot/Futures**, and **Exness Forex** from Account Menu → Broker Connections.
-- **Full-Tab Trading Journal (Bottom Bar → `Trading Journal`):** Opens in a dedicated top tab with Manual/Paper/Live trade logging, chart snapshots, Planned Risk & **R-Multiple**, Setup & Emotion analytics, and cumulative Equity Curve.
+- **Paper Trading (Bottom Bar → `Trading Panel`):** Dual simulated wallets (**USD** for Crypto/Forex & **INR** for NSE India) with Account Equity, **Switch Account**, and quick risk-sized entries.
+- **Unified 13-Broker Hub (`Trading Panel` → `Connect` across Desktop, Web & Mobile):**
+  - **Supported Brokers:** **Angel One** (SmartAPI), **Dhan**, **Zerodha**, **Motilal Oswal**, **Groww**, **Sai**, **CoinDCX** (Spot & Futures), **Delta Exchange**, **MetaTrader 5 (MT5)**, **Samco**, **5paisa**, **Upstox**, and **FYERS API v3** (automated TOTP), plus built-in **Paper Trading** and **Community Broker Request Voting**.
+  - **Live Trading Desk & Risk Guard:** Full **Order Ticket**, live **Positions / Orders / Holdings** tabs, 1-click **SL / TP Modify**, **Bracket / OCO** presets, **Cancel All** & **Flatten All**, pre-trade **Order Confirmation**, and configurable **Daily Loss Limit & Max Quantity Risk Guard**.
+- **Full-Tab Trading Journal (Bottom Bar → `Trading Journal`):** Opens in a dedicated top tab with Manual/Paper/Live trade logging, chart snapshots, Planned Risk & **R-Multiple**, Setup & Emotion analytics, cumulative Equity Curve, and formula-safe CSV export.
 
 ---
 
-## 11. Alerts, Python Studio & Gemini AI Assistant
+## 11. Alerts, Python Studio, Insider Pulse, Quant 2.0 & AI Assistant
 
-- **Alerts & Telegram Bot:** Create Price, dynamic **Sloped Trendline / Ray**, and Indicator (`RSI`, `EMA Cross`, `Supertrend Flip`, `VWAP Cross`, `MACD`) alerts with Desktop OS and **Telegram Bot** (`@BotFather` Token + Chat ID) delivery.
+- **Alerts & Telegram Bot:** Create Price, dynamic **Sloped Trendline / Ray**, and Indicator (`RSI`, `EMA Cross`, `Supertrend Flip`, `VWAP Cross`, `MACD`) alerts with Desktop OS, Mobile Push (FCM), and **Telegram Bot** (`@BotFather` Token + Chat ID) delivery.
+- **Insider Pulse (`v0.2.0-beta.55`):** Real-time multi-factor market regime, orderflow delta, and momentum pulse radar across active watchlists.
+- **Quant 2.0 Backtest Loop & 1-Prompt Live Strategy Builder (`v0.2.0-beta.57`):**
+  - Launch from the AI Assistant footer (`Backtest Loop`) or describe a target-driven strategy in plain English/Hinglish.
+  - **3-Step Wizard & 4-Pillar Out-of-Sample Gauntlet:** Interactive Unseen % split, criteria gates (`Profit Factor`, `Win Rate`, `Max DD`, `Sharpe Ratio`), and 0–100 robustness scoring.
+  - **Prop Firm Evaluator & 2,000-Run Bootstrap Monte Carlo Stress-Test:** Full **Phase 1 + Phase 2 Verification** simulation for 2-Step challenges, compounded returns, empirical funded-stage payout survival odds, and `0.25x–2x` position-size sweeps.
+  - **1-Click Deploy:** Plot winning strategies directly onto the chart or auto-create live Telegram/Desktop alerts.
 - **Local Zero-Server Python Studio (`Right Dock` → `</>`):** Author custom indicators and strategy backtests (`ta.ema`, `ta.rsi`, `ta.vwap`, `ta.supertrend`, `ta.crossover`, `plot`, `backtest`) locally without any external server.
-- **Dual-Mode Gemini AI Assistant (`Right Dock` → Sparkles Icon):**
-  - **Free Normal Mode (No API Key):** Built-in guide for every Insiderview feature, live chart bias & entry/exit plan, Trading Journal audit, 1-click **"Mark key levels on this chart"** (plots Resistance, VWAP & Support lines directly on your chart), and instant Python code templates.
+- **Dual-Mode AI Assistant & Workers AI Tape Analyst (`Right Dock` → Sparkles Icon):**
+  - **Free Normal Mode (No API Key):** Built-in guide for every Insiderview feature, live chart bias & entry/exit plan, Workers AI tape commentary, Trading Journal audit, 1-click **"Mark key levels on this chart"**, and instant Python code templates.
   - **Gemini API Mode:** Add your Google Gemini API key in Settings for live multimodal chart screenshot analysis and custom strategy generation.
 
 ---
@@ -124,7 +138,15 @@ Available in **Chart Overlay** (Desktop & Web) and **Overlays** (Mobile).
 - **Mobile Chart Share → Save to Gallery:** Tapping Share on Mobile opens a HiDPI chart preview sheet with **1-Click Save to Gallery** (`Pictures/Insiderview` via Android Scoped MediaStore, zero runtime permissions; PNG download on Web) and **Share Chart**.
 - **Full Mobile Feature Parity:** Android APK & Web PWA include Big Trade Bubbles, HTF Candles, Period Separators, Economic News Markers, Indicator Templates, Custom Timeframes, Option Chains, and Dual Paper Trading.
 - **Two-Way Cloud Sync (`Desktop ↔ Web ↔ Mobile`):** Automatically syncs Drawings, Indicators, Alerts, Watchlists, Dual Paper Accounts (`USD`/`INR`), Indicator Templates, Chart Overlays + Big Trade Bubbles, and Favorite/Custom Timeframes.
-- **System Health & Diagnostics (`Bottom-Right System Button`):** Monitor live Render FPS, frame time (ms), GPU WebGL2, RAM, 30 GB local storage rollover, and export a sanitized JSON diagnostic bundle.
+- **System Health & Diagnostics (`Bottom-Right System Button`):** Monitor live Render FPS, frame time (ms), GPU WebGL2, RAM, configurable local storage rollover, and export a PII-scrubbed JSON diagnostic bundle.
+
+---
+
+## 13. Privacy, Data Portability (DPDP / GDPR) & Regulatory Disclosures
+
+- **Self-Service Data Export & Account Deletion:** Signed-in users can export all synced workspace records (`GET /api/auth/account/export`) or permanently delete their cloud account and associated tokens/alerts/votes at `/account-delete`.
+- **DPDP Act (India) Grievance Officer:** Privacy and data-erasure requests can be submitted via our Grievance Officer contact listed on `/privacy` and `/terms`.
+- **SEBI & Hypothetical Backtest Disclaimer:** Insiderview is a technical charting, analytics, backtesting, and self-directed broker-connectivity terminal. It is **not** a SEBI-registered Investment Adviser or Research Analyst, and does not provide personalized investment advice or guaranteed returns. Backtest results, Quant 2.0 scores, Prop Firm evaluations, and Monte Carlo simulations are hypothetical and past/simulated performance does not guarantee future results.
 
 ---
 

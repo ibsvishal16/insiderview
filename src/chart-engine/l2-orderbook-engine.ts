@@ -370,6 +370,8 @@ export class LocalL2BookSynchronizer {
       }
       this.asks.set(pIdx, { qty });
     }
+    this.pruneSideLevels(this.bids, true);
+    this.pruneSideLevels(this.asks, false);
 
     const lastUpdateId = Math.max(0, Math.trunc(raw.lastUpdateId));
     this.lastSequenceId = lastUpdateId;
@@ -477,6 +479,17 @@ export class LocalL2BookSynchronizer {
     return 'APPLIED';
   }
 
+  private static readonly MAX_SIDE_LEVELS = 2500;
+  private static readonly PRUNED_SIDE_LEVELS = 2000;
+
+  private pruneSideLevels(targetMap: Map<number, BookLevelEntry>, keepHighest: boolean): void {
+    if (targetMap.size <= LocalL2BookSynchronizer.MAX_SIDE_LEVELS) return;
+    const keys = Array.from(targetMap.keys()).sort((a, b) => (keepHighest ? b - a : a - b));
+    for (let i = LocalL2BookSynchronizer.PRUNED_SIDE_LEVELS; i < keys.length; i += 1) {
+      targetMap.delete(keys[i]);
+    }
+  }
+
   private applyBinanceSideLevels(
     targetMap: Map<number, BookLevelEntry>,
     levels: ReadonlyArray<readonly [string | number, string | number]>,
@@ -494,6 +507,9 @@ export class LocalL2BookSynchronizer {
       } else {
         targetMap.set(pIdx, { qty });
       }
+    }
+    if (targetMap.size > LocalL2BookSynchronizer.MAX_SIDE_LEVELS) {
+      this.pruneSideLevels(targetMap, targetMap === this.bids);
     }
   }
 

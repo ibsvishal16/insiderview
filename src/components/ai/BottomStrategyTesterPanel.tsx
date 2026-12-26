@@ -79,12 +79,13 @@ export const BottomStrategyTesterPanel: React.FC = () => {
 
   const isLight = appTheme === 'light';
   const isMidnight = appTheme === 'midnight';
-  const bg = isLight ? '#FFFFFF' : isMidnight ? '#05070C' : '#090C12';
-  const border = isLight ? '#E2E8F0' : '#181D29';
-  const text = isLight ? '#0F172A' : '#F4F4F5';
-  const sub = isLight ? '#64748B' : '#7D8596';
-  const green = isLight ? '#047857' : '#10B981';
-  const red = isLight ? '#DC2626' : '#F43F5E';
+  const isNebula = appTheme === 'nebula';
+  const bg = isLight ? '#FFFFFF' : isNebula ? '#060917' : isMidnight ? '#05070C' : '#090C12';
+  const border = isLight ? '#E2E8F0' : isNebula ? '#1B2342' : '#181D29';
+  const text = isLight ? '#0F172A' : isNebula ? '#E5ECFF' : '#F4F4F5';
+  const sub = isLight ? '#64748B' : isNebula ? '#7C89AC' : '#7D8596';
+  const green = isLight ? '#047857' : isNebula ? '#36D6B8' : '#10B981';
+  const red = isLight ? '#DC2626' : isNebula ? '#F87185' : '#F43F5E';
   const amber = isLight ? '#B45309' : '#F59E0B';
 
   const backtest = session?.runResult.backtest ?? null;
@@ -712,6 +713,18 @@ export const BottomStrategyTesterPanel: React.FC = () => {
           )}
         </div>
       )}
+      <div
+        data-testid="strategy-tester-disclaimer"
+        style={{
+          padding: '4px 14px',
+          borderTop: `1px solid ${border}`,
+          fontSize: 10,
+          color: sub,
+          flexShrink: 0,
+        }}
+      >
+        Simulated historical backtest metrics for research only — not SEBI-registered investment advice or guaranteed future returns.
+      </div>
     </div>
   );
 };

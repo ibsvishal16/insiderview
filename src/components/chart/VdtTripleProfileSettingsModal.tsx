@@ -301,7 +301,6 @@ export const VdtTripleProfileSettingsModal: React.FC<VdtTripleProfileSettingsMod
           >
             {(
               [
-                ['showTopHud', 'Top Context / Bias / Setup HUD'],
                 ['showConfluenceZones', 'Auto Triple-Confluence Zones & Dashed POC'],
                 ['showTimeBracket', 'Purple "Hours Here" Time Acceptance Bracket'],
                 ['showVwapLine', 'Scoped VWAP Curve'],

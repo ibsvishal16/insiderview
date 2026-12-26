@@ -560,12 +560,16 @@ export function computeVdtTripleProfile(params: {
       timeNorm >= thresh * 0.75;
     const isLvn = volNorm <= 0.2 && timeNorm <= 0.28;
 
+    const safePrecision = Number.isFinite(pricePrecision)
+      ? Math.max(0, Math.min(8, Math.round(pricePrecision)))
+      : 2;
+
     rows[r] = {
       index: r,
       priceLow,
       priceHigh,
       priceMid,
-      priceFormatted: priceMid.toFixed(pricePrecision),
+      priceFormatted: priceMid.toFixed(safePrecision),
       volume: v,
       buyVolume: b,
       sellVolume: s,
@@ -818,12 +822,18 @@ function getOrComputeCachedBucket(
   rb: VdtPeriodicRawBucket,
   cache: Map<string, VdtTripleProfileResult | null> | undefined,
   cacheKeyPrefix: string,
+  footprintMap: Map<number, FootprintCandle> | null | undefined,
   computeFn: () => VdtTripleProfileResult | null,
 ): VdtTripleProfileResult | null {
   if (!cache) return computeFn();
   const first = rb.candles[0];
   const last = rb.candles[rb.candles.length - 1];
-  const key = `${cacheKeyPrefix}|${rb.key}|${rb.candles.length}|${first.openTimeMs}|${last.openTimeMs}|${last.close}|${last.high}|${last.low}|${last.volume}|${last.buyVolume ?? ''}|${last.isComplete ? 1 : 0}`;
+  const fpSize = footprintMap?.size ?? 0;
+  const lastFp = footprintMap ? footprintMap.get(last.openTimeMs) : undefined;
+  const fpSig = fpSize > 0
+    ? `${fpSize}:${lastFp?.totalAskVolume ?? ''}:${lastFp?.totalBidVolume ?? ''}`
+    : '0';
+  const key = `${cacheKeyPrefix}|${rb.key}|${rb.candles.length}|${first.openTimeMs}|${last.openTimeMs}|${last.close}|${last.high}|${last.low}|${last.volume}|${last.buyVolume ?? ''}|${last.isComplete ? 1 : 0}|fp:${fpSig}`;
   if (cache.has(key)) {
     const hit = cache.get(key) ?? null;
     // Refresh LRU recency
@@ -976,7 +986,7 @@ export function computePeriodicVdtTripleProfiles(params: {
   for (let b = startBucketIdx; b <= endBucketIdx; b += 1) {
     const rb = rawBuckets[b];
     if (rb.candles.length < 1) continue;
-    const res = getOrComputeCachedBucket(rb, bucketCache, cacheKeyPrefix, () =>
+    const res = getOrComputeCachedBucket(rb, bucketCache, cacheKeyPrefix, footprintMap, () =>
       computeVdtTripleProfile({
         candles: rb.candles,
         footprintMap,

@@ -238,12 +238,31 @@ const insiderviewBridge = Object.freeze({
       stopLoss?: number | null;
       takeProfit?: number | null;
       productType?: string;
+      marketType?: 'SPOT' | 'FUTURES';
+      leverage?: number;
+      marginCurrency?: 'INR' | 'USDT';
       clientOrderId?: string;
       allowDuplicateTap?: boolean;
     }): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('trading-broker:place-order', params),
     getOpenOrders: (broker: 'FYERS' | 'EXNESS' | 'COINDCX'): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('trading-broker:get-open-orders', { broker }),
+    getPositions: (broker: 'FYERS' | 'EXNESS' | 'COINDCX'): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:get-positions', { broker }),
+    modifyOrder: (params: {
+      broker: 'FYERS' | 'EXNESS' | 'COINDCX';
+      brokerOrderId: string;
+      qty?: number;
+      price?: number;
+      stopPrice?: number;
+      stopLoss?: number | null;
+      takeProfit?: number | null;
+      orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+      marketType?: 'SPOT' | 'FUTURES';
+    }): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:modify-order', params),
+    refreshSession: (broker: 'FYERS' | 'EXNESS' | 'COINDCX'): Promise<Record<string, unknown>> =>
+      ipcRenderer.invoke('trading-broker:refresh-session', { broker }),
     cancelOrder: (
       broker: 'FYERS' | 'EXNESS' | 'COINDCX',
       brokerOrderId: string,

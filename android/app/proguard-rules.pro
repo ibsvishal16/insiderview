@@ -13,6 +13,7 @@
 #    (internal anti-tamper, root/Frida, updater cert-pinning & vault helpers remain R8-obfuscated!)
 -keep class com.insiderview.mobile.MainActivity { *; }
 -keep class com.insiderview.mobile.UpdateFileProvider { *; }
+-keep class com.insiderview.mobile.ChartShareFileProvider { *; }
 -keep class com.insiderview.mobile.InsiderviewNativePlugin {
     public <init>(...);
     public void load();

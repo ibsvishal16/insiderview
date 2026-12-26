@@ -48,11 +48,16 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            cloudflare/worker/package-lock.json
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          npm ci
+          npm --prefix cloudflare/worker ci
 
       - name: Resolve version & tag
         id: meta
@@ -77,11 +82,15 @@ jobs:
           echo "is_prerelease=$IS_PRE" >> "$GITHUB_OUTPUT"
           echo "Unified Release Target: $TAG (version=$VER, prerelease=$IS_PRE)"
 
-      - name: Typecheck Renderer & Electron
-        run: npm run typecheck
+      - name: Typecheck Renderer, Electron & Cloudflare Worker
+        run: |
+          npm run typecheck
+          npx tsc -p cloudflare/worker/tsconfig.json --noEmit
 
-      - name: Run Release & Continuity Regression Tests
-        run: npx vitest run src/test/OfflineUpdater.test.tsx src/test/CandleGapContinuity.test.ts src/test/UnifiedReleaseSystem.test.ts
+      - name: Run Full Automated Test & Signing Verification Gate
+        run: |
+          node --test scripts/test_verify_windows_signing.mjs
+          npm run test:ci
 
   # ---------------------------------------------------------------------------
   # 2. Windows Desktop Software (.exe + latest.yml + .blockmap)
@@ -98,11 +107,26 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Verify Windows Code-Signing Gate
+        shell: pwsh
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          IS_PRERELEASE: ${{ needs.verify.outputs.is_prerelease }}
+        run: |
+          $hasCert = -not [string]::IsNullOrWhiteSpace($env:WIN_CSC_LINK)
+          if ($hasCert -or $env:IS_PRERELEASE -ne 'true') {
+            node scripts/verify-windows-signing.mjs
+            "REQUIRE_WIN_SIG_CHECK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            Write-Warning "WIN_CSC_LINK not set for prerelease build — packaging unsigned beta installer. Stable releases fail closed."
+            "REQUIRE_WIN_SIG_CHECK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       - name: Build Renderer & Electron Main
         run: npm run build
@@ -112,6 +136,11 @@ jobs:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: npx electron-builder --win --x64 --publish never
+
+      - name: Verify Windows Authenticode Signatures
+        if: env.REQUIRE_WIN_SIG_CHECK == 'true'
+        shell: pwsh
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows-artifact-signatures.ps1
 
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
@@ -178,6 +207,8 @@ jobs:
           INSIDERVIEW_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
           INSIDERVIEW_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           INSIDERVIEW_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          INSIDERVIEW_PLAY_SIGNING_CERT_SHA256: ${{ secrets.ANDROID_PLAY_SIGNING_CERT_SHA256 }}
+          INSIDERVIEW_DIRECT_CERT_SHA256: ${{ secrets.ANDROID_DIRECT_CERT_SHA256 }}
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
           mkdir -p android-dist android-play-dist
@@ -186,6 +217,9 @@ jobs:
           export INSIDERVIEW_STORE_PASSWORD="$(printf '%s' "$INSIDERVIEW_STORE_PASSWORD" | tr -d '\r\n')"
           export INSIDERVIEW_KEY_ALIAS="$(printf '%s' "$INSIDERVIEW_KEY_ALIAS" | tr -d '\r\n')"
           export INSIDERVIEW_KEY_PASSWORD="$(printf '%s' "$INSIDERVIEW_KEY_PASSWORD" | tr -d '\r\n')"
+          export INSIDERVIEW_PLAY_SIGNING_CERT_SHA256="$(printf '%s' "$INSIDERVIEW_PLAY_SIGNING_CERT_SHA256" | tr -d '[:space:]')"
+          export INSIDERVIEW_DIRECT_CERT_SHA256="$(printf '%s' "$INSIDERVIEW_DIRECT_CERT_SHA256" | tr -d '[:space:]')"
+          (cd android && ./gradlew testDirectReleaseUnitTest --no-daemon)
           HAS_FCM_JSON="false"
           if [[ -n "$ANDROID_GOOGLE_SERVICES_BASE64" ]]; then
             printf '%s' "$ANDROID_GOOGLE_SERVICES_BASE64" | tr -d '[:space:]' | base64 --decode > android/app/google-services.json

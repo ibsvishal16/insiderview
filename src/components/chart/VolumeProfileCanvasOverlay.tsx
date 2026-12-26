@@ -729,7 +729,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
 
   const isRight = settings.placement === 'right';
   const isHidden = Boolean(settings.hidden);
-  const isDark = appTheme === 'dark' || appTheme === 'midnight';
+  const isDark = appTheme !== 'light';
   const badgeBg = isDark ? 'rgba(19, 23, 34, 0.92)' : 'rgba(255, 255, 255, 0.92)';
   const badgeBorder = isDark ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.12)';
   const badgeText = isDark ? '#D1D4DC' : '#131722';

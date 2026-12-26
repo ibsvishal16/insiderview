@@ -479,7 +479,10 @@ export async function evaluateBackgroundAlertsAndPush(
   let userRows: Array<{ user_id: string }> = [];
   try {
     const res = await env.DB.prepare(
-      'SELECT DISTINCT user_id FROM push_device_tokens LIMIT 50',
+      `SELECT DISTINCT user_id
+         FROM push_device_tokens
+        ORDER BY updated_at_ms DESC
+        LIMIT 100`,
     ).all<{ user_id: string }>();
     userRows = res.results || [];
   } catch {
@@ -503,7 +506,8 @@ export async function evaluateBackgroundAlertsAndPush(
         WHERE entity_type = 'alert'
           AND deleted = 0
           AND user_id IN (${placeholders})
-        LIMIT 200`,
+        ORDER BY updated_at_ms DESC
+        LIMIT 400`,
     )
       .bind(...userIds)
       .all<{ user_id: string; entity_key: string; payload_json: string }>();
@@ -567,14 +571,20 @@ export async function evaluateBackgroundAlertsAndPush(
   }
 
   const priceByKey = new Map<string, number>();
-  for (const [key, target] of uniqueQuoteTargets.entries()) {
-    try {
-      const q = await fetchCloudQuote(target, fetchFn, env);
-      if (Number.isFinite(q.price) && q.price > 0) {
-        priceByKey.set(key, q.price);
+  const targetEntries = Array.from(uniqueQuoteTargets.entries());
+  const QUOTE_BATCH_SIZE = 5;
+  for (let i = 0; i < targetEntries.length; i += QUOTE_BATCH_SIZE) {
+    const batch = targetEntries.slice(i, i + QUOTE_BATCH_SIZE);
+    const settled = await Promise.allSettled(
+      batch.map(async ([key, target]) => {
+        const q = await fetchCloudQuote(target, fetchFn, env);
+        return { key, price: q.price };
+      }),
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled' && Number.isFinite(item.value.price) && item.value.price > 0) {
+        priceByKey.set(item.value.key, item.value.price);
       }
-    } catch {
-      // Skip transiently unavailable provider
     }
   }
 

@@ -1,12 +1,32 @@
 import type { SystemHealthTelemetry } from '../types/market';
 
-const SECRET_KEY_RE = /(token|secret|apikey|api_key|password|passwd|authorization|cookie|chatid|chat_id|credential)/i;
+const SECRET_KEY_RE =
+  /(token|secret|apikey|api_key|password|passwd|authorization|cookie|chatid|chat_id|credential|email|userid|user_id|phone|accountid|account_id|clientid|client_id|sessionid|session_id|ipaddress|ip_address)/i;
+
+const BEARER_VALUE_RE = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi;
+const QUERY_SECRET_RE = /([?&](?:access_token|refresh_token|token|api_?key|secret|password|auth_code|code|sig|signature)=)[^&\s#]+/gi;
+const EMAIL_VALUE_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+const WINDOWS_USER_PATH_RE = /([A-Za-z]:\\Users\\)[^\\/\s"']+/gi;
+const POSIX_USER_PATH_RE = /(\/(?:Users|home)\/)[^\\/\s"']+/g;
+
+export function scrubSensitiveString(input: string): string {
+  return input
+    .replace(BEARER_VALUE_RE, 'Bearer [REDACTED]')
+    .replace(QUERY_SECRET_RE, '$1[REDACTED]')
+    .replace(EMAIL_VALUE_RE, '[REDACTED_EMAIL]')
+    .replace(WINDOWS_USER_PATH_RE, '$1[REDACTED_USER]')
+    .replace(POSIX_USER_PATH_RE, '$1[REDACTED_USER]');
+}
 
 /**
- * Recursively redacts any sensitive credential keys before exporting diagnostics.
+ * Recursively redacts any sensitive credential/PII keys AND inline secrets/paths/emails
+ * before exporting diagnostics.
  */
 export function scrubSensitiveDiagnosticData<T>(value: T, depth = 0): T {
   if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'string') {
+    return scrubSensitiveString(value) as unknown as T;
+  }
   if (Array.isArray(value)) {
     return value.map((item) => scrubSensitiveDiagnosticData(item, depth + 1)) as unknown as T;
   }

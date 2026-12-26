@@ -2,8 +2,10 @@
  * Quant 2.0 Prop Firm Challenge Evaluator & 2,000-Run Monte Carlo Stress-Test Engine.
  *
  * Replays real backtested strategy trades against real Prop Firm evaluation rules
- * (FTMO, The5ers, FundingPips, FundedNext, Alpha Capital, Topstep, Apex) and runs
- * 2,000 Fisher-Yates trade-order reshuffles + 0.25x..2x position size risk sweeps.
+ * (FTMO, The5ers, FundingPips, FundedNext, Alpha Capital, Topstep, Apex) with full
+ * Phase 1 + Phase 2 verification for 2-Step plans, compounded equity returns,
+ * 2,000 bootstrap-with-replacement Monte Carlo simulations (including funded-stage
+ * payout survival), and 0.25x..2x position size risk sweeps.
  */
 
 import type { PythonBacktestTrade } from '../types/market';
@@ -18,12 +20,23 @@ export interface PropFirmChallengeRule {
   feeUsd: number;
   stepsLabel: '1-Step' | '2-Step';
   profitTargetPct: number;
+  /** Phase 2 verification target % for 2-Step evaluations (defaults to 5% when omitted). */
+  phase2ProfitTargetPct?: number;
   dailyLossLimitPct: number;
   maxDrawdownPct: number;
   trailingDrawdown: boolean;
   minTradingDays: number;
   maxDays: number;
   profitSplitPct: number;
+}
+
+export function getPhase2ProfitTargetPct(rule: PropFirmChallengeRule): number {
+  if (rule.stepsLabel !== '2-Step') return 0;
+  return typeof rule.phase2ProfitTargetPct === 'number' &&
+    Number.isFinite(rule.phase2ProfitTargetPct) &&
+    rule.phase2ProfitTargetPct > 0
+    ? rule.phase2ProfitTargetPct
+    : 5;
 }
 
 export const PROP_FIRM_CHALLENGES: PropFirmChallengeRule[] = [
@@ -37,6 +50,7 @@ export const PROP_FIRM_CHALLENGES: PropFirmChallengeRule[] = [
     feeUsd: 580,
     stepsLabel: '2-Step',
     profitTargetPct: 10,
+    phase2ProfitTargetPct: 5,
     dailyLossLimitPct: 5,
     maxDrawdownPct: 10,
     trailingDrawdown: false,
@@ -71,6 +85,7 @@ export const PROP_FIRM_CHALLENGES: PropFirmChallengeRule[] = [
     feeUsd: 495,
     stepsLabel: '2-Step',
     profitTargetPct: 8,
+    phase2ProfitTargetPct: 5,
     dailyLossLimitPct: 5,
     maxDrawdownPct: 10,
     trailingDrawdown: false,
@@ -88,6 +103,7 @@ export const PROP_FIRM_CHALLENGES: PropFirmChallengeRule[] = [
     feeUsd: 399,
     stepsLabel: '2-Step',
     profitTargetPct: 8,
+    phase2ProfitTargetPct: 5,
     dailyLossLimitPct: 5,
     maxDrawdownPct: 10,
     trailingDrawdown: false,
@@ -105,6 +121,7 @@ export const PROP_FIRM_CHALLENGES: PropFirmChallengeRule[] = [
     feeUsd: 549,
     stepsLabel: '2-Step',
     profitTargetPct: 8,
+    phase2ProfitTargetPct: 5,
     dailyLossLimitPct: 5,
     maxDrawdownPct: 10,
     trailingDrawdown: false,
@@ -139,6 +156,7 @@ export const PROP_FIRM_CHALLENGES: PropFirmChallengeRule[] = [
     feeUsd: 497,
     stepsLabel: '2-Step',
     profitTargetPct: 8,
+    phase2ProfitTargetPct: 5,
     dailyLossLimitPct: 5,
     maxDrawdownPct: 10,
     trailingDrawdown: false,
@@ -274,50 +292,62 @@ function simulateTradeSequence(
     };
   }
 
-  let equityPct = 0;
-  let peakPct = 0;
+  const isTwoStep = rule.stepsLabel === '2-Step';
+  const phase2TargetPct = getPhase2ProfitTargetPct(rule);
+  let phase: 1 | 2 = 1;
+  let phaseTargetPct = rule.profitTargetPct;
+
+  let eqMult = 1;
+  let peakMult = 1;
+  let dayStartMult = 1;
+  let cumulativeReturnPct = 0;
   let maxDdPct = 0;
   let worstDailyLossPct = 0;
   let currentDayKey = -1;
-  let dayStartEquityPct = 0;
-  let tradingDays = 0;
-  const firstDaySec = trades[0].entryTimeSec || trades[0].exitTimeSec || 0;
+  let phaseTradingDays = 0;
+  let phaseFirstDaySec = trades[0].entryTimeSec || trades[0].exitTimeSec || 0;
+  let completedPhaseDays = 0;
 
   const equitySeries: number[] = captureSeries ? [0] : [];
   const ddSeries: number[] = captureSeries ? [0] : [];
 
   for (let i = 0; i < trades.length; i += 1) {
     const t = trades[i];
-    const ts = t.exitTimeSec || t.entryTimeSec || firstDaySec + i * 3600;
+    const ts = t.exitTimeSec || t.entryTimeSec || phaseFirstDaySec + i * 3600;
+    if (phaseTradingDays === 0 && phase === 2) {
+      phaseFirstDaySec = t.entryTimeSec || ts;
+    }
     const dayKey = Math.floor(ts / 86_400);
     if (dayKey !== currentDayKey) {
       currentDayKey = dayKey;
-      dayStartEquityPct = equityPct;
-      tradingDays += 1;
+      dayStartMult = eqMult;
+      phaseTradingDays += 1;
     }
 
     const tradeRetPct = Number.isFinite(t.pnlPct) ? t.pnlPct * sizeMultiplier : 0;
-    equityPct += tradeRetPct;
+    eqMult = Math.max(0.01, eqMult * (1 + tradeRetPct / 100));
+    const equityPct = (eqMult - 1) * 100;
 
-    if (equityPct > peakPct) peakPct = equityPct;
-    const ddFromPeak = Math.max(0, peakPct - equityPct);
-    const ddFromStart = Math.max(0, -equityPct);
+    if (eqMult > peakMult) peakMult = eqMult;
+    const ddFromPeak = Math.max(0, ((peakMult - eqMult) / peakMult) * 100);
+    const ddFromStart = Math.max(0, (1 - eqMult) * 100);
     const activeDd = rule.trailingDrawdown ? ddFromPeak : ddFromStart;
     if (activeDd > maxDdPct) maxDdPct = activeDd;
 
-    const dailyLoss = Math.max(0, dayStartEquityPct - equityPct);
+    const dailyLoss = Math.max(0, ((dayStartMult - eqMult) / Math.max(0.01, dayStartMult)) * 100);
     if (dailyLoss > worstDailyLossPct) worstDailyLossPct = dailyLoss;
 
+    const totalReturnPct = cumulativeReturnPct + equityPct;
     if (captureSeries) {
-      equitySeries.push(Number(equityPct.toFixed(2)));
+      equitySeries.push(Number(totalReturnPct.toFixed(2)));
       ddSeries.push(Number((-activeDd).toFixed(2)));
     }
 
-    const elapsedCalendarDays = Math.max(
-      tradingDays,
-      Math.round(Math.max(0, ts - firstDaySec) / 86_400) || tradingDays,
+    const elapsedPhaseCalendarDays = Math.max(
+      phaseTradingDays,
+      Math.round(Math.max(0, ts - phaseFirstDaySec) / 86_400) || phaseTradingDays,
     );
-    if (rule.maxDays > 0 && elapsedCalendarDays > rule.maxDays) {
+    if (rule.maxDays > 0 && elapsedPhaseCalendarDays > rule.maxDays) {
       const ddRoom = Math.max(0, (1 - maxDdPct / rule.maxDrawdownPct) * 100);
       const dailyRoom = Math.max(0, (1 - worstDailyLossPct / rule.dailyLossLimitPct) * 100);
       return {
@@ -325,7 +355,7 @@ function simulateTradeSequence(
         failType: 'too_slow',
         daysToPass: null,
         closestCallRoomPct: Math.round(Math.min(ddRoom, dailyRoom)),
-        finalReturnPct: Number(equityPct.toFixed(2)),
+        finalReturnPct: Number(totalReturnPct.toFixed(2)),
         maxDdPct: Number(maxDdPct.toFixed(2)),
         worstDailyLossPct: Number(worstDailyLossPct.toFixed(2)),
         equityPctSeries: equitySeries,
@@ -339,7 +369,7 @@ function simulateTradeSequence(
         failType: 'daily_loss',
         daysToPass: null,
         closestCallRoomPct: 0,
-        finalReturnPct: Number(equityPct.toFixed(2)),
+        finalReturnPct: Number(totalReturnPct.toFixed(2)),
         maxDdPct: Number(maxDdPct.toFixed(2)),
         worstDailyLossPct: Number(worstDailyLossPct.toFixed(2)),
         equityPctSeries: equitySeries,
@@ -353,7 +383,7 @@ function simulateTradeSequence(
         failType: 'max_dd',
         daysToPass: null,
         closestCallRoomPct: 0,
-        finalReturnPct: Number(equityPct.toFixed(2)),
+        finalReturnPct: Number(totalReturnPct.toFixed(2)),
         maxDdPct: Number(maxDdPct.toFixed(2)),
         worstDailyLossPct: Number(worstDailyLossPct.toFixed(2)),
         equityPctSeries: equitySeries,
@@ -361,16 +391,30 @@ function simulateTradeSequence(
       };
     }
 
-    if (equityPct >= rule.profitTargetPct && tradingDays >= rule.minTradingDays) {
-      const elapsedDays = Math.max(rule.minTradingDays, elapsedCalendarDays);
+    if (equityPct >= phaseTargetPct && phaseTradingDays >= rule.minTradingDays) {
+      const phaseDays = Math.max(rule.minTradingDays, elapsedPhaseCalendarDays);
+      if (isTwoStep && phase === 1) {
+        // Phase 1 passed — reset equity, drawdown, and day counters for Phase 2 Verification
+        completedPhaseDays += phaseDays;
+        cumulativeReturnPct += equityPct;
+        phase = 2;
+        phaseTargetPct = phase2TargetPct;
+        eqMult = 1;
+        peakMult = 1;
+        dayStartMult = 1;
+        currentDayKey = -1;
+        phaseTradingDays = 0;
+        continue;
+      }
+
       const ddRoom = Math.max(0, (1 - maxDdPct / rule.maxDrawdownPct) * 100);
       const dailyRoom = Math.max(0, (1 - worstDailyLossPct / rule.dailyLossLimitPct) * 100);
       return {
         passed: true,
         failType: null,
-        daysToPass: elapsedDays,
+        daysToPass: completedPhaseDays + phaseDays,
         closestCallRoomPct: Math.round(Math.min(ddRoom, dailyRoom)),
-        finalReturnPct: Number(equityPct.toFixed(2)),
+        finalReturnPct: Number(totalReturnPct.toFixed(2)),
         maxDdPct: Number(maxDdPct.toFixed(2)),
         worstDailyLossPct: Number(worstDailyLossPct.toFixed(2)),
         equityPctSeries: equitySeries,
@@ -379,6 +423,7 @@ function simulateTradeSequence(
     }
   }
 
+  const finalCombinedReturn = cumulativeReturnPct + (eqMult - 1) * 100;
   const ddRoom = Math.max(0, (1 - maxDdPct / rule.maxDrawdownPct) * 100);
   const dailyRoom = Math.max(0, (1 - worstDailyLossPct / rule.dailyLossLimitPct) * 100);
   return {
@@ -386,7 +431,7 @@ function simulateTradeSequence(
     failType: 'too_slow',
     daysToPass: null,
     closestCallRoomPct: Math.round(Math.min(ddRoom, dailyRoom)),
-    finalReturnPct: Number(equityPct.toFixed(2)),
+    finalReturnPct: Number(finalCombinedReturn.toFixed(2)),
     maxDdPct: Number(maxDdPct.toFixed(2)),
     worstDailyLossPct: Number(worstDailyLossPct.toFixed(2)),
     equityPctSeries: equitySeries,
@@ -503,7 +548,9 @@ function resamplePoints(series: readonly number[], targetLen: number): number[] 
 }
 
 /**
- * 2,000-Run Fisher-Yates Reshuffle Monte Carlo Stress-Test + Position Size Multiplier Optimizer.
+ * 2,000-Run Bootstrap-With-Replacement Monte Carlo Stress-Test + Position Size Multiplier Optimizer.
+ * Simulates compounded equity, full Phase 1 + Phase 2 verification on 2-Step plans,
+ * and an empirical funded-stage first payout cycle.
  */
 export function runMonteCarloStressTest(
   trades: readonly PythonBacktestTrade[],
@@ -523,6 +570,76 @@ export function runMonteCarloStressTest(
   // Estimate realistic calendar days per trade without distorting swing or short-span strategies
   const totalSpanDays = rawSpanDays >= 1 ? rawSpanDays : Math.max(rule.minTradingDays, n * 0.5);
   const daysPerTrade = totalSpanDays / Math.max(1, n);
+  const isTwoStep = rule.stepsLabel === '2-Step';
+  const phase2TargetPct = getPhase2ProfitTargetPct(rule);
+  // First funded payout target (capped conservatively at 5% or the rule's profit target)
+  const fundedPayoutTargetPct = Math.min(5, rule.profitTargetPct);
+  const fanHorizon = Math.max(1, isTwoStep ? Math.round(n * 1.5) : n);
+
+  const simulateBootstrapPhase = (
+    targetPct: number,
+    mult: number,
+    pts: number[] | null,
+    baseOffsetPct: number,
+  ): {
+    outcome: 'pass' | 'max_dd' | 'daily_loss' | 'too_slow';
+    elapsedDays: number;
+    terminalPct: number;
+  } => {
+    if (n === 0) {
+      return { outcome: 'too_slow', elapsedDays: 0, terminalPct: 0 };
+    }
+    let eqMult = 1;
+    let peakMult = 1;
+    let dayStartMult = 1;
+    let dayClock = 0;
+    let currentDayIndex = 0;
+    let activeTradingDays = 1;
+
+    for (let i = 0; i < n; i += 1) {
+      if (i > 0) {
+        dayClock += daysPerTrade;
+        const nextDayIndex = Math.floor(dayClock);
+        if (nextDayIndex > currentDayIndex) {
+          currentDayIndex = nextDayIndex;
+          activeTradingDays += 1;
+          dayStartMult = eqMult;
+        }
+      }
+      const elapsedDays = currentDayIndex + 1;
+      if (rule.maxDays > 0 && elapsedDays > rule.maxDays) {
+        return { outcome: 'too_slow', elapsedDays, terminalPct: (eqMult - 1) * 100 };
+      }
+
+      // i.i.d. bootstrap draw with replacement + compounded return
+      const r = returnsPct[Math.floor(rng() * n)];
+      eqMult = Math.max(0.01, eqMult * (1 + (r * mult) / 100));
+      const eqPct = (eqMult - 1) * 100;
+      if (eqMult > peakMult) peakMult = eqMult;
+      const dd = rule.trailingDrawdown
+        ? Math.max(0, ((peakMult - eqMult) / peakMult) * 100)
+        : Math.max(0, (1 - eqMult) * 100);
+      const dailyLoss = Math.max(0, ((dayStartMult - eqMult) / Math.max(0.01, dayStartMult)) * 100);
+
+      if (pts) pts.push(Number((baseOffsetPct + eqPct).toFixed(2)));
+
+      if (dailyLoss >= rule.dailyLossLimitPct) {
+        return { outcome: 'daily_loss', elapsedDays, terminalPct: eqPct };
+      }
+      if (dd >= rule.maxDrawdownPct) {
+        return { outcome: 'max_dd', elapsedDays, terminalPct: eqPct };
+      }
+      if (eqPct >= targetPct && activeTradingDays >= rule.minTradingDays) {
+        return {
+          outcome: 'pass',
+          elapsedDays: Math.max(rule.minTradingDays, elapsedDays),
+          terminalPct: eqPct,
+        };
+      }
+    }
+
+    return { outcome: 'too_slow', elapsedDays: currentDayIndex + 1, terminalPct: (eqMult - 1) * 100 };
+  };
 
   const runBatch = (
     mult: number,
@@ -530,6 +647,7 @@ export function runMonteCarloStressTest(
     collectFan: boolean,
   ): {
     passCount: number;
+    payoutCount: number;
     maxDdFails: number;
     dailyLossFails: number;
     tooSlowFails: number;
@@ -537,79 +655,50 @@ export function runMonteCarloStressTest(
     samplePaths: MonteCarloSamplePath[];
   } => {
     let passCount = 0;
+    let payoutCount = 0;
     let maxDdFails = 0;
     let dailyLossFails = 0;
     let tooSlowFails = 0;
     const passDays: number[] = [];
     const samplePaths: MonteCarloSamplePath[] = [];
-    const buf = returnsPct.slice();
     const fanEvery = Math.max(1, Math.floor(runs / 40));
 
     for (let iter = 0; iter < runs; iter += 1) {
-      // Fisher-Yates shuffle
-      for (let i = n - 1; i > 0; i -= 1) {
-        const j = Math.floor(rng() * (i + 1));
-        const tmp = buf[i];
-        buf[i] = buf[j];
-        buf[j] = tmp;
-      }
-
       const capture = collectFan && samplePaths.length < 40 && iter % fanEvery === 0;
-      const pts: number[] = capture ? [0] : [];
-      let eq = 0;
-      let peak = 0;
-      let dayEqStart = 0;
-      let dayClock = 0;
-      let currentDayIndex = 0;
-      let activeTradingDays = 1;
-      let outcome: 'pass' | 'max_dd' | 'daily_loss' | 'too_slow' = 'too_slow';
+      const pts: number[] | null = capture ? [0] : null;
 
-      for (let i = 0; i < n; i += 1) {
-        if (i > 0) {
-          dayClock += daysPerTrade;
-          const nextDayIndex = Math.floor(dayClock);
-          if (nextDayIndex > currentDayIndex) {
-            currentDayIndex = nextDayIndex;
-            activeTradingDays += 1;
-            dayEqStart = eq;
-          }
-        }
-        const elapsedDays = currentDayIndex + 1;
-        if (rule.maxDays > 0 && elapsedDays > rule.maxDays) {
-          outcome = 'too_slow';
-          break;
-        }
+      // Phase 1 Evaluation
+      const p1 = simulateBootstrapPhase(rule.profitTargetPct, mult, pts, 0);
+      let outcome = p1.outcome;
+      let totalDays = p1.elapsedDays;
 
-        eq += buf[i] * mult;
-        if (eq > peak) peak = eq;
-        const dd = rule.trailingDrawdown ? Math.max(0, peak - eq) : Math.max(0, -eq);
-        const dailyLoss = Math.max(0, dayEqStart - eq);
-        if (capture) pts.push(Number(eq.toFixed(2)));
-
-        if (dailyLoss >= rule.dailyLossLimitPct) {
-          outcome = 'daily_loss';
-          break;
-        }
-        if (dd >= rule.maxDrawdownPct) {
-          outcome = 'max_dd';
-          break;
-        }
-        if (eq >= rule.profitTargetPct && activeTradingDays >= rule.minTradingDays) {
-          outcome = 'pass';
-          passDays.push(Math.max(rule.minTradingDays, elapsedDays));
-          break;
-        }
+      // Phase 2 Verification for 2-Step plans (resets equity/DD/day clock)
+      if (outcome === 'pass' && isTwoStep) {
+        const p2 = simulateBootstrapPhase(phase2TargetPct, mult, pts, p1.terminalPct);
+        outcome = p2.outcome;
+        totalDays += p2.elapsedDays;
       }
 
-      if (outcome === 'pass') passCount += 1;
-      else if (outcome === 'max_dd') maxDdFails += 1;
-      else if (outcome === 'daily_loss') dailyLossFails += 1;
-      else tooSlowFails += 1;
+      if (outcome === 'pass') {
+        passCount += 1;
+        passDays.push(totalDays);
+        // Simulate empirical funded-account first payout cycle (same risk limits, reset equity)
+        const funded = simulateBootstrapPhase(fundedPayoutTargetPct, mult, null, 0);
+        if (funded.outcome === 'pass') {
+          payoutCount += 1;
+        }
+      } else if (outcome === 'max_dd') {
+        maxDdFails += 1;
+      } else if (outcome === 'daily_loss') {
+        dailyLossFails += 1;
+      } else {
+        tooSlowFails += 1;
+      }
 
-      if (capture) {
-        // Hold terminal equity to common horizon n so early blowups/passes align accurately in the fan chart
+      if (pts) {
+        // Hold terminal equity to common horizon so early blowups/passes align accurately in the fan chart
         const terminal = pts[pts.length - 1] ?? 0;
-        while (pts.length <= n) {
+        while (pts.length <= fanHorizon) {
           pts.push(terminal);
         }
         samplePaths.push({
@@ -619,11 +708,12 @@ export function runMonteCarloStressTest(
       }
     }
 
-    return { passCount, maxDdFails, dailyLossFails, tooSlowFails, passDays, samplePaths };
+    return { passCount, payoutCount, maxDdFails, dailyLossFails, tooSlowFails, passDays, samplePaths };
   };
 
   const mainBatch = runBatch(1, iterations, true);
   const p = mainBatch.passCount / iterations;
+  const pPayout = mainBatch.payoutCount / iterations;
   const passRatePct = Math.round(p * 100);
   // 95% normal confidence interval
   const se = Math.sqrt((p * (1 - p)) / iterations);
@@ -642,12 +732,12 @@ export function runMonteCarloStressTest(
   const avgAttemptsToPass = p > 0.005 ? Number((1 / p).toFixed(1)) : 0;
   const estFeeToFundedUsd =
     avgAttemptsToPass > 0 ? Math.round(avgAttemptsToPass * rule.feeUsd) : rule.feeUsd;
-  // Payout odds can never exceed the challenge pass rate itself
-  const payoutOddsPct = Math.min(passRatePct, Math.round(passRatePct * 0.85));
+  // Empirical funded payout odds from simulated funded-stage survival (always <= passRatePct)
+  const payoutOddsPct = Math.min(passRatePct, Math.round(pPayout * 100));
   const estFirstPayoutUsd =
-    rule.accountSizeUsd * (rule.profitTargetPct / 100) * (rule.profitSplitPct / 100);
-  // Per-attempt mathematical Expected Value = P(pass) * EstFirstPayout - ChallengeFee
-  const expectedValueUsd = Math.round(p * estFirstPayoutUsd - rule.feeUsd);
+    rule.accountSizeUsd * (fundedPayoutTargetPct / 100) * (rule.profitSplitPct / 100);
+  // Per-attempt mathematical Expected Value = P(payout) * EstFirstPayout - ChallengeFee
+  const expectedValueUsd = Math.round(pPayout * estFirstPayoutUsd - rule.feeUsd);
 
   // Median path across the 40 horizon-aligned trajectories
   const medianPath: number[] = [];
@@ -665,7 +755,8 @@ export function runMonteCarloStressTest(
     const res = mult === 1 ? mainBatch : runBatch(mult, 400, false);
     const total = mult === 1 ? iterations : 400;
     const rate = res.passCount / total;
-    const ev = Math.round(rate * estFirstPayoutUsd - rule.feeUsd);
+    const payoutRate = res.payoutCount / total;
+    const ev = Math.round(payoutRate * estFirstPayoutUsd - rule.feeUsd);
     return {
       multiplier: mult,
       label: `${mult}x`,

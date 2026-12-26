@@ -239,7 +239,9 @@ export class InsiderviewChart implements IChartApi {
       this.baseCtx = this.baseCanvas.getContext('2d');
       this.mainCtx = this.mainCanvas.getContext('2d');
       this.topCtx = this.topCanvas.getContext('2d');
-      const gpu = new WebGL2RectBatchRenderer();
+      const gpu = new WebGL2RectBatchRenderer(undefined, () => {
+        this.requestPaint(true, true, true);
+      });
       this.gpuRenderer = gpu.isAvailable() ? gpu : null;
       if (!this.gpuRenderer) {
         gpu.dispose();

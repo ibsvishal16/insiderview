@@ -264,12 +264,12 @@ describe('V·D·T Triple Profile (Volume · Delta · Time) Engine, Canvas Overla
     expect(screen.getByTestId('vdt-triple-profile-canvas')).toBeTruthy();
 
     await waitFor(() => {
-      const hudEl = screen.getByTestId('vdt-top-context-hud');
-      expect(hudEl).toBeTruthy();
-      // HUD must live inside the left indicator stack portal container (never overlapping top-left OHLC bar)
-      expect(portalHost.contains(hudEl)).toBe(true);
-      expect(screen.getByTestId('vdt-hud-context-label').textContent).toBe('BUYERS AT L2');
-      expect(screen.getByTestId('vdt-hud-bias-label').textContent).toBe('—');
+      const legendEl = screen.getByTestId('vdt-profile-legend-row');
+      expect(legendEl).toBeTruthy();
+      expect(portalHost.contains(legendEl)).toBe(true);
+      expect(legendEl.textContent).toContain('BUYERS AT L2');
+      // Redundant Top Context/Bias/Setup HUD box is intentionally removed
+      expect(screen.queryByTestId('vdt-top-context-hud')).toBeNull();
     });
 
     // Legend row buttons work

@@ -17,19 +17,32 @@ def releaseStorePassword = System.getenv("INSIDERVIEW_STORE_PASSWORD") ?: keysto
 def releaseKeyAlias = System.getenv("INSIDERVIEW_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias", "")
 def releaseKeyPassword = System.getenv("INSIDERVIEW_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword", "")
 def hasReleaseKeystore = releaseStoreFilePath && rootProject.file(releaseStoreFilePath).exists() && releaseStorePassword && releaseKeyAlias && releaseKeyPassword
-def expectedReleaseCertSha256 = (System.getenv("INSIDERVIEW_RELEASE_CERT_SHA256") ?: "").trim().toLowerCase()
-if (!expectedReleaseCertSha256 && hasReleaseKeystore) {
+def uploadKeyCertSha256 = ""
+if (hasReleaseKeystore) {
     try {
         def ks = java.security.KeyStore.getInstance(java.security.KeyStore.getDefaultType())
         rootProject.file(releaseStoreFilePath).withInputStream { ks.load(it, releaseStorePassword.toCharArray()) }
         def cert = ks.getCertificate(releaseKeyAlias)
         if (cert != null) {
             def md = java.security.MessageDigest.getInstance("SHA-256")
-            expectedReleaseCertSha256 = md.digest(cert.getEncoded()).collect { String.format("%02x", it) }.join("")
+            uploadKeyCertSha256 = md.digest(cert.getEncoded()).collect { String.format("%02x", it) }.join("")
         }
     } catch (Exception e) {
-        logger.warn("Unable to compute EXPECTED_RELEASE_SIGNING_CERT_SHA256 from keystore: " + e.message)
+        logger.warn("Unable to compute upload keystore SHA-256: " + e.message)
     }
+}
+// Direct APK flavor is signed directly with the release/upload keystore (or explicit INSIDERVIEW_DIRECT_CERT_SHA256 override).
+def expectedDirectCertSha256 = (
+    System.getenv("INSIDERVIEW_DIRECT_CERT_SHA256")
+        ?: System.getenv("INSIDERVIEW_RELEASE_CERT_SHA256")
+        ?: uploadKeyCertSha256
+).trim().toLowerCase()
+// Google Play flavor is re-signed by Google Play App Signing with Google's distribution key.
+// NEVER bake the Upload Key SHA-256 into Play builds (that would trigger false signing_cert_tampered on every Play install!).
+// Set INSIDERVIEW_PLAY_SIGNING_CERT_SHA256 from Play Console -> App Integrity -> App Signing to enable exact Play cert pinning.
+def expectedPlayCertSha256 = (System.getenv("INSIDERVIEW_PLAY_SIGNING_CERT_SHA256") ?: "").trim().toLowerCase()
+if (expectedPlayCertSha256 && uploadKeyCertSha256 && expectedPlayCertSha256 == uploadKeyCertSha256) {
+    logger.warn("INSIDERVIEW_PLAY_SIGNING_CERT_SHA256 matches the upload key — ensure this is Google Play's App Signing key, not the upload key.")
 }
 
 android {
@@ -41,7 +54,6 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 65
         versionName "0.2.0-beta.59"
-        buildConfigField "String", "EXPECTED_RELEASE_SIGNING_CERT_SHA256", "\"${expectedReleaseCertSha256}\""
         resourceConfigurations += ["en"]
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
@@ -59,11 +71,13 @@ android {
             dimension "distribution"
             buildConfigField "boolean", "ALLOW_SELF_UPDATE", "true"
             buildConfigField "String", "DISTRIBUTION_CHANNEL", "\"direct\""
+            buildConfigField "String", "EXPECTED_RELEASE_SIGNING_CERT_SHA256", "\"${expectedDirectCertSha256}\""
         }
         play {
             dimension "distribution"
             buildConfigField "boolean", "ALLOW_SELF_UPDATE", "false"
             buildConfigField "String", "DISTRIBUTION_CHANNEL", "\"play\""
+            buildConfigField "String", "EXPECTED_RELEASE_SIGNING_CERT_SHA256", "\"${expectedPlayCertSha256}\""
         }
     }
     signingConfigs {

@@ -313,6 +313,7 @@ export const IndicatorsModal: React.FC = () => {
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
   const isMidnight = appTheme === 'midnight';
+  const isNebula = appTheme === 'nebula';
 
   const indicators = useAppStore((s) => s.indicators);
   const addIndicator = useAppStore((s) => s.addIndicator);
@@ -370,20 +371,20 @@ export const IndicatorsModal: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const themeColors = {
-    cardBg: isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
-    sidebarBg: isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
-    border: isMidnight ? '#171D2B' : isDark ? '#232938' : '#EBEBEB',
-    headingText: isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
-    text: isMidnight ? '#C4CDDD' : isDark ? '#C4C8D2' : '#0F0F0F',
-    subText: isMidnight ? '#7A869E' : isDark ? '#7C818F' : '#787B86',
-    inputBg: isMidnight ? '#080B11' : isDark ? '#11151F' : '#FFFFFF',
-    inputBorder: isMidnight ? '#242D40' : isDark ? '#2C3345' : '#EBEBEB',
-    inputText: isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
-    tabActiveBg: isMidnight ? '#192030' : isDark ? '#232938' : '#F0F0F0',
-    tabActiveText: isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
-    tabHoverBg: isMidnight ? '#151B29' : isDark ? '#202634' : '#F5F5F5',
-    rowHoverBg: isDark ? 'rgba(41, 98, 255, 0.14)' : '#E3EFFD',
-    headerBg: isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
+    cardBg: isNebula ? '#0D132B' : isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
+    sidebarBg: isNebula ? '#090D1F' : isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
+    border: isNebula ? '#1B2342' : isMidnight ? '#171D2B' : isDark ? '#232938' : '#EBEBEB',
+    headingText: isNebula ? '#E5ECFF' : isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
+    text: isNebula ? '#BAC5E2' : isMidnight ? '#C4CDDD' : isDark ? '#C4C8D2' : '#0F0F0F',
+    subText: isNebula ? '#7C89AC' : isMidnight ? '#7A869E' : isDark ? '#7C818F' : '#787B86',
+    inputBg: isNebula ? '#060917' : isMidnight ? '#080B11' : isDark ? '#11151F' : '#FFFFFF',
+    inputBorder: isNebula ? '#28335C' : isMidnight ? '#242D40' : isDark ? '#2C3345' : '#EBEBEB',
+    inputText: isNebula ? '#E5ECFF' : isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
+    tabActiveBg: isNebula ? '#182040' : isMidnight ? '#192030' : isDark ? '#232938' : '#F0F0F0',
+    tabActiveText: isNebula ? '#E5ECFF' : isMidnight ? '#E5EBF5' : isDark ? '#E3E6EE' : '#0F0F0F',
+    tabHoverBg: isNebula ? '#131A36' : isMidnight ? '#151B29' : isDark ? '#202634' : '#F5F5F5',
+    rowHoverBg: isNebula ? 'rgba(124, 92, 255, 0.16)' : isDark ? 'rgba(41, 98, 255, 0.14)' : '#E3EFFD',
+    headerBg: isNebula ? '#0D132B' : isMidnight ? '#101520' : isDark ? '#191E2B' : '#FFFFFF',
   };
 
   useEffect(() => {

@@ -51,14 +51,23 @@ jobs:
           npx tsc -p cloudflare/worker/tsconfig.json --noEmit
           (cd cloudflare/worker && ./node_modules/.bin/wrangler deploy --dry-run)
 
-      - name: Run Tier 1, Tier 2 & Tier 3 Security Regression Suites
+      - name: Run Windows Signing Config Unit Tests
+        run: node --test scripts/test_verify_windows_signing.mjs
+
+      - name: Run Full Security & Automated Regression Test Gate
         run: |
           npx vitest run \
             src/mobile/__tests__/mobileTier1Security.test.tsx \
             src/mobile/__tests__/mobileTier2Security.test.tsx \
             src/mobile/__tests__/mobileTier3Security.test.tsx \
+            src/test/IpcSecurityAndCredentialSanitization.test.ts \
+            src/test/ElectronLoggerSecurity.test.ts \
+            src/test/LiveBrokerOrderSafety.test.ts \
+            src/test/CloudTapeAiSecurity.test.ts \
             src/test/CloudAuthGoogleAndEmailOtp.test.ts \
-            src/test/UnifiedReleaseSystem.test.ts
+            src/test/UnifiedReleaseSystem.test.ts \
+            src/test/Wave1P0SecurityAudit.test.ts
+          npm run test:ci
 
   codeql-sast:
     name: CodeQL SAST (${{ matrix.language }})
@@ -117,13 +126,13 @@ jobs:
           languages: ${{ matrix.language }}
           queries: security-extended
 
-      - name: Compile Android Java Sources for CodeQL
+      - name: Compile & Unit-Test Android Java Sources for CodeQL
         if: matrix.language == 'java-kotlin'
         shell: bash
         run: |
           sed -i 's/\r$//' android/gradlew
           chmod +x android/gradlew
-          cd android && ./gradlew compileDirectReleaseJavaWithJavac --no-daemon
+          cd android && ./gradlew compileDirectReleaseJavaWithJavac testDirectReleaseUnitTest --no-daemon
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3

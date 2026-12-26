@@ -78,6 +78,36 @@
   --shadow-hud: 0 4px 20px rgba(0, 0, 0, 0.65);
 }
 
+.app-shell[data-theme='nebula'] {
+  /* Nebula Deep Cosmic Indigo Theme (Mint-Teal + Electric-Violet Quant Palette) */
+  --bg-canvas: #060917;
+  --bg-panel: #090d1f;
+  --bg-panel-elevated: #10162e;
+  --bg-hover: #182040;
+  --bg-glass: rgba(16, 22, 46, 0.96);
+  --bg-glass-strong: rgba(16, 22, 46, 0.99);
+  --border-subtle: #1b2342;
+  --border-strong: #28335c;
+  --border-focus: #7c5cff;
+  --accent-primary: #7c5cff;
+  --accent-primary-hover: #6c49f5;
+  --accent-primary-muted: rgba(124, 92, 255, 0.24);
+  --accent-aura: #22d3ee;
+  --accent-aura-muted: rgba(34, 211, 238, 0.16);
+  --color-bullish: #36d6b8;
+  --color-bullish-muted: rgba(54, 214, 184, 0.18);
+  --color-bearish: #7c5cff;
+  --color-bearish-muted: rgba(124, 92, 255, 0.20);
+  --color-warning: #f87185;
+  --text-primary: #bac5e2;
+  --text-bright: #e5ecff;
+  --text-secondary: #7c89ac;
+  --text-muted: #525e80;
+  --shell-gutter-bg: #121833;
+  --shadow-aura: 0 10px 30px rgba(3, 5, 16, 0.78);
+  --shadow-hud: 0 4px 22px rgba(3, 5, 16, 0.68);
+}
+
 .app-shell[data-theme='light'] {
   /* TradingView Exact Pure-White Light Theme */
   --bg-canvas: #ffffff;

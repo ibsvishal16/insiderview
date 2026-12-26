@@ -115,8 +115,8 @@ const MOBILE_TERMS_SECTIONS: ReadonlyArray<{ title: string; body: string }> = [
     body: 'Your drawings, indicators, alerts, and watchlists synchronize securely across Insiderview Desktop and Web/Mobile through Cloudflare Edge + D1 using encrypted HTTPS transport and PBKDF2 / JWT authentication. You are responsible for keeping your password and OTP codes confidential.',
   },
   {
-    title: '4. Data Privacy & Zero Broker Credential Upload',
-    body: 'Insiderview Cloud Sync stores only your chart workspace entities (drawings, indicators, alerts, watchlists, preferences). Local broker API keys, trading passwords, and Telegram tokens are never uploaded to Cloud Sync servers.',
+    title: '4. Data Privacy & Encrypted BYO Broker Vault',
+    body: 'Insiderview Cloud Sync stores your chart workspace entities (drawings, indicators, alerts, watchlists, preferences). If you explicitly connect an optional BYO broker API (Indian brokers, CoinDCX, or Delta Exchange), your keys are encrypted at rest with per-user AES-256-GCM in our isolated Cloud Vault and can be permanently wiped at any time via Disconnect or Delete Account.',
   },
   {
     title: '5. Acceptable Use & Availability',
@@ -131,11 +131,21 @@ export function isMobileJwtExpired(token: string | null): boolean {
     if (parts.length !== 3) return true;
     const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
     const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
-    const json = JSON.parse(atob(padded)) as { exp?: number };
-    if (typeof json.exp === 'number' && Number.isFinite(json.exp)) {
-      return json.exp * 1000 <= Date.now() + 5_000;
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) {
+      bytes[i] = bin.charCodeAt(i);
     }
-    return false;
+    const decoded =
+      typeof TextDecoder !== 'undefined'
+        ? new TextDecoder('utf-8').decode(bytes)
+        : bin;
+    const json = JSON.parse(decoded) as { exp?: number };
+    // Fail closed if exp claim is absent or non-numeric
+    if (typeof json.exp !== 'number' || !Number.isFinite(json.exp)) {
+      return true;
+    }
+    return json.exp * 1000 <= Date.now() + 5_000;
   } catch {
     return true;
   }

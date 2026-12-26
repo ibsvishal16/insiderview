@@ -119,19 +119,33 @@ function estimateBarAtr(candles: readonly CanonicalCandle[], period = 14): numbe
   const out = new Array<number>(n).fill(0);
   if (n === 0) return out;
   let running = 0;
+  let validBars = 0;
+  let prevClose: number | null = null;
   for (let i = 0; i < n; i += 1) {
     const c = candles[i];
-    const hl = Math.max(0, c.high - c.low);
-    const tr =
-      i === 0
-        ? hl
-        : Math.max(hl, Math.abs(c.high - candles[i - 1].close), Math.abs(c.low - candles[i - 1].close));
-    if (i < period) {
-      running += tr;
-      out[i] = running / (i + 1);
+    const hasHighLow = Number.isFinite(c.high) && Number.isFinite(c.low);
+    const hl = hasHighLow ? Math.max(0, c.high - c.low) : 0;
+    let tr = hl;
+    if (prevClose !== null && hasHighLow) {
+      tr = Math.max(hl, Math.abs(c.high - prevClose), Math.abs(c.low - prevClose));
+    }
+    if (!Number.isFinite(tr) || tr < 0) {
+      tr = 0;
+    }
+    if (hasHighLow) {
+      validBars += 1;
+      if (validBars <= period) {
+        running += tr;
+        out[i] = running / validBars;
+      } else {
+        running = (running * (period - 1) + tr) / period;
+        out[i] = running;
+      }
     } else {
-      running = (running * (period - 1) + tr) / period;
-      out[i] = running;
+      out[i] = validBars > 0 ? (validBars <= period ? running / validBars : running) : 0;
+    }
+    if (Number.isFinite(c.close)) {
+      prevClose = c.close;
     }
   }
   return out;

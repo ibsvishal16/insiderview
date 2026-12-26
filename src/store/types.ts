@@ -5,6 +5,7 @@ import type {
   RiskManagerState,
 } from '../utils/smartDomAtm';
 import type { PaperAccountId } from '../services/trading/DualPaperAccounts';
+import type { UnifiedBrokerId } from '../services/trading/brokerCatalog';
 import type { TimezoneDisplaySelection } from '../types/market';
 import type { ScannerConfig, ScannerRuntimeStatus, UnifiedAlertEvent } from '../types/scanner';
 import {
@@ -414,6 +415,7 @@ export interface AppState {
   paperBrokerProfile: PaperBrokerProfile;
   isLiveChartOrderArmed: boolean;
   tradingBrokerLoginModalBroker: LiveBrokerId | null;
+  unifiedBrokerModalId: UnifiedBrokerId | null;
   tradingBrokerVaultVersion: number;
   liveOrders: LiveOrderRecord[];
   journalEntries: JournalTradeEntry[];
@@ -429,6 +431,7 @@ export interface AppState {
   toggleTradingPanelFromDock: () => void;
   setLiveChartOrderArmed: (armed: boolean) => void;
   openTradingBrokerLoginModal: (broker: LiveBrokerId) => void;
+  openUnifiedBrokerModal: (brokerId: UnifiedBrokerId) => void;
   closeTradingBrokerLoginModal: () => void;
   bumpTradingBrokerVaultVersion: () => void;
   placeChartRoutedOrder: (order: {
@@ -443,6 +446,9 @@ export interface AppState {
     symbol?: string;
     instrumentId?: string;
     currency?: string;
+    marketType?: 'SPOT' | 'FUTURES';
+    leverage?: number;
+    marginCurrency?: 'INR' | 'USDT';
     nowMs?: number;
     allowDuplicateTap?: boolean;
   }) => {
@@ -493,9 +499,18 @@ export interface AppState {
   recordLiveOrder: (order: Omit<LiveOrderRecord, 'id' | 'createdAtMs'>) => string;
   updateLiveOrderExecution: (
     id: string,
-    patch: Partial<Pick<LiveOrderRecord, 'executionState' | 'brokerOrderId' | 'note' | 'status'>>,
+    patch: Partial<
+      Pick<
+        LiveOrderRecord,
+        'executionState' | 'brokerOrderId' | 'note' | 'status' | 'qty' | 'price' | 'stopLoss' | 'takeProfit' | 'filledAtMs'
+      >
+    >,
   ) => void;
   cancelLiveOrder: (id: string) => void;
+  modifyLiveOrder: (
+    id: string,
+    patch: { qty?: number; price?: number; stopLoss?: number | null; takeProfit?: number | null },
+  ) => Promise<{ ok: boolean; message: string }>;
   closeLiveOrder: (id: string, exitPriceOverride?: number) => void;
   journalAutoLog: boolean;
   setJournalAutoLog: (enabled: boolean) => void;

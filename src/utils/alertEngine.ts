@@ -73,17 +73,30 @@ export interface IndicatorAlertEvaluation {
   detail: string;
 }
 
+const INDICATOR_REPEAT_COOLDOWN_MS = 60_000;
+
 /**
  * Evaluates technical indicator alert rules (RSI, EMA, VWAP, Supertrend, MACD)
- * on the active symbol's canonical candles.
+ * on the active symbol's canonical candles, enforcing a 60s cooldown on repeat
+ * `every_time` triggers so forming-bar ticks cannot spam Desktop/Telegram alerts.
  */
 export function evaluateIndicatorAlertCondition(
   alert: PriceAlertItem,
   candles: readonly CanonicalCandle[],
+  nowMs = Date.now(),
 ): IndicatorAlertEvaluation {
   const kind = alert.sourceKind;
   if (!kind || kind === 'price' || kind === 'drawing_trendline' || candles.length < 3) {
     return { triggered: false, currentValue: null, referenceValue: null, detail: '' };
+  }
+  const lastTrig = Number(alert.triggeredAtMs ?? 0);
+  if (
+    alert.triggerMode === 'every_time' &&
+    Number.isFinite(lastTrig) &&
+    lastTrig > 0 &&
+    nowMs - lastTrig < INDICATOR_REPEAT_COOLDOWN_MS
+  ) {
+    return { triggered: false, currentValue: null, referenceValue: null, detail: 'cooldown_active' };
   }
 
   const period = Math.max(2, Math.min(200, Math.round(alert.indicatorPeriod ?? 14)));

@@ -883,7 +883,7 @@ export const DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS: VdtTripleProfileSettings = {
   rowCount: 44,
   widthPercent: 24,
   confluenceThreshold: 0.58,
-  showTopHud: true,
+  showTopHud: false,
   showConfluenceZones: true,
   showTimeBracket: true,
   showVwapLine: true,
@@ -1554,7 +1554,7 @@ export interface IndicatorTemplate {
   updatedAt: string;
 }
 
-export type AppThemeId = 'dark' | 'light' | 'midnight';
+export type AppThemeId = 'dark' | 'light' | 'midnight' | 'nebula';
 export type RightDockTab =
   | 'watchlist'
   | 'alerts'
@@ -1706,6 +1706,7 @@ export interface TradingBrokerAccountSummary {
   displayName: string;
   authMode: 'oauth' | 'api' | 'partner_oauth';
   hasSessionToken: boolean;
+  hasRefreshToken?: boolean;
   hasAppCredentials: boolean;
   hasApiCredentials: boolean;
   appIdMasked: string;
@@ -1731,6 +1732,7 @@ export interface TradingBrokerVerifyResponse {
 export type TradingBrokerOrderErrorCode =
   | 'ORDER_IN_FLIGHT'
   | 'DUPLICATE_TAP_GUARD'
+  | 'RATE_LIMITED'
   | 'AMBIGUOUS_TIMEOUT'
   | 'AUTH_EXPIRED'
   | 'VALIDATION_ERROR'
@@ -1763,6 +1765,42 @@ export interface TradingBrokerOpenOrdersResponse {
     price?: number;
     status: string;
   }>;
+  message: string;
+}
+
+export interface TradingBrokerPositionItem {
+  positionId: string;
+  broker: LiveBrokerId;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  avgPrice: number;
+  ltp?: number;
+  unrealizedPnl?: number;
+  realizedPnl?: number;
+  currency?: string;
+  productType?: string;
+  marketType?: 'SPOT' | 'FUTURES';
+  leverage?: number;
+  marginCurrency?: 'INR' | 'USDT';
+}
+
+export interface TradingBrokerPositionsResponse {
+  ok: boolean;
+  broker: LiveBrokerId;
+  code?: TradingBrokerOrderErrorCode;
+  reauthRequired?: boolean;
+  positions: TradingBrokerPositionItem[];
+  message: string;
+}
+
+export interface TradingBrokerModifyOrderResponse {
+  ok: boolean;
+  broker: LiveBrokerId;
+  brokerOrderId?: string;
+  code?: TradingBrokerOrderErrorCode;
+  ambiguous?: boolean;
+  reauthRequired?: boolean;
   message: string;
 }
 
@@ -1820,6 +1858,9 @@ export interface LiveOrderRecord {
   note?: string;
   brokerOrderId?: string;
   clientOrderId?: string;
+  marketType?: 'SPOT' | 'FUTURES';
+  leverage?: number;
+  marginCurrency?: 'INR' | 'USDT';
   executionState?:
     | 'SUBMITTING'
     | 'ACCEPTED'
@@ -3087,10 +3128,26 @@ export interface InsiderviewBridge {
       stopLoss?: number | null;
       takeProfit?: number | null;
       productType?: string;
+      marketType?: 'SPOT' | 'FUTURES';
+      leverage?: number;
+      marginCurrency?: 'INR' | 'USDT';
       clientOrderId?: string;
       allowDuplicateTap?: boolean;
     }) => Promise<TradingBrokerOrderResponse>;
     getOpenOrders?: (broker: LiveBrokerId) => Promise<TradingBrokerOpenOrdersResponse>;
+    getPositions?: (broker: LiveBrokerId) => Promise<TradingBrokerPositionsResponse>;
+    modifyOrder?: (params: {
+      broker: LiveBrokerId;
+      brokerOrderId: string;
+      qty?: number;
+      price?: number;
+      stopPrice?: number;
+      stopLoss?: number | null;
+      takeProfit?: number | null;
+      orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+      marketType?: 'SPOT' | 'FUTURES';
+    }) => Promise<TradingBrokerModifyOrderResponse>;
+    refreshSession?: (broker: LiveBrokerId) => Promise<TradingBrokerVerifyResponse>;
     cancelOrder: (
       broker: LiveBrokerId,
       brokerOrderId: string,

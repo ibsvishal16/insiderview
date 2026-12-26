@@ -341,8 +341,9 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
 
     const isLight = appTheme === 'light';
     const isMidnight = appTheme === 'midnight';
-    const paneBg = isLight ? '#FFFFFF' : isMidnight ? '#090D16' : '#131722';
-    const borderCol = isLight ? '#E0E3EB' : isMidnight ? '#1C263B' : '#262C3C';
+    const isNebula = appTheme === 'nebula';
+    const paneBg = isLight ? '#FFFFFF' : isNebula ? '#060917' : isMidnight ? '#090D16' : '#131722';
+    const borderCol = isLight ? '#E0E3EB' : isNebula ? '#1B2342' : isMidnight ? '#1C263B' : '#262C3C';
     const textCol = isLight ? '#131722' : '#D1D4DC';
     const mutedCol = isLight ? '#6A6D78' : '#787B86';
     const gridCol = isLight ? 'rgba(19, 23, 34, 0.08)' : 'rgba(148, 163, 184, 0.11)';

@@ -161,6 +161,98 @@ export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
   separatorColor: '#171D2B',
 });
 
+export const TRADINGVIEW_NEBULA_THEME = Object.freeze({
+  backgroundColor: '#060917',
+  backgroundGradientTopColor: '#0A1026',
+  backgroundGradientBottomColor: '#050814',
+  panelColor: '#090D1F',
+  gridBaseHex: '#151C36',
+  gridColor: 'rgba(21, 28, 54, 0.52)',
+  borderColor: '#1B2342',
+  textColor: '#7C89AC',
+  accentBlue: '#7C5CFF',
+  accentCyan: '#22D3EE',
+  crosshairColor: '#56648C',
+  crosshairLabelBg: '#181E3C',
+  separatorColor: '#1B2342',
+  bullishColor: '#36D6B8',
+  bullishBorderColor: '#36D6B8',
+  bullishWickColor: '#4AE5C7',
+  bearishColor: '#7C5CFF',
+  bearishBorderColor: '#7C5CFF',
+  bearishWickColor: '#9075FF',
+  lineColor: '#6798B8',
+  pricePillColor: '#F87185',
+  pricePillTextColor: '#0B0F1E',
+  volumeBullishColor: 'rgba(54, 214, 184, 0.34)',
+  volumeBearishColor: 'rgba(124, 92, 255, 0.34)',
+});
+
+function isDefaultColorValue(actual: string | undefined, defaultVal: string): boolean {
+  if (!actual || !actual.trim()) return true;
+  return actual.trim().toUpperCase() === defaultVal.trim().toUpperCase();
+}
+
+/**
+ * Resolves effective candle & live-price pill colors for the active workspace theme.
+ * On `'nebula'`, automatically applies Mint-Teal (Up), Electric-Violet (Down), and Coral-Rose
+ * price-pill colors whenever the user has not explicitly customized their candle colors.
+ * Switching away from `'nebula'` restores standard colors cleanly without mutating user settings.
+ */
+export function resolveEffectiveThemeCandleColors(
+  settings: ChartSettings,
+  appTheme: AppThemeId,
+): {
+  bullishColor: string;
+  bearishColor: string;
+  bullishBorderColor: string;
+  bearishBorderColor: string;
+  bullishWickColor: string;
+  bearishWickColor: string;
+  renkoBullishColor: string;
+  renkoBearishColor: string;
+  lineColor: string;
+  pricePillColor: string | null;
+  pricePillTextColor: string;
+} {
+  const isNebula = appTheme === 'nebula';
+  const useNebulaBull = isNebula && isDefaultColorValue(settings.bullishColor, DEFAULT_CHART_SETTINGS.bullishColor);
+  const useNebulaBear = isNebula && isDefaultColorValue(settings.bearishColor, DEFAULT_CHART_SETTINGS.bearishColor);
+  const useNebulaBullBorder =
+    isNebula && isDefaultColorValue(settings.bullishBorderColor, DEFAULT_CHART_SETTINGS.bullishBorderColor);
+  const useNebulaBearBorder =
+    isNebula && isDefaultColorValue(settings.bearishBorderColor, DEFAULT_CHART_SETTINGS.bearishBorderColor);
+  const useNebulaBullWick =
+    isNebula && isDefaultColorValue(settings.bullishWickColor, DEFAULT_CHART_SETTINGS.bullishWickColor);
+  const useNebulaBearWick =
+    isNebula && isDefaultColorValue(settings.bearishWickColor, DEFAULT_CHART_SETTINGS.bearishWickColor);
+  const useNebulaRenkoBull =
+    isNebula && isDefaultColorValue(settings.renkoBullishColor, DEFAULT_CHART_SETTINGS.renkoBullishColor);
+  const useNebulaRenkoBear =
+    isNebula && isDefaultColorValue(settings.renkoBearishColor, DEFAULT_CHART_SETTINGS.renkoBearishColor);
+  const defaultLineColor = DEFAULT_CHART_SETTINGS.lineColor || TRADINGVIEW_DARK_THEME.accentBlue;
+  const useNebulaLine = isNebula && isDefaultColorValue(settings.lineColor, defaultLineColor);
+
+  return {
+    bullishColor: useNebulaBull ? TRADINGVIEW_NEBULA_THEME.bullishColor : settings.bullishColor,
+    bearishColor: useNebulaBear ? TRADINGVIEW_NEBULA_THEME.bearishColor : settings.bearishColor,
+    bullishBorderColor: useNebulaBullBorder
+      ? TRADINGVIEW_NEBULA_THEME.bullishBorderColor
+      : settings.bullishBorderColor,
+    bearishBorderColor: useNebulaBearBorder
+      ? TRADINGVIEW_NEBULA_THEME.bearishBorderColor
+      : settings.bearishBorderColor,
+    bullishWickColor: useNebulaBullWick ? TRADINGVIEW_NEBULA_THEME.bullishWickColor : settings.bullishWickColor,
+    bearishWickColor: useNebulaBearWick ? TRADINGVIEW_NEBULA_THEME.bearishWickColor : settings.bearishWickColor,
+    renkoBullishColor: useNebulaRenkoBull ? TRADINGVIEW_NEBULA_THEME.bullishColor : settings.renkoBullishColor,
+    renkoBearishColor: useNebulaRenkoBear ? TRADINGVIEW_NEBULA_THEME.bearishColor : settings.renkoBearishColor,
+    lineColor: useNebulaLine ? TRADINGVIEW_NEBULA_THEME.lineColor : settings.lineColor || defaultLineColor,
+    pricePillColor: useNebulaBull && useNebulaBear ? TRADINGVIEW_NEBULA_THEME.pricePillColor : null,
+    pricePillTextColor:
+      useNebulaBull && useNebulaBear ? TRADINGVIEW_NEBULA_THEME.pricePillTextColor : '#FFFFFF',
+  };
+}
+
 export const DEFAULT_VISIBLE_BARS = 210;
 export const DEFAULT_RIGHT_OFFSET_BARS = 43;
 
@@ -678,19 +770,26 @@ export class CandlestickChartController {
         : this.appTheme === 'midnight' &&
             this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
           ? TRADINGVIEW_MIDNIGHT_THEME.crosshairColor
-          : this.currentSettings.crosshairColor;
+          : this.appTheme === 'nebula' &&
+              this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+            ? TRADINGVIEW_NEBULA_THEME.crosshairColor
+            : this.currentSettings.crosshairColor;
     const effectiveCrosshairLabelBg =
       this.appTheme === 'light'
         ? TRADINGVIEW_LIGHT_THEME.crosshairLabelBg
         : this.appTheme === 'midnight'
           ? TRADINGVIEW_MIDNIGHT_THEME.crosshairLabelBg
-          : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME.crosshairLabelBg
+            : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
     const effectivePaneSeparator =
       this.appTheme === 'light'
         ? TRADINGVIEW_LIGHT_THEME.separatorColor
         : this.appTheme === 'midnight'
           ? TRADINGVIEW_MIDNIGHT_THEME.separatorColor
-          : TRADINGVIEW_DARK_THEME.separatorColor;
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME.separatorColor
+            : TRADINGVIEW_DARK_THEME.separatorColor;
     const lwcBackground =
       this.currentSettings.backgroundType === 'gradient'
         ? {
@@ -698,10 +797,17 @@ export class CandlestickChartController {
             topColor: this.currentSettings.backgroundGradientTopColor,
             bottomColor: this.currentSettings.backgroundGradientBottomColor,
           }
-        : {
-            type: ColorType.Solid as const,
-            color: palette.backgroundColor,
-          };
+        : this.appTheme === 'nebula' &&
+            palette.backgroundColor.toUpperCase() === TRADINGVIEW_NEBULA_THEME.backgroundColor.toUpperCase()
+          ? {
+              type: ColorType.VerticalGradient as const,
+              topColor: TRADINGVIEW_NEBULA_THEME.backgroundGradientTopColor,
+              bottomColor: TRADINGVIEW_NEBULA_THEME.backgroundGradientBottomColor,
+            }
+          : {
+              type: ColorType.Solid as const,
+              color: palette.backgroundColor,
+            };
     const gridStyle = toLwcLineStyle(this.currentSettings.gridLineStyle);
     const crosshairStyle = toLwcLineStyle(this.currentSettings.crosshairLineStyle);
     const scaleMode = toLwcPriceScaleMode(this.currentSettings);
@@ -858,12 +964,13 @@ export class CandlestickChartController {
       },
     });
 
-    const bullHex = this.currentSettings.bullishColor;
-    const bearHex = this.currentSettings.bearishColor;
-    const bullBorderHex = this.currentSettings.bullishBorderColor;
-    const bearBorderHex = this.currentSettings.bearishBorderColor;
-    const bullWickHex = this.currentSettings.bullishWickColor;
-    const bearWickHex = this.currentSettings.bearishWickColor;
+    const initCandleColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
+    const bullHex = initCandleColors.bullishColor;
+    const bearHex = initCandleColors.bearishColor;
+    const bullBorderHex = initCandleColors.bullishBorderColor;
+    const bearBorderHex = initCandleColors.bearishBorderColor;
+    const bullWickHex = initCandleColors.bullishWickColor;
+    const bearWickHex = initCandleColors.bearishWickColor;
 
     const bullBody = this.currentSettings.candleBodyVisible
       ? this.currentSettings.bullishColorOpacity >= 0.999
@@ -1271,11 +1378,12 @@ export class CandlestickChartController {
       return 0;
     }
 
+    const effectiveSeriesSettings = this.getEffectiveSeriesSettings();
     const pipeline = buildChartSeriesForType({
       candles: this.validCandles,
       timeSalesTrades: this.timeSalesTrades,
       chartType: this.activeChartType,
-      settings: this.currentSettings,
+      settings: effectiveSeriesSettings,
       pipSize: this.pipSize,
       alreadyValidated: true,
     });
@@ -1399,25 +1507,28 @@ export class CandlestickChartController {
         ? pipeline.candleData[pipeline.candleData.length - 2]
         : null;
     const isRenkoMode = this.activeChartType === 'renko';
-    const bullHex = this.currentSettings.bullishColor;
-    const bearHex = this.currentSettings.bearishColor;
-    const bullBorderHex = this.currentSettings.bullishBorderColor;
-    const bearBorderHex = this.currentSettings.bearishBorderColor;
-    const bullWickHex = this.currentSettings.bullishWickColor;
-    const bearWickHex = this.currentSettings.bearishWickColor;
+    const themeCandles = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
+    const bullHex = themeCandles.bullishColor;
+    const bearHex = themeCandles.bearishColor;
+    const bullBorderHex = themeCandles.bullishBorderColor;
+    const bearBorderHex = themeCandles.bearishBorderColor;
+    const bullWickHex = themeCandles.bullishWickColor;
+    const bearWickHex = themeCandles.bearishWickColor;
     const isLastCandleBullish =
       lastCandle !== null
         ? this.currentSettings.colorBarsBasedOnPreviousClose && prevLastCandle && !isRenkoMode
           ? lastCandle.close >= prevLastCandle.close
           : lastCandle.close >= lastCandle.open
         : false;
-    const candlePriceLineColor = isLastCandleBullish
-      ? isRenkoMode
-        ? this.currentSettings.renkoBullishColor || bullHex
-        : bullHex
-      : isRenkoMode
-        ? this.currentSettings.renkoBearishColor || bearHex
-        : bearHex;
+    const candlePriceLineColor =
+      themeCandles.pricePillColor ??
+      (isLastCandleBullish
+        ? isRenkoMode
+          ? themeCandles.renkoBullishColor || bullHex
+          : bullHex
+        : isRenkoMode
+          ? themeCandles.renkoBearishColor || bearHex
+          : bearHex);
     (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = candlePriceLineColor;
 
     const isFootprintMode = this.activeChartType === 'footprint';
@@ -1453,7 +1564,7 @@ export class CandlestickChartController {
     });
 
     const lineWidth = (Math.max(1, Math.min(4, Math.round(this.currentSettings.lineWidth ?? 2))) as 1 | 2 | 3 | 4);
-    const resolvedLineColor = this.currentSettings.lineColor || TRADINGVIEW_DARK_THEME.accentBlue;
+    const resolvedLineColor = themeCandles.lineColor || TRADINGVIEW_DARK_THEME.accentBlue;
 
     this.lineSeries.applyOptions({
       ...createLineSeriesOptions({
@@ -1733,6 +1844,23 @@ export class CandlestickChartController {
     return renderedCount;
   }
 
+  private getEffectiveSeriesSettings(): ChartSettings {
+    if (this.appTheme !== 'nebula') return this.currentSettings;
+    const c = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
+    return {
+      ...this.currentSettings,
+      bullishColor: c.bullishColor,
+      bearishColor: c.bearishColor,
+      bullishBorderColor: c.bullishBorderColor,
+      bearishBorderColor: c.bearishBorderColor,
+      bullishWickColor: c.bullishWickColor,
+      bearishWickColor: c.bearishWickColor,
+      renkoBullishColor: c.renkoBullishColor,
+      renkoBearishColor: c.renkoBearishColor,
+      lineColor: c.lineColor,
+    };
+  }
+
   private resolveThemePalette(): {
     backgroundColor: string;
     gridBaseHex: string;
@@ -1744,7 +1872,9 @@ export class CandlestickChartController {
         ? TRADINGVIEW_LIGHT_THEME
         : this.appTheme === 'midnight'
           ? TRADINGVIEW_MIDNIGHT_THEME
-          : TRADINGVIEW_DARK_THEME;
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME
+            : TRADINGVIEW_DARK_THEME;
 
     const rawBg = this.currentSettings.backgroundColor;
     const rawBgLower = rawBg ? rawBg.trim().toLowerCase() : '';
@@ -1756,7 +1886,8 @@ export class CandlestickChartController {
       rawBgLower === '#0c0e14' ||
       rawBgLower === '#0f131c' ||
       rawBgLower === '#131722' ||
-      rawBgLower === '#05070c';
+      rawBgLower === '#05070c' ||
+      rawBgLower === '#060917';
     const cleanBg = isDefaultBg ? themeDefaults.backgroundColor : rawBg;
 
     const rawGrid = this.currentSettings.gridColor;
@@ -1889,9 +2020,10 @@ export class CandlestickChartController {
     }
 
     const isAboveBrick = livePrice >= lastDerivedClose;
+    const liveColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
     const lineOpts = {
       price: livePrice,
-      color: isAboveBrick ? '#089981' : '#F23645',
+      color: liveColors.pricePillColor ?? (isAboveBrick ? liveColors.bullishColor : liveColors.bearishColor),
       lineWidth: 1 as const,
       lineStyle: LineStyle.Dotted,
       lineVisible: false,
@@ -2171,6 +2303,7 @@ export class CandlestickChartController {
   }
 
   public setAppTheme(theme: AppThemeId): void {
+    const prevTheme = this.appTheme;
     this.appTheme = theme;
     if (this.isDisposed || !this.chart) {
       return;
@@ -2181,24 +2314,54 @@ export class CandlestickChartController {
         ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
         : this.currentSettings.gridOpacity;
     const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
+    const isDefaultCrosshair =
+      this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase();
     const effectiveCrosshairColor =
-      this.appTheme === 'light' &&
-      this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+      this.appTheme === 'light' && isDefaultCrosshair
         ? TRADINGVIEW_LIGHT_THEME.crosshairColor
-        : this.currentSettings.crosshairColor;
+        : this.appTheme === 'midnight' && isDefaultCrosshair
+          ? TRADINGVIEW_MIDNIGHT_THEME.crosshairColor
+          : this.appTheme === 'nebula' && isDefaultCrosshair
+            ? TRADINGVIEW_NEBULA_THEME.crosshairColor
+            : this.currentSettings.crosshairColor;
     const effectiveCrosshairLabelBg =
       this.appTheme === 'light'
         ? TRADINGVIEW_LIGHT_THEME.crosshairLabelBg
-        : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME.crosshairLabelBg
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME.crosshairLabelBg
+            : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
     const effectivePaneSeparator =
-      this.appTheme === 'light' ? TRADINGVIEW_LIGHT_THEME.separatorColor : '#2B2B43';
+      this.appTheme === 'light'
+        ? TRADINGVIEW_LIGHT_THEME.separatorColor
+        : this.appTheme === 'midnight'
+          ? TRADINGVIEW_MIDNIGHT_THEME.separatorColor
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME.separatorColor
+            : TRADINGVIEW_DARK_THEME.separatorColor;
+    const lwcBackground =
+      this.currentSettings.backgroundType === 'gradient'
+        ? {
+            type: ColorType.VerticalGradient as const,
+            topColor: this.currentSettings.backgroundGradientTopColor,
+            bottomColor: this.currentSettings.backgroundGradientBottomColor,
+          }
+        : this.appTheme === 'nebula' &&
+            palette.backgroundColor.toUpperCase() === TRADINGVIEW_NEBULA_THEME.backgroundColor.toUpperCase()
+          ? {
+              type: ColorType.VerticalGradient as const,
+              topColor: TRADINGVIEW_NEBULA_THEME.backgroundGradientTopColor,
+              bottomColor: TRADINGVIEW_NEBULA_THEME.backgroundGradientBottomColor,
+            }
+          : {
+              type: ColorType.Solid as const,
+              color: palette.backgroundColor,
+            };
     this.chart.applyOptions({
       layout: {
         attributionLogo: false,
-        background: {
-          type: ColorType.Solid,
-          color: palette.backgroundColor,
-        },
+        background: lwcBackground,
         textColor: palette.textColor,
         panes: {
           enableResize: true,
@@ -2236,6 +2399,22 @@ export class CandlestickChartController {
         borderColor: palette.borderColor,
       },
     });
+    if (prevTheme !== theme && (prevTheme === 'nebula' || theme === 'nebula')) {
+      (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = undefined;
+      if (this.validCandles.length > 0) {
+        this.renderCurrentSeries(false, false, false, true);
+      } else if (this.candleSeries) {
+        const c = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
+        this.candleSeries.applyOptions({
+          upColor: c.bullishColor,
+          downColor: c.bearishColor,
+          borderUpColor: c.bullishBorderColor,
+          borderDownColor: c.bearishBorderColor,
+          wickUpColor: c.bullishWickColor,
+          wickDownColor: c.bearishWickColor,
+        });
+      }
+    }
   }
 
   public setIndicators(indicators: IndicatorConfig[], provider?: string): void {
@@ -2255,7 +2434,7 @@ export class CandlestickChartController {
               candles: this.validCandles,
               timeSalesTrades: this.timeSalesTrades,
               chartType: this.activeChartType,
-              settings: this.currentSettings,
+              settings: this.getEffectiveSeriesSettings(),
               pipSize: this.pipSize,
             }).volumeData
           : undefined;
@@ -6291,8 +6470,9 @@ export class CandlestickChartController {
           ? effectiveCandle.close >= prevCandleForColor.close
           : effectiveCandle.close >= effectiveCandle.open;
       this.legendMapBySec.set(timeSec, computeOhlcLegendFromCandle(effectiveCandle));
-      const liveBullHex = this.currentSettings.bullishColor;
-      const liveBearHex = this.currentSettings.bearishColor;
+      const liveThemeColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
+      const liveBullHex = liveThemeColors.bullishColor;
+      const liveBearHex = liveThemeColors.bearishColor;
       const bullBodyColor = this.currentSettings.candleBodyVisible
         ? this.currentSettings.bullishColorOpacity >= 0.999
           ? liveBullHex
@@ -6345,7 +6525,8 @@ export class CandlestickChartController {
       this.runTrackedRangeMutation(
         existingIdx >= 0 ? 'controller.updateCandle.existing' : 'controller.updateCandle.newBar',
         () => {
-          const nextPriceLineColor = isBullish ? liveBullHex : liveBearHex;
+          const nextPriceLineColor =
+            liveThemeColors.pricePillColor ?? (isBullish ? liveBullHex : liveBearHex);
           if ((this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor !== nextPriceLineColor) {
             (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = nextPriceLineColor;
             this.candleSeries!.applyOptions({
@@ -6366,13 +6547,13 @@ export class CandlestickChartController {
                   borderColor: isFootprintMode
                     ? 'rgba(0, 0, 0, 0)'
                     : isBullish
-                      ? this.currentSettings.bullishBorderColor || this.currentSettings.bullishColor
-                      : this.currentSettings.bearishBorderColor || this.currentSettings.bearishColor,
+                      ? liveThemeColors.bullishBorderColor || liveBullHex
+                      : liveThemeColors.bearishBorderColor || liveBearHex,
                   wickColor: isFootprintMode
                     ? 'rgba(0, 0, 0, 0)'
                     : isBullish
-                      ? this.currentSettings.bullishWickColor || this.currentSettings.bullishColor
-                      : this.currentSettings.bearishWickColor || this.currentSettings.bearishColor,
+                      ? liveThemeColors.bullishWickColor || liveBullHex
+                      : liveThemeColors.bearishWickColor || liveBearHex,
                 }
               : {}),
             ...(liveWidthScale !== undefined ? { widthScale: liveWidthScale } : {}),
@@ -6564,9 +6745,9 @@ export class CandlestickChartController {
     this.runTrackedRangeMutation(
       isUpdatingLast ? 'controller.updateCandle.haExisting' : 'controller.updateCandle.haNewBar',
       () => {
-        const nextPriceLineColor = isBull
-          ? this.currentSettings.bullishColor
-          : this.currentSettings.bearishColor;
+        const haThemeColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
+        const nextPriceLineColor =
+          haThemeColors.pricePillColor ?? (isBull ? haThemeColors.bullishColor : haThemeColors.bearishColor);
         if ((this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor !== nextPriceLineColor) {
           (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = nextPriceLineColor;
           this.candleSeries!.applyOptions({
@@ -6578,7 +6759,7 @@ export class CandlestickChartController {
         this.candleSeries!.update(haBarItem);
         if (canUpdateVolume) {
           const volColor = hexToRgba(
-            haClose >= haOpen ? this.currentSettings.bullishColor : this.currentSettings.bearishColor,
+            haClose >= haOpen ? haThemeColors.bullishColor : haThemeColors.bearishColor,
             this.currentSettings.volumeOpacity,
           );
           this.ensureVolumeSeries()?.update({
@@ -6663,11 +6844,12 @@ export class CandlestickChartController {
       }
     }
 
+    const effectiveSeriesSettings = this.getEffectiveSeriesSettings();
     const pipeline = buildChartSeriesForType({
       candles: this.validCandles,
       timeSalesTrades: this.timeSalesTrades,
       chartType: this.activeChartType,
-      settings: this.currentSettings,
+      settings: effectiveSeriesSettings,
       pipSize: this.pipSize,
       alreadyValidated: true,
     });
@@ -6821,19 +7003,26 @@ export class CandlestickChartController {
         : this.appTheme === 'midnight' &&
             this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
           ? TRADINGVIEW_MIDNIGHT_THEME.crosshairColor
-          : this.currentSettings.crosshairColor;
+          : this.appTheme === 'nebula' &&
+              this.currentSettings.crosshairColor.toUpperCase() === DEFAULT_CHART_SETTINGS.crosshairColor.toUpperCase()
+            ? TRADINGVIEW_NEBULA_THEME.crosshairColor
+            : this.currentSettings.crosshairColor;
     const effectiveCrosshairLabelBg =
       this.appTheme === 'light'
         ? TRADINGVIEW_LIGHT_THEME.crosshairLabelBg
         : this.appTheme === 'midnight'
           ? TRADINGVIEW_MIDNIGHT_THEME.crosshairLabelBg
-          : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME.crosshairLabelBg
+            : TRADINGVIEW_DARK_THEME.crosshairLabelBg;
     const effectivePaneSeparator =
       this.appTheme === 'light'
         ? TRADINGVIEW_LIGHT_THEME.separatorColor
         : this.appTheme === 'midnight'
           ? TRADINGVIEW_MIDNIGHT_THEME.separatorColor
-          : TRADINGVIEW_DARK_THEME.separatorColor;
+          : this.appTheme === 'nebula'
+            ? TRADINGVIEW_NEBULA_THEME.separatorColor
+            : TRADINGVIEW_DARK_THEME.separatorColor;
     const lwcBackground =
       this.currentSettings.backgroundType === 'gradient'
         ? {
@@ -6841,10 +7030,17 @@ export class CandlestickChartController {
             topColor: this.currentSettings.backgroundGradientTopColor,
             bottomColor: this.currentSettings.backgroundGradientBottomColor,
           }
-        : {
-            type: ColorType.Solid as const,
-            color: palette.backgroundColor,
-          };
+        : this.appTheme === 'nebula' &&
+            palette.backgroundColor.toUpperCase() === TRADINGVIEW_NEBULA_THEME.backgroundColor.toUpperCase()
+          ? {
+              type: ColorType.VerticalGradient as const,
+              topColor: TRADINGVIEW_NEBULA_THEME.backgroundGradientTopColor,
+              bottomColor: TRADINGVIEW_NEBULA_THEME.backgroundGradientBottomColor,
+            }
+          : {
+              type: ColorType.Solid as const,
+              color: palette.backgroundColor,
+            };
     const gridStyle = toLwcLineStyle(this.currentSettings.gridLineStyle);
     const crosshairStyle = toLwcLineStyle(this.currentSettings.crosshairLineStyle);
     const scaleMode = toLwcPriceScaleMode(this.currentSettings);

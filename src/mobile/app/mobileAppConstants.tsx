@@ -424,7 +424,10 @@ export function loadLocalMobileWorkspace(): LocalMobileWorkspace {
           ? parsed.customTimeframesUpdatedAtMs
           : 0,
       chartType: parsed.chartType || fallback.chartType,
-      theme: parsed.theme === 'light' || parsed.theme === 'midnight' ? parsed.theme : 'dark',
+      theme:
+        parsed.theme === 'light' || parsed.theme === 'midnight' || parsed.theme === 'nebula'
+          ? parsed.theme
+          : 'dark',
       drawings: Array.isArray(parsed.drawings) ? parsed.drawings : [],
       drawingTemplates: sanitizeDrawingTemplates(parsed.drawingTemplates),
       indicators: cleanedIndicators,

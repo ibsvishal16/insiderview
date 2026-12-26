@@ -10,7 +10,11 @@ import {
   type Time,
 } from '../../tv-engine';
 import { Maximize2 } from 'lucide-react';
-import { formatBottomAxisTick, formatCrosshairAxisTime } from '../../chart-engine/CandlestickChartController';
+import {
+  formatBottomAxisTick,
+  formatCrosshairAxisTime,
+  resolveEffectiveThemeCandleColors,
+} from '../../chart-engine/CandlestickChartController';
 import { buildChartSeriesForType, usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
 import {
   DEFAULT_FIB_LEVELS,
@@ -415,20 +419,42 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
   const tabSymbolRef = useRef(tab.symbol);
   tabSymbolRef.current = tab.symbol;
   const isDark = appTheme !== 'light';
-  const slotBgColor = appTheme === 'light' ? '#ffffff' : appTheme === 'midnight' ? '#05070C' : '#090C12';
-  const slotHeaderBg = appTheme === 'light' ? '#F1F3F6' : appTheme === 'midnight' ? '#080B11' : '#0C0F16';
+  const slotThemeCandles = useMemo(
+    () => resolveEffectiveThemeCandleColors(chartSettings, appTheme),
+    [chartSettings, appTheme],
+  );
+  const slotBgColor =
+    appTheme === 'light'
+      ? '#ffffff'
+      : appTheme === 'midnight'
+        ? '#05070C'
+        : appTheme === 'nebula'
+          ? '#060917'
+          : '#090C12';
+  const slotHeaderBg =
+    appTheme === 'light'
+      ? '#F1F3F6'
+      : appTheme === 'midnight'
+        ? '#080B11'
+        : appTheme === 'nebula'
+          ? '#090D1F'
+          : '#0C0F16';
   const slotGridColor =
     appTheme === 'light'
       ? 'rgba(235, 238, 244, 0.7)'
       : appTheme === 'midnight'
         ? 'rgba(20, 26, 38, 0.45)'
-        : 'rgba(22, 27, 38, 0.45)';
+        : appTheme === 'nebula'
+          ? 'rgba(21, 28, 54, 0.52)'
+          : 'rgba(22, 27, 38, 0.45)';
   const slotBorderColor =
     appTheme === 'light'
       ? 'rgba(224, 227, 235, 0.8)'
       : appTheme === 'midnight'
         ? 'rgba(23, 29, 43, 0.7)'
-        : 'rgba(24, 29, 41, 0.7)';
+        : appTheme === 'nebula'
+          ? 'rgba(27, 35, 66, 0.85)'
+          : 'rgba(24, 29, 41, 0.7)';
   const [lastPrice, setLastPrice] = useState<number | null>(null);
   const [slotPrecision, setSlotPrecision] = useState<number>(() =>
     resolveChartCandlePrecision({
@@ -1262,12 +1288,13 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
       },
     });
     seriesRef.current?.applyOptions({
-      upColor: chartSettings.bullishColor || '#089981',
-      downColor: chartSettings.bearishColor || '#F23645',
-      borderUpColor: chartSettings.bullishColor || '#089981',
-      borderDownColor: chartSettings.bearishColor || '#F23645',
-      wickUpColor: chartSettings.bullishColor || '#089981',
-      wickDownColor: chartSettings.bearishColor || '#F23645',
+      upColor: slotThemeCandles.bullishColor || '#089981',
+      downColor: slotThemeCandles.bearishColor || '#F23645',
+      borderUpColor: slotThemeCandles.bullishBorderColor || slotThemeCandles.bullishColor || '#089981',
+      borderDownColor: slotThemeCandles.bearishBorderColor || slotThemeCandles.bearishColor || '#F23645',
+      wickUpColor: slotThemeCandles.bullishWickColor || slotThemeCandles.bullishColor || '#089981',
+      wickDownColor: slotThemeCandles.bearishWickColor || slotThemeCandles.bearishColor || '#F23645',
+      ...(slotThemeCandles.pricePillColor ? { priceLineColor: slotThemeCandles.pricePillColor } : {}),
     });
     if (hasMatchingDrawingsRef.current) {
       setOverlayTick((t) => (t + 1) % 1_000_000);
@@ -1902,8 +1929,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
           chartType={tab.chartType || 'candlestick'}
           assetCategory={slotInstrument?.assetCategory}
           dataProvider={slotInstrument?.dataProvider}
-          bullishColor={chartSettings.bullishColor || '#089981'}
-          bearishColor={chartSettings.bearishColor || '#F23645'}
+          bullishColor={slotThemeCandles.bullishColor || '#089981'}
+          bearishColor={slotThemeCandles.bearishColor || '#F23645'}
           slotIndex={slotIndex}
           chartReadyVersion={chartReadyVersion}
         />

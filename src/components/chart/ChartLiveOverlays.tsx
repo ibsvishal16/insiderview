@@ -79,6 +79,8 @@ export interface CandleCloseCountdownBadgeProps {
   priceScalePosition: string;
   bullishColor: string;
   bearishColor: string;
+  pricePillColor?: string | null;
+  pricePillTextColor?: string;
   plotBounds: { left: number; top: number; width: number; height: number };
   svgTick: number;
 }
@@ -96,6 +98,8 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     priceScalePosition,
     bullishColor,
     bearishColor,
+    pricePillColor = null,
+    pricePillTextColor = '#FFFFFF',
     plotBounds,
     svgTick,
   }) {
@@ -279,7 +283,8 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
         : 62;
     const leftScaleW = plotBounds.left > 0 ? Math.max(54, Math.min(96, plotBounds.left)) : 62;
     const isUp = activeLatestCandle.close >= activeLatestCandle.open;
-    const badgeBg = isUp ? bullishColor : bearishColor;
+    const badgeBg = pricePillColor || (isUp ? bullishColor : bearishColor);
+    const badgeFg = pricePillColor ? pricePillTextColor : '#FFFFFF';
     const topPx = Math.min(
       Math.max(4, plotBounds.top + boundsH - 21),
       Math.max(4, Math.round(plotBounds.top + priceY + 9)),
@@ -297,7 +302,7 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
           visibility: isInitiallyVisible ? 'visible' : 'hidden',
           ...(isLeftOnly ? { left: '2px' } : { right: '2px' }),
           backgroundColor: badgeBg,
-          color: '#FFFFFF',
+          color: badgeFg,
           zIndex: 9,
           pointerEvents: 'none',
           fontFamily: 'var(--font-ui)',

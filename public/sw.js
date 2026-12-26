@@ -2,13 +2,28 @@ const CACHE_NAME = 'insiderview-web-shell-v81';
 const ASSET_CACHE_NAME = 'insiderview-web-assets-v81';
 const CORE_SHELL_URLS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 const MAX_ASSET_CACHE_ENTRIES = 120;
+const MAX_SHELL_CACHE_ENTRIES = 24;
+
+async function trimBoundedCache(cache, maxEntries, protectedMatchers = []) {
+  const keys = await cache.keys();
+  if (keys.length <= maxEntries) return;
+  const removable = keys.filter((req) => {
+    const u = req.url || '';
+    return !protectedMatchers.some((pat) => u.includes(pat));
+  });
+  const excess = keys.length - maxEntries;
+  await Promise.all(removable.slice(0, excess).map((key) => cache.delete(key)));
+}
 
 async function trimAssetCache(cache) {
-  const keys = await cache.keys();
-  if (keys.length <= MAX_ASSET_CACHE_ENTRIES) return;
-  const excess = keys.length - MAX_ASSET_CACHE_ENTRIES;
-  await Promise.all(keys.slice(0, excess).map((key) => cache.delete(key)));
+  await trimBoundedCache(cache, MAX_ASSET_CACHE_ENTRIES, ['vendor-react', 'app-core', '/icon.svg']);
 }
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') {
+    self.skipWaiting();
+  }
+});
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -16,7 +31,6 @@ self.addEventListener('install', (event) => {
       try {
         const cache = await caches.open(CACHE_NAME);
         await cache.addAll(CORE_SHELL_URLS);
-        await self.skipWaiting();
       } catch (err) {
         console.error('[SW] Core shell precache failed:', err);
         throw err;
@@ -36,6 +50,8 @@ self.addEventListener('activate', (event) => {
       );
       const assetCache = await caches.open(ASSET_CACHE_NAME);
       await trimAssetCache(assetCache);
+      const shellCache = await caches.open(CACHE_NAME);
+      await trimBoundedCache(shellCache, MAX_SHELL_CACHE_ENTRIES, ['/index.html', '/manifest.webmanifest', '/icon.svg']);
       await self.clients.claim();
     })(),
   );
@@ -79,18 +95,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // HTML navigations, manifest & shell: Network-First so new deployments arrive immediately
+  // HTML navigations, manifest & shell: Network-First with normalized queryless cache key
+  const shellCacheKey = req.mode === 'navigate' ? new Request(url.origin + url.pathname, { method: 'GET' }) : req;
   event.respondWith(
     fetch(req)
       .then((res) => {
         if (res.ok) {
           const clone = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone)).catch(() => {});
+          caches
+            .open(CACHE_NAME)
+            .then((cache) =>
+              cache
+                .put(shellCacheKey, clone)
+                .then(() => trimBoundedCache(cache, MAX_SHELL_CACHE_ENTRIES, ['/index.html', '/manifest.webmanifest', '/icon.svg'])),
+            )
+            .catch(() => {});
         }
         return res;
       })
       .catch(async () => {
-        const hit = await caches.match(req);
+        const hit = (await caches.match(shellCacheKey)) || (await caches.match(req));
         if (hit) return hit;
         // Only fall back to index.html for document navigations (never serve HTML for missing JS/CSS chunks!)
         if (req.mode === 'navigate') {

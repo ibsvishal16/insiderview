@@ -362,7 +362,8 @@ export class PriceScaleModel implements IPriceScaleApi {
       return `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`;
     }
     if (this.opts.mode === PriceScaleMode.IndexedTo100) {
-      const idx = (price / (this.baseValue || 1)) * 100;
+      const denom = Math.abs(this.baseValue) > 1e-12 ? this.baseValue : 1;
+      const idx = (price / denom) * 100;
       return idx.toFixed(2);
     }
     if (typeof this.priceFormat.formatter === 'function') {

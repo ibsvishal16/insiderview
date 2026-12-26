@@ -1,5 +1,17 @@
 import React, { memo, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, ExternalLink, KeyRound, Link2, ShieldAlert, ShieldCheck, Star, Trash2, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  KeyRound,
+  Link2,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   INDIAN_BROKERS_LIST,
   connectUserBrokerAccount,
@@ -10,6 +22,7 @@ import {
   type IndianBrokerMeta,
   type UserBrokerConnectionItem,
 } from '../services/userBrokerClient';
+import { getUnifiedBrokerById } from '../services/trading/brokerCatalog';
 import { sharedCloudSyncClient } from '../services/cloudSyncClient';
 import {
   authenticateNativeBiometric,
@@ -51,7 +64,10 @@ export const MobileBrokerConnectModal: React.FC<{
   const broker: IndianBrokerMeta | null = brokerId
     ? INDIAN_BROKERS_LIST.find((b) => b.id === brokerId) ?? null
     : null;
+  const catalogMeta = brokerId ? getUnifiedBrokerById(brokerId) : null;
 
+  const [sheetTab, setSheetTab] = useState<'connect' | 'terms'>('connect');
+  const [whereOpen, setWhereOpen] = useState(false);
   const [connectMode, setConnectMode] = useState<'oauth' | 'manual'>('oauth');
   const [fields, setFields] = useState<Record<string, string>>({});
   const [authCodeOrUrl, setAuthCodeOrUrl] = useState('');
@@ -71,7 +87,13 @@ export const MobileBrokerConnectModal: React.FC<{
   useEffect(() => {
     activeBrokerReqRef.current = open && broker ? broker.id : null;
     if (!open || !broker) return;
-    setConnectMode(broker.supportsCodeExchange || broker.id === 'samco' ? 'oauth' : 'manual');
+    setSheetTab('connect');
+    setWhereOpen(false);
+    setConnectMode(
+      broker.supportsCodeExchange || broker.id === 'samco' || broker.id === 'angelone' || broker.id === 'motilal'
+        ? 'oauth'
+        : 'manual',
+    );
     setFields({});
     setAuthCodeOrUrl('');
     setFeedback(null);
@@ -373,6 +395,85 @@ export const MobileBrokerConnectModal: React.FC<{
           </button>
         </div>
 
+        {/* Vela Connect | Terms & Fees Pill Tabs */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: '1fr 1fr',
+            gap: 4,
+            padding: 3,
+            borderRadius: 10,
+            backgroundColor: P.inputBg,
+            border: `1px solid ${P.border}`,
+          }}
+        >
+          <button
+            type="button"
+            data-testid="mobile-broker-tab-connect"
+            onClick={() => setSheetTab('connect')}
+            style={{
+              padding: '6px 8px',
+              borderRadius: 7,
+              border: sheetTab === 'connect' ? `1px solid ${P.borderStrong}` : '1px solid transparent',
+              backgroundColor: sheetTab === 'connect' ? P.surfaceAlt : 'transparent',
+              color: sheetTab === 'connect' ? P.textStrong : P.muted,
+              fontSize: 11.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            Connect
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-broker-tab-terms"
+            onClick={() => setSheetTab('terms')}
+            style={{
+              padding: '6px 8px',
+              borderRadius: 7,
+              border: sheetTab === 'terms' ? `1px solid ${P.borderStrong}` : '1px solid transparent',
+              backgroundColor: sheetTab === 'terms' ? P.surfaceAlt : 'transparent',
+              color: sheetTab === 'terms' ? P.textStrong : P.muted,
+              fontSize: 11.5,
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            Terms &amp; Fees
+          </button>
+        </div>
+
+        {sheetTab === 'terms' && catalogMeta ? (
+          <div data-testid="mobile-broker-terms-panel" style={{ display: 'flex', flexDirection: 'column', gap: 8, fontSize: 11.5, color: P.text }}>
+            <div style={{ padding: 10, borderRadius: 9, backgroundColor: P.inputBg, border: `1px solid ${P.border}` }}>
+              <div style={{ fontSize: 10, fontWeight: 800, color: P.muted, textTransform: 'uppercase', marginBottom: 3 }}>
+                Brokerage &amp; Tariff
+              </div>
+              <div>{catalogMeta.termsAndFees.brokerageSummary}</div>
+            </div>
+            <div style={{ padding: 10, borderRadius: 9, backgroundColor: P.inputBg, border: `1px solid ${P.border}` }}>
+              <div style={{ fontSize: 10, fontWeight: 800, color: P.muted, textTransform: 'uppercase', marginBottom: 3 }}>
+                Segments &amp; Session Policy
+              </div>
+              <div>{catalogMeta.termsAndFees.segments}</div>
+              <div style={{ fontSize: 10.5, color: P.muted, marginTop: 3 }}>{catalogMeta.termsAndFees.sessionPolicy}</div>
+            </div>
+            <div
+              style={{
+                padding: 10,
+                borderRadius: 9,
+                backgroundColor: 'rgba(245,158,11,0.12)',
+                border: '1px solid rgba(245,158,11,0.35)',
+                color: '#FCD34D',
+                fontSize: 11,
+                lineHeight: 1.45,
+              }}
+            >
+              <strong>Risk Warning:</strong> {catalogMeta.termsAndFees.riskNotice}
+            </div>
+          </div>
+        ) : (
+        <>
         {deviceIntegrityBlocked && (
           <div
             data-testid="mobile-broker-integrity-block-banner"
@@ -475,7 +576,7 @@ export const MobileBrokerConnectModal: React.FC<{
         )}
 
         {/* Mode Tabs: Direct Broker Login vs Manual Token/API Connect (only when broker supports OAuth/login) */}
-        {(broker.supportsCodeExchange || broker.id === 'samco') && (
+        {(broker.supportsCodeExchange || broker.id === 'samco' || broker.id === 'angelone' || broker.id === 'motilal') && (
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           <button
             type="button"
@@ -558,10 +659,16 @@ export const MobileBrokerConnectModal: React.FC<{
             if (connectMode === 'oauth' && broker.supportsCodeExchange && f.key === 'accessToken') {
               return null;
             }
+            if (connectMode === 'oauth' && (broker.id === 'angelone' || broker.id === 'motilal') && f.key === 'accessToken') {
+              return null;
+            }
             if (connectMode === 'oauth' && broker.id === 'samco' && f.key === 'sessionToken') {
               return null;
             }
             if (connectMode === 'manual' && broker.id === 'samco' && (f.key === 'password' || f.key === 'yob')) {
+              return null;
+            }
+            if (connectMode === 'manual' && (broker.id === 'angelone' || broker.id === 'motilal') && (f.key === 'password' || f.key === 'totp')) {
               return null;
             }
             return (
@@ -655,10 +762,86 @@ export const MobileBrokerConnectModal: React.FC<{
           </button>
         </form>
 
+        {/* Collapsible "Where do I find my key?" guide */}
+        {catalogMeta && (
+          <div
+            style={{
+              borderRadius: 9,
+              border: `1px solid ${P.border}`,
+              backgroundColor: P.inputBg,
+              overflow: 'hidden',
+            }}
+          >
+            <button
+              type="button"
+              data-testid="mobile-broker-where-key-btn"
+              onClick={() => setWhereOpen((v) => !v)}
+              style={{
+                width: '100%',
+                padding: '8px 10px',
+                background: 'transparent',
+                border: 'none',
+                color: P.textStrong,
+                fontSize: 11.5,
+                fontWeight: 700,
+                cursor: 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+              }}
+            >
+              <span>Where do I find my key?</span>
+              {whereOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </button>
+            {whereOpen && (
+              <div style={{ padding: '0 10px 9px', fontSize: 10.5, color: P.muted, lineHeight: 1.45 }}>
+                <ol style={{ margin: 0, paddingLeft: 16 }}>
+                  {catalogMeta.whereToFindKeySteps.map((step, i) => (
+                    <li key={i} style={{ marginBottom: 2 }}>
+                      {step}
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div style={{ fontSize: 10, color: P.muted, lineHeight: 1.45 }}>
+          By clicking &ldquo;Verify &amp; Connect&rdquo; I confirm I&apos;ve read the{' '}
+          <button
+            type="button"
+            onClick={() => setSheetTab('terms')}
+            style={{
+              background: 'transparent',
+              border: 'none',
+              color: P.textStrong,
+              fontWeight: 700,
+              padding: 0,
+              textDecoration: 'underline',
+              fontSize: 'inherit',
+              cursor: 'pointer',
+            }}
+          >
+            warning &amp; terms
+          </button>{' '}
+          and accept all risks.
+        </div>
+
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, color: P.muted, paddingTop: 2 }}>
           <ShieldCheck size={12} color={P.green} style={{ flexShrink: 0 }} />
-          <span>Encrypted with per-user AES-256-GCM. Used strictly for your personal NSE live quote &amp; chart feed (No real orders).</span>
+          <span>
+            {broker.id === 'dhan' ||
+            broker.id === 'zerodha' ||
+            broker.id === 'upstox' ||
+            broker.id === 'angelone' ||
+            broker.id === 'motilal'
+              ? 'Encrypted with per-user AES-256-GCM. Powers your personal NSE live quotes & live order execution.'
+              : 'Encrypted with per-user AES-256-GCM. Used strictly for your personal NSE live quote & chart feed.'}
+          </span>
         </div>
+        </>
+        )}
       </div>
     </div>
   );

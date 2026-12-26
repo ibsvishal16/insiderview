@@ -126,26 +126,41 @@ export function computeMarketProfile(
 ): MarketProfileResult | null {
   if (!candles || candles.length === 0) return null;
 
+  const validCandles = candles.filter(
+    (c) =>
+      c &&
+      Number.isFinite(c.openTimeMs) &&
+      Number.isFinite(c.open) &&
+      Number.isFinite(c.high) &&
+      Number.isFinite(c.low) &&
+      Number.isFinite(c.close) &&
+      c.high >= c.low,
+  );
+  if (validCandles.length === 0) return null;
+
+  const safePrecision = Number.isFinite(pricePrecision)
+    ? Math.max(0, Math.min(8, Math.round(pricePrecision)))
+    : 2;
   const bracketDurationMs = Math.max(5, settings.bracketPeriodMinutes || 30) * 60 * 1000;
   const tickMultiplier = Math.max(1, settings.tickSizeMultiplier || 1);
 
-  // 1. Determine optimal price step (tick size) — never collapse to 0 on 5-decimal Forex pairs
-  const minPrecisionTick = Math.pow(10, -Math.max(0, Math.min(8, pricePrecision)));
+  // 1. Determine optimal price step (tick size) — never collapse to 0 on 5-8 decimal pairs
+  const minPrecisionTick = Math.pow(10, -safePrecision);
   let minDiff = Infinity;
-  for (let i = 1; i < Math.min(candles.length, 100); i++) {
-    const diff = Math.abs(candles[i].close - candles[i - 1].close);
+  for (let i = 1; i < Math.min(validCandles.length, 100); i++) {
+    const diff = Math.abs(validCandles[i].close - validCandles[i - 1].close);
     if (diff >= minPrecisionTick * 0.5 && diff < minDiff) minDiff = diff;
   }
-  const fallbackTick = pipSize > 0 ? Math.max(pipSize, minPrecisionTick) : minPrecisionTick;
+  const fallbackTick = Number.isFinite(pipSize) && pipSize > 0 ? Math.max(pipSize, minPrecisionTick) : minPrecisionTick;
   const baseTick = Number.isFinite(minDiff) && minDiff > 0 ? Math.max(minDiff, minPrecisionTick) : fallbackTick;
-  const priceStep = Number((baseTick * tickMultiplier).toFixed(pricePrecision)) || minPrecisionTick;
-  if (priceStep <= 0) return null;
+  const priceStep = Number((baseTick * tickMultiplier).toFixed(safePrecision)) || minPrecisionTick;
+  if (!Number.isFinite(priceStep) || priceStep <= 0) return null;
 
   // 2. Group candles into sessions (Daily UTC or Single Visible Block)
   const sessionMap = new Map<string, CanonicalCandle[]>();
 
   if (settings.sessionMode === 'daily') {
-    for (const c of candles) {
+    for (const c of validCandles) {
       const d = new Date(c.openTimeMs);
       const sessionKey = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
       let list = sessionMap.get(sessionKey);
@@ -157,7 +172,7 @@ export function computeMarketProfile(
     }
   } else {
     // Single continuous session for visible range
-    sessionMap.set('VISIBLE_SESSION', [...candles]);
+    sessionMap.set('VISIBLE_SESSION', [...validCandles]);
   }
 
   // Keep only the most recent sessions (up to 3) to guarantee ultra-fast 60fps rendering
@@ -233,7 +248,9 @@ export function computeMarketProfile(
     const TARGET_MAX_ROWS = 120;
     const sessRange = Math.max(priceStep, sessHigh - sessLow);
     const adaptiveStepMultiplier = Math.max(1, Math.ceil(sessRange / (TARGET_MAX_ROWS * priceStep)));
-    const effectivePriceStep = Number((priceStep * adaptiveStepMultiplier).toFixed(pricePrecision)) || priceStep;
+    const effectivePriceStep = Number((priceStep * adaptiveStepMultiplier).toFixed(safePrecision)) || priceStep;
+    // Scale loop epsilon proportionally to tick step so micro-priced assets (e.g. PEPE 1e-8) never overshoot rows
+    const stepEps = Math.max(effectivePriceStep * 1e-6, 1e-12);
 
     const rowMap = new Map<number, {
       letters: string[];
@@ -246,8 +263,8 @@ export function computeMarketProfile(
     const minLevel = Math.floor(sessLow / effectivePriceStep) * effectivePriceStep;
     const maxLevel = Math.ceil(sessHigh / effectivePriceStep) * effectivePriceStep;
 
-    for (let p = minLevel; p <= maxLevel + 0.000001; p += effectivePriceStep) {
-      const roundedP = Number(p.toFixed(pricePrecision));
+    for (let p = minLevel, guard = 0; p <= maxLevel + stepEps && guard < 512; p += effectivePriceStep, guard += 1) {
+      const roundedP = Number(p.toFixed(safePrecision));
       rowMap.set(roundedP, {
         letters: [],
         brackets: [],
@@ -262,8 +279,8 @@ export function computeMarketProfile(
       const bLow = Math.floor(b.low / effectivePriceStep) * effectivePriceStep;
       const bHigh = Math.ceil(b.high / effectivePriceStep) * effectivePriceStep;
 
-      for (let p = bLow; p <= bHigh + 0.000001; p += effectivePriceStep) {
-        const roundedP = Number(p.toFixed(pricePrecision));
+      for (let p = bLow, guard = 0; p <= bHigh + stepEps && guard < 512; p += effectivePriceStep, guard += 1) {
+        const roundedP = Number(p.toFixed(safePrecision));
         const entry = rowMap.get(roundedP);
         if (entry) {
           if (!entry.letters.includes(b.letter)) {
@@ -298,8 +315,8 @@ export function computeMarketProfile(
       const buyPerStep = volPerStep * buyFrac;
       const sellPerStep = volPerStep - buyPerStep;
 
-      for (let p = cLow; p <= cHigh + 0.000001; p += effectivePriceStep) {
-        const roundedP = Number(p.toFixed(pricePrecision));
+      for (let p = cLow, guard = 0; p <= cHigh + stepEps && guard < 512; p += effectivePriceStep, guard += 1) {
+        const roundedP = Number(p.toFixed(safePrecision));
         const entry = rowMap.get(roundedP);
         if (entry) {
           entry.volume += volPerStep;
@@ -336,7 +353,7 @@ export function computeMarketProfile(
 
       rows.push({
         price: p,
-        priceFormatted: p.toFixed(pricePrecision),
+        priceFormatted: p.toFixed(safePrecision),
         tpoCount,
         letters: e.letters.join(''),
         brackets: e.brackets,

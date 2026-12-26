@@ -515,20 +515,30 @@ describe('Cloudflare Workers Tape AI + 5-Layer Security Firewall + D1 Quota & Wa
     expect(raw.prepare('SELECT * FROM user_ai_wallet WHERE user_id = ?').get(userId)).toBeUndefined();
     expect(raw.prepare('SELECT * FROM ai_credit_ledger WHERE user_id = ?').get(userId)).toBeUndefined();
 
-    // 4. Static DD rule bug fix (FTMO 10% static DD): going +9.5% then pulling back to -0.5% (10% peak-to-trough,
-    //    only 0.5% below initial balance!) MUST PASS static-DD FTMO when later hitting +10%, whereas trailing fails!
-    const ftmoRule = PROP_FIRM_CHALLENGES.find((r) => r.id === 'ftmo-100k-2step')!;
+    // 4. Static DD rule bug fix (FTMO 10% static DD): going +9.5% then pulling back below start (~10% peak-to-trough,
+    //    ~1.1% below initial balance!) MUST PASS static-DD FTMO when later clearing +10% compounded (+ Phase 2 for 2-Step)!
+    const ftmo1StepRule = PROP_FIRM_CHALLENGES.find((r) => r.id === 'ftmo-200k-1step')!;
+    const ftmo2StepRule = PROP_FIRM_CHALLENGES.find((r) => r.id === 'ftmo-100k-2step')!;
     const baseSec = 1_700_000_000;
     const staticVsTrailingTrades = [
       { id: 1, side: 'LONG' as const, entryTimeSec: baseSec, exitTimeSec: baseSec + 1000, entryPrice: 100, exitPrice: 109.5, qty: 1, pnl: 9500, pnlPct: 9.5, exitReason: 'TP', barsHeld: 4 },
       { id: 2, side: 'LONG' as const, entryTimeSec: baseSec + 86400, exitTimeSec: baseSec + 87400, entryPrice: 100, exitPrice: 96, qty: 1, pnl: -4000, pnlPct: -4.0, exitReason: 'SL', barsHeld: 4 },
       { id: 3, side: 'LONG' as const, entryTimeSec: baseSec + 2 * 86400, exitTimeSec: baseSec + 2 * 86400 + 1000, entryPrice: 100, exitPrice: 96, qty: 1, pnl: -4000, pnlPct: -4.0, exitReason: 'SL', barsHeld: 4 },
       { id: 4, side: 'LONG' as const, entryTimeSec: baseSec + 3 * 86400, exitTimeSec: baseSec + 3 * 86400 + 1000, entryPrice: 100, exitPrice: 98, qty: 1, pnl: -2000, pnlPct: -2.0, exitReason: 'SL', barsHeld: 4 },
-      { id: 5, side: 'LONG' as const, entryTimeSec: baseSec + 4 * 86400, exitTimeSec: baseSec + 4 * 86400 + 1000, entryPrice: 100, exitPrice: 111, qty: 1, pnl: 11000, pnlPct: 11.0, exitReason: 'TP', barsHeld: 4 },
+      { id: 5, side: 'LONG' as const, entryTimeSec: baseSec + 4 * 86400, exitTimeSec: baseSec + 4 * 86400 + 1000, entryPrice: 100, exitPrice: 112, qty: 1, pnl: 12000, pnlPct: 12.0, exitReason: 'TP', barsHeld: 4 },
     ];
-    const staticEval = evaluatePropFirmChallenges(staticVsTrailingTrades, [ftmoRule]);
+    const staticEval = evaluatePropFirmChallenges(staticVsTrailingTrades, [ftmo1StepRule]);
     expect(staticEval.results[0].status).toBe('PASS');
-    const mcStatic = runMonteCarloStressTest(staticVsTrailingTrades, ftmoRule, { iterations: 200 });
+    const twoStepWithPhase2Trades = [
+      ...staticVsTrailingTrades,
+      { id: 6, side: 'LONG' as const, entryTimeSec: baseSec + 5 * 86400, exitTimeSec: baseSec + 5 * 86400 + 1000, entryPrice: 100, exitPrice: 101.5, qty: 1, pnl: 1500, pnlPct: 1.5, exitReason: 'TP', barsHeld: 4 },
+      { id: 7, side: 'LONG' as const, entryTimeSec: baseSec + 6 * 86400, exitTimeSec: baseSec + 6 * 86400 + 1000, entryPrice: 100, exitPrice: 101.5, qty: 1, pnl: 1500, pnlPct: 1.5, exitReason: 'TP', barsHeld: 4 },
+      { id: 8, side: 'LONG' as const, entryTimeSec: baseSec + 7 * 86400, exitTimeSec: baseSec + 7 * 86400 + 1000, entryPrice: 100, exitPrice: 101.5, qty: 1, pnl: 1500, pnlPct: 1.5, exitReason: 'TP', barsHeld: 4 },
+      { id: 9, side: 'LONG' as const, entryTimeSec: baseSec + 8 * 86400, exitTimeSec: baseSec + 8 * 86400 + 1000, entryPrice: 100, exitPrice: 101.5, qty: 1, pnl: 1500, pnlPct: 1.5, exitReason: 'TP', barsHeld: 4 },
+    ];
+    const twoStepEval = evaluatePropFirmChallenges(twoStepWithPhase2Trades, [ftmo2StepRule]);
+    expect(twoStepEval.results[0].status).toBe('PASS');
+    const mcStatic = runMonteCarloStressTest(twoStepWithPhase2Trades, ftmo2StepRule, { iterations: 200 });
     expect(mcStatic.payoutOddsPct).toBeLessThanOrEqual(mcStatic.passRatePct);
 
     // 5. parseQuantGoal word-boundary bug fix: "add 50 ema to this strategy" must NOT match "dd 50"!

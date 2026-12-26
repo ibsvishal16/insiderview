@@ -61,9 +61,35 @@ function isPinnedWorkerUrl(rawUrl: string, pinnedOrigins: ReadonlySet<string>): 
 
 const ALLOWED_EXTERNAL_POPUP_HOSTS = new Set<string>([
   'gemini.google.com',
+  'insiderview-web.pages.dev',
+  'insiderview.pages.dev',
+  'app.insiderview.in',
+  'insiderview.in',
+  // Official Broker Developer / API Portals (Unified 13-Broker Hub)
+  'myapi.fyers.in',
+  'api-t1.fyers.in',
+  'api.fyers.in',
+  'login.fyers.in',
+  'web.dhan.co',
+  'developers.kite.trade',
+  'kite.zerodha.com',
+  'account.upstox.com',
+  'api.upstox.com',
+  'smartapi.angelbroking.com',
+  'invest.motilaloswal.com',
+  'groww.in',
+  'developers.stocknote.com',
+  'www.5paisa.com',
+  'dev-openapi.5paisa.com',
+  'sahi.com',
+  'coindcx.com',
+  'www.delta.exchange',
+  'india.delta.exchange',
+  'www.metatrader5.com',
+  'www.exness.com',
 ]);
 
-function isAllowedExternalBrowserPopup(rawUrl: string): URL | null {
+export function isAllowedExternalBrowserPopup(rawUrl: string): URL | null {
   try {
     const parsed = new URL(rawUrl);
     if (
@@ -84,9 +110,67 @@ const sessionPolicyApplied = new WeakSet<object>();
 const guardedWebContents = new WeakSet<object>();
 let webContentsCreatedHookAttached = false;
 
-function applyWebContentsGuards(webContents: WebContents, isDev: boolean): void {
+export function buildCspDirectives(
+  isDev: boolean,
+  pinnedWorkerOrigins: string[] = getPinnedWorkerOrigins(),
+): string {
+  const pinnedWorkerCsp = pinnedWorkerOrigins.join(' ');
+  const binanceMarketWsCsp =
+    'wss://fstream.binance.com wss://data-stream.binance.vision wss://stream.binance.com:9443';
+
+  return isDev
+    ? [
+        "default-src 'self'",
+        "script-src 'self' 'unsafe-inline'",
+        "worker-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: https://lh3.googleusercontent.com",
+        "font-src 'self' data:",
+        `connect-src 'self' ws://127.0.0.1:5173 http://127.0.0.1:5173 http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev https://api.telegram.org ${binanceMarketWsCsp}`,
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'",
+      ].join('; ')
+    : [
+        "default-src 'self'",
+        "script-src 'self'",
+        "worker-src 'self' blob:",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data: https://lh3.googleusercontent.com",
+        "font-src 'self' data:",
+        `connect-src 'self' ${pinnedWorkerCsp} https://insiderview-web.pages.dev https://api.telegram.org ${binanceMarketWsCsp}`,
+        "object-src 'none'",
+        "base-uri 'self'",
+        "frame-ancestors 'none'",
+      ].join('; ');
+}
+
+function applyWebContentsGuards(
+  webContents: WebContents,
+  isDev: boolean,
+  appWindows?: Set<BrowserWindow>,
+): void {
   if (!webContents || guardedWebContents.has(webContents)) return;
   guardedWebContents.add(webContents);
+
+  // Unconditionally block <webview> tag attachment across all frames
+  webContents.on('will-attach-webview', (event, _webPreferences, params) => {
+    event.preventDefault();
+    logDesktopEvent('security_webview_blocked', 'Blocked unauthorized <webview> attachment', 'WARN', {
+      src: params?.src,
+    });
+  });
+
+  // Register any authorized internal window.open() child BrowserWindow into appWindows
+  // so validateIpcSender accepts its legitimate IPC calls and cleans up on close.
+  webContents.on('did-create-window', (childWin) => {
+    if (appWindows && childWin && !childWin.isDestroyed()) {
+      appWindows.add(childWin);
+      childWin.on('closed', () => {
+        appWindows.delete(childWin);
+      });
+    }
+  });
 
   // Allow authorized internal application pop-out windows (e.g. Option Chain new window)
   // and delegate explicitly allowlisted external links (e.g. Gemini Web) to the OS browser.
@@ -135,42 +219,17 @@ function applyWebContentsGuards(webContents: WebContents, isDev: boolean): void 
  * Enforces strict Content Security Policy (CSP), blocks external navigation,
  * denies all permission requests, and blocks popup window creation.
  */
-export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): void {
+export function applySecurityPolicy(
+  mainWindow: BrowserWindow,
+  isDev: boolean,
+  appWindows?: Set<BrowserWindow>,
+): void {
   const targetSession = mainWindow.webContents?.session ?? session.defaultSession;
   if (targetSession && !sessionPolicyApplied.has(targetSession)) {
     sessionPolicyApplied.add(targetSession);
     const pinnedWorkerOrigins = getPinnedWorkerOrigins();
     const pinnedOriginSet = new Set(pinnedWorkerOrigins);
-    const pinnedWorkerCsp = pinnedWorkerOrigins.join(' ');
-
-    const binanceMarketWsCsp =
-      'wss://fstream.binance.com wss://data-stream.binance.vision wss://stream.binance.com:9443';
-
-    const cspDirectives = isDev
-      ? [
-          "default-src 'self'",
-          "script-src 'self' 'unsafe-inline'",
-          "worker-src 'self' blob:",
-          "style-src 'self' 'unsafe-inline'",
-          "img-src 'self' data: https://lh3.googleusercontent.com",
-          "font-src 'self' data:",
-          `connect-src 'self' ws://127.0.0.1:5173 http://127.0.0.1:5173 http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev ${binanceMarketWsCsp}`,
-          "object-src 'none'",
-          "base-uri 'self'",
-          "frame-ancestors 'none'",
-        ].join('; ')
-      : [
-          "default-src 'self'",
-          "script-src 'self'",
-          "worker-src 'self' blob:",
-          "style-src 'self' 'unsafe-inline'",
-          "img-src 'self' data: https://lh3.googleusercontent.com",
-          "font-src 'self' data:",
-          `connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* ${pinnedWorkerCsp} https://insiderview-web.pages.dev ${binanceMarketWsCsp}`,
-          "object-src 'none'",
-          "base-uri 'self'",
-          "frame-ancestors 'none'",
-        ].join('; ');
+    const cspDirectives = buildCspDirectives(isDev, pinnedWorkerOrigins);
 
     // Packaged Electron Desktop loads bundled `dist/index.html` over `file://` (`Origin: null`).
     // Rewrite Origin ONLY for our pinned Worker origin(s) inside the trusted Electron app so
@@ -254,9 +313,9 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
   if (!webContentsCreatedHookAttached && typeof app?.on === 'function') {
     webContentsCreatedHookAttached = true;
     app.on('web-contents-created', (_event, contents) => {
-      applyWebContentsGuards(contents, isDev);
+      applyWebContentsGuards(contents, isDev, appWindows);
     });
   }
 
-  applyWebContentsGuards(mainWindow.webContents, isDev);
+  applyWebContentsGuards(mainWindow.webContents, isDev, appWindows);
 }

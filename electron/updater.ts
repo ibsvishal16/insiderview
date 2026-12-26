@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { logDesktopEvent } from './logger';
 
 export interface UpdateCandidate {
@@ -90,6 +90,117 @@ export const DEFAULT_GITHUB_OWNER = 'ibsvishal16';
 export const DEFAULT_GITHUB_REPO = 'insiderview';
 const LEGACY_GITHUB_REPO = 'insiderview-releases';
 const EDGE_LATEST_RELEASE_URL = 'https://insiderview-cloud-sync.insiderview-app.workers.dev/api/app/latest-release';
+
+export function isTrustedOfficialGithubRepo(owner: string, repo: string): boolean {
+  const cleanOwner = String(owner || '').trim().toLowerCase();
+  const cleanRepo = String(repo || '').trim().toLowerCase();
+  return (
+    cleanOwner === DEFAULT_GITHUB_OWNER &&
+    (cleanRepo === DEFAULT_GITHUB_REPO || cleanRepo === LEGACY_GITHUB_REPO)
+  );
+}
+
+export interface AuthenticodeCheckResult {
+  ok: boolean;
+  status: string;
+  selfSigned?: boolean;
+  expired?: boolean;
+  hasCodeSigningEku?: boolean;
+  subject?: string | null;
+  error?: string;
+}
+
+/**
+ * Verifies a Windows PE binary's Authenticode signature via PowerShell `Get-AuthenticodeSignature`.
+ * Passes target path via environment variable (never shell-interpolated) to prevent injection.
+ */
+export function verifyWindowsAuthenticodeSignature(filePath: string): Promise<AuthenticodeCheckResult> {
+  if (process.platform !== 'win32') {
+    return Promise.resolve({ ok: true, status: 'NonWindowsSkipped' });
+  }
+  const resolved = path.resolve(filePath);
+  const psScript = [
+    "$ErrorActionPreference='Stop';",
+    "$sig = Get-AuthenticodeSignature -LiteralPath $env:INSIDERVIEW_SIG_TARGET;",
+    "$cert = $sig.SignerCertificate;",
+    "$now = [DateTime]::UtcNow;",
+    "$selfSigned = $false; $expired = $false; $hasEku = $false; $subj = '';",
+    "if ($cert) {",
+    "  $subj = [string]$cert.Subject;",
+    "  $selfSigned = ($cert.Subject -eq $cert.Issuer);",
+    "  $expired = ($cert.NotBefore.ToUniversalTime() -gt $now -or $cert.NotAfter.ToUniversalTime() -le $now);",
+    "  $ext = $cert.Extensions | Where-Object { $_.Oid.Value -eq '2.5.29.37' } | Select-Object -First 1;",
+    "  if ($ext) {",
+    "    $eku = [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]$ext;",
+    "    $hasEku = [bool]($eku.EnhancedKeyUsages | Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.3' });",
+    "  }",
+    "}",
+    "@{ status = [string]$sig.Status; selfSigned = $selfSigned; expired = $expired; hasCodeSigningEku = $hasEku; subject = $subj } | ConvertTo-Json -Compress",
+  ].join(' ');
+
+  return new Promise<AuthenticodeCheckResult>((resolve) => {
+    execFile(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+      {
+        timeout: 15_000,
+        windowsHide: true,
+        env: { ...process.env, INSIDERVIEW_SIG_TARGET: resolved },
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve({
+            ok: false,
+            status: 'CheckFailed',
+            error: `Windows Authenticode verification failed: ${err.message}`,
+          });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(stdout || '').trim()) as {
+            status?: string;
+            selfSigned?: boolean;
+            expired?: boolean;
+            hasCodeSigningEku?: boolean;
+            subject?: string;
+          };
+          const status = String(parsed.status || 'UnknownError');
+          const selfSigned = Boolean(parsed.selfSigned);
+          const expired = Boolean(parsed.expired);
+          const hasCodeSigningEku = Boolean(parsed.hasCodeSigningEku);
+          const valid = status === 'Valid' && !selfSigned && !expired && hasCodeSigningEku;
+          let errorMsg: string | undefined;
+          if (!valid) {
+            if (status !== 'Valid') {
+              errorMsg = `Installer Authenticode signature status is ${status}.`;
+            } else if (selfSigned) {
+              errorMsg = 'Installer was signed with a self-issued certificate.';
+            } else if (expired) {
+              errorMsg = 'Installer certificate is expired or not yet valid.';
+            } else if (!hasCodeSigningEku) {
+              errorMsg = 'Installer certificate is missing Code Signing EKU (1.3.6.1.5.5.7.3.3).';
+            }
+          }
+          resolve({
+            ok: valid,
+            status,
+            selfSigned,
+            expired,
+            hasCodeSigningEku,
+            subject: parsed.subject || null,
+            error: errorMsg,
+          });
+        } catch {
+          resolve({
+            ok: false,
+            status: 'ParseFailed',
+            error: 'Unable to parse Windows Authenticode verification output.',
+          });
+        }
+      },
+    );
+  });
+}
 
 /**
  * Compares two semver strings with proper numeric pre-release ordering (`beta.10 > beta.9`).
@@ -570,6 +681,7 @@ export class OfflineUpdaterService {
   private readonly currentVersion: string;
   private readonly appName: string;
   private readonly isPackaged: boolean;
+  private readonly enforceOfficialRepo: boolean;
   private configuredFolder: string | null = null;
   private githubOwner: string | null = DEFAULT_GITHUB_OWNER;
   private githubRepo: string | null = DEFAULT_GITHUB_REPO;
@@ -587,6 +699,7 @@ export class OfflineUpdaterService {
     currentVersion: string;
     appName: string;
     isPackaged: boolean;
+    enforceOfficialRepo?: boolean;
   }) {
     this.userDataPath = opts.userDataPath;
     this.configPath = path.join(opts.userDataPath, 'update-config.json');
@@ -594,6 +707,7 @@ export class OfflineUpdaterService {
     this.currentVersion = opts.currentVersion;
     this.appName = opts.appName;
     this.isPackaged = opts.isPackaged;
+    this.enforceOfficialRepo = Boolean(opts.enforceOfficialRepo);
     this.loadConfig();
   }
 
@@ -658,6 +772,19 @@ export class OfflineUpdaterService {
         if (typeof raw.autoCheckGithub === 'boolean') {
           this.autoCheckGithub = raw.autoCheckGithub;
         }
+      }
+
+      if (
+        this.enforceOfficialRepo &&
+        (!this.githubOwner || !this.githubRepo || !isTrustedOfficialGithubRepo(this.githubOwner, this.githubRepo))
+      ) {
+        logDesktopEvent(
+          'updater_untrusted_repo_reset',
+          `Reset untrusted persisted updater repo (${this.githubOwner}/${this.githubRepo}) to official repository`,
+          'WARN',
+        );
+        this.githubOwner = DEFAULT_GITHUB_OWNER;
+        this.githubRepo = DEFAULT_GITHUB_REPO;
       }
 
       const encryptedToken = this.loadEncryptedGithubToken();
@@ -765,6 +892,15 @@ export class OfflineUpdaterService {
         if (!parsed) {
           this.status = 'error';
           this.error = 'Invalid GitHub repository format. Use "owner/repo" or "https://github.com/owner/repo".';
+          return this.getState();
+        }
+        if (this.enforceOfficialRepo && !isTrustedOfficialGithubRepo(parsed.owner, parsed.repo)) {
+          this.status = 'error';
+          this.error = `Untrusted update repository blocked in packaged builds. Only ${DEFAULT_GITHUB_OWNER}/${DEFAULT_GITHUB_REPO} is permitted.`;
+          logDesktopEvent('updater_untrusted_repo_blocked', this.error, 'WARN', {
+            requestedOwner: parsed.owner,
+            requestedRepo: parsed.repo,
+          });
           return this.getState();
         }
         this.githubOwner = parsed.owner;
@@ -1062,6 +1198,7 @@ export class OfflineUpdaterService {
   public async downloadGithubUpdate(opts?: {
     fetchImpl?: typeof fetch;
     onProgress?: (snapshot: UpdaterStateSnapshot) => void;
+    requireSha512?: boolean;
   }): Promise<UpdaterStateSnapshot> {
     if (this.status === 'installing') {
       return this.getState();
@@ -1083,6 +1220,7 @@ export class OfflineUpdaterService {
   private async performDownloadGithubUpdate(opts?: {
     fetchImpl?: typeof fetch;
     onProgress?: (snapshot: UpdaterStateSnapshot) => void;
+    requireSha512?: boolean;
   }): Promise<UpdaterStateSnapshot> {
     const target = this.candidate;
     if (!target || target.source !== 'github-release' || !target.downloadUrl) {
@@ -1120,25 +1258,32 @@ export class OfflineUpdaterService {
     opts?.onProgress?.(this.getState());
 
     try {
-      // Optionally download sibling latest.yml for SHA-512 integrity check
+      // Fail-closed SHA-512 manifest verification whenever latest.yml is advertised or SHA-512 is enforced
+      const mustVerifySha512 = Boolean(opts?.requireSha512 || this.enforceOfficialRepo || target.latestYmlUrl);
       let expectedSha: string | null = null;
       if (target.latestYmlUrl) {
-        try {
-          const ymlRes = await fetchFn(target.latestYmlUrl, {
-            headers: this.buildGithubHeaders('application/octet-stream', target.latestYmlUrl),
-            signal: buildFetchTimeoutSignal(15_000),
-          });
-          if (ymlRes.ok) {
-            const ymlText = await ymlRes.text();
-            fs.writeFileSync(path.join(targetDir, 'latest.yml'), ymlText, 'utf-8');
-            const parsed = parseLatestYml(ymlText);
-            if (parsed.sha512) {
-              expectedSha = parsed.sha512;
-            }
-          }
-        } catch {
-          // Optional manifest fetch failure shouldn't block installer download
+        const ymlRes = await fetchFn(target.latestYmlUrl, {
+          headers: this.buildGithubHeaders('application/octet-stream', target.latestYmlUrl),
+          signal: buildFetchTimeoutSignal(15_000),
+        });
+        if (!ymlRes.ok) {
+          throw new Error(
+            `SHA-512 manifest (latest.yml) download failed (HTTP ${ymlRes.status}). Aborting unverified update for safety.`,
+          );
         }
+        const ymlText = await ymlRes.text();
+        const parsed = parseLatestYml(ymlText);
+        if (!parsed.sha512) {
+          throw new Error(
+            `SHA-512 checksum missing from latest.yml for ${safeExeName}. Aborting unverified update for safety.`,
+          );
+        }
+        fs.writeFileSync(path.join(targetDir, 'latest.yml'), ymlText, 'utf-8');
+        expectedSha = parsed.sha512;
+      } else if (mustVerifySha512) {
+        throw new Error(
+          `Release is missing latest.yml SHA-512 integrity manifest for ${safeExeName}. Aborting unverified update for safety.`,
+        );
       }
 
       const res = await fetchFn(target.downloadUrl, {
@@ -1284,6 +1429,8 @@ export class OfflineUpdaterService {
     beforeSpawnStopBackend: () => Promise<void>;
     triggerAppExit: () => Promise<void>;
     spawnInstallerFn?: (installerPath: string, args: string[]) => void;
+    verifyAuthenticodeFn?: (installerPath: string) => Promise<AuthenticodeCheckResult>;
+    requireAuthenticode?: boolean;
   }): Promise<{ started: boolean; fileName: string; version: string | null }> {
     const target = this.candidate;
     if (!target || !target.filePath) {
@@ -1296,6 +1443,40 @@ export class OfflineUpdaterService {
       const recheck = await computeFileSha512Base64(target.filePath);
       if (recheck !== target.sha512Expected) {
         throw new Error('SHA-512 integrity verification failed prior to launching installer.');
+      }
+    }
+
+    // Windows Authenticode verification before launching installer binary
+    if (hooks.verifyAuthenticodeFn) {
+      const sigRes = await hooks.verifyAuthenticodeFn(target.filePath);
+      if (!sigRes.ok) {
+        throw new Error(
+          sigRes.error || `Installer Authenticode signature verification failed (${sigRes.status}).`,
+        );
+      }
+    } else if (this.isPackaged && process.platform === 'win32' && !hooks.spawnInstallerFn) {
+      const sigRes = await verifyWindowsAuthenticodeSignature(target.filePath);
+      if (!sigRes.ok) {
+        const isTamperedOrUntrusted = sigRes.status !== 'NotSigned';
+        const currentExeSig = isTamperedOrUntrusted
+          ? null
+          : await verifyWindowsAuthenticodeSignature(process.execPath);
+        const mustRequireSigned =
+          Boolean(hooks.requireAuthenticode) ||
+          isTamperedOrUntrusted ||
+          Boolean(currentExeSig?.ok) ||
+          !this.currentVersion.includes('-');
+        if (mustRequireSigned) {
+          throw new Error(
+            sigRes.error ||
+              `Blocked launching update installer with untrusted Authenticode status (${sigRes.status}).`,
+          );
+        }
+        logDesktopEvent(
+          'updater_unsigned_prerelease_warning',
+          `Launching unsigned prerelease installer ${target.fileName} from unsigned prerelease build`,
+          'WARN',
+        );
       }
     }
 

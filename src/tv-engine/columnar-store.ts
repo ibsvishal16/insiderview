@@ -369,6 +369,7 @@ export class ColumnarSeriesStore {
       if (st?.color !== undefined) out.color = st.color;
       if (st?.borderColor !== undefined) out.borderColor = st.borderColor;
       if (st?.wickColor !== undefined) out.wickColor = st.wickColor;
+      if (st?.widthScale !== undefined) out.widthScale = st.widthScale;
       return out;
     }
     const out: LineData<Time> = {

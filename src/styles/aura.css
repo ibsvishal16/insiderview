@@ -672,6 +672,10 @@ body,
   background-color: #252e42 !important;
 }
 
+.app-shell[data-theme='nebula'] .chart-type-popover .menu-option-row.active {
+  background-color: rgba(124, 92, 255, 0.24) !important;
+}
+
 .chart-type-popover .menu-option-row.active .menu-option-main {
   color: #ffffff !important;
   font-weight: 500;
@@ -2448,38 +2452,44 @@ body,
    Crisp Obsidian & Pitch Surfaces · Bright Ink · Zero Foggy Popovers
    ========================================================================== */
 .app-shell[data-theme='dark'] .toolbar-symbol-pill,
-.app-shell[data-theme='midnight'] .toolbar-symbol-pill {
+.app-shell[data-theme='midnight'] .toolbar-symbol-pill,
+.app-shell[data-theme='nebula'] .toolbar-symbol-pill {
   color: var(--text-bright);
   font-weight: 700;
 }
 
 .app-shell[data-theme='dark'] .workspace-nav-btn:hover,
-.app-shell[data-theme='midnight'] .workspace-nav-btn:hover {
+.app-shell[data-theme='midnight'] .workspace-nav-btn:hover,
+.app-shell[data-theme='nebula'] .workspace-nav-btn:hover {
   background-color: var(--bg-hover);
   color: var(--text-bright);
 }
 
 .app-shell[data-theme='dark'] .workspace-nav-btn.active,
-.app-shell[data-theme='midnight'] .workspace-nav-btn.active {
+.app-shell[data-theme='midnight'] .workspace-nav-btn.active,
+.app-shell[data-theme='nebula'] .workspace-nav-btn.active {
   background: var(--bg-hover);
   border-color: transparent;
   color: var(--text-bright);
 }
 
 .app-shell[data-theme='dark'] .chart-symbol-title,
-.app-shell[data-theme='midnight'] .chart-symbol-title {
+.app-shell[data-theme='midnight'] .chart-symbol-title,
+.app-shell[data-theme='nebula'] .chart-symbol-title {
   color: var(--text-bright) !important;
   font-weight: 700;
 }
 
 .app-shell[data-theme='dark'] .chart-symbol-subtitle,
-.app-shell[data-theme='midnight'] .chart-symbol-subtitle {
+.app-shell[data-theme='midnight'] .chart-symbol-subtitle,
+.app-shell[data-theme='nebula'] .chart-symbol-subtitle {
   color: var(--text-secondary) !important;
   font-weight: 500;
 }
 
 .app-shell[data-theme='dark'] .chart-vol-value,
-.app-shell[data-theme='midnight'] .chart-vol-value {
+.app-shell[data-theme='midnight'] .chart-vol-value,
+.app-shell[data-theme='nebula'] .chart-vol-value {
   color: var(--text-primary) !important;
   font-weight: 600;
 }
@@ -2499,32 +2509,44 @@ body,
 .app-shell[data-theme='midnight'] .chart-context-menu,
 .app-shell[data-theme='midnight'] .status-tz-popover,
 .app-shell[data-theme='midnight'] .status-diagnostics-popover,
-.app-shell[data-theme='midnight'] .command-palette-card {
+.app-shell[data-theme='midnight'] .command-palette-card,
+.app-shell[data-theme='nebula'] .header-popover,
+.app-shell[data-theme='nebula'] .symbol-search-modal,
+.app-shell[data-theme='nebula'] .drawing-flyout-menu,
+.app-shell[data-theme='nebula'] .layers-popover,
+.app-shell[data-theme='nebula'] .chart-context-menu,
+.app-shell[data-theme='nebula'] .status-tz-popover,
+.app-shell[data-theme='nebula'] .status-diagnostics-popover,
+.app-shell[data-theme='nebula'] .command-palette-card {
   background-color: var(--bg-panel-elevated) !important;
   border: 1px solid var(--border-strong) !important;
   box-shadow: var(--shadow-aura) !important;
 }
 
 .app-shell[data-theme='dark'] .context-menu-item,
-.app-shell[data-theme='midnight'] .context-menu-item {
+.app-shell[data-theme='midnight'] .context-menu-item,
+.app-shell[data-theme='nebula'] .context-menu-item {
   color: var(--text-primary);
 }
 
 .app-shell[data-theme='dark'] .context-menu-item:hover:not(:disabled),
-.app-shell[data-theme='midnight'] .context-menu-item:hover:not(:disabled) {
+.app-shell[data-theme='midnight'] .context-menu-item:hover:not(:disabled),
+.app-shell[data-theme='nebula'] .context-menu-item:hover:not(:disabled) {
   background-color: var(--bg-hover);
   color: #ffffff;
 }
 
 .app-shell[data-theme='dark'] .statusbar,
-.app-shell[data-theme='midnight'] .statusbar {
+.app-shell[data-theme='midnight'] .statusbar,
+.app-shell[data-theme='nebula'] .statusbar {
   background-color: var(--bg-panel);
   border-top: 1px solid var(--border-subtle);
   color: var(--text-primary);
 }
 
 .app-shell[data-theme='dark'] .status-clock-btn,
-.app-shell[data-theme='midnight'] .status-clock-btn {
+.app-shell[data-theme='midnight'] .status-clock-btn,
+.app-shell[data-theme='nebula'] .status-clock-btn {
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -2532,18 +2554,22 @@ body,
 .app-shell[data-theme='dark'] .paper-bottom-collapsed-strip,
 .app-shell[data-theme='dark'] .bottom-trading-strip,
 .app-shell[data-theme='midnight'] .paper-bottom-collapsed-strip,
-.app-shell[data-theme='midnight'] .bottom-trading-strip {
+.app-shell[data-theme='midnight'] .bottom-trading-strip,
+.app-shell[data-theme='nebula'] .paper-bottom-collapsed-strip,
+.app-shell[data-theme='nebula'] .bottom-trading-strip {
   background: var(--bg-panel) !important;
   border-top: 1px solid var(--border-subtle) !important;
 }
 
 .app-shell[data-theme='dark'] .right-vertical-rail,
-.app-shell[data-theme='midnight'] .right-vertical-rail {
+.app-shell[data-theme='midnight'] .right-vertical-rail,
+.app-shell[data-theme='nebula'] .right-vertical-rail {
   border-left: 1px solid var(--border-subtle);
 }
 
 .app-shell[data-theme='dark'] .right-watchlist.collapsed .right-vertical-rail,
-.app-shell[data-theme='midnight'] .right-watchlist.collapsed .right-vertical-rail {
+.app-shell[data-theme='midnight'] .right-watchlist.collapsed .right-vertical-rail,
+.app-shell[data-theme='nebula'] .right-watchlist.collapsed .right-vertical-rail {
   border-left: none;
 }
 
@@ -2571,4 +2597,17 @@ body,
 
 .app-shell[data-theme='midnight'] ::-webkit-scrollbar-thumb:hover {
   background: #384664;
+}
+
+.app-shell[data-theme='nebula'] ::-webkit-scrollbar-track {
+  background: #060917;
+}
+
+.app-shell[data-theme='nebula'] ::-webkit-scrollbar-thumb {
+  background: #222c52;
+  border-radius: 6px;
+}
+
+.app-shell[data-theme='nebula'] ::-webkit-scrollbar-thumb:hover {
+  background: #37457a;
 }

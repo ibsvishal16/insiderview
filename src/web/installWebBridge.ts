@@ -382,12 +382,23 @@ function readUserWorkspaceMap(userId: string): Record<string, StoredWorkspaceEnt
 
 function writeUserWorkspaceMap(userId: string, map: Record<string, StoredWorkspaceEntry>): void {
   memoryWorkspaceStore.set(userId, { ...map });
+  if (typeof localStorage === 'undefined' || typeof localStorage.setItem !== 'function') return;
+  const serialized = JSON.stringify(map);
   try {
-    if (typeof localStorage !== 'undefined' && typeof localStorage.setItem === 'function') {
-      localStorage.setItem(`${WEB_WORKSPACE_PREFIX}${userId}`, JSON.stringify(map));
-    }
+    localStorage.setItem(`${WEB_WORKSPACE_PREFIX}${userId}`, serialized);
   } catch {
-    // Non-fatal quota / private browsing fallback
+    // Reclaim quota from disposable symbol catalog cache before retrying critical user workspace write
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i -= 1) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith('insiderview_web_catalog')) {
+          localStorage.removeItem(k);
+        }
+      }
+      localStorage.setItem(`${WEB_WORKSPACE_PREFIX}${userId}`, serialized);
+    } catch {
+      // Final fallback remains in memoryWorkspaceStore
+    }
   }
 }
 
@@ -632,6 +643,16 @@ export function createWebBridge(): InsiderviewBridge {
           }
         }
       };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('beforeunload', () => {
+          try {
+            linkChannel?.close();
+          } catch {
+            // Ignore close errors
+          }
+          linkChannel = null;
+        });
+      }
     } catch {
       linkChannel = null;
     }
@@ -1277,16 +1298,88 @@ export function createWebBridge(): InsiderviewBridge {
           !isTestEnv &&
           typeof fetch === 'function' &&
           (provUpper === 'BINANCE' || provUpper === 'BINANCE_SPOT' || provUpper === 'BINANCE_FUTURES');
+        const isBinanceFutures = provUpper === 'BINANCE_FUTURES' || inst.productType === 'FUTURES';
+        const isIndianNse =
+          !isTestEnv &&
+          typeof fetch === 'function' &&
+          (provUpper === 'FYERS' || provUpper === 'NSE' || provUpper === 'BSE');
+
+        if (isIndianNse) {
+          const depthUrl = `${getWorkerUrl().replace(/\/+$/, '')}/api/market/depth?symbol=${encodeURIComponent(inst.symbol)}`;
+          const rawNse = await fetchJsonWithTimeout<{
+            ok?: boolean;
+            bids?: Array<{ price: number; qty?: number; quantity?: number }>;
+            asks?: Array<{ price: number; qty?: number; quantity?: number }>;
+          }>(depthUrl, 4_000);
+          if (rawNse?.ok && (Array.isArray(rawNse.bids) || Array.isArray(rawNse.asks))) {
+            const toLevels = (rows: Array<{ price: number; qty?: number; quantity?: number }>) => {
+              let cum = 0;
+              return rows
+                .filter((r) => Number.isFinite(Number(r.price)) && Number(r.price) > 0)
+                .slice(0, requestedDepth)
+                .map((r) => {
+                  const quantity = Number(r.quantity ?? r.qty ?? 0);
+                  cum += quantity;
+                  return { price: Number(r.price), quantity, total: cum };
+                });
+            };
+            const bids = toLevels(Array.isArray(rawNse.bids) ? rawNse.bids : []);
+            const asks = toLevels(Array.isArray(rawNse.asks) ? rawNse.asks : []);
+            if (bids.length > 0 || asks.length > 0) {
+              const nowMs = Date.now();
+              const bestBid = bids[0]?.price ?? null;
+              const bestAsk = asks[0]?.price ?? null;
+              const spread = bestBid !== null && bestAsk !== null ? Number((bestAsk - bestBid).toFixed(4)) : null;
+              const midpoint = bestBid !== null && bestAsk !== null ? Number(((bestAsk + bestBid) * 0.5).toFixed(4)) : null;
+              const spreadPct = spread !== null && midpoint && midpoint > 0 ? Number(((spread / midpoint) * 100).toFixed(6)) : null;
+              return {
+                instrumentId: inst.id,
+                symbol: inst.symbol,
+                provider: 'FYERS',
+                productType: inst.productType || 'SPOT',
+                tickSize: aggStep > 0 ? aggStep : inst.pipSize || 0.05,
+                status: 'SYNCHRONIZED',
+                statusReason: null,
+                sequence: null,
+                exchangeTimestampMs: nowMs,
+                updatedAtMs: nowMs,
+                requestedDepth,
+                supportedMaxDepth: 50,
+                aggregationStep: aggStep,
+                rawBidCount: bids.length,
+                rawAskCount: asks.length,
+                bestBid,
+                bestAsk,
+                spread,
+                spreadPct,
+                midpoint,
+                totalBidQty: bids.length > 0 ? bids[bids.length - 1].total : 0,
+                totalAskQty: asks.length > 0 ? asks[asks.length - 1].total : 0,
+                bids,
+                asks,
+                depthCapability: 'SHALLOW_5',
+                metrics: { snapshotCount: 1, updateCount: 1, gapResyncCount: 0, staleEventsCount: 0 },
+              };
+            }
+          }
+        }
 
         if (isBinanceCrypto) {
           const cleanSym = inst.symbol.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-          const limitsToTry = requestedDepth > 1_000 ? [Math.min(5_000, requestedDepth), 1_000, 200] : [Math.min(1_000, requestedDepth), 200];
+          const limitsToTry = isBinanceFutures
+            ? [Math.min(1_000, requestedDepth), 500, 100]
+            : requestedDepth > 1_000
+              ? [Math.min(5_000, requestedDepth), 1_000, 200]
+              : [Math.min(1_000, requestedDepth), 200];
+          const depthEndpointBase = isBinanceFutures
+            ? 'https://fapi.binance.com/fapi/v1/depth'
+            : 'https://data-api.binance.vision/api/v3/depth';
           for (const lim of limitsToTry) {
             const raw = await fetchJsonWithTimeout<{
               lastUpdateId?: number;
               bids?: Array<[string, string]>;
               asks?: Array<[string, string]>;
-            }>(`https://data-api.binance.vision/api/v3/depth?symbol=${encodeURIComponent(cleanSym)}&limit=${lim}`, lim > 1_000 ? 6_000 : 3_500);
+            }>(`${depthEndpointBase}?symbol=${encodeURIComponent(cleanSym)}&limit=${lim}`, lim > 1_000 ? 6_000 : 3_500);
             if (raw && (Array.isArray(raw.bids) || Array.isArray(raw.asks))) {
               const bucketSide = (
                 rows: Array<[string, string]>,
@@ -1899,17 +1992,15 @@ export function createWebBridge(): InsiderviewBridge {
                     const merged = mergeCandlePreservingRange(last, liveCandle);
                     effectiveCandle = merged;
                     if (merged !== last) {
-                      const next = existing.slice();
-                      next[next.length - 1] = merged;
-                      setCachedCandleSeries(cacheKey, next);
+                      // Mutate forming candle in place to avoid cloning up to 8,000 candles on every WS tick
+                      existing[existing.length - 1] = merged;
                     }
                   } else {
-                    const next =
-                      existing.length >= 8_000
-                        ? existing.slice(existing.length - 7_999)
-                        : existing.slice();
-                    next.push(liveCandle);
-                    setCachedCandleSeries(cacheKey, next);
+                    if (existing.length >= 8_000) {
+                      existing.splice(0, existing.length - 7_999);
+                    }
+                    existing.push(liveCandle);
+                    setCachedCandleSeries(cacheKey, existing);
                   }
                 } else {
                   setCachedCandleSeries(cacheKey, [liveCandle]);
@@ -2724,7 +2815,11 @@ export function createWebBridge(): InsiderviewBridge {
             return { ok: false, authenticated: false, error: data.error || 'Token verification failed.' };
           }
           sharedCloudSyncClient.setRememberSession(params.rememberMe !== false);
-          sharedCloudSyncClient.adoptSession(params.cloudToken, data.user);
+          const refreshTok =
+            typeof (params as { refreshToken?: string | null }).refreshToken === 'string'
+              ? (params as { refreshToken?: string | null }).refreshToken
+              : null;
+          sharedCloudSyncClient.adoptSession(params.cloudToken, data.user, refreshTok);
           return buildAuthSessionResponse(
             data.user,
             params.cloudToken,
@@ -3318,6 +3413,23 @@ export function createWebBridge(): InsiderviewBridge {
         broker,
         orders: [],
         message: 'Live broker open orders require Insiderview Desktop.',
+      }),
+      getPositions: async (broker) => ({
+        ok: false,
+        broker,
+        positions: [],
+        message: 'Live broker positions sync requires Insiderview Desktop.',
+      }),
+      modifyOrder: async (params) => ({
+        ok: false,
+        broker: params.broker,
+        message: 'Live broker order modification requires Insiderview Desktop.',
+      }),
+      refreshSession: async (broker) => ({
+        ok: false,
+        broker,
+        message: 'Live broker session refresh requires Insiderview Desktop.',
+        summary: emptyBrokerSummary(broker),
       }),
       cancelOrder: async () => ({ ok: false, message: 'Live broker execution requires Insiderview Desktop.' }),
       onAuthUpdated: () => () => {},

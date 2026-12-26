@@ -126,6 +126,7 @@ export class OrderflowWorkerClient {
     payload: unknown,
     syncFallback: () => T,
     timeoutMs = 8_000,
+    laneKey?: string,
   ): Promise<T> {
     const runSync = (): T => {
       const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -170,7 +171,11 @@ export class OrderflowWorkerClient {
       });
 
       try {
-        worker.postMessage({ id, op, payload } as OrderflowWorkerRequest);
+        const trimmedLane = typeof laneKey === 'string' && laneKey.trim().length > 0 ? laneKey.trim() : undefined;
+        const msg = trimmedLane
+          ? ({ id, op, laneKey: trimmedLane, payload } as OrderflowWorkerRequest)
+          : ({ id, op, payload } as OrderflowWorkerRequest);
+        worker.postMessage(msg);
       } catch {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -181,31 +186,56 @@ export class OrderflowWorkerClient {
     });
   }
 
-  public scanFootprintImbalances(params: {
-    candles: readonly WorkerFootprintCandleInput[];
-    imbalanceRatioPct: number;
-    minImbalanceVolume: number;
-    stackedMinCount: number;
-  }): Promise<WorkerFootprintScanResult> {
-    return this.dispatch('scanFootprintImbalances', params, () =>
-      scanFootprintImbalancesKernel(params),
+  public scanFootprintImbalances(
+    params: {
+      candles: readonly WorkerFootprintCandleInput[];
+      imbalanceRatioPct: number;
+      minImbalanceVolume: number;
+      stackedMinCount: number;
+    },
+    laneKey?: string,
+  ): Promise<WorkerFootprintScanResult> {
+    return this.dispatch(
+      'scanFootprintImbalances',
+      params,
+      () => scanFootprintImbalancesKernel(params),
+      8_000,
+      laneKey,
     );
   }
 
-  public computeVolumeProfile(params: {
-    candles: readonly WorkerProfileCandleInput[];
-    rowCount?: number;
-    valueAreaPct?: number;
-  }): Promise<WorkerVolumeProfileResult> {
-    return this.dispatch('computeVolumeProfile', params, () => computeVolumeProfileKernel(params));
+  public computeVolumeProfile(
+    params: {
+      candles: readonly WorkerProfileCandleInput[];
+      rowCount?: number;
+      valueAreaPct?: number;
+    },
+    laneKey?: string,
+  ): Promise<WorkerVolumeProfileResult> {
+    return this.dispatch(
+      'computeVolumeProfile',
+      params,
+      () => computeVolumeProfileKernel(params),
+      8_000,
+      laneKey,
+    );
   }
 
-  public buildRenkoBricks(params: {
-    candles: readonly WorkerRenkoCandleInput[];
-    brickSize: number;
-    maxBricks?: number;
-  }): Promise<WorkerRenkoBrick[]> {
-    return this.dispatch('buildRenkoBricks', params, () => buildRenkoBricksKernel(params));
+  public buildRenkoBricks(
+    params: {
+      candles: readonly WorkerRenkoCandleInput[];
+      brickSize: number;
+      maxBricks?: number;
+    },
+    laneKey?: string,
+  ): Promise<WorkerRenkoBrick[]> {
+    return this.dispatch(
+      'buildRenkoBricks',
+      params,
+      () => buildRenkoBricksKernel(params),
+      8_000,
+      laneKey,
+    );
   }
 
   public getStats() {

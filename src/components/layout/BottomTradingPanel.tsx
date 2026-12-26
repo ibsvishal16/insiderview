@@ -262,7 +262,7 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
   const startYRef = useRef(0);
   const startHRef = useRef(paperBottomPanelHeight);
 
-  const isDark = appTheme === 'dark' || appTheme === 'midnight';
+  const isDark = appTheme !== 'light';
 
   // Current Price
   const { basePrice: currentPrice } = resolveRealtimeExecutionPrices({
@@ -710,19 +710,19 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
           data-testid="bottom-trading-panel"
           style={{
             height: bottomTradingMode === 'connect' ? 'auto' : `${paperBottomPanelHeight}px`,
-            maxHeight: bottomTradingMode === 'connect' ? 'min(48vh, 420px)' : undefined,
+            maxHeight: bottomTradingMode === 'connect' ? '0px' : undefined,
             width: '100%',
             minWidth: 0,
             boxSizing: 'border-box',
-            background: colors.bg,
-            borderTop: `1px solid ${colors.border}`,
+            background: bottomTradingMode === 'connect' ? 'transparent' : colors.bg,
+            borderTop: bottomTradingMode === 'connect' ? 'none' : `1px solid ${colors.border}`,
             display: 'flex',
             flexDirection: 'column',
             zIndex: 20,
             position: 'relative',
             fontSize: '12px',
             color: colors.text,
-            overflow: 'hidden',
+            overflow: bottomTradingMode === 'connect' ? 'visible' : 'hidden',
             userSelect: 'none',
             flexShrink: 0,
           }}

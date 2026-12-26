@@ -194,6 +194,8 @@ describe('Play Store Compliance (A2/A3) & Public 8-Broker BYO Connect (A4)', () 
       'samco',
       'fivepaisa',
       'sahi',
+      'angelone',
+      'motilal',
     ]);
 
     const { db, brokerStore } = createRecordingMockDb();

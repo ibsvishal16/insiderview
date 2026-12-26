@@ -392,6 +392,8 @@ export const UserProfileMenu: React.FC = () => {
               <span className="profile-sub-left">
                 {appTheme === 'light' ? (
                   <Sun size={15} color="#D97706" />
+                ) : appTheme === 'nebula' ? (
+                  <Sparkles size={15} color="#7C5CFF" />
                 ) : (
                   <Moon size={15} color="#94A3B8" />
                 )}
@@ -431,6 +433,25 @@ export const UserProfileMenu: React.FC = () => {
                   <Moon size={14} />
                   <span>Midnight Theme</span>
                   {appTheme === 'midnight' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
+                </button>
+                <button
+                  type="button"
+                  className={`profile-menu-item ${appTheme === 'nebula' ? 'active' : ''}`}
+                  data-testid="theme-option-nebula"
+                  onClick={() => handleThemeChange('nebula')}
+                >
+                  <Sparkles size={14} color="#7C5CFF" />
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    Nebula Theme
+                    <span
+                      aria-hidden="true"
+                      style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                    >
+                      <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#36D6B8' }} />
+                      <span style={{ width: 6, height: 6, borderRadius: '50%', background: '#7C5CFF' }} />
+                    </span>
+                  </span>
+                  {appTheme === 'nebula' && <Check size={13} color="var(--accent-primary)" style={{ marginLeft: 'auto' }} />}
                 </button>
               </div>
             )}

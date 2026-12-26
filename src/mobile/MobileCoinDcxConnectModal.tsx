@@ -1,5 +1,15 @@
 import React, { memo, useEffect, useRef, useState } from 'react';
-import { CheckCircle2, ExternalLink, KeyRound, ShieldAlert, ShieldCheck, Trash2, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  KeyRound,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  X,
+} from 'lucide-react';
 import {
   COINDCX_API_DASHBOARD_URL,
   connectCoinDcxLiveApi,
@@ -12,6 +22,7 @@ import {
   type CoinDcxMarginMode,
   type SecurityTradingRiskCaps,
 } from '../services/coindcxLiveClient';
+import { getUnifiedBrokerById } from '../services/trading/brokerCatalog';
 import {
   authenticateNativeBiometric,
   buildPlayIntegrityAttestationHeaders,
@@ -72,9 +83,12 @@ export const MobileCoinDcxConnectModal: React.FC<{
   const [maxDailyOrdersInput, setMaxDailyOrdersInput] = useState('');
   const [maxLeverageCapInput, setMaxLeverageCapInput] = useState('');
   const [riskCapsOpen, setRiskCapsOpen] = useState(false);
+  const [sheetTab, setSheetTab] = useState<'connect' | 'terms'>('connect');
+  const [whereKeyOpen, setWhereKeyOpen] = useState(false);
   const [busyAction, setBusyAction] = useState<'connect' | 'prefs' | 'risk' | 'disconnect' | null>(null);
   const busy = busyAction !== null;
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const coindcxMeta = getUnifiedBrokerById('coindcx');
 
   const busyRef = useRef(false);
   busyRef.current = busy;
@@ -173,6 +187,8 @@ export const MobileCoinDcxConnectModal: React.FC<{
     setWithdrawOffChecked(false);
     setFeedback(null);
     setRiskCapsOpen(false);
+    setSheetTab('connect');
+    setWhereKeyOpen(false);
     void loadRiskCapsFromServer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, workerUrl]);
@@ -723,6 +739,61 @@ export const MobileCoinDcxConnectModal: React.FC<{
           </div>
         )}
 
+        {/* Vela Connect | Terms & Fees Pill Tabs */}
+        <div
+          style={{
+            padding: '10px 14px 0',
+            flexShrink: 0,
+          }}
+        >
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: '1fr 1fr',
+              gap: 4,
+              padding: 3,
+              borderRadius: 10,
+              backgroundColor: P.inputBg,
+              border: `1px solid ${P.border}`,
+            }}
+          >
+            <button
+              type="button"
+              data-testid="mobile-coindcx-tab-connect"
+              onClick={() => setSheetTab('connect')}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: sheetTab === 'connect' ? `1px solid ${P.borderStrong}` : '1px solid transparent',
+                backgroundColor: sheetTab === 'connect' ? P.surfaceAlt : 'transparent',
+                color: sheetTab === 'connect' ? P.textStrong : P.muted,
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Connect
+            </button>
+            <button
+              type="button"
+              data-testid="mobile-coindcx-tab-terms"
+              onClick={() => setSheetTab('terms')}
+              style={{
+                padding: '7px 8px',
+                borderRadius: 8,
+                border: sheetTab === 'terms' ? `1px solid ${P.borderStrong}` : '1px solid transparent',
+                backgroundColor: sheetTab === 'terms' ? P.surfaceAlt : 'transparent',
+                color: sheetTab === 'terms' ? P.textStrong : P.muted,
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: 'pointer',
+              }}
+            >
+              Terms &amp; Fees
+            </button>
+          </div>
+        </div>
+
         {/* Body */}
         <div
           style={{
@@ -733,6 +804,64 @@ export const MobileCoinDcxConnectModal: React.FC<{
             gap: 12,
           }}
         >
+          {sheetTab === 'terms' && coindcxMeta ? (
+            <div
+              data-testid="mobile-coindcx-terms-view"
+              style={{ display: 'flex', flexDirection: 'column', gap: 9, fontSize: 12, color: P.text }}
+            >
+              <div style={{ padding: 11, borderRadius: 10, backgroundColor: P.inputBg, border: `1px solid ${P.border}` }}>
+                <div style={{ fontSize: 10, fontWeight: 800, color: P.muted, textTransform: 'uppercase', marginBottom: 4 }}>
+                  Brokerage &amp; Exchange Fees
+                </div>
+                <div style={{ lineHeight: 1.45 }}>{coindcxMeta.termsAndFees.brokerageSummary}</div>
+              </div>
+              <div style={{ padding: 11, borderRadius: 10, backgroundColor: P.inputBg, border: `1px solid ${P.border}` }}>
+                <div style={{ fontSize: 10, fontWeight: 800, color: P.muted, textTransform: 'uppercase', marginBottom: 4 }}>
+                  Supported Markets &amp; Session Policy
+                </div>
+                <div style={{ lineHeight: 1.45 }}>{coindcxMeta.termsAndFees.segments}</div>
+                <div style={{ fontSize: 11, color: P.muted, marginTop: 4, lineHeight: 1.45 }}>
+                  {coindcxMeta.termsAndFees.sessionPolicy}
+                </div>
+              </div>
+              <div
+                style={{
+                  padding: 11,
+                  borderRadius: 10,
+                  backgroundColor: 'rgba(245,158,11,0.12)',
+                  border: '1px solid rgba(245,158,11,0.35)',
+                  color: '#FCD34D',
+                  fontSize: 11,
+                  lineHeight: 1.5,
+                }}
+              >
+                <strong style={{ display: 'block', marginBottom: 3 }}>Risk &amp; Regulatory Notice</strong>
+                {coindcxMeta.termsAndFees.riskNotice}
+              </div>
+              <button
+                type="button"
+                onClick={() => void openNativeExternalBrowser(COINDCX_API_DASHBOARD_URL)}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 6,
+                  padding: '9px 12px',
+                  borderRadius: 10,
+                  border: `1px solid ${P.borderStrong}`,
+                  backgroundColor: P.inputBg,
+                  color: P.accentText,
+                  fontSize: 12,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                <ExternalLink size={14} />
+                Open CoinDCX API Dashboard
+              </button>
+            </div>
+          ) : (
+            <>
           {/* Safety Banner */}
           <div
             style={{
@@ -1001,6 +1130,54 @@ export const MobileCoinDcxConnectModal: React.FC<{
                 <strong>Withdrawals are DISABLED</strong> on this CoinDCX API key (Trade + Read only).
               </span>
             </label>
+
+            {/* Collapsible "Where do I find my key?" Guide */}
+            {coindcxMeta && (
+              <div
+                style={{
+                  borderRadius: 9,
+                  border: `1px solid ${P.border}`,
+                  backgroundColor: P.inputBg,
+                  overflow: 'hidden',
+                }}
+              >
+                <button
+                  type="button"
+                  data-testid="mobile-coindcx-where-key-btn"
+                  onClick={() => setWhereKeyOpen((v) => !v)}
+                  style={{
+                    width: '100%',
+                    padding: '9px 11px',
+                    background: 'transparent',
+                    border: 'none',
+                    color: P.textStrong,
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                  }}
+                >
+                  <span>Where do I find my key?</span>
+                  {whereKeyOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                </button>
+                {whereKeyOpen && (
+                  <div
+                    data-testid="mobile-coindcx-where-key-content"
+                    style={{ padding: '0 11px 10px', fontSize: 11, color: P.muted, lineHeight: 1.5 }}
+                  >
+                    <ol style={{ margin: 0, paddingLeft: 16 }}>
+                      {coindcxMeta.whereToFindKeySteps.map((step, idx) => (
+                        <li key={idx} style={{ marginBottom: 3 }}>
+                          {step}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Tier 3: Server-Side Trading Risk Caps & Emergency Kill Switch */}
@@ -1305,6 +1482,30 @@ export const MobileCoinDcxConnectModal: React.FC<{
               </button>
             )}
           </div>
+
+          {/* Inline Vela Legal Risk Consent Footnote */}
+          <div style={{ fontSize: 10.5, color: P.muted, textAlign: 'center', lineHeight: 1.45 }}>
+            By clicking &ldquo;{isConnected ? 'Update & Re-Verify Keys' : 'Verify & Connect CoinDCX'}&rdquo; I confirm I&apos;ve read the{' '}
+            <button
+              type="button"
+              onClick={() => setSheetTab('terms')}
+              style={{
+                background: 'transparent',
+                border: 'none',
+                color: P.textStrong,
+                textDecoration: 'underline',
+                fontSize: 10.5,
+                fontWeight: 700,
+                padding: 0,
+                cursor: 'pointer',
+              }}
+            >
+              warning &amp; terms of use
+            </button>{' '}
+            and accept all real-money crypto trading risks.
+          </div>
+            </>
+          )}
         </div>
       </div>
     </div>

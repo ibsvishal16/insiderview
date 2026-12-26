@@ -1454,11 +1454,16 @@ export function mergeRemoteEntitiesIntoSnapshot(
   };
 }
 
+const CLOCK_SKEW_DEADBAND_MS = 2_000;
+const MIN_VALID_SERVER_EPOCH_MS = 1_600_000_000_000; // Sep 2020
+const MAX_CLOCK_SKEW_OFFSET_MS = 315_360_000_000; // 10 years
+
 export class CloudSyncClient {
   private state: CloudSyncState;
   private persistMode: 'local' | 'session' = 'local';
   private nativeVaultHydrated: boolean;
   private lastAccountEmail: string | null = null;
+  private serverClockOffsetMs = 0;
   private readonly syncedEntityLedger = new Map<
     string,
     { ts: number; deleted: boolean; payloadSig: string }
@@ -1532,12 +1537,49 @@ export class CloudSyncClient {
     const nextUrl = normalizeCloudServerUrl(url);
     if (nextUrl !== this.state.serverUrl) {
       this.rateLimitedUntilMs = 0;
+      this.serverClockOffsetMs = 0;
       this.state.lastPushCheckpoint = null;
       this.syncedEntityLedger.clear();
     }
     this.state.serverUrl = nextUrl;
     this.state.lastSyncError = null;
     this.emit(true);
+  }
+
+  public getServerClockOffsetMs(): number {
+    return this.serverClockOffsetMs;
+  }
+
+  public getClockCorrectedNowMs(): number {
+    return Date.now() + this.serverClockOffsetMs;
+  }
+
+  private updateServerClockOffset(serverTimeMs: number, rttMs = 0): void {
+    if (!Number.isFinite(serverTimeMs) || serverTimeMs < MIN_VALID_SERVER_EPOCH_MS) return;
+    const halfRtt = Number.isFinite(rttMs) ? Math.min(30_000, Math.max(0, rttMs / 2)) : 0;
+    const rawOffset = Math.round(serverTimeMs + halfRtt - Date.now());
+    if (Math.abs(rawOffset) > MAX_CLOCK_SKEW_OFFSET_MS) return;
+    this.serverClockOffsetMs = Math.abs(rawOffset) < CLOCK_SKEW_DEADBAND_MS ? 0 : rawOffset;
+  }
+
+  private applyClockOffsetToUnsyncedEntities(
+    entities: CloudSyncEntityRecord[],
+  ): CloudSyncEntityRecord[] {
+    const offset = this.serverClockOffsetMs;
+    if (offset === 0) return entities;
+    const correctedNow = this.getClockCorrectedNowMs();
+    return entities.map((ent) => {
+      const key = `${ent.entityType}::${ent.entityKey}`;
+      const ledger = this.syncedEntityLedger.get(key);
+      // Already acknowledged/pulled at this exact server timestamp: never double-shift
+      if (ledger && ledger.ts === ent.updatedAtMs) {
+        return ent;
+      }
+      // Adjust locally stamped entity timestamps into server time domain
+      const shiftedTs = ent.updatedAtMs + offset;
+      const safeTs = Math.max(1, Math.min(correctedNow + 5_000, shiftedTs));
+      return { ...ent, updatedAtMs: safeTs };
+    });
   }
 
   public setAutoSyncEnabled(enabled: boolean): void {
@@ -1554,7 +1596,11 @@ export class CloudSyncClient {
     return this.state.tombstones[`${entityType}::${entityKey}`] ?? 0;
   }
 
-  public recordLocalDeletion(entityType: SyncEntityType, entityKey: string, deletedAtMs = Date.now()): void {
+  public recordLocalDeletion(
+    entityType: SyncEntityType,
+    entityKey: string,
+    deletedAtMs = this.getClockCorrectedNowMs(),
+  ): void {
     if (!entityKey) return;
     const key = `${entityType}::${entityKey}`;
     const prevTs = this.state.tombstones[key] ?? 0;
@@ -1566,7 +1612,7 @@ export class CloudSyncClient {
     entries: Array<{ entityType: SyncEntityType; entityKey: string; deletedAtMs?: number }>,
   ): void {
     let changed = false;
-    const now = Date.now();
+    const now = this.getClockCorrectedNowMs();
     for (const ent of entries) {
       if (!ent?.entityKey) continue;
       const key = `${ent.entityType}::${ent.entityKey}`;
@@ -2350,6 +2396,7 @@ export class CloudSyncClient {
           : 0;
 
         const pullRemote = async (): Promise<{ remoteEntities: CloudSyncEntityRecord[]; serverTimeMs: number }> => {
+          const reqStartMs = Date.now();
           let pullRes = await this.fetchWithTimeout(`${this.state.serverUrl}/api/sync/pull?sinceMs=${pullSinceMs}`, {
             method: 'GET',
             headers: buildHeaders(currentToken),
@@ -2364,6 +2411,7 @@ export class CloudSyncClient {
               });
             }
           }
+          const rttMs = Math.max(0, Date.now() - reqStartMs);
           const { data: pullJson, rawText } = await parseJsonResponseSafe<{
             ok?: boolean;
             serverTimeMs?: number;
@@ -2387,9 +2435,12 @@ export class CloudSyncClient {
           if (!pullRes.ok || !pullJson?.ok) {
             throw new Error(buildHttpErrorMessage('Pull failed', pullRes.status, pullJson, rawText));
           }
+          if (typeof pullJson.serverTimeMs === 'number') {
+            this.updateServerClockOffset(pullJson.serverTimeMs, rttMs);
+          }
           return {
             remoteEntities: Array.isArray(pullJson.entities) ? pullJson.entities : [],
-            serverTimeMs: pullJson.serverTimeMs ?? Date.now(),
+            serverTimeMs: pullJson.serverTimeMs ?? this.getClockCorrectedNowMs(),
           };
         };
 
@@ -2574,10 +2625,13 @@ export class CloudSyncClient {
             }
           }
           const latestSnapAfterPull = getSnap();
-          const candidateLocal = buildSyncEntitiesFromSnapshot(
-            latestSnapAfterPull,
-            this.state.tombstones,
-            this.state.deviceId,
+          const candidateLocal = this.applyClockOffsetToUnsyncedEntities(
+            buildSyncEntitiesFromSnapshot(
+              latestSnapAfterPull,
+              this.state.tombstones,
+              this.state.deviceId,
+              this.getClockCorrectedNowMs(),
+            ),
           );
           // Only push local items that are missing on remote OR strictly newer than remote
           const toPush = candidateLocal.filter((ent) => {
@@ -2596,10 +2650,13 @@ export class CloudSyncClient {
         } else {
           // 1. Push local entities & tombstones if dirty or if any explicit tombstone hasn't been acknowledged yet
           if (!opts?.skipPushIfClean || this.hasPendingTombstones()) {
-            const localEntities = buildSyncEntitiesFromSnapshot(
-              getSnap(),
-              this.state.tombstones,
-              this.state.deviceId,
+            const localEntities = this.applyClockOffsetToUnsyncedEntities(
+              buildSyncEntitiesFromSnapshot(
+                getSnap(),
+                this.state.tombstones,
+                this.state.deviceId,
+                this.getClockCorrectedNowMs(),
+              ),
             );
             pushedCount = await pushEntities(localEntities);
           }
@@ -2617,8 +2674,8 @@ export class CloudSyncClient {
           this.state.tombstones,
         );
 
-        // Prune tombstones older than 30 days
-        const cutoff = Date.now() - 30 * 86_400_000;
+        // Prune tombstones older than 30 days (in server-corrected time)
+        const cutoff = this.getClockCorrectedNowMs() - 30 * 86_400_000;
         for (const [k, ts] of Object.entries(this.state.tombstones)) {
           if (ts < cutoff) delete this.state.tombstones[k];
         }

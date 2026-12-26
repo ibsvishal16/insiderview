@@ -1683,7 +1683,7 @@ function computeExtraRiskMetrics(runResult: PythonScriptRunResponse): {
  * Eliminates cold-slice indicator starvation (EMA 100/200, Donchian 41, Squeeze 60) AND
  * speeds up the Quant Backtest Loop by ~3x (1 engine pass instead of 3 per blueprint).
  */
-function computeMetricsFromTradeSubset(
+export function computeMetricsFromTradeSubset(
   trades: readonly PythonBacktestTrade[],
   initialCapital: number,
 ): PythonBacktestMetrics {
@@ -1766,7 +1766,32 @@ function computeMetricsFromTradeSubset(
         (totalTrades - 1)
       : 0;
   const stdPct = Math.sqrt(Math.max(0, variance));
-  const sharpeRatio = stdPct > 1e-6 ? clamp((meanPct / stdPct) * Math.sqrt(Math.min(totalTrades, 50)), -5, 8) : 0;
+
+  // Time-span-aware Sharpe annualization: compute annualized trade cadence from actual
+  // backtest timestamps (bounded to [12, 252] periods/year) rather than a flat sqrt(min(n, 50)).
+  let firstSec = Infinity;
+  let lastSec = -Infinity;
+  for (const t of trades) {
+    if (Number.isFinite(t.entryTimeSec) && t.entryTimeSec > 0 && t.entryTimeSec < firstSec) {
+      firstSec = t.entryTimeSec;
+    }
+    const endTs = Number.isFinite(t.exitTimeSec) && t.exitTimeSec > 0 ? t.exitTimeSec : t.entryTimeSec;
+    if (Number.isFinite(endTs) && endTs > lastSec) {
+      lastSec = endTs;
+    }
+  }
+  const spanDays =
+    Number.isFinite(firstSec) && Number.isFinite(lastSec) && lastSec > firstSec
+      ? (lastSec - firstSec) / 86_400
+      : 0;
+  const annualizationPeriods =
+    spanDays >= 1
+      ? clamp((totalTrades / spanDays) * 252, 12, 252)
+      : Math.min(totalTrades, 252);
+  const sharpeRatio =
+    totalTrades >= 2 && stdPct > 1e-6
+      ? clamp((meanPct / stdPct) * Math.sqrt(annualizationPeriods), -5, 8)
+      : 0;
 
   const avgHoldBars =
     trades.reduce((acc, t) => acc + (Number.isFinite(t.barsHeld) ? t.barsHeld : 1), 0) / totalTrades;

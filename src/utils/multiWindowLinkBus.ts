@@ -25,6 +25,43 @@ export const WINDOW_LINK_GROUPS: ReadonlyArray<{
 
 const CHANNEL_NAME = 'insiderview_window_link_bus_v1';
 const WINDOW_INSTANCE_ID = `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+const VALID_ACTIVE_LINK_GROUPS = new Set<string>(['RED', 'BLUE', 'GREEN', 'AMBER']);
+
+export function isValidLinkSymbolEvent(raw: unknown): raw is WindowLinkSymbolEvent {
+  if (!raw || typeof raw !== 'object') return false;
+  const ev = raw as Record<string, unknown>;
+  if (ev.type !== 'SYMBOL_CHANGE') return false;
+  if (
+    typeof ev.senderWindowId !== 'string' ||
+    ev.senderWindowId.length === 0 ||
+    ev.senderWindowId.length > 128
+  ) {
+    return false;
+  }
+  if (typeof ev.linkGroup !== 'string' || !VALID_ACTIVE_LINK_GROUPS.has(ev.linkGroup)) {
+    return false;
+  }
+  if (
+    typeof ev.instrumentId !== 'string' ||
+    ev.instrumentId.trim().length === 0 ||
+    ev.instrumentId.length > 128
+  ) {
+    return false;
+  }
+  if (typeof ev.symbol !== 'string' || ev.symbol.trim().length === 0 || ev.symbol.length > 64) {
+    return false;
+  }
+  if (typeof ev.timestampMs !== 'number' || !Number.isFinite(ev.timestampMs) || ev.timestampMs <= 0) {
+    return false;
+  }
+  if (ev.timeframe !== undefined && (typeof ev.timeframe !== 'string' || ev.timeframe.length > 32)) {
+    return false;
+  }
+  if (ev.eventId !== undefined && (typeof ev.eventId !== 'string' || ev.eventId.length > 160)) {
+    return false;
+  }
+  return true;
+}
 
 type LinkEventListener = (event: WindowLinkSymbolEvent) => void;
 
@@ -65,9 +102,9 @@ class MultiWindowLinkBus {
     }
   }
 
-  /** Exposed internally/for testing: deduplicates dual BroadcastChannel + IPC delivery via eventId */
+  /** Exposed internally/for testing: validates schema & deduplicates dual BroadcastChannel + IPC delivery */
   dispatchIncoming(ev: WindowLinkSymbolEvent | null | undefined): void {
-    if (!ev || ev.type !== 'SYMBOL_CHANGE' || ev.senderWindowId === WINDOW_INSTANCE_ID) return;
+    if (!isValidLinkSymbolEvent(ev) || ev.senderWindowId === WINDOW_INSTANCE_ID) return;
     const dedupKey = ev.eventId || `${ev.senderWindowId}:${ev.linkGroup}:${ev.instrumentId}:${ev.timestampMs}`;
     if (this.seenEventIds.has(dedupKey)) return;
     this.seenEventIds.add(dedupKey);

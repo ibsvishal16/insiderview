@@ -1997,6 +1997,20 @@ export const QuantAgentPanel: React.FC<QuantAgentPanelProps> = ({
         </div>
       )}
 
+      <div
+        data-testid="quant-panel-disclaimer"
+        style={{
+          fontSize: 10,
+          lineHeight: 1.4,
+          color: palette.subText,
+          padding: '6px 8px',
+          borderRadius: 6,
+          border: `1px solid ${palette.border}`,
+        }}
+      >
+        Hypothetical backtest &amp; Monte Carlo output for research only — not SEBI-registered investment advice.
+      </div>
+
       {/* Full 4-Tab Institutional Report Modal + Prop Firms + 2,000-Run Monte Carlo Stress-Test */}
       {reportModalCandidate && (
         <QuantReportModal

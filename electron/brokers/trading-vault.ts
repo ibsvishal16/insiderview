@@ -18,6 +18,9 @@ export interface TradingBrokerSecretRecord {
   partnerLoginUrl?: string;
   /** Live OAuth session access token */
   accessToken?: string;
+  /** FYERS 15-day OAuth refresh token & 4-digit PIN (DPAPI-encrypted) */
+  refreshToken?: string;
+  pin?: string;
   /** CoinDCX / Exness Trading API Key (separate from chart data feed) */
   apiKey?: string;
   /** CoinDCX / Exness Trading API Secret (separate from chart data feed) */
@@ -40,6 +43,7 @@ export interface TradingBrokerSafeSummary {
   displayName: string;
   authMode: 'oauth' | 'api' | 'partner_oauth';
   hasSessionToken: boolean;
+  hasRefreshToken?: boolean;
   hasAppCredentials: boolean;
   hasApiCredentials: boolean;
   appIdMasked: string;
@@ -272,6 +276,8 @@ export class TradingBrokerVault {
       apiKey: preserveMaskedSecret(patch.apiKey, current.apiKey),
       apiSecret: preserveMaskedSecret(patch.apiSecret, current.apiSecret),
       accessToken: preserveMaskedSecret(patch.accessToken, current.accessToken),
+      refreshToken: preserveMaskedSecret(patch.refreshToken, current.refreshToken),
+      pin: preserveMaskedSecret(patch.pin, current.pin),
       updatedAt: new Date().toISOString(),
     };
     all[broker] = next;
@@ -333,6 +339,7 @@ export class TradingBrokerVault {
       displayName: rec.displayName || DEFAULT_RECORDS[broker].displayName,
       authMode: rec.authMode || DEFAULT_RECORDS[broker].authMode,
       hasSessionToken,
+      hasRefreshToken: Boolean((rec.refreshToken || '').trim()),
       hasAppCredentials,
       hasApiCredentials,
       appIdMasked: maskSecret(rec.appId),

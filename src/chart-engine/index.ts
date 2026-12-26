@@ -4,6 +4,8 @@ export {
   TRADINGVIEW_DARK_THEME,
   TRADINGVIEW_LIGHT_THEME,
   TRADINGVIEW_MIDNIGHT_THEME,
+  TRADINGVIEW_NEBULA_THEME,
+  resolveEffectiveThemeCandleColors,
   formatBottomAxisTick,
   formatCrosshairAxisTime,
   type CandlestickChartControllerOptions,

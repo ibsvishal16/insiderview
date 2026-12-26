@@ -95,6 +95,7 @@ public class InsiderviewNativePlugin extends Plugin {
     private static final String UPDATE_CACHE_SUBDIR = "updates";
     private static final String SHARED_CHARTS_CACHE_SUBDIR = "shared_charts";
     private static final int MAX_SHARED_CHART_BYTES = 12 * 1024 * 1024; // 12 MB safety cap for PNG snapshot
+    private static final int MAX_SHARED_CHART_BASE64_CHARS = ((MAX_SHARED_CHART_BYTES + 2) / 3) * 4 + 1024;
     private static final long MIN_VALID_APK_BYTES = 512L * 1024L; // 512 KB sanity floor
     private static final long MAX_VALID_APK_BYTES = 150L * 1024L * 1024L; // 150 MB upper bound against cache exhaustion
     private static final int MAX_SHA256SUMS_BYTES = 64 * 1024; // 64 KB max checksum manifest size
@@ -106,6 +107,7 @@ public class InsiderviewNativePlugin extends Plugin {
     private static final Object VAULT_LOCK = new Object();
 
     private final ExecutorService updateExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService mediaExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService integrityExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean isDownloadingUpdate = new AtomicBoolean(false);
     private final AtomicBoolean isBiometricPromptActive = new AtomicBoolean(false);
@@ -136,6 +138,11 @@ public class InsiderviewNativePlugin extends Plugin {
         isBiometricPromptActive.set(false);
         try {
             updateExecutor.shutdownNow();
+        } catch (Exception ignored) {
+            // ignore
+        }
+        try {
+            mediaExecutor.shutdownNow();
         } catch (Exception ignored) {
             // ignore
         }
@@ -294,7 +301,69 @@ public class InsiderviewNativePlugin extends Plugin {
      * - Redirect hops (`isRedirectHop = true`) additionally permit exact GitHub release CDN hosts
      *   (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`).
      */
-    private URI parseTrustedUpdateUri(String rawUrl, boolean isRedirectHop) {
+    static boolean hasValidPngHeader(byte[] data) {
+        if (data == null || data.length < 8) return false;
+        return (
+            (data[0] & 0xFF) == 0x89 &&
+            data[1] == 0x50 &&
+            data[2] == 0x4E &&
+            data[3] == 0x47 &&
+            data[4] == 0x0D &&
+            data[5] == 0x0A &&
+            data[6] == 0x1A &&
+            data[7] == 0x0A
+        );
+    }
+
+    static boolean isSafeExternalBrowserUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.length() > 4096) return false;
+        String trimmed = rawUrl.trim();
+        if (!trimmed.startsWith("https://")) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c <= 0x1F || c == 0x7F) return false;
+        }
+        try {
+            URI uri = new URI(trimmed);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            return (
+                scheme != null &&
+                scheme.equalsIgnoreCase("https") &&
+                host != null &&
+                !host.isEmpty() &&
+                uri.getRawUserInfo() == null
+            );
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean isReleaseSigningCertMismatch(
+        boolean isDebugBuild,
+        String expectedReleaseCertRaw,
+        String installedSigningCertRaw
+    ) {
+        if (isDebugBuild) return false;
+        String expected = expectedReleaseCertRaw != null
+            ? expectedReleaseCertRaw.trim().toLowerCase(Locale.US)
+            : "";
+        if (!expected.matches("^[a-f0-9]{64}$")) {
+            return false;
+        }
+        String installed = installedSigningCertRaw != null
+            ? installedSigningCertRaw.trim().toLowerCase(Locale.US)
+            : "";
+        if (!installed.matches("^[a-f0-9]{64}$")) {
+            return true;
+        }
+        return !MessageDigest.isEqual(
+            expected.getBytes(StandardCharsets.US_ASCII),
+            installed.getBytes(StandardCharsets.US_ASCII)
+        );
+    }
+
+    static URI parseTrustedUpdateUri(String rawUrl, boolean isRedirectHop) {
         if (rawUrl == null || rawUrl.length() > 4096 || !rawUrl.startsWith("https://")) return null;
         if (rawUrl.indexOf('#') >= 0) return null;
         for (int i = 0; i < rawUrl.length(); i++) {
@@ -371,7 +440,7 @@ public class InsiderviewNativePlugin extends Plugin {
         return parseTrustedUpdateUri(rawUrl, false) != null;
     }
 
-    private String parseSha256FromSumsText(String sumsText, String targetFileName) {
+    static String parseSha256FromSumsText(String sumsText, String targetFileName) {
         if (sumsText == null) return null;
         String cleanTarget = targetFileName != null ? targetFileName.trim().toLowerCase(Locale.US) : "";
         int slashIdx = Math.max(cleanTarget.lastIndexOf('/'), cleanTarget.lastIndexOf('\\'));
@@ -922,6 +991,16 @@ public class InsiderviewNativePlugin extends Plugin {
                     String effectiveSha256 = expectedSha256;
                     if ((effectiveSha256 == null || effectiveSha256.trim().isEmpty()) && sha256Url != null && !sha256Url.trim().isEmpty()) {
                         effectiveSha256 = fetchExpectedSha256Natively(sha256Url, apkFileName);
+                        if (effectiveSha256 == null || effectiveSha256.trim().isEmpty()) {
+                            String shaErr = "Unable to verify APK SHA-256 checksum manifest — update blocked for security.";
+                            emitUpdateProgress("error", 0, 0, 0, shaErr);
+                            JSObject ret = new JSObject();
+                            ret.put("ok", false);
+                            ret.put("stage", "error");
+                            ret.put("error", shaErr);
+                            call.resolve(ret);
+                            return;
+                        }
                     }
                     String verifyErr = verifyUpdateApkSecurity(ctx, apkFile, effectiveSha256);
                     if (verifyErr != null) {
@@ -1021,10 +1100,13 @@ public class InsiderviewNativePlugin extends Plugin {
             File partFile = new File(targetFile.getAbsolutePath() + ".part");
             boolean handedOffToUi = false;
             try {
-                // Resolve expected SHA-256 natively if WebView CORS prevented JS resolution
+                // Resolve expected SHA-256 natively if WebView CORS prevented JS resolution — fail closed if manifest fetch fails!
                 String effectiveSha256 = expectedSha256;
                 if ((effectiveSha256 == null || effectiveSha256.trim().isEmpty()) && sha256Url != null && !sha256Url.trim().isEmpty()) {
                     effectiveSha256 = fetchExpectedSha256Natively(sha256Url, apkFileName);
+                    if (effectiveSha256 == null || effectiveSha256.trim().isEmpty()) {
+                        throw new Exception("Unable to verify APK SHA-256 checksum manifest — update blocked for security.");
+                    }
                 }
 
                 // Fast-path: if already cached and passes signing cert + SHA-256 verification, skip re-downloading!
@@ -1203,16 +1285,21 @@ public class InsiderviewNativePlugin extends Plugin {
 
     @PluginMethod
     public void openExternalBrowser(PluginCall call) {
-        String url = call.getString("url", "");
-        if (url == null || (!url.startsWith("https://") && !url.startsWith("http://"))) {
-            call.reject("Invalid URL");
+        String rawUrl = call.getString("url", "");
+        if (!isSafeExternalBrowserUrl(rawUrl)) {
+            call.reject("Invalid or non-HTTPS URL");
+            return;
+        }
+        Context ctx = getContext();
+        if (ctx == null) {
+            call.reject("Android context unavailable");
             return;
         }
         try {
-            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl.trim()));
             intent.addCategory(Intent.CATEGORY_BROWSABLE);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            getContext().startActivity(intent);
+            ctx.startActivity(intent);
             JSObject ret = new JSObject();
             ret.put("ok", true);
             call.resolve(ret);
@@ -1668,7 +1755,7 @@ public class InsiderviewNativePlugin extends Plugin {
                 ctx.getApplicationContext()
                     .getSharedPreferences(MainActivity.SECURITY_PREFS_NAME, Context.MODE_PRIVATE)
                     .edit()
-                    .putBoolean(MainActivity.PREF_COLD_START_PRIVACY, recentsBlocked)
+                    .putBoolean(MainActivity.PREF_COLD_START_PRIVACY, enabled)
                     .putBoolean(MainActivity.PREF_RECENTS_PRIVACY, recentsBlocked)
                     .apply();
             } catch (Exception ignored) {
@@ -2057,10 +2144,11 @@ public class InsiderviewNativePlugin extends Plugin {
                     String expectedReleaseCert = BuildConfig.EXPECTED_RELEASE_SIGNING_CERT_SHA256 != null
                         ? BuildConfig.EXPECTED_RELEASE_SIGNING_CERT_SHA256.trim().toLowerCase(Locale.US)
                         : "";
-                    boolean certTampered =
-                        !BuildConfig.DEBUG &&
-                        expectedReleaseCert.matches("^[a-f0-9]{64}$") &&
-                        (signingCertSha256 == null || !expectedReleaseCert.equals(signingCertSha256.toLowerCase(Locale.US)));
+                    boolean certTampered = isReleaseSigningCertMismatch(
+                        BuildConfig.DEBUG,
+                        expectedReleaseCert,
+                        signingCertSha256
+                    );
                     boolean isRepackaged = !EXPECTED_PACKAGE_NAME.equals(pkgName) || certTampered;
                     boolean playServicesPresent = isPackageInstalledSafe(ctx.getPackageManager(), "com.android.vending");
 
@@ -2225,13 +2313,28 @@ public class InsiderviewNativePlugin extends Plugin {
         final String safeTitle = title != null && !title.trim().isEmpty() ? title.trim() : "Share Chart";
         final String safeText = text != null ? text.trim() : "";
 
-        updateExecutor.execute(() -> {
+        if (base64Clean.length() > MAX_SHARED_CHART_BASE64_CHARS) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", "Chart image payload exceeds maximum allowed size.");
+            call.resolve(err);
+            return;
+        }
+
+        mediaExecutor.execute(() -> {
             try {
                 byte[] pngBytes = Base64.decode(base64Clean, Base64.DEFAULT);
                 if (pngBytes == null || pngBytes.length < 64 || pngBytes.length > MAX_SHARED_CHART_BYTES) {
                     JSObject err = new JSObject();
                     err.put("ok", false);
                     err.put("error", "Chart image size is out of valid bounds.");
+                    call.resolve(err);
+                    return;
+                }
+                if (!hasValidPngHeader(pngBytes)) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("error", "Chart image payload is not a valid PNG file.");
                     call.resolve(err);
                     return;
                 }
@@ -2280,6 +2383,13 @@ public class InsiderviewNativePlugin extends Plugin {
                 chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
 
                 activity.runOnUiThread(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) {
+                        JSObject err = new JSObject();
+                        err.put("ok", false);
+                        err.put("error", "Activity is no longer active.");
+                        call.resolve(err);
+                        return;
+                    }
                     try {
                         activity.startActivity(chooser);
                         JSObject ok = new JSObject();
@@ -2341,13 +2451,28 @@ public class InsiderviewNativePlugin extends Plugin {
         }
         final String safeFileName = sanitizedName;
 
-        updateExecutor.execute(() -> {
+        if (base64Clean.length() > MAX_SHARED_CHART_BASE64_CHARS) {
+            JSObject err = new JSObject();
+            err.put("ok", false);
+            err.put("error", "Chart image payload exceeds maximum allowed size.");
+            call.resolve(err);
+            return;
+        }
+
+        mediaExecutor.execute(() -> {
             try {
                 byte[] pngBytes = Base64.decode(base64Clean, Base64.DEFAULT);
                 if (pngBytes == null || pngBytes.length < 64 || pngBytes.length > MAX_SHARED_CHART_BYTES) {
                     JSObject err = new JSObject();
                     err.put("ok", false);
                     err.put("error", "Chart image size is out of valid bounds.");
+                    call.resolve(err);
+                    return;
+                }
+                if (!hasValidPngHeader(pngBytes)) {
+                    JSObject err = new JSObject();
+                    err.put("ok", false);
+                    err.put("error", "Chart image payload is not a valid PNG file.");
                     call.resolve(err);
                     return;
                 }
@@ -2402,9 +2527,11 @@ public class InsiderviewNativePlugin extends Plugin {
                 }
 
                 // Android 9 (API 28) and below fallback
+                boolean usedPrivateFallback = false;
                 File picturesRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
                 File albumDir = new File(picturesRoot, "Insiderview");
                 if (!albumDir.exists() && !albumDir.mkdirs()) {
+                    usedPrivateFallback = true;
                     File appPics = ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES);
                     if (appPics == null) {
                         JSObject err = new JSObject();
@@ -2429,18 +2556,21 @@ public class InsiderviewNativePlugin extends Plugin {
                     fos.flush();
                 }
 
-                MediaScannerConnection.scanFile(
-                    ctx,
-                    new String[] { outFile.getAbsolutePath() },
-                    new String[] { "image/png" },
-                    null
-                );
+                if (!usedPrivateFallback) {
+                    MediaScannerConnection.scanFile(
+                        ctx,
+                        new String[] { outFile.getAbsolutePath() },
+                        new String[] { "image/png" },
+                        null
+                    );
+                }
 
                 JSObject ok = new JSObject();
                 ok.put("ok", true);
-                ok.put("method", "android_gallery");
+                ok.put("method", usedPrivateFallback ? "android_app_pictures" : "android_gallery");
                 ok.put("fileName", safeFileName);
-                ok.put("album", "Pictures/Insiderview");
+                ok.put("album", usedPrivateFallback ? "App Pictures/Insiderview" : "Pictures/Insiderview");
+                ok.put("privateFallback", usedPrivateFallback);
                 call.resolve(ok);
             } catch (Throwable t) {
                 JSObject err = new JSObject();

@@ -57,9 +57,24 @@ if (isWebRuntime && typeof window !== 'undefined') {
 }
 
 if (isWebRuntime && typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  let pendingUpdateWorker: ServiceWorker | null = null;
   let swReloadTriggered = false;
+  const hadInitialController = Boolean(navigator.serviceWorker.controller);
+
+  const applyPendingUpdateWhenHidden = () => {
+    if (document.hidden && pendingUpdateWorker) {
+      pendingUpdateWorker.postMessage({ type: 'SKIP_WAITING' });
+    }
+  };
+  document.addEventListener('visibilitychange', applyPendingUpdateWhenHidden);
+
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (swReloadTriggered) return;
+    // Only reload when upgrading an existing controller AND never interrupt an active visible order session unexpectedly
+    if (!hadInitialController || swReloadTriggered) return;
+    if (!document.hidden && pendingUpdateWorker) {
+      window.dispatchEvent(new CustomEvent('insiderview:web-update-ready'));
+      return;
+    }
     try {
       const key = 'insiderview:sw-update-reload-ts';
       const last = Number(window.sessionStorage.getItem(key) || '0');
@@ -76,6 +91,27 @@ if (isWebRuntime && typeof navigator !== 'undefined' && 'serviceWorker' in navig
     navigator.serviceWorker
       .register('./sw.js')
       .then((reg) => {
+        const trackInstalling = (worker: ServiceWorker | null) => {
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              pendingUpdateWorker = worker;
+              window.dispatchEvent(
+                new CustomEvent('insiderview:web-update-ready', {
+                  detail: {
+                    applyNow: () => worker.postMessage({ type: 'SKIP_WAITING' }),
+                  },
+                }),
+              );
+            }
+          });
+        };
+        if (reg.waiting && navigator.serviceWorker.controller) {
+          pendingUpdateWorker = reg.waiting;
+          window.dispatchEvent(new CustomEvent('insiderview:web-update-ready'));
+        }
+        reg.addEventListener('updatefound', () => trackInstalling(reg.installing));
+
         // Check for newly deployed Web builds whenever user switches back to tab
         const checkUpdate = () => {
           if (!document.hidden) {

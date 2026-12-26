@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BarChart3,
@@ -23,6 +23,25 @@ import {
 import { useAppStore } from '../../store/useAppStore';
 import { captureActiveChartDataUrl } from '../../utils/chart-screenshot';
 import type { JournalTradeEntry } from '../../types/market';
+
+const NUMERIC_LITERAL_RE = /^-?\d+(?:\.\d+)?$/;
+const CSV_FORMULA_PREFIX_RE = /^[\t\r\n ]*[=+\-@\t\r]/;
+
+/**
+ * RFC-4180 CSV cell encoder with OWASP spreadsheet formula-injection neutralization.
+ * Prefixes dangerous leading formula triggers (`=`, `+`, `-`, `@`, `\t`, `\r`) with `'`
+ * while preserving clean signed decimal numbers (`-125.50`).
+ */
+export function escapeCsvCell(value: unknown): string {
+  const raw = String(value ?? '');
+  const isSafeNumber = typeof value === 'number' && Number.isFinite(value);
+  const isPlainNumericString = NUMERIC_LITERAL_RE.test(raw.trim());
+  const neutralized =
+    !isSafeNumber && !isPlainNumericString && CSV_FORMULA_PREFIX_RE.test(raw)
+      ? `'${raw}`
+      : raw;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
 
 const SETUP_TAGS = [
   'Breakout',
@@ -63,20 +82,21 @@ interface JournalPalette {
 function getJournalPalette(appTheme: string): JournalPalette {
   const isLight = appTheme === 'light';
   const isMidnight = appTheme === 'midnight';
+  const isNebula = appTheme === 'nebula';
   return {
-    bg: isLight ? '#F8FAFC' : isMidnight ? '#060A12' : '#090D16',
-    panel: isLight ? '#FFFFFF' : isMidnight ? '#0B111E' : '#0D1322',
-    panelAlt: isLight ? '#F1F5F9' : '#0B101D',
-    card: isLight ? '#FFFFFF' : isMidnight ? '#0D1424' : '#0F1627',
-    border: isLight ? '#CBD5E1' : '#1E293B',
-    borderStrong: isLight ? '#94A3B8' : '#334155',
-    text: isLight ? '#0F172A' : '#E2E8F0',
-    textSub: isLight ? '#475569' : '#94A3B8',
-    textMuted: isLight ? '#64748B' : '#64748B',
-    gridLine: isLight ? '#E2E8F0' : '#172033',
-    accent: '#0284C7',
-    green: '#10B981',
-    red: '#F43F5E',
+    bg: isLight ? '#F8FAFC' : isNebula ? '#060917' : isMidnight ? '#060A12' : '#090D16',
+    panel: isLight ? '#FFFFFF' : isNebula ? '#090D1F' : isMidnight ? '#0B111E' : '#0D1322',
+    panelAlt: isLight ? '#F1F5F9' : isNebula ? '#0C1229' : '#0B101D',
+    card: isLight ? '#FFFFFF' : isNebula ? '#10162E' : isMidnight ? '#0D1424' : '#0F1627',
+    border: isLight ? '#CBD5E1' : isNebula ? '#1B2342' : '#1E293B',
+    borderStrong: isLight ? '#94A3B8' : isNebula ? '#28335C' : '#334155',
+    text: isLight ? '#0F172A' : isNebula ? '#D9E2F5' : '#E2E8F0',
+    textSub: isLight ? '#475569' : isNebula ? '#8B98BD' : '#94A3B8',
+    textMuted: isLight ? '#64748B' : isNebula ? '#5D6A8F' : '#64748B',
+    gridLine: isLight ? '#E2E8F0' : isNebula ? '#151C36' : '#172033',
+    accent: isNebula ? '#7C5CFF' : '#0284C7',
+    green: isNebula ? '#36D6B8' : '#10B981',
+    red: isNebula ? '#F87185' : '#F43F5E',
     amber: '#FBBF24',
   };
 }
@@ -1100,9 +1120,24 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     return { net, pct, plannedRisk, rMultiple, resolvedCurrency, valid: qty > 0 && en > 0 && ex > 0 };
   }, [formSide, formQty, formEntryPx, formExitPx, formStopLossPx, formFees, formCurrency, formSymbol, selectedSymbol]);
 
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const showToast = (msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
       setNotice((prev) => (prev === msg ? null : prev));
     }, 3500);
   };
@@ -1238,7 +1273,6 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       'Rating',
       'Notes',
     ];
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
     const rows = filteredEntries.map((e) =>
       [
         e.id,
@@ -1261,7 +1295,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
         e.rating,
         e.notes,
       ]
-        .map(esc)
+        .map(escapeCsvCell)
         .join(','),
     );
     const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });

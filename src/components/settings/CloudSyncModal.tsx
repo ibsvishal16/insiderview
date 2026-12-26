@@ -38,7 +38,6 @@ import {
   type PaperAccountId,
   type PaperAccountWallet,
 } from '../../services/trading/DualPaperAccounts';
-import { backendClient } from '../../services/backend-client';
 import { useAppStore } from '../../store/useAppStore';
 import { buildQrSvgPath } from '../../utils/qrCodeSvg';
 
@@ -1112,11 +1111,9 @@ export const CloudSyncModal: React.FC<CloudSyncModalProps> = ({ open, onClose, o
                   type="button"
                   data-testid="cloud-sync-open-web-btn"
                   onClick={() => {
-                    void backendClient.openExternalOAuth(companionPairUrl).then((opened) => {
-                      if (!opened && typeof window !== 'undefined') {
-                        window.open(companionPairUrl, '_blank', 'noopener,noreferrer');
-                      }
-                    });
+                    if (typeof window !== 'undefined') {
+                      window.open(companionPairUrl, '_blank', 'noopener,noreferrer');
+                    }
                   }}
                   style={{
                     display: 'inline-flex',

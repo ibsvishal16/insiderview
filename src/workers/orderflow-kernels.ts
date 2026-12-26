@@ -361,14 +361,24 @@ export function buildRenkoBricksKernel(params: {
   const maxBricks = Math.max(100, Math.floor(params.maxBricks ?? 20_000));
   const bricks: WorkerRenkoBrick[] = [];
 
-  let anchor = Math.floor(candles[0].close / brickSize) * brickSize;
+  let firstValidIdx = -1;
+  for (let i = 0; i < candles.length; i += 1) {
+    if (Number.isFinite(candles[i].close) && Number.isFinite(candles[i].timeSec)) {
+      firstValidIdx = i;
+      break;
+    }
+  }
+  if (firstValidIdx < 0) return bricks;
+
+  let anchor = Math.floor(candles[firstValidIdx].close / brickSize) * brickSize;
   let lastDir: 1 | -1 | 0 = 0;
-  let lastTimeSec = candles[0].timeSec;
+  let lastTimeSec = candles[firstValidIdx].timeSec;
   let accVol = 0;
 
-  for (let i = 0; i < candles.length; i += 1) {
+  for (let i = firstValidIdx; i < candles.length; i += 1) {
     const c = candles[i];
-    accVol += Math.max(0, c.volume);
+    if (!Number.isFinite(c.close) || !Number.isFinite(c.timeSec)) continue;
+    accVol += Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
     const price = c.close;
     let delta = price - anchor;
 

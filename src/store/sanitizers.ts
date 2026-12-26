@@ -1528,7 +1528,9 @@ export function sanitizeUserWorkspacePreferences(
       ? 'light'
       : raw.theme === 'midnight'
         ? 'midnight'
-        : 'dark';
+        : raw.theme === 'nebula'
+          ? 'nebula'
+          : 'dark';
   const selectedExchange: ExchangeFilter =
     raw.selectedExchange === 'BINANCE' ||
     raw.selectedExchange === 'COINDCX' ||

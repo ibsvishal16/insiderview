@@ -28,6 +28,7 @@
     "release:secrets-guide": "node scripts/release-all.mjs --prepare-secrets",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.node.json --noEmit",
     "test:frontend": "vitest run",
+    "test:ci": "vitest run --maxWorkers=4 --testTimeout=15000 --exclude \"src/test/{ChartEngine,DrawingCustomization,LocalStorageArchitecture,OrderflowAndLiveBatcher,OrderflowIndicators100,ProRoadmapFourUpgrades,StorageAndPerformanceBenchmark,VolumeProfile,WatchlistCustomization}.test.{ts,tsx}\"",
     "test:dpapi": "npm.cmd run build:electron && powershell -Command \"$env:ELECTRON_RUN_AS_NODE = $null; .\\node_modules\\.bin\\electron.cmd . --dpapi-test\"",
     "test": "npm.cmd run test:frontend"
   },

@@ -11,7 +11,9 @@ export type IndianBrokerId =
   | 'groww'
   | 'samco'
   | 'fivepaisa'
-  | 'sahi';
+  | 'sahi'
+  | 'angelone'
+  | 'motilal';
 
 export interface IndianBrokerFieldDef {
   key: string;
@@ -162,6 +164,42 @@ export const INDIAN_BROKERS_LIST: readonly IndianBrokerMeta[] = [
       { key: 'clientId', label: 'Sahi Client ID', placeholder: 'e.g. SH12345', requiredForManual: true },
       { key: 'apiKey', label: 'Sahi API Key', placeholder: 'Optional API key' },
       { key: 'accessToken', label: 'Sahi Access Token', placeholder: 'Paste access token', secret: true, requiredForManual: true },
+    ],
+  },
+  {
+    id: 'angelone',
+    name: 'Angel One',
+    shortName: 'Angel One',
+    apiLabel: 'SmartAPI',
+    accentColor: '#2563EB',
+    oauthHint: 'Log in directly with Angel One Client Code, SmartAPI Key, MPIN & 6-digit TOTP (never stored), or paste a live JWT token.',
+    portalUrl: 'https://smartapi.angelbroking.com/',
+    supportsCodeExchange: false,
+    directLoginButtonLabel: 'Open Angel One SmartAPI',
+    fields: [
+      { key: 'clientId', label: 'Angel One Client Code', placeholder: 'e.g. A123456', requiredForManual: true, requiredForOAuth: true },
+      { key: 'apiKey', label: 'SmartAPI Key', placeholder: 'SmartAPI Private Key', requiredForManual: true, requiredForOAuth: true },
+      { key: 'password', label: 'MPIN / Password (Direct Login)', placeholder: 'Used once to mint JWT', secret: true, requiredForOAuth: true },
+      { key: 'totp', label: '6-Digit TOTP (Authenticator)', placeholder: 'e.g. 123456', requiredForOAuth: true },
+      { key: 'accessToken', label: 'SmartAPI JWT Token (Manual)', placeholder: 'Optional if using Direct Login', secret: true, requiredForManual: true },
+    ],
+  },
+  {
+    id: 'motilal',
+    name: 'Motilal Oswal',
+    shortName: 'Motilal Oswal',
+    apiLabel: 'MOFSL Open API',
+    accentColor: '#F59E0B',
+    oauthHint: 'Log in directly with Motilal Oswal Client ID, API Key, Password & 2FA/TOTP (never stored), or paste a live AuthToken.',
+    portalUrl: 'https://invest.motilaloswal.com/',
+    supportsCodeExchange: false,
+    directLoginButtonLabel: 'Open Motilal Oswal Portal',
+    fields: [
+      { key: 'clientId', label: 'MOFSL Client ID', placeholder: 'e.g. MO12345', requiredForManual: true, requiredForOAuth: true },
+      { key: 'apiKey', label: 'MOFSL API Key', placeholder: 'Open API Key', requiredForManual: true, requiredForOAuth: true },
+      { key: 'password', label: 'MOFSL Password (Direct Login)', placeholder: 'Used once to mint token', secret: true, requiredForOAuth: true },
+      { key: 'totp', label: '2FA / TOTP (DOB or OTP)', placeholder: 'e.g. 123456 or 01/01/1995', requiredForOAuth: true },
+      { key: 'accessToken', label: 'AuthToken (Manual)', placeholder: 'Optional if using Direct Login', secret: true, requiredForManual: true },
     ],
   },
 ];
@@ -359,5 +397,311 @@ export async function deleteCloudUserAccount(
     return { ok: Boolean(r.ok && j.ok), error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined) };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Unable to delete account.' };
+  }
+}
+
+export type LiveIndianExecutionBrokerId =
+  | 'fyers'
+  | 'dhan'
+  | 'zerodha'
+  | 'upstox'
+  | 'angelone'
+  | 'motilal'
+  | 'groww'
+  | 'samco'
+  | 'fivepaisa'
+  | 'sahi';
+
+export interface IndianBrokerOrderPayload {
+  brokerId: LiveIndianExecutionBrokerId;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'MARKET' | 'LIMIT' | 'STOP';
+  qty: number;
+  price?: number;
+  triggerPrice?: number;
+  product?: 'INTRADAY' | 'DELIVERY' | 'MARGIN';
+  exchange?: 'NSE' | 'BSE' | 'NFO' | 'MCX';
+  securityId?: string | number;
+  instrumentToken?: string;
+  clientOrderId?: string;
+}
+
+export interface IndianBrokerOrderItem {
+  orderId: string;
+  brokerId: LiveIndianExecutionBrokerId;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: string;
+  qty: number;
+  filledQty: number;
+  price: number;
+  status: string;
+  product?: string;
+  tag?: string;
+  updatedAt?: string;
+}
+
+export interface IndianBrokerPositionItem {
+  positionId: string;
+  brokerId: LiveIndianExecutionBrokerId;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  qty: number;
+  avgPrice: number;
+  ltp?: number;
+  unrealizedPnl?: number;
+  realizedPnl?: number;
+  product?: string;
+  exchange?: string;
+  currency: 'INR';
+}
+
+export async function placeIndianBrokerOrder(
+  workerUrl: string,
+  authToken: string,
+  payload: IndianBrokerOrderPayload,
+  fetchFn: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  orderId?: string;
+  orderStatus?: string;
+  message?: string;
+  reauthRequired?: boolean;
+  error?: string;
+}> {
+  try {
+    const r = await fetchFn(`${cleanBase(workerUrl)}/api/brokers/order`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      orderId?: string;
+      orderStatus?: string;
+      message?: string;
+      reauthRequired?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      orderId: j.orderId,
+      orderStatus: j.orderStatus,
+      message: j.message,
+      reauthRequired: j.reauthRequired,
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Indian broker order failed.' };
+  }
+}
+
+export async function modifyIndianBrokerOrder(
+  workerUrl: string,
+  authToken: string,
+  payload: {
+    brokerId: LiveIndianExecutionBrokerId;
+    orderId: string;
+    qty?: number;
+    price?: number;
+    triggerPrice?: number;
+    orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+  },
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; orderId?: string; message?: string; reauthRequired?: boolean; error?: string }> {
+  try {
+    const r = await fetchFn(`${cleanBase(workerUrl)}/api/brokers/order`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      orderId?: string;
+      message?: string;
+      reauthRequired?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      orderId: j.orderId,
+      message: j.message,
+      reauthRequired: j.reauthRequired,
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Modify order failed.' };
+  }
+}
+
+export async function cancelIndianBrokerOrder(
+  workerUrl: string,
+  authToken: string,
+  brokerId: LiveIndianExecutionBrokerId,
+  orderId: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; message?: string; reauthRequired?: boolean; error?: string }> {
+  try {
+    const r = await fetchFn(
+      `${cleanBase(workerUrl)}/api/brokers/order?brokerId=${encodeURIComponent(brokerId)}&orderId=${encodeURIComponent(orderId)}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${authToken}` },
+      },
+    );
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      message?: string;
+      reauthRequired?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      message: j.message,
+      reauthRequired: j.reauthRequired,
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Cancel order failed.' };
+  }
+}
+
+export async function fetchIndianBrokerOrders(
+  workerUrl: string,
+  authToken: string,
+  brokerId: LiveIndianExecutionBrokerId,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; orders: IndianBrokerOrderItem[]; reauthRequired?: boolean; error?: string }> {
+  try {
+    const r = await fetchFn(
+      `${cleanBase(workerUrl)}/api/brokers/orders?brokerId=${encodeURIComponent(brokerId)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${authToken}`, Accept: 'application/json' },
+      },
+    );
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      orders?: IndianBrokerOrderItem[];
+      reauthRequired?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      orders: Array.isArray(j.orders) ? j.orders : [],
+      reauthRequired: j.reauthRequired,
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, orders: [], error: err instanceof Error ? err.message : 'Failed to fetch orders.' };
+  }
+}
+
+export async function fetchIndianBrokerPositions(
+  workerUrl: string,
+  authToken: string,
+  brokerId: LiveIndianExecutionBrokerId,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; positions: IndianBrokerPositionItem[]; reauthRequired?: boolean; error?: string }> {
+  try {
+    const r = await fetchFn(
+      `${cleanBase(workerUrl)}/api/brokers/positions?brokerId=${encodeURIComponent(brokerId)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${authToken}`, Accept: 'application/json' },
+      },
+    );
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      positions?: IndianBrokerPositionItem[];
+      reauthRequired?: boolean;
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      positions: Array.isArray(j.positions) ? j.positions : [],
+      reauthRequired: j.reauthRequired,
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, positions: [], error: err instanceof Error ? err.message : 'Failed to fetch positions.' };
+  }
+}
+
+export interface BrokerIntegrationRequestItem {
+  brokerKey: string;
+  brokerName: string;
+  voteCount: number;
+  lastPlatform: string;
+  updatedAtMs: number;
+}
+
+export async function submitBrokerIntegrationRequest(
+  workerUrl: string,
+  payload: { brokerName: string; platform?: 'desktop' | 'web' | 'mobile' },
+  authToken?: string | null,
+  fetchFn: typeof fetch = fetch,
+): Promise<{
+  ok: boolean;
+  alreadyVoted?: boolean;
+  request?: BrokerIntegrationRequestItem;
+  message?: string;
+  error?: string;
+}> {
+  if (!workerUrl) return { ok: false, error: 'Missing worker URL.' };
+  try {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const r = await fetchFn(`${cleanBase(workerUrl)}/api/brokers/request`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      alreadyVoted?: boolean;
+      request?: BrokerIntegrationRequestItem;
+      message?: string;
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      alreadyVoted: j.alreadyVoted,
+      request: j.request,
+      message: j.message,
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Unable to submit broker request.' };
+  }
+}
+
+export async function fetchBrokerIntegrationRequests(
+  workerUrl: string,
+  limit = 25,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ ok: boolean; requests: BrokerIntegrationRequestItem[]; error?: string }> {
+  if (!workerUrl) return { ok: false, requests: [], error: 'Missing worker URL.' };
+  try {
+    const r = await fetchFn(
+      `${cleanBase(workerUrl)}/api/brokers/requests?limit=${encodeURIComponent(String(limit))}`,
+      {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+      },
+    );
+    const j = (await r.json().catch(() => ({}))) as {
+      ok?: boolean;
+      requests?: BrokerIntegrationRequestItem[];
+      error?: string;
+    };
+    return {
+      ok: Boolean(r.ok && j.ok),
+      requests: Array.isArray(j.requests) ? j.requests : [],
+      error: j.error || (!r.ok ? `HTTP ${r.status}` : undefined),
+    };
+  } catch (err) {
+    return { ok: false, requests: [], error: err instanceof Error ? err.message : 'Failed to fetch broker requests.' };
   }
 }

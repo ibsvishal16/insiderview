@@ -8,6 +8,20 @@ export interface TitleBarProps {
   showTabs?: boolean;
 }
 
+/**
+ * Accepts negative screen coordinates for left-of-primary or above-primary multi-monitor setups,
+ * while ignoring browser synthetic (0, 0) sentinel events emitted on dragend.
+ */
+export function hasValidScreenDropCoords(x: unknown, y: unknown): boolean {
+  return (
+    typeof x === 'number' &&
+    typeof y === 'number' &&
+    Number.isFinite(x) &&
+    Number.isFinite(y) &&
+    (x !== 0 || y !== 0)
+  );
+}
+
 export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
   const connectionState = useAppStore((s) => s.connectionState);
   const chartTabs = useAppStore((s) => s.chartTabs);
@@ -80,22 +94,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
     }
 
     const lastPos = lastDragScreenPosRef.current;
-    const dropX =
-      explicitCoords && explicitCoords.x > 0
-        ? explicitCoords.x
-        : lastPos.screenX > 0
-          ? lastPos.screenX
-          : typeof window !== 'undefined'
-            ? (window.screenX || 0) + 120
-            : 200;
-    const dropY =
-      explicitCoords && explicitCoords.y > 0
-        ? explicitCoords.y
-        : lastPos.screenY > 0
-          ? lastPos.screenY
-          : typeof window !== 'undefined'
-            ? (window.screenY || 0) + 120
-            : 150;
+    const hasExplicitCoords = explicitCoords
+      ? hasValidScreenDropCoords(explicitCoords.x, explicitCoords.y)
+      : false;
+    const hasLastPos = hasValidScreenDropCoords(lastPos.screenX, lastPos.screenY);
+    const dropX = hasExplicitCoords
+      ? explicitCoords!.x
+      : hasLastPos
+        ? lastPos.screenX
+        : typeof window !== 'undefined'
+          ? (window.screenX || 0) + 120
+          : 200;
+    const dropY = hasExplicitCoords
+      ? explicitCoords!.y
+      : hasLastPos
+        ? lastPos.screenY
+        : typeof window !== 'undefined'
+          ? (window.screenY || 0) + 120
+          : 150;
 
     const popoutPayload = {
       symbol: tab.symbol,
@@ -167,7 +183,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
         if (e.dataTransfer) {
           e.dataTransfer.dropEffect = 'move';
         }
-        if (e.screenX > 0 || e.screenY > 0) {
+        if (hasValidScreenDropCoords(e.screenX, e.screenY)) {
           lastDragScreenPosRef.current = {
             screenX: e.screenX,
             screenY: e.screenY,
@@ -183,8 +199,25 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
       const isInsideTabBar = target?.closest('.titlebar-tabs-container') !== null;
       if (!isInsideTabBar && activeDraggedTabRef.current) {
         e.preventDefault();
-        const dropX = e.screenX > 0 ? e.screenX : e.clientX > 0 ? e.clientX : 0;
-        const dropY = e.screenY > 0 ? e.screenY : e.clientY > 0 ? e.clientY : 0;
+        const hasEventScreen = hasValidScreenDropCoords(e.screenX, e.screenY);
+        const hasLastScreen = hasValidScreenDropCoords(
+          lastDragScreenPosRef.current.screenX,
+          lastDragScreenPosRef.current.screenY,
+        );
+        const dropX = hasEventScreen
+          ? e.screenX
+          : hasLastScreen
+            ? lastDragScreenPosRef.current.screenX
+            : Number.isFinite(e.clientX)
+              ? e.clientX
+              : 0;
+        const dropY = hasEventScreen
+          ? e.screenY
+          : hasLastScreen
+            ? lastDragScreenPosRef.current.screenY
+            : Number.isFinite(e.clientY)
+              ? e.clientY
+              : 0;
         triggerTearOff(activeDraggedTabRef.current, { x: dropX, y: dropY });
       }
     };
@@ -313,7 +346,7 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
   };
 
   const handleDrag = (e: React.DragEvent<HTMLDivElement>) => {
-    if (e.screenX > 0 || e.screenY > 0) {
+    if (hasValidScreenDropCoords(e.screenX, e.screenY)) {
       lastDragScreenPosRef.current = {
         screenX: e.screenX,
         screenY: e.screenY,
@@ -496,22 +529,24 @@ export const TitleBar: React.FC<TitleBarProps> = ({ showTabs }) => {
       return;
     }
 
-    // Track latest drop coordinates if available
-    const dropX =
-      typeof (e as any).screenX === 'number' && (e as any).screenX > 0
-        ? (e as any).screenX
-        : typeof (e.nativeEvent as any)?.screenX === 'number' && (e.nativeEvent as any)?.screenX > 0
-          ? (e.nativeEvent as any).screenX
-          : lastDragScreenPosRef.current.screenX;
+    // Track latest drop coordinates if available (supports negative coords on left/top monitors)
+    const directValid = hasValidScreenDropCoords((e as any).screenX, (e as any).screenY);
+    const nativeValid = hasValidScreenDropCoords(
+      (e.nativeEvent as any)?.screenX,
+      (e.nativeEvent as any)?.screenY,
+    );
+    const dropX = directValid
+      ? (e as any).screenX
+      : nativeValid
+        ? (e.nativeEvent as any).screenX
+        : lastDragScreenPosRef.current.screenX;
+    const dropY = directValid
+      ? (e as any).screenY
+      : nativeValid
+        ? (e.nativeEvent as any).screenY
+        : lastDragScreenPosRef.current.screenY;
 
-    const dropY =
-      typeof (e as any).screenY === 'number' && (e as any).screenY > 0
-        ? (e as any).screenY
-        : typeof (e.nativeEvent as any)?.screenY === 'number' && (e.nativeEvent as any)?.screenY > 0
-          ? (e.nativeEvent as any).screenY
-          : lastDragScreenPosRef.current.screenY;
-
-    if (dropX > 0 || dropY > 0) {
+    if (hasValidScreenDropCoords(dropX, dropY)) {
       lastDragScreenPosRef.current = {
         ...lastDragScreenPosRef.current,
         screenX: dropX,

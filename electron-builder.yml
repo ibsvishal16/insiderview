@@ -3,6 +3,17 @@ productName: Insiderview Desktop
 copyright: "Copyright © 2026 Insiderview Technologies"
 electronLanguages:
   - en-US
+electronFuses:
+  runAsNode: false
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  loadBrowserProcessSpecificV8Snapshot: false
+  # Kept true while packaged Electron loads Vite ESM modules over file://;
+  # flip to false once migrated to a custom app:// protocol.
+  grantFileProtocolExtraPrivileges: true
 directories:
   output: release
   buildResources: build
@@ -10,6 +21,7 @@ files:
   - dist/**/*
   - dist-electron/**/*
   - package.json
+  - THIRD-PARTY-NOTICES.md
   - "!**/node_modules/@capacitor{,/**/*}"
 asarUnpack:
   - "**/node_modules/@duckdb/**/*"

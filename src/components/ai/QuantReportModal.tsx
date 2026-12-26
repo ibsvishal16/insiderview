@@ -1198,6 +1198,25 @@ export const QuantReportModal: React.FC<{
               </div>
             </div>
           )}
+
+          {/* Regulatory & Hypothetical Backtest Risk Disclaimer */}
+          <div
+            data-testid="quant-report-disclaimer"
+            style={{
+              marginTop: 12,
+              padding: '8px 10px',
+              borderRadius: 8,
+              border: `1px solid ${border}`,
+              backgroundColor: cardBg,
+              fontSize: 10.5,
+              lineHeight: 1.45,
+              color: sub,
+            }}
+          >
+            <strong style={{ color: text }}>Hypothetical Performance &amp; Non-SEBI Disclaimer:</strong> Backtested equity curves,
+            Expected Value, and Monte Carlo Prop Firm payout probabilities are simulated mathematical models for educational analysis only.
+            Insiderview is not a SEBI-registered investment advisor or broker; past or simulated results do not guarantee future returns.
+          </div>
         </div>
       </div>
 

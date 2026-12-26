@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Eye, EyeOff, Maximize2, Minus, Settings } from 'lucide-react';
+import { Eye, EyeOff, Settings } from 'lucide-react';
 import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import type { ChartDrawingObject, ChartPoint } from '../../chart-engine';
@@ -351,13 +351,6 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
   const [hudDisplay, setHudDisplay] = useState<HudDisplaySnapshot | null>(null);
   const [periodicTfNotice, setPeriodicTfNotice] = useState<string | null>(null);
   const [hoveredTooltip, setHoveredTooltip] = useState<HoveredRowTooltip | null>(null);
-  const [isHudMinimized, setIsHudMinimized] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('insiderview.vdtProfileHudMinimized') === '1';
-    } catch {
-      return false;
-    }
-  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -392,18 +385,6 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
     if (lastNoticeRef.current === msg) return;
     lastNoticeRef.current = msg;
     setPeriodicTfNotice(msg);
-  }, []);
-
-  const toggleHudMinimized = useCallback(() => {
-    setIsHudMinimized((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem('insiderview.vdtProfileHudMinimized', next ? '1' : '0');
-      } catch {
-        // ignore storage errors
-      }
-      return next;
-    });
   }, []);
 
   const isLight = appTheme === 'light';
@@ -1536,125 +1517,6 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
         : isLight
           ? '#475569'
           : '#94A3B8';
-  const biasColor =
-    hud?.biasLabel === 'LONG'
-      ? isLight
-        ? '#059669'
-        : '#10B981'
-      : hud?.biasLabel === 'SHORT'
-        ? isLight
-          ? '#E11D48'
-          : '#F43F5E'
-        : isLight
-          ? '#64748B'
-          : '#94A3B8';
-
-  const scopeBadge =
-    settings.scope === 'periodic'
-      ? `${settings.periodicPeriod ?? '1D'} PER`
-      : settings.scope === 'session'
-        ? 'SESS'
-        : settings.scope === 'last_n'
-          ? `${settings.lookbackBars}B`
-          : null;
-
-  const contextHudNode =
-    settings.enabled && !settings.hidden && settings.showTopHud && !isHudMinimized && hud ? (
-      <div
-        data-testid="vdt-top-context-hud"
-        style={{
-          ...(hudPortalContainer
-            ? { position: 'relative' as const }
-            : {
-                position: 'absolute' as const,
-                left: plotBounds.left + 12,
-                top: plotBounds.top + 44,
-                zIndex: 14,
-              }),
-          display: 'inline-flex',
-          alignItems: 'center',
-          gap: 11,
-          padding: '4px 10px',
-          borderRadius: 6,
-          backgroundColor: isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(8, 12, 24, 0.86)',
-          border: `1px solid ${isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(56, 189, 248, 0.24)'}`,
-          boxShadow: isLight
-            ? '0 4px 14px rgba(15, 23, 42, 0.08)'
-            : '0 6px 18px rgba(0, 0, 0, 0.42)',
-          pointerEvents: 'none',
-          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-          userSelect: 'none',
-        }}
-      >
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-          <span style={{ fontSize: 10, fontWeight: 700, color: isLight ? '#0F172A' : '#F8FAFC' }}>
-            {symbolLabel}
-          </span>
-          <span style={{ fontSize: 8.5, color: isLight ? '#64748B' : '#94A3B8' }}>
-            {String(timeframe).toUpperCase()}
-            {scopeBadge ? ` · ${scopeBadge}` : ''}
-          </span>
-        </div>
-
-        <div
-          style={{
-            width: 1,
-            height: 20,
-            backgroundColor: isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.18)',
-          }}
-        />
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-          <span style={{ fontSize: 8, letterSpacing: '0.06em', color: '#64748B' }}>CONTEXT</span>
-          <span
-            data-testid="vdt-hud-context-label"
-            style={{ fontSize: 10, fontWeight: 700, color: contextColor, letterSpacing: '0.03em' }}
-          >
-            {hud.contextLabel}
-          </span>
-        </div>
-
-        <div
-          style={{
-            width: 1,
-            height: 20,
-            backgroundColor: isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.18)',
-          }}
-        />
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-          <span style={{ fontSize: 8, letterSpacing: '0.06em', color: '#64748B' }}>BIAS</span>
-          <span
-            data-testid="vdt-hud-bias-label"
-            style={{ fontSize: 10, fontWeight: 700, color: biasColor }}
-          >
-            {hud.biasLabel}
-          </span>
-        </div>
-
-        <div
-          style={{
-            width: 1,
-            height: 20,
-            backgroundColor: isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.18)',
-          }}
-        />
-
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
-          <span style={{ fontSize: 8, letterSpacing: '0.06em', color: '#64748B' }}>SETUP</span>
-          <span
-            style={{
-              fontSize: 10,
-              fontWeight: 700,
-              color: isLight ? '#0284C7' : '#38BDF8',
-              letterSpacing: '0.04em',
-            }}
-          >
-            {hud.setupLabel}
-          </span>
-        </div>
-      </div>
-    ) : null;
 
   const periodicNoticeNode =
     settings.enabled && !settings.hidden && periodicTfNotice ? (
@@ -1760,25 +1622,6 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
               </button>
               <button
                 type="button"
-                title={isHudMinimized ? 'Expand Top Context HUD' : 'Minimize Top Context HUD'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  toggleHudMinimized();
-                }}
-                onDoubleClick={(e) => e.stopPropagation()}
-                style={{
-                  background: 'none',
-                  border: 'none',
-                  padding: 2,
-                  cursor: 'pointer',
-                  color: isLight ? '#475569' : '#94A3B8',
-                  display: 'inline-flex',
-                }}
-              >
-                {isHudMinimized ? <Maximize2 size={11} /> : <Minus size={11} />}
-              </button>
-              <button
-                type="button"
                 title="V·D·T Triple Profile Settings"
                 data-testid="vdt-legend-settings-btn"
                 onClick={(e) => {
@@ -1818,7 +1661,6 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
                 <SolidTrashIcon size={12} />
               </button>
             </div>
-            {contextHudNode}
             {periodicNoticeNode}
           </div>,
           hudPortalContainer,
@@ -1852,8 +1694,7 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
         }}
       />
 
-      {/* Fallback HUD placement only when no left-stack portal container is provided */}
-      {!hudPortalContainer && contextHudNode}
+      {/* Fallback notice placement only when no left-stack portal container is provided */}
       {!hudPortalContainer && periodicNoticeNode}
 
       {/* Interactive Hover Tooltip with WCAG-safe Dark & Light Mode Contrast */}

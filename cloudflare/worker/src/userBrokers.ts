@@ -29,7 +29,9 @@ export type IndianBrokerId =
   | 'groww'
   | 'samco'
   | 'fivepaisa'
-  | 'sahi';
+  | 'sahi'
+  | 'angelone'
+  | 'motilal';
 
 export interface BrokerFieldSpec {
   key: string;
@@ -180,6 +182,42 @@ export const INDIAN_BROKER_CATALOG: readonly IndianBrokerDescriptor[] = [
       { key: 'clientId', label: 'Sahi Client ID', placeholder: 'e.g. SH12345', requiredForManual: true },
       { key: 'apiKey', label: 'Sahi API Key', placeholder: 'Paste API key' },
       { key: 'accessToken', label: 'Sahi Access Token', placeholder: 'Paste access token', secret: true, requiredForManual: true },
+    ],
+  },
+  {
+    id: 'angelone',
+    name: 'Angel One',
+    shortName: 'Angel One',
+    apiLabel: 'SmartAPI',
+    accentColor: '#2563EB',
+    supportsDirectOAuth: true,
+    oauthHint: 'Sign in with Angel One Client Code, SmartAPI Key, MPIN & 6-digit TOTP (never stored), or paste a live JWT token.',
+    portalUrl: 'https://smartapi.angelbroking.com/',
+    codeParamName: 'jwtToken',
+    fields: [
+      { key: 'clientId', label: 'Angel One Client Code', placeholder: 'e.g. A123456', requiredForManual: true, requiredForOAuth: true },
+      { key: 'apiKey', label: 'SmartAPI Key', placeholder: 'SmartAPI Private Key', requiredForManual: true, requiredForOAuth: true },
+      { key: 'password', label: 'MPIN / Password (Direct Login)', placeholder: 'Used once to mint JWT', secret: true, requiredForOAuth: true },
+      { key: 'totp', label: '6-Digit TOTP (Authenticator)', placeholder: 'e.g. 123456', requiredForOAuth: true },
+      { key: 'accessToken', label: 'SmartAPI JWT Token (Manual)', placeholder: 'Optional if using Direct Login', secret: true, requiredForManual: true },
+    ],
+  },
+  {
+    id: 'motilal',
+    name: 'Motilal Oswal',
+    shortName: 'Motilal Oswal',
+    apiLabel: 'MOFSL Open API',
+    accentColor: '#F59E0B',
+    supportsDirectOAuth: true,
+    oauthHint: 'Sign in with Motilal Oswal Client ID, API Key, Password & 2FA/TOTP (never stored), or paste a live AuthToken.',
+    portalUrl: 'https://invest.motilaloswal.com/',
+    codeParamName: 'AuthToken',
+    fields: [
+      { key: 'clientId', label: 'MOFSL Client ID', placeholder: 'e.g. MO12345', requiredForManual: true, requiredForOAuth: true },
+      { key: 'apiKey', label: 'MOFSL API Key', placeholder: 'Open API Key', requiredForManual: true, requiredForOAuth: true },
+      { key: 'password', label: 'MOFSL Password (Direct Login)', placeholder: 'Used once to mint token', secret: true, requiredForOAuth: true },
+      { key: 'totp', label: '2FA / TOTP (DOB DD/MM/YYYY or OTP)', placeholder: 'e.g. 123456 or 01/01/1995', requiredForOAuth: true },
+      { key: 'accessToken', label: 'AuthToken (Manual)', placeholder: 'Optional if using Direct Login', secret: true, requiredForManual: true },
     ],
   },
 ];
@@ -508,6 +546,29 @@ export function extractAuthCodeFromInput(rawInput: string, paramNames: string[])
 /**
  * Generates the official direct broker login / OAuth authorization URL for public users.
  */
+function isAllowedBrokerRedirectUri(candidate: string, workerOrigin: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password) return false;
+    const workerUrl = new URL(workerOrigin);
+    if (parsed.origin === workerUrl.origin) return true;
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol === 'http:' && (host === '127.0.0.1' || host === 'localhost')) return true;
+    if (
+      parsed.protocol === 'https:' &&
+      (host === 'insiderview-web.pages.dev' ||
+        host === 'insiderview.pages.dev' ||
+        host === 'app.insiderview.in' ||
+        host === 'insiderview.in')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export function buildBrokerDirectLoginUrl(
   brokerId: IndianBrokerId,
   params: { apiKey?: string; appId?: string; redirectUri?: string; state?: string },
@@ -517,7 +578,15 @@ export function buildBrokerDirectLoginUrl(
   if (!desc) return { ok: false, error: 'Unsupported broker.' };
 
   const cleanOrigin = workerOrigin.replace(/\/+$/, '');
-  const redirectUri = (params.redirectUri || `${cleanOrigin}/api/brokers/oauth-callback?broker=${brokerId}`).trim();
+  const defaultRedirect = `${cleanOrigin}/api/brokers/oauth-callback?broker=${brokerId}`;
+  const candidateRedirect = (params.redirectUri || '').trim();
+  if (candidateRedirect && !isAllowedBrokerRedirectUri(candidateRedirect, cleanOrigin)) {
+    return {
+      ok: false,
+      error: 'Invalid redirectUri: must target the Insiderview callback origin or local 127.0.0.1 loopback.',
+    };
+  }
+  const redirectUri = candidateRedirect || defaultRedirect;
   const state = params.state || `iv_${brokerId}_${Date.now().toString(36)}`;
   const key = (params.apiKey || params.appId || '').trim();
 
@@ -554,6 +623,8 @@ export function buildBrokerDirectLoginUrl(
     case 'groww':
     case 'samco':
     case 'sahi':
+    case 'angelone':
+    case 'motilal':
       return { ok: true, loginUrl: desc.portalUrl, redirectUri };
     default:
       return { ok: false, error: 'Unsupported broker.' };
@@ -704,9 +775,12 @@ export async function connectUserBroker(
   const mode: 'oauth' | 'manual' = input.mode === 'oauth' ? 'oauth' : 'manual';
   const creds = input.credentials || {};
   const clean = (k: string) => String(creds[k] || '').trim();
-  const redirectUri = (
-    input.redirectUri || `${workerOrigin.replace(/\/+$/, '')}/api/brokers/oauth-callback?broker=${brokerId}`
-  ).trim();
+  const defaultRedirect = `${workerOrigin.replace(/\/+$/, '')}/api/brokers/oauth-callback?broker=${brokerId}`;
+  const candidateRedirect = (input.redirectUri || '').trim();
+  if (candidateRedirect && !isAllowedBrokerRedirectUri(candidateRedirect, workerOrigin)) {
+    return { status: 400, body: { ok: false, error: 'Invalid redirectUri for broker OAuth exchange.' } };
+  }
+  const redirectUri = candidateRedirect || defaultRedirect;
 
   let accessToken = clean('accessToken') || clean('sessionToken');
   let clientLabel = clean('clientId') || clean('userId') || clean('clientCode') || clean('apiKey') || clean('appId');
@@ -908,9 +982,34 @@ export async function connectUserBroker(
       if (!apiKey || !accessToken) {
         return { status: 400, body: { ok: false, error: 'Groww API Key and Access Token are required.' } };
       }
-      clientLabel = clean('clientId') || apiKey;
-      verified = accessToken.length >= 16;
-      verifyMessage = `Groww Trade API connected & encrypted (${maskBrokerLabel(clientLabel)}).`;
+      const r = await fetchFn('https://api.groww.in/v1/user/detail', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+          'X-API-VERSION': '1.0',
+          'X-API-KEY': apiKey,
+        },
+      });
+      const j = (await r.json().catch(() => ({}))) as {
+        status?: string;
+        payload?: { ucc?: string; user_id?: string; name?: string };
+        ucc?: string;
+        message?: string;
+        error?: { message?: string };
+      };
+      if (!r.ok || j.status === 'FAILURE') {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: j.error?.message || j.message || `Groww Trade API verification failed (HTTP ${r.status}).`,
+          },
+        };
+      }
+      clientLabel = j.payload?.ucc || j.payload?.user_id || j.ucc || clean('clientId') || apiKey;
+      verified = true;
+      verifyMessage = `Groww Trade API live profile verified (${maskBrokerLabel(clientLabel)}).`;
     } else if (brokerId === 'fivepaisa') {
       const clientCode = clean('clientCode');
       const appKey = clean('appKey');
@@ -918,18 +1017,216 @@ export async function connectUserBroker(
       if ((!clientCode && !appKey) || !accessToken) {
         return { status: 400, body: { ok: false, error: '5paisa Client Code/App Key and Access Token (or RequestToken) are required.' } };
       }
+      const r = await fetchFn('https://Openapi.5paisa.com/VendorsAPI/Service1.svc/V4/Margin', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `bearer ${accessToken}`,
+        },
+        body: JSON.stringify({
+          head: { key: appKey || clientCode },
+          body: { ClientCode: clientCode || appKey },
+        }),
+      });
+      const j = (await r.json().catch(() => ({}))) as {
+        body?: { Status?: number; Message?: string };
+        Message?: string;
+      };
+      if (!r.ok || (typeof j.body?.Status === 'number' && j.body.Status !== 0)) {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: j.body?.Message || j.Message || `5paisa XStream session verification failed (HTTP ${r.status}).`,
+          },
+        };
+      }
       clientLabel = clientCode || appKey;
-      verified = accessToken.length >= 16;
-      verifyMessage = `5paisa XStream API connected & encrypted (${maskBrokerLabel(clientLabel)}).`;
+      verified = true;
+      verifyMessage = `5paisa XStream API live session verified (${maskBrokerLabel(clientLabel)}).`;
     } else if (brokerId === 'sahi') {
       const clientId = clean('clientId');
+      const apiKey = clean('apiKey');
       if (!accessToken && authCode) accessToken = authCode;
       if (!clientId || !accessToken) {
         return { status: 400, body: { ok: false, error: 'Sahi Client ID and Access Token are required.' } };
       }
+      const r = await fetchFn('https://api.sahi.com/v1/profile', {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          Authorization: `Bearer ${accessToken}`,
+          'X-Client-Id': clientId,
+          ...(apiKey ? { 'X-Api-Key': apiKey } : {}),
+        },
+      });
+      const j = (await r.json().catch(() => ({}))) as {
+        status?: string;
+        data?: { client_id?: string; user_id?: string };
+        message?: string;
+        error?: string;
+      };
+      if (!r.ok || j.status === 'error') {
+        return {
+          status: 400,
+          body: {
+            ok: false,
+            error: j.message || j.error || `Sahi Trading API verification failed (HTTP ${r.status}).`,
+          },
+        };
+      }
+      clientLabel = j.data?.client_id || j.data?.user_id || clientId;
+      verified = true;
+      verifyMessage = `Sahi Trading API live profile verified (${maskBrokerLabel(clientLabel)}).`;
+    } else if (brokerId === 'angelone') {
+      const clientCode = clean('clientId') || clean('userId');
+      const apiKey = clean('apiKey');
+      const mpinOrPass = clean('password');
+      const totp = clean('totp');
+      if (!clientCode || !apiKey) {
+        return { status: 400, body: { ok: false, error: 'Angel One Client Code and SmartAPI Key are required.' } };
+      }
+      clientLabel = clientCode;
+      const angelHeaders = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'X-UserType': 'USER',
+        'X-SourceID': 'WEB',
+        'X-ClientLocalIP': '127.0.0.1',
+        'X-ClientPublicIP': '127.0.0.1',
+        'X-MACAddress': '00:00:00:00:00:00',
+        'X-PrivateKey': apiKey,
+      };
+      if (mpinOrPass && totp) {
+        const r = await fetchFn(
+          'https://apiconnect.angelone.in/rest/auth/angelbroking/user/v1/loginByPassword',
+          {
+            method: 'POST',
+            headers: angelHeaders,
+            body: JSON.stringify({ clientcode: clientCode, password: mpinOrPass, totp }),
+          },
+        );
+        const j = (await r.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { jwtToken?: string };
+        };
+        if (!r.ok || j.status === false || !j.data?.jwtToken) {
+          return {
+            status: 400,
+            body: { ok: false, error: j.message || `Angel One SmartAPI login failed (HTTP ${r.status}).` },
+          };
+        }
+        accessToken = j.data.jwtToken.replace(/^Bearer\s+/i, '').trim();
+        verified = true;
+        verifyMessage = `Angel One SmartAPI live session verified (${maskBrokerLabel(clientCode)}).`;
+      } else if (accessToken) {
+        const cleanJwt = accessToken.replace(/^Bearer\s+/i, '').trim();
+        const r = await fetchFn(
+          'https://apiconnect.angelone.in/rest/secure/angelbroking/user/v1/getProfile',
+          {
+            method: 'GET',
+            headers: { ...angelHeaders, Authorization: `Bearer ${cleanJwt}` },
+          },
+        );
+        const j = (await r.json().catch(() => ({}))) as {
+          status?: boolean;
+          message?: string;
+          data?: { clientcode?: string };
+        };
+        if (!r.ok || j.status === false) {
+          return {
+            status: 400,
+            body: { ok: false, error: j.message || `Angel One JWT verification failed (HTTP ${r.status}).` },
+          };
+        }
+        accessToken = cleanJwt;
+        clientLabel = j.data?.clientcode || clientCode;
+        verified = true;
+        verifyMessage = `Angel One SmartAPI live profile verified (${maskBrokerLabel(clientLabel)}).`;
+      } else {
+        return {
+          status: 400,
+          body: { ok: false, error: 'Enter Angel One MPIN + 6-digit TOTP for Direct Login, or paste a SmartAPI JWT token.' },
+        };
+      }
+    } else if (brokerId === 'motilal') {
+      const clientId = clean('clientId') || clean('userId');
+      const apiKey = clean('apiKey');
+      const password = clean('password');
+      const totp = clean('totp');
+      if (!clientId || !apiKey) {
+        return { status: 400, body: { ok: false, error: 'Motilal Oswal Client ID and API Key are required.' } };
+      }
       clientLabel = clientId;
-      verified = accessToken.length >= 12;
-      verifyMessage = `Sahi Trading API connected & encrypted (${maskBrokerLabel(clientId)}).`;
+      const mofslHeaders = {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        UserAgent: 'MOSL/V.1.1.0',
+        ApiKey: apiKey,
+        ClientLocalIp: '127.0.0.1',
+        ClientPublicIp: '127.0.0.1',
+        MacAddress: '00:00:00:00:00:00',
+        SourceId: 'WEB',
+        vendorinfo: clientId,
+        osname: 'Windows',
+        osversion: '10',
+        devicemodel: 'Desktop',
+        manufacturer: 'Insiderview',
+        productname: 'Insiderview',
+        productversion: '1.0',
+        browsername: 'Chrome',
+        browserversion: '120',
+      };
+      if (password && totp) {
+        const r = await fetchFn('https://openapi.motilaloswal.com/rest/login/v3/authdirectapi', {
+          method: 'POST',
+          headers: mofslHeaders,
+          body: JSON.stringify({
+            userid: clientId,
+            password,
+            '2FA': totp,
+            totp,
+          }),
+        });
+        const j = (await r.json().catch(() => ({}))) as {
+          status?: string;
+          message?: string;
+          AuthToken?: string;
+          data?: { AuthToken?: string };
+        };
+        const minted = j.AuthToken || j.data?.AuthToken || '';
+        if (!r.ok || String(j.status || '').toUpperCase() === 'ERROR' || !minted) {
+          return {
+            status: 400,
+            body: { ok: false, error: j.message || `Motilal Oswal MOFSL login failed (HTTP ${r.status}).` },
+          };
+        }
+        accessToken = minted.trim();
+        verified = true;
+        verifyMessage = `Motilal Oswal Open API live session verified (${maskBrokerLabel(clientId)}).`;
+      } else if (accessToken) {
+        const r = await fetchFn('https://openapi.motilaloswal.com/rest/report/v1/getreportmarginSummary', {
+          method: 'POST',
+          headers: { ...mofslHeaders, Authorization: accessToken },
+          body: JSON.stringify({ clientcode: clientId }),
+        });
+        const j = (await r.json().catch(() => ({}))) as { status?: string; message?: string };
+        if (!r.ok || String(j.status || '').toUpperCase() === 'ERROR') {
+          return {
+            status: 400,
+            body: { ok: false, error: j.message || `Motilal Oswal AuthToken verification failed (HTTP ${r.status}).` },
+          };
+        }
+        verified = true;
+        verifyMessage = `Motilal Oswal Open API live profile verified (${maskBrokerLabel(clientId)}).`;
+      } else {
+        return {
+          status: 400,
+          body: { ok: false, error: 'Enter Motilal Oswal Password + 2FA/TOTP for Direct Login, or paste an AuthToken.' },
+        };
+      }
     }
   } catch (err) {
     return {
@@ -1046,11 +1343,75 @@ export async function disconnectUserBroker(
   return { status: 200, body: { ok: true, disconnected: brokerId, connections } };
 }
 
-interface StoredPersonalBrokerSession {
+export interface StoredPersonalBrokerSession {
   brokerId: IndianBrokerId;
   apiKey?: string;
   clientId?: string;
   accessToken: string;
+}
+
+const DHAN_SECURITY_MAP: Readonly<Record<string, { segment: 'IDX_I' | 'NSE_EQ' | 'BSE_EQ'; securityId: number }>> = {
+  NIFTY: { segment: 'IDX_I', securityId: 13 },
+  NIFTY50: { segment: 'IDX_I', securityId: 13 },
+  'NIFTY 50': { segment: 'IDX_I', securityId: 13 },
+  BANKNIFTY: { segment: 'IDX_I', securityId: 25 },
+  NIFTYBANK: { segment: 'IDX_I', securityId: 25 },
+  'NIFTY BANK': { segment: 'IDX_I', securityId: 25 },
+  FINNIFTY: { segment: 'IDX_I', securityId: 27 },
+  MIDCPNIFTY: { segment: 'IDX_I', securityId: 442 },
+  INDIAVIX: { segment: 'IDX_I', securityId: 21 },
+  SENSEX: { segment: 'IDX_I', securityId: 51 },
+  RELIANCE: { segment: 'NSE_EQ', securityId: 2885 },
+  TCS: { segment: 'NSE_EQ', securityId: 11536 },
+  INFY: { segment: 'NSE_EQ', securityId: 1594 },
+  HDFCBANK: { segment: 'NSE_EQ', securityId: 1333 },
+  ICICIBANK: { segment: 'NSE_EQ', securityId: 4963 },
+  SBIN: { segment: 'NSE_EQ', securityId: 3045 },
+  ITC: { segment: 'NSE_EQ', securityId: 1660 },
+  LT: { segment: 'NSE_EQ', securityId: 11483 },
+  AXISBANK: { segment: 'NSE_EQ', securityId: 5900 },
+  KOTAKBANK: { segment: 'NSE_EQ', securityId: 1922 },
+  BHARTIARTL: { segment: 'NSE_EQ', securityId: 10604 },
+  TATAMOTORS: { segment: 'NSE_EQ', securityId: 3456 },
+  TATASTEEL: { segment: 'NSE_EQ', securityId: 3499 },
+  BAJFINANCE: { segment: 'NSE_EQ', securityId: 317 },
+  MARUTI: { segment: 'NSE_EQ', securityId: 10999 },
+  SUNPHARMA: { segment: 'NSE_EQ', securityId: 3351 },
+  WIPRO: { segment: 'NSE_EQ', securityId: 3787 },
+  HCLTECH: { segment: 'NSE_EQ', securityId: 7229 },
+  ADANIENT: { segment: 'NSE_EQ', securityId: 25 },
+};
+
+export function normalizeIndianRootSymbol(rawSymbol: string): string {
+  return String(rawSymbol || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^(?:FYERS|NSE|BSE|MCX|NFO):(?:INDEX|STOCK|EQUITY|SPOT|FUTURES|OPTIONS):/i, '')
+    .replace(/^(?:FYERS|NSE|BSE|MCX|NFO):/i, '')
+    .replace(/-EQ$/i, '')
+    .replace(/-INDEX$/i, '')
+    .trim();
+}
+
+export function resolveDhanSecuritySpec(
+  rawSymbol: string,
+  explicitSecurityId?: string | number,
+): { segment: 'IDX_I' | 'NSE_EQ' | 'BSE_EQ' | 'NSE_FNO'; securityId: number } | null {
+  if (explicitSecurityId !== undefined && explicitSecurityId !== null && String(explicitSecurityId).trim()) {
+    const parsed = Number(explicitSecurityId);
+    if (Number.isInteger(parsed) && parsed > 0) {
+      const upper = String(rawSymbol || '').toUpperCase();
+      const seg = upper.includes(':BSE:')
+        ? 'BSE_EQ'
+        : upper.includes(':NFO:') || /(FUT|CE|PE)$/.test(upper)
+          ? 'NSE_FNO'
+          : 'NSE_EQ';
+      return { segment: seg, securityId: parsed };
+    }
+  }
+  const clean = normalizeIndianRootSymbol(rawSymbol);
+  const mapped = DHAN_SECURITY_MAP[clean];
+  return mapped ? { ...mapped } : null;
 }
 
 const KITE_SYMBOL_MAP: Readonly<Record<string, string>> = {
@@ -1090,17 +1451,60 @@ function resolveZerodhaKiteQuoteSymbol(rawSymbol: string): string {
   return `NSE:${clean || 'NIFTY 50'}`;
 }
 
-function resolveUpstoxInstrumentKey(rawSymbol: string): string {
-  const clean = String(rawSymbol || '')
-    .trim()
-    .toUpperCase()
-    .replace(/^(?:FYERS|NSE|BSE):(?:INDEX|STOCK|EQUITY|SPOT|FUTURES|OPTIONS):/i, '')
-    .replace(/^(?:FYERS|NSE):/i, '')
-    .replace(/-EQ$/i, '')
-    .replace(/-INDEX$/i, '')
-    .trim();
+export function resolveUpstoxInstrumentKey(rawSymbol: string): string {
+  const clean = normalizeIndianRootSymbol(rawSymbol);
   if (UPSTOX_INDEX_MAP[clean]) return UPSTOX_INDEX_MAP[clean];
   return `NSE_EQ|${clean}`;
+}
+
+export async function getConnectedBrokerSessionById(
+  env: WorkerEnv,
+  userId: string,
+  brokerId: IndianBrokerId,
+): Promise<StoredPersonalBrokerSession | null> {
+  if (!userId || !env.DB || !isValidIndianBrokerId(brokerId)) return null;
+  await ensureUserBrokersSchema(env.DB);
+  const row = await env.DB.prepare(
+    `SELECT broker_id, encrypted_payload
+     FROM user_broker_connections
+     WHERE user_id = ? AND broker_id = ? AND status = 'connected'
+     LIMIT 1`,
+  )
+    .bind(userId, brokerId)
+    .first<{ broker_id: string; encrypted_payload: string }>();
+  if (!row || !isValidIndianBrokerId(row.broker_id)) return null;
+  const { data: creds, needsReEncrypt } = await decryptBrokerCredentialsDetailed(
+    env,
+    userId,
+    row.encrypted_payload,
+    row.broker_id,
+  );
+  if (!creds) return null;
+  if (typeof creds.brokerId === 'string' && creds.brokerId.trim() && creds.brokerId.trim() !== row.broker_id) {
+    return null;
+  }
+  if (needsReEncrypt) {
+    try {
+      const upgraded = await encryptBrokerCredentials(env, userId, { ...creds, brokerId: row.broker_id }, row.broker_id);
+      await env.DB.prepare(
+        `UPDATE user_broker_connections
+         SET encrypted_payload = ?, updated_at_ms = ?
+         WHERE user_id = ? AND broker_id = ? AND encrypted_payload = ?`,
+      )
+        .bind(upgraded, Date.now(), userId, row.broker_id, row.encrypted_payload)
+        .run();
+    } catch {
+      // Best-effort lazy migration
+    }
+  }
+  const accessToken = typeof creds?.accessToken === 'string' ? creds.accessToken.trim() : '';
+  if (!accessToken) return null;
+  return {
+    brokerId: row.broker_id,
+    apiKey: typeof creds?.apiKey === 'string' ? creds.apiKey.trim() : undefined,
+    clientId: typeof creds?.clientId === 'string' ? creds.clientId.trim() : undefined,
+    accessToken,
+  };
 }
 
 async function getPrimaryConnectedBrokerSession(
@@ -1112,7 +1516,7 @@ async function getPrimaryConnectedBrokerSession(
   const row = await env.DB.prepare(
     `SELECT broker_id, encrypted_payload
      FROM user_broker_connections
-     WHERE user_id = ? AND status = 'connected' AND broker_id != 'coindcx_live'
+     WHERE user_id = ? AND status = 'connected' AND broker_id NOT IN ('coindcx_live', 'delta_live')
      ORDER BY is_primary DESC, updated_at_ms DESC
      LIMIT 1`,
   )
@@ -1285,6 +1689,332 @@ export async function fetchPersonalBrokerNseQuote(
         source: 'personal_broker:upstox',
       };
     }
+
+    if (session.brokerId === 'dhan' && session.clientId) {
+      const spec = resolveDhanSecuritySpec(rawSymbol);
+      if (!spec) return null;
+      const r = await fetchFn('https://api.dhan.co/v2/marketfeed/quote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'access-token': session.accessToken,
+          'client-id': session.clientId,
+        },
+        body: JSON.stringify({ [spec.segment]: [spec.securityId] }),
+        signal: ac?.signal,
+      });
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        status?: string;
+        data?: Record<string, Record<string, {
+          last_price?: number;
+          ohlc?: { close?: number };
+          depth?: { buy?: Array<{ price?: number }>; sell?: Array<{ price?: number }> };
+        }>>;
+      };
+      const segMap = json?.data?.[spec.segment];
+      const item = segMap?.[String(spec.securityId)] ?? (segMap ? Object.values(segMap)[0] : null);
+      const lp = Number(item?.last_price);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(item?.ohlc?.close);
+      const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+      const bid = Number(item?.depth?.buy?.[0]?.price);
+      const ask = Number(item?.depth?.sell?.[0]?.price);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:dhan',
+      };
+    }
+
+    if (session.brokerId === 'samco') {
+      const cleanSym = normalizeIndianRootSymbol(rawSymbol);
+      const r = await fetchFn(
+        `https://api.stocknote.com/quote/getQuote?symbolName=${encodeURIComponent(cleanSym)}&exchange=NSE`,
+        {
+          headers: { Accept: 'application/json', 'x-session-token': session.accessToken },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        status?: string;
+        lastTradedPrice?: string | number;
+        previousClose?: string | number;
+        changePercentage?: string | number;
+        bestBids?: Array<{ price?: string | number }>;
+        bestAsks?: Array<{ price?: string | number }>;
+      };
+      const lp = Number(json?.lastTradedPrice);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(json?.previousClose);
+      const rawPct = Number(json?.changePercentage);
+      const pct = Number.isFinite(rawPct)
+        ? Number(rawPct.toFixed(2))
+        : Number.isFinite(prevClose) && prevClose > 0
+          ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2))
+          : null;
+      const bid = Number(json?.bestBids?.[0]?.price);
+      const ask = Number(json?.bestAsks?.[0]?.price);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:samco',
+      };
+    }
+
+    if (session.brokerId === 'groww') {
+      const cleanSym = normalizeIndianRootSymbol(rawSymbol);
+      const r = await fetchFn(
+        `https://api.groww.in/v1/live-data/quote?exchange=NSE&segment=CASH&trading_symbol=${encodeURIComponent(cleanSym)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${session.accessToken}`,
+            'X-API-VERSION': '1.0',
+            ...(session.apiKey ? { 'X-API-KEY': session.apiKey } : {}),
+          },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        payload?: {
+          last_price?: number;
+          day_change_perc?: number;
+          ohlc?: { close?: number };
+          depth?: { buy?: Array<{ price?: number }>; sell?: Array<{ price?: number }> };
+        };
+        last_price?: number;
+      };
+      const p = json?.payload ?? json;
+      const lp = Number(p?.last_price);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(json?.payload?.ohlc?.close);
+      const rawPct = Number(json?.payload?.day_change_perc);
+      const pct = Number.isFinite(rawPct)
+        ? Number(rawPct.toFixed(2))
+        : Number.isFinite(prevClose) && prevClose > 0
+          ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2))
+          : null;
+      const bid = Number(json?.payload?.depth?.buy?.[0]?.price);
+      const ask = Number(json?.payload?.depth?.sell?.[0]?.price);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:groww',
+      };
+    }
+
+    if (session.brokerId === 'fivepaisa') {
+      const cleanSym = normalizeIndianRootSymbol(rawSymbol);
+      const r = await fetchFn('https://Openapi.5paisa.com/VendorsAPI/Service1.svc/V1/MarketFeed', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `bearer ${session.accessToken}`,
+        },
+        body: JSON.stringify({
+          head: { key: session.apiKey || session.clientId || '' },
+          body: {
+            Count: 1,
+            MarketFeedData: [{ Exch: 'N', ExchType: 'C', Symbol: cleanSym }],
+            ClientLoginType: 0,
+            RefreshRate: 'H',
+          },
+        }),
+        signal: ac?.signal,
+      });
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        body?: { Data?: Array<{ LastRate?: number; PClose?: number; ChgPcnt?: number }> };
+      };
+      const row = json?.body?.Data?.[0];
+      const lp = Number(row?.LastRate);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(row?.PClose);
+      const rawPct = Number(row?.ChgPcnt);
+      const pct = Number.isFinite(rawPct)
+        ? Number(rawPct.toFixed(2))
+        : Number.isFinite(prevClose) && prevClose > 0
+          ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2))
+          : null;
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: null,
+        ask: null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:fivepaisa',
+      };
+    }
+
+    if (session.brokerId === 'sahi') {
+      const cleanSym = normalizeIndianRootSymbol(rawSymbol);
+      const r = await fetchFn(
+        `https://api.sahi.com/v1/market/quote?exchange=NSE&symbol=${encodeURIComponent(cleanSym)}`,
+        {
+          headers: {
+            Accept: 'application/json',
+            Authorization: `Bearer ${session.accessToken}`,
+            ...(session.clientId ? { 'X-Client-Id': session.clientId } : {}),
+            ...(session.apiKey ? { 'X-Api-Key': session.apiKey } : {}),
+          },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        data?: { ltp?: number; last_price?: number; prev_close?: number; bid?: number; ask?: number };
+        ltp?: number;
+      };
+      const d = json?.data ?? json;
+      const lp = Number(d?.ltp ?? json?.data?.last_price);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(json?.data?.prev_close);
+      const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+      const bid = Number(json?.data?.bid);
+      const ask = Number(json?.data?.ask);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:sahi',
+      };
+    }
+
+    if (session.brokerId === 'angelone' && session.apiKey) {
+      const spec = resolveDhanSecuritySpec(rawSymbol);
+      const token = spec ? String(spec.securityId) : null;
+      if (!token) return null;
+      const exch = spec?.segment === 'BSE_EQ' ? 'BSE' : 'NSE';
+      const r = await fetchFn('https://apiconnect.angelone.in/rest/secure/angelbroking/market/v1/quote/', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: `Bearer ${session.accessToken}`,
+          'X-UserType': 'USER',
+          'X-SourceID': 'WEB',
+          'X-ClientLocalIP': '127.0.0.1',
+          'X-ClientPublicIP': '127.0.0.1',
+          'X-MACAddress': '00:00:00:00:00:00',
+          'X-PrivateKey': session.apiKey,
+        },
+        body: JSON.stringify({ mode: 'FULL', exchangeTokens: { [exch]: [token] } }),
+        signal: ac?.signal,
+      });
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        status?: boolean;
+        data?: {
+          fetched?: Array<{
+            ltp?: number;
+            close?: number;
+            percentChange?: number;
+            depth?: { buy?: Array<{ price?: number }>; sell?: Array<{ price?: number }> };
+          }>;
+        };
+      };
+      const row = json?.data?.fetched?.[0];
+      const lp = Number(row?.ltp);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(row?.close);
+      const rawPct = Number(row?.percentChange);
+      const pct = Number.isFinite(rawPct)
+        ? Number(rawPct.toFixed(2))
+        : Number.isFinite(prevClose) && prevClose > 0
+          ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2))
+          : null;
+      const bid = Number(row?.depth?.buy?.[0]?.price);
+      const ask = Number(row?.depth?.sell?.[0]?.price);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:angelone',
+      };
+    }
+
+    if (session.brokerId === 'motilal' && session.apiKey) {
+      const spec = resolveDhanSecuritySpec(rawSymbol);
+      if (!spec) return null;
+      const r = await fetchFn('https://openapi.motilaloswal.com/rest/marketdata/v1/getltpdata', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          Authorization: session.accessToken,
+          ApiKey: session.apiKey,
+          UserAgent: 'MOSL/V.1.1.0',
+          SourceId: 'WEB',
+          ClientLocalIp: '127.0.0.1',
+          ClientPublicIp: '127.0.0.1',
+          MacAddress: '00:00:00:00:00:00',
+          vendorinfo: session.clientId || '',
+        },
+        body: JSON.stringify({
+          exchange: spec.segment === 'BSE_EQ' ? 'BSE' : 'NSE',
+          scripcode: spec.securityId,
+        }),
+        signal: ac?.signal,
+      });
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        status?: string;
+        data?: { ltp?: number; close?: number; bidprice?: number; askprice?: number };
+      };
+      const lp = Number(json?.data?.ltp);
+      if (!Number.isFinite(lp) || lp <= 0) return null;
+      const prevClose = Number(json?.data?.close);
+      const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+      const bid = Number(json?.data?.bidprice);
+      const ask = Number(json?.data?.askprice);
+      return {
+        ok: true,
+        provider: 'FYERS',
+        symbol: rawSymbol.trim().toUpperCase(),
+        price: Number(lp.toFixed(2)),
+        bid: Number.isFinite(bid) && bid > 0 ? Number(bid.toFixed(2)) : null,
+        ask: Number.isFinite(ask) && ask > 0 ? Number(ask.toFixed(2)) : null,
+        changePercent: pct,
+        updatedAtMs: Date.now(),
+        source: 'personal_broker:motilal',
+      };
+    }
   } catch {
     return null;
   } finally {
@@ -1382,10 +2112,279 @@ export async function fetchPersonalBrokerNseBulkQuotes(
       }
       return Object.keys(tickers).length > 0 ? { tickers, source: 'personal_broker:zerodha' } : null;
     }
+
+    if (session.brokerId === 'upstox') {
+      const mapByKey = new Map<string, string>();
+      const keys: string[] = [];
+      for (const it of items.slice(0, 50)) {
+        const k = resolveUpstoxInstrumentKey(it.symbol);
+        if (!mapByKey.has(k)) {
+          mapByKey.set(k, it.id);
+          keys.push(k);
+        }
+      }
+      const r = await fetchFn(
+        `https://api.upstox.com/v2/market-quote/quotes?instrument_key=${encodeURIComponent(keys.join(','))}`,
+        {
+          headers: { Accept: 'application/json', Authorization: `Bearer ${session.accessToken}` },
+          signal: ac?.signal,
+        },
+      );
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        data?: Record<string, { instrument_token?: string; last_price?: number; ohlc?: { close?: number } }>;
+      };
+      if (json?.data && typeof json.data === 'object') {
+        for (const [k, item] of Object.entries(json.data)) {
+          const id = mapByKey.get(k) ?? (item?.instrument_token ? mapByKey.get(item.instrument_token) : undefined);
+          const lp = Number(item?.last_price);
+          if (!id || !Number.isFinite(lp) || lp <= 0) continue;
+          const prevClose = Number(item?.ohlc?.close);
+          const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+          tickers[id] = [Number(lp.toFixed(2)), pct];
+        }
+      }
+      return Object.keys(tickers).length > 0 ? { tickers, source: 'personal_broker:upstox' } : null;
+    }
+
+    if (session.brokerId === 'dhan' && session.clientId) {
+      const bySeg: Record<string, number[]> = {};
+      const mapBySegId = new Map<string, string>();
+      for (const it of items.slice(0, 50)) {
+        const spec = resolveDhanSecuritySpec(it.symbol);
+        if (!spec) continue;
+        const composite = `${spec.segment}:${spec.securityId}`;
+        if (!mapBySegId.has(composite)) {
+          mapBySegId.set(composite, it.id);
+          if (!bySeg[spec.segment]) bySeg[spec.segment] = [];
+          bySeg[spec.segment].push(spec.securityId);
+        }
+      }
+      if (Object.keys(bySeg).length === 0) return null;
+      const r = await fetchFn('https://api.dhan.co/v2/marketfeed/quote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+          'access-token': session.accessToken,
+          'client-id': session.clientId,
+        },
+        body: JSON.stringify(bySeg),
+        signal: ac?.signal,
+      });
+      if (!r.ok) return null;
+      const json = (await r.json()) as {
+        data?: Record<string, Record<string, { last_price?: number; ohlc?: { close?: number } }>>;
+      };
+      if (json?.data && typeof json.data === 'object') {
+        for (const [seg, entries] of Object.entries(json.data)) {
+          if (!entries || typeof entries !== 'object') continue;
+          for (const [secId, item] of Object.entries(entries)) {
+            const id = mapBySegId.get(`${seg}:${secId}`);
+            const lp = Number(item?.last_price);
+            if (!id || !Number.isFinite(lp) || lp <= 0) continue;
+            const prevClose = Number(item?.ohlc?.close);
+            const pct = Number.isFinite(prevClose) && prevClose > 0 ? Number((((lp - prevClose) / prevClose) * 100).toFixed(2)) : null;
+            tickers[id] = [Number(lp.toFixed(2)), pct];
+          }
+        }
+      }
+      return Object.keys(tickers).length > 0 ? { tickers, source: 'personal_broker:dhan' } : null;
+    }
   } catch {
     return null;
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
   return null;
+}
+
+// ── Community Broker Integration Requests & Priority Voting (D1 Persistent) ──
+
+export interface BrokerIntegrationRequestItem {
+  brokerKey: string;
+  brokerName: string;
+  voteCount: number;
+  lastPlatform: string;
+  updatedAtMs: number;
+}
+
+const brokerRequestsSchemaEnsured = new WeakSet<object>();
+
+export async function ensureBrokerRequestsSchema(db: D1DatabaseLike): Promise<void> {
+  if (brokerRequestsSchemaEnsured.has(db as unknown as object)) return;
+  await db.batch([
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS broker_integration_requests (
+        broker_key TEXT PRIMARY KEY,
+        broker_name TEXT NOT NULL,
+        vote_count INTEGER NOT NULL DEFAULT 1,
+        last_platform TEXT NOT NULL DEFAULT 'web',
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      )`,
+    ),
+    db.prepare(
+      `CREATE TABLE IF NOT EXISTS broker_request_votes (
+        voter_key TEXT NOT NULL,
+        broker_key TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (voter_key, broker_key)
+      )`,
+    ),
+  ]);
+  brokerRequestsSchemaEnsured.add(db as unknown as object);
+}
+
+export function normalizeBrokerRequestInput(rawName: string): {
+  ok: true;
+  brokerKey: string;
+  brokerName: string;
+} | {
+  ok: false;
+  error: string;
+} {
+  const cleaned = String(rawName || '')
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length < 2) {
+    return { ok: false, error: 'Broker name must be at least 2 characters.' };
+  }
+  if (cleaned.length > 60) {
+    return { ok: false, error: 'Broker name must be 60 characters or fewer.' };
+  }
+  const brokerKey = cleaned
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  if (brokerKey.length < 2) {
+    return { ok: false, error: 'Enter a valid broker or exchange name.' };
+  }
+  return { ok: true, brokerKey, brokerName: cleaned };
+}
+
+export async function submitBrokerIntegrationRequest(
+  env: WorkerEnv,
+  voterKey: string,
+  rawBrokerName: string,
+  rawPlatform?: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const normalized = normalizeBrokerRequestInput(rawBrokerName);
+  if (!normalized.ok) {
+    return { status: 400, body: { ok: false, error: normalized.error } };
+  }
+  if (!env.DB) {
+    return { status: 503, body: { ok: false, error: 'Database unavailable.' } };
+  }
+
+  const platformClean = String(rawPlatform || 'web').trim().toLowerCase();
+  const platform =
+    platformClean === 'desktop' || platformClean === 'mobile' || platformClean === 'web'
+      ? platformClean
+      : 'web';
+  const safeVoter = String(voterKey || 'anon').trim().slice(0, 128) || 'anon';
+  const nowMs = Date.now();
+
+  await ensureBrokerRequestsSchema(env.DB);
+
+  const existingVote = await env.DB.prepare(
+    'SELECT broker_key FROM broker_request_votes WHERE voter_key = ? AND broker_key = ? LIMIT 1',
+  )
+    .bind(safeVoter, normalized.brokerKey)
+    .first<{ broker_key: string }>();
+
+  let alreadyVoted = Boolean(existingVote);
+
+  if (!alreadyVoted) {
+    await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO broker_request_votes (voter_key, broker_key, created_at_ms)
+         VALUES (?, ?, ?)`,
+      ).bind(safeVoter, normalized.brokerKey, nowMs),
+      env.DB.prepare(
+        `INSERT INTO broker_integration_requests
+           (broker_key, broker_name, vote_count, last_platform, created_at_ms, updated_at_ms)
+         VALUES (?, ?, 1, ?, ?, ?)
+         ON CONFLICT(broker_key) DO UPDATE SET
+           vote_count = broker_integration_requests.vote_count + 1,
+           last_platform = excluded.last_platform,
+           updated_at_ms = excluded.updated_at_ms`,
+      ).bind(normalized.brokerKey, normalized.brokerName, platform, nowMs, nowMs),
+    ]);
+  }
+
+  const row = await env.DB.prepare(
+    `SELECT broker_key, broker_name, vote_count, last_platform, updated_at_ms
+     FROM broker_integration_requests
+     WHERE broker_key = ?
+     LIMIT 1`,
+  )
+    .bind(normalized.brokerKey)
+    .first<{
+      broker_key: string;
+      broker_name: string;
+      vote_count: number;
+      last_platform: string;
+      updated_at_ms: number;
+    }>();
+
+  const item: BrokerIntegrationRequestItem = row
+    ? {
+        brokerKey: row.broker_key,
+        brokerName: row.broker_name,
+        voteCount: Number(row.vote_count) || 1,
+        lastPlatform: row.last_platform || platform,
+        updatedAtMs: Number(row.updated_at_ms) || nowMs,
+      }
+    : {
+        brokerKey: normalized.brokerKey,
+        brokerName: normalized.brokerName,
+        voteCount: 1,
+        lastPlatform: platform,
+        updatedAtMs: nowMs,
+      };
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      alreadyVoted,
+      request: item,
+      message: alreadyVoted
+        ? `Your vote for ${item.brokerName} is already counted (${item.voteCount} total).`
+        : `Recorded priority request for ${item.brokerName} (${item.voteCount} ${item.voteCount === 1 ? 'vote' : 'votes'}).`,
+    },
+  };
+}
+
+export async function listTopBrokerRequests(
+  env: WorkerEnv,
+  limit = 25,
+): Promise<BrokerIntegrationRequestItem[]> {
+  if (!env.DB) return [];
+  const safeLimit = Math.min(100, Math.max(1, Math.floor(Number(limit) || 25)));
+  await ensureBrokerRequestsSchema(env.DB);
+  const { results } = await env.DB.prepare(
+    `SELECT broker_key, broker_name, vote_count, last_platform, updated_at_ms
+     FROM broker_integration_requests
+     ORDER BY vote_count DESC, updated_at_ms DESC
+     LIMIT ?`,
+  )
+    .bind(safeLimit)
+    .all<{
+      broker_key: string;
+      broker_name: string;
+      vote_count: number;
+      last_platform: string;
+      updated_at_ms: number;
+    }>();
+
+  return (results || []).map((r) => ({
+    brokerKey: r.broker_key,
+    brokerName: r.broker_name,
+    voteCount: Number(r.vote_count) || 1,
+    lastPlatform: r.last_platform || 'web',
+    updatedAtMs: Number(r.updated_at_ms) || 0,
+  }));
 }

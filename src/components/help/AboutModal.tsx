@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { APP_VERSION } from '../../utils/appVersion';
 import type { AppAboutInfo } from '../../types/market';
 
 function formatRelativeDays(isoDate: string): string {
@@ -28,7 +29,7 @@ function buildBrowserFallbackAboutInfo(appVersion: string): AppAboutInfo {
 
   return {
     appName: 'Insiderview Desktop',
-    version: appVersion || '0.2.0-beta.4',
+    version: appVersion || APP_VERSION,
     setupType: electronMatch ? 'user setup' : 'web workspace',
     commit: 'local-workspace',
     date: new Date().toISOString(),
@@ -36,7 +37,7 @@ function buildBrowserFallbackAboutInfo(appVersion: string): AppAboutInfo {
     chromium: chromeMatch?.[1] || '134.0.0.0',
     node: '22.13.0',
     v8: '13.4.0-electron.0',
-    chartEngine: appVersion || '0.2.0-beta.4',
+    chartEngine: appVersion || APP_VERSION,
     duckdb: '2.0.1-r.1',
     os: platform,
   };
@@ -68,7 +69,7 @@ export const AboutModal: React.FC = () => {
   const isOpen = useAppStore((s) => s.isAboutModalOpen);
   const setIsOpen = useAppStore((s) => s.setAboutModalOpen);
   const appTheme = useAppStore((s) => s.appTheme);
-  const updaterVersion = useAppStore((s) => s.updaterState?.currentVersion || '0.2.0-beta.4');
+  const updaterVersion = useAppStore((s) => s.updaterState?.currentVersion || APP_VERSION);
 
   const [aboutInfo, setAboutInfo] = useState<AppAboutInfo>(() =>
     buildBrowserFallbackAboutInfo(updaterVersion),

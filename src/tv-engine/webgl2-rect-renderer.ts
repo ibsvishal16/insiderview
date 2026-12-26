@@ -162,9 +162,11 @@ export class WebGL2RectBatchRenderer {
 
   private readonly onContextLost: (e: Event) => void;
   private readonly onContextRestored: () => void;
+  private readonly onRestoredCallback: (() => void) | null;
 
-  constructor(canvas?: HTMLCanvasElement) {
+  constructor(canvas?: HTMLCanvasElement, onRestored?: () => void) {
     this.canvas = canvas ?? document.createElement('canvas');
+    this.onRestoredCallback = onRestored ?? null;
     this.capacityRects = INITIAL_CAPACITY;
     this.instanceData = new Float32Array(this.capacityRects * FLOATS_PER_RECT);
 
@@ -180,7 +182,13 @@ export class WebGL2RectBatchRenderer {
       if (this.disposed) return;
       this.contextLost = false;
       this.rectCount = 0;
-      this.initPipeline();
+      if (this.initPipeline()) {
+        try {
+          this.onRestoredCallback?.();
+        } catch {
+          // Non-fatal repaint hook error
+        }
+      }
     };
 
     this.canvas.addEventListener('webglcontextlost', this.onContextLost, false);
@@ -277,6 +285,9 @@ export class WebGL2RectBatchRenderer {
     const quadVbo = gl.createBuffer();
     const instanceVbo = gl.createBuffer();
     if (!vao || !quadVbo || !instanceVbo) {
+      if (vao) gl.deleteVertexArray(vao);
+      if (quadVbo) gl.deleteBuffer(quadVbo);
+      if (instanceVbo) gl.deleteBuffer(instanceVbo);
       gl.deleteProgram(prog);
       return false;
     }
@@ -317,7 +328,17 @@ export class WebGL2RectBatchRenderer {
   }
 
   public isAvailable(): boolean {
-    return Boolean(!this.disposed && !this.contextLost && this.gl && this.program && this.vao);
+    if (this.disposed || this.contextLost || !this.gl || !this.program || !this.vao) {
+      return false;
+    }
+    try {
+      if (typeof this.gl.isContextLost === 'function' && this.gl.isContextLost()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+    return true;
   }
 
   public resize(devWidth: number, devHeight: number): void {

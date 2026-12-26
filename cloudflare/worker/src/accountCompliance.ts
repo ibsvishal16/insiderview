@@ -78,9 +78,14 @@ export async function permanentlyDeleteUserAccount(
   await tryDelete('ai_credit_ledger', 'DELETE FROM ai_credit_ledger WHERE user_id = ?', true, cleanUserId);
   await tryDelete('revoked_jwt_ids', 'DELETE FROM revoked_jwt_ids WHERE user_id = ?', false, cleanUserId);
   await tryDelete('security_integrity_nonces', 'DELETE FROM security_integrity_nonces WHERE user_id = ?', false, cleanUserId);
+  await tryDelete('oauth_pending_sessions', 'DELETE FROM oauth_pending_sessions WHERE user_id = ?', false, cleanUserId);
+  await tryDelete('oauth_session_refresh_tokens', 'DELETE FROM oauth_session_refresh_tokens WHERE user_id = ?', false, cleanUserId);
+  await tryDelete('broker_request_votes', 'DELETE FROM broker_request_votes WHERE voter_key = ?', false, `user:${cleanUserId}`);
+  await tryDelete('security_rate_limits', 'DELETE FROM security_rate_limits WHERE bucket_key LIKE ?', false, `%${cleanUserId}%`);
   if (resolvedEmail) {
     await deleteOtpCache(resolvedEmail);
     await tryDelete('email_otps', 'DELETE FROM email_otps WHERE email = ?', false, resolvedEmail);
+    await tryDelete('security_rate_limits_email', 'DELETE FROM security_rate_limits WHERE bucket_key LIKE ?', false, `%${resolvedEmail}%`);
   }
 
   if (criticalFailures.length > 0) {
@@ -181,6 +186,120 @@ export async function deleteAccountByEmailAndPassword(
   return { status: res.ok ? 200 : 500, body: res };
 }
 
+/**
+ * GDPR Art. 20 / India DPDP Data Portability Export (`GET /api/auth/account/export`).
+ * Exports user profile, synced entities, masked broker connection metadata, and risk caps.
+ * Strictly omits password hashes, refresh token hashes, and encrypted broker secret payloads.
+ */
+export async function exportUserAccountData(
+  env: WorkerEnv,
+  userId: string,
+): Promise<{ status: number; body: Record<string, unknown> }> {
+  const cleanUserId = String(userId || '').trim();
+  if (!cleanUserId) {
+    return { status: 400, body: { ok: false, error: 'Valid userId is required.' } };
+  }
+
+  let profile: { id: string; email: string; display_name?: string; created_at_ms?: number } | null = null;
+  try {
+    profile = await env.DB.prepare('SELECT id, email, display_name, created_at_ms FROM users WHERE id = ? LIMIT 1')
+      .bind(cleanUserId)
+      .first<{ id: string; email: string; display_name?: string; created_at_ms?: number }>();
+  } catch {
+    profile = null;
+  }
+
+  const safeAll = async <T>(sql: string, ...binds: unknown[]): Promise<T[]> => {
+    try {
+      const res = await env.DB.prepare(sql).bind(...binds).all<T>();
+      return Array.isArray(res.results) ? res.results : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const syncEntities = await safeAll<{
+    entity_type: string;
+    entity_key: string;
+    payload_json: string;
+    deleted: number;
+    updated_at_ms: number;
+  }>(
+    'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms FROM sync_entities WHERE user_id = ? ORDER BY updated_at_ms DESC LIMIT 2000',
+    cleanUserId,
+  );
+
+  const brokerConnections = await safeAll<{
+    broker_id: string;
+    status: string;
+    verified: number;
+    is_primary: number;
+    connect_mode: string;
+    client_label: string;
+    connected_at_ms: number;
+    updated_at_ms: number;
+  }>(
+    'SELECT broker_id, status, verified, is_primary, connect_mode, client_label, connected_at_ms, updated_at_ms FROM user_broker_connections WHERE user_id = ?',
+    cleanUserId,
+  );
+
+  const pushDevices = await safeAll<{ platform: string; updated_at_ms: number }>(
+    'SELECT platform, updated_at_ms FROM push_device_tokens WHERE user_id = ?',
+    cleanUserId,
+  );
+
+  const auditEvents = await safeAll<{
+    event_type: string;
+    severity: string;
+    summary: string;
+    created_at_ms: number;
+  }>(
+    'SELECT event_type, severity, summary, created_at_ms FROM security_audit_logs WHERE user_id = ? ORDER BY created_at_ms DESC LIMIT 200',
+    cleanUserId,
+  );
+
+  return {
+    status: 200,
+    body: {
+      ok: true,
+      exportedAtIso: new Date().toISOString(),
+      account: profile
+        ? {
+            id: profile.id,
+            email: profile.email,
+            displayName: profile.display_name || null,
+            createdAtMs: Number(profile.created_at_ms) || null,
+          }
+        : { id: cleanUserId },
+      syncEntities: syncEntities.map((r) => ({
+        entityType: r.entity_type,
+        entityKey: r.entity_key,
+        deleted: Boolean(r.deleted),
+        updatedAtMs: Number(r.updated_at_ms) || 0,
+        payload: (() => {
+          try {
+            return JSON.parse(r.payload_json);
+          } catch {
+            return {};
+          }
+        })(),
+      })),
+      brokerConnections: brokerConnections.map((b) => ({
+        brokerId: b.broker_id,
+        status: b.status,
+        verified: Boolean(b.verified),
+        isPrimary: Boolean(b.is_primary),
+        connectMode: b.connect_mode,
+        clientLabel: b.client_label,
+        connectedAtMs: Number(b.connected_at_ms) || null,
+        updatedAtMs: Number(b.updated_at_ms) || null,
+      })),
+      pushDevicesCount: pushDevices.length,
+      recentSecurityAuditEvents: auditEvents,
+    },
+  };
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -241,37 +360,38 @@ export function renderPrivacyPolicyHtml(workerOrigin: string): string {
     </div>
     <h2>1. Data We Collect</h2>
     <ul>
-      <li><strong>Account Information:</strong> Email address, display name, and salted PBKDF2-SHA256 password hash (or Google OAuth subject verification).</li>
+      <li><strong>Account Information:</strong> Email address, display name, and salted PBKDF2-SHA256 password hash (or Google OAuth subject verification), plus transactional OTP delivery via Resend when Email OTP login or password reset is requested.</li>
       <li><strong>User Workspace Data:</strong> Watchlists, chart drawings, indicator layouts, price alerts, and simulated paper-trading balances/positions synced across your devices.</li>
-      <li><strong>Optional Broker Connections:</strong> If you manually connect your own Indian broker (Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, or Sahi), your credentials/tokens are encrypted at rest with <strong>AES-256-GCM</strong> using per-user derived keys and are used solely to authenticate market data requests for your session.</li>
-      <li><strong>Optional Push Tokens &amp; Crash Diagnostics:</strong> Firebase Cloud Messaging (FCM) device token (for background price alerts) and PII-scrubbed startup/crash metrics (no passwords, JWTs, emails, or API keys are ever logged).</li>
+      <li><strong>Optional Broker Connections:</strong> If you manually connect your own broker API (Dhan, Upstox, FYERS, Zerodha, Angel One, Motilal Oswal, Groww, Samco, 5paisa, Sahi, CoinDCX, or Delta Exchange), your credentials/tokens are encrypted at rest with <strong>AES-256-GCM</strong> using per-user HKDF-derived keys and are used solely to authenticate market data or explicitly authorized order execution requests for your session.</li>
+      <li><strong>Optional AI Market-Tape &amp; Voice Processing:</strong> When you invoke Insiderview AI Analyst or Voice Talk, sanitized market-tape summaries or voice audio clips are processed ephemerally via Cloudflare Workers AI (LLM / Whisper) and are never used to train models or persisted beyond quota counters.</li>
+      <li><strong>Security Audit Logs, Push Tokens &amp; Crash Diagnostics:</strong> Tamper-evident security audit logs (login devices, risk-cap changes, broker connect/order summaries), optional Firebase Cloud Messaging (FCM) device token (for background price alerts), and PII-scrubbed startup/crash metrics (no passwords, JWTs, emails, or API keys are ever logged).</li>
     </ul>
     <h2>2. Encryption &amp; Security</h2>
-    <p>All traffic uses HTTPS/TLS encryption in transit. Cloud sync tokens use signed HS256 JWTs, Android local backups are disabled (<code>allowBackup=false</code>), and optional broker credentials are encrypted with AES-256-GCM.</p>
-    <h2>3. Data Retention &amp; Permanent Account Deletion</h2>
-    <p>Crash diagnostics are pruned automatically after 14 days. You can permanently delete your account and all cloud-synced data at any time:</p>
+    <p>All traffic uses HTTPS/TLS encryption in transit. Cloud sync sessions use short-lived HS256 JWTs with rotating refresh tokens, Android local backups are disabled (<code>allowBackup=false</code>), and optional broker credentials are encrypted with AES-256-GCM.</p>
+    <h2>3. Data Retention, Portability Export &amp; Permanent Account Deletion</h2>
+    <p>Crash diagnostics are pruned automatically after 14 days. Under GDPR and India&apos;s DPDP Act, you may export your cloud data via <code>GET ${origin}/api/auth/account/export</code> (authenticated) or permanently delete your account and all cloud-synced data at any time:</p>
     <ul>
       <li><strong>In-App (Android / Web / Desktop):</strong> Open <em>Menu -&gt; Legal &amp; Account -&gt; Delete Account &amp; Cloud Data</em>.</li>
       <li><strong>Web Portal (even after uninstalling the app):</strong> Visit <a href="${origin}/account-delete">${origin}/account-delete</a>.</li>
     </ul>
-    <h2>4. Contact</h2>
-    <p>Privacy or data requests: <a href="mailto:support@insiderview.app">support@insiderview.app</a></p>`,
+    <h2>4. Grievance Officer &amp; Contact (India DPDP Act §13)</h2>
+    <p>Privacy, data portability, or grievance requests: <a href="mailto:support@insiderview.app">support@insiderview.app</a> · DPDP Grievance Officer: <a href="mailto:grievance@insiderview.app">grievance@insiderview.app</a> (response SLA within 7 business days).</p>`,
   );
 }
 
 export function renderTermsAndDisclaimerHtml(): string {
   return wrapLegalHtml(
     'Terms of Service & Financial Disclaimer',
-    `<p>Effective Date: December 16, 2026</p>
+    `<p>Effective Date: December 26, 2026</p>
     <div class="card warn">
       <strong>IMPORTANT FINANCIAL &amp; PAPER TRADING DISCLAIMER:</strong><br/>
-      Insiderview provides technical charting, market scanners, option-chain analytics, and <strong>100% simulated Paper Trading</strong> strictly for educational and analytical purposes.
-      Insiderview is <strong>NOT</strong> a SEBI-registered investment advisor, research analyst, or stock broker. Nothing in this app constitutes buy/sell recommendations, financial advice, or guaranteed profits.
+      Insiderview provides technical charting, market scanners, option-chain analytics, AI-assisted market tape commentary, and <strong>100% simulated Paper Trading</strong> strictly for educational and analytical purposes (Google Play Android builds support simulated Paper Trading and BYO market-data connectivity only).
+      Insiderview is <strong>NOT</strong> a SEBI-registered investment advisor, research analyst, or stock broker. Nothing in this app constitutes buy/sell recommendations, financial advice, or guaranteed profits. Backtested or Monte Carlo quantitative results are hypothetical and do not guarantee future performance.
     </div>
-    <h2>1. Simulated Paper Trading</h2>
-    <p>All paper trading accounts (NSE INR, Exness USD, CoinDCX INR, Binance USD) use virtual funds only. Brokerage fees, slippage, and Black-Scholes time decay estimates are mathematical simulations and may differ from live exchange executions.</p>
+    <h2>1. Simulated Paper Trading &amp; Optional BYO Live Execution</h2>
+    <p>All paper trading accounts (NSE INR, Exness USD, CoinDCX INR, Binance USD) use virtual funds only. Brokerage fees, slippage, and Black-Scholes time decay estimates are mathematical simulations and may differ from live exchange executions. Where optional Bring-Your-Own (BYO) live order routing is enabled (Insiderview Desktop, Web, and Direct APK), all real-money orders are initiated solely by you using your own exchange/broker API keys and you bear 100% of market, leverage, and liquidation risk.</p>
     <h2>2. Bring-Your-Own (BYO) Broker Connectivity</h2>
-    <p>Users may optionally connect their own broker APIs (Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi) using their own credentials or official broker login. You are solely responsible for complying with your broker's API terms of service, exchange rules, and credential security. You may disconnect and wipe any stored broker credentials at any time from the Menu.</p>
+    <p>Users may optionally connect their own broker APIs (Dhan, Upstox, FYERS, Zerodha, Angel One, Motilal Oswal, Groww, Samco, 5paisa, Sahi, CoinDCX, Delta Exchange, MT5) using their own credentials or official broker login. You are solely responsible for complying with your broker's API terms of service, exchange rules, and credential security (keep Withdrawals disabled on exchange API keys). You may disconnect and wipe any stored broker credentials at any time.</p>
     <h2>3. Market Data Accuracy</h2>
     <p>Real-time and delayed market feeds depend on third-party exchanges and broker APIs. Insiderview does not guarantee uninterrupted uptime or zero-latency accuracy during extreme market volatility.</p>
     <h2>4. Acceptable Use</h2>

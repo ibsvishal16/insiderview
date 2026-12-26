@@ -660,6 +660,7 @@ export const EconomicCalendarPanel: React.FC<EconomicCalendarPanelProps> = ({
 
   const isLight = appTheme === 'light';
   const isMidnight = appTheme === 'midnight';
+  const isNebula = appTheme === 'nebula';
 
   const activeInstrument = useMemo(
     () =>
@@ -1024,36 +1025,38 @@ export const EconomicCalendarPanel: React.FC<EconomicCalendarPanelProps> = ({
         classicBtnBorder: '#A9B3C0',
       }
     : {
-        outerBg: isMidnight ? '#060910' : '#0E121B',
-        topBarBg: isMidnight
-          ? 'linear-gradient(180deg, #1E324D 0%, #15243A 100%)'
-          : 'linear-gradient(180deg, #273F5E 0%, #1C304A 100%)',
+        outerBg: isNebula ? '#060917' : isMidnight ? '#060910' : '#0E121B',
+        topBarBg: isNebula
+          ? 'linear-gradient(180deg, #182046 0%, #0F1533 100%)'
+          : isMidnight
+            ? 'linear-gradient(180deg, #1E324D 0%, #15243A 100%)'
+            : 'linear-gradient(180deg, #273F5E 0%, #1C304A 100%)',
         topBarText: '#F1F5F9',
-        colHeadBg: isMidnight ? '#152033' : '#1F2C40',
+        colHeadBg: isNebula ? '#111834' : isMidnight ? '#152033' : '#1F2C40',
         colHeadText: '#DDE5F0',
-        tableBg: isMidnight ? '#0A0E18' : '#131722',
-        panelBg: isMidnight ? '#0F1524' : '#181E2D',
-        panelBackdrop: isMidnight ? '#090D16' : '#101521',
-        dateCellBg: isMidnight ? '#0E1422' : '#171C29',
-        rowEvenBg: isMidnight ? '#0B0F1A' : '#131722',
-        rowOddBg: isMidnight ? '#0F1523' : '#171D2B',
-        emptyDayBg: isMidnight ? '#0C111D' : '#151A27',
-        upNextRowBg: 'rgba(16, 185, 129, 0.08)',
-        border: isMidnight ? '#1A2336' : '#232B3E',
-        dayDivider: isMidnight ? '#26334C' : '#313B54',
-        text: '#E3E6EE',
-        textMuted: '#8B94A7',
-        linkBlue: '#60A5FA',
-        detailDrawerBg: isMidnight ? '#0F1727' : '#1A2133',
-        timerBarBg: isMidnight ? '#0D1422' : '#171E2E',
-        ffGreen: '#59A959',
-        ffGreenDark: '#448B44',
-        upNextGreen: '#22C55E',
-        betterCol: '#10B981',
-        worseCol: '#F23645',
+        tableBg: isNebula ? '#090D1F' : isMidnight ? '#0A0E18' : '#131722',
+        panelBg: isNebula ? '#10162E' : isMidnight ? '#0F1524' : '#181E2D',
+        panelBackdrop: isNebula ? '#060917' : isMidnight ? '#090D16' : '#101521',
+        dateCellBg: isNebula ? '#0C1229' : isMidnight ? '#0E1422' : '#171C29',
+        rowEvenBg: isNebula ? '#090D1F' : isMidnight ? '#0B0F1A' : '#131722',
+        rowOddBg: isNebula ? '#0E142B' : isMidnight ? '#0F1523' : '#171D2B',
+        emptyDayBg: isNebula ? '#0A0F24' : isMidnight ? '#0C111D' : '#151A27',
+        upNextRowBg: isNebula ? 'rgba(54, 214, 184, 0.10)' : 'rgba(16, 185, 129, 0.08)',
+        border: isNebula ? '#1B2342' : isMidnight ? '#1A2336' : '#232B3E',
+        dayDivider: isNebula ? '#28335C' : isMidnight ? '#26334C' : '#313B54',
+        text: isNebula ? '#D9E2F5' : '#E3E6EE',
+        textMuted: isNebula ? '#7C89AC' : '#8B94A7',
+        linkBlue: isNebula ? '#A78BFA' : '#60A5FA',
+        detailDrawerBg: isNebula ? '#0E142E' : isMidnight ? '#0F1727' : '#1A2133',
+        timerBarBg: isNebula ? '#0B1026' : isMidnight ? '#0D1422' : '#171E2E',
+        ffGreen: isNebula ? '#36D6B8' : '#59A959',
+        ffGreenDark: isNebula ? '#25B89D' : '#448B44',
+        upNextGreen: isNebula ? '#36D6B8' : '#22C55E',
+        betterCol: isNebula ? '#36D6B8' : '#10B981',
+        worseCol: isNebula ? '#F87185' : '#F23645',
         bellMuted: '#47526B',
-        classicBtnBg: isMidnight ? '#162033' : '#1F273B',
-        classicBtnBorder: '#35415C',
+        classicBtnBg: isNebula ? '#141B38' : isMidnight ? '#162033' : '#1F273B',
+        classicBtnBorder: isNebula ? '#28335C' : '#35415C',
       };
 
   const highCol = getEconomicImpactColor('high', isLight);

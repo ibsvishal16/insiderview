@@ -526,6 +526,7 @@ export const useAppStore = create<AppState>((set, get) => {
     }
   })(),
   tradingBrokerLoginModalBroker: null,
+  unifiedBrokerModalId: null,
   tradingBrokerVaultVersion: 0,
   liveOrders: (() => {
     try {

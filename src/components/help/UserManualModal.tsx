@@ -21,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import { APP_VERSION } from '../../utils/appVersion';
 
 export type ManualSectionId =
   | 'overview'
@@ -508,7 +509,7 @@ export const UserManualModal: React.FC = () => {
   const isOpen = useAppStore((s) => s.isUserManualModalOpen);
   const setIsOpen = useAppStore((s) => s.setUserManualModalOpen);
   const appTheme = useAppStore((s) => s.appTheme);
-  const updaterVersion = useAppStore((s) => s.updaterState?.currentVersion || '0.2.0-beta.53');
+  const updaterVersion = useAppStore((s) => s.updaterState?.currentVersion || APP_VERSION);
 
   const [activeSectionId, setActiveSectionId] = useState<ManualSectionId>('overview');
   const [searchQuery, setSearchQuery] = useState('');
@@ -575,9 +576,10 @@ export const UserManualModal: React.FC = () => {
 
   const isLight = appTheme === 'light';
   const isMidnight = appTheme === 'midnight';
-  const bg = isLight ? '#FFFFFF' : isMidnight ? '#090D16' : '#111622';
-  const sidebarBg = isLight ? '#F8FAFC' : isMidnight ? '#070A12' : '#0D111B';
-  const cardBg = isLight ? '#F8FAFC' : isMidnight ? '#0F1524' : '#161D2C';
+  const isNebula = appTheme === 'nebula';
+  const bg = isLight ? '#FFFFFF' : isNebula ? '#090D1F' : isMidnight ? '#090D16' : '#111622';
+  const sidebarBg = isLight ? '#F8FAFC' : isNebula ? '#060917' : isMidnight ? '#070A12' : '#0D111B';
+  const cardBg = isLight ? '#F8FAFC' : isNebula ? '#10162E' : isMidnight ? '#0F1524' : '#161D2C';
   const borderCol = isLight ? '#E2E8F0' : 'rgba(148, 163, 184, 0.16)';
   const textPrimary = isLight ? '#0F172A' : '#E2E8F0';
   const textMuted = isLight ? '#64748B' : '#94A3B8';

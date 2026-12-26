@@ -1388,31 +1388,38 @@ export const MobileApp: React.FC = () => {
     setSymbolPickerLimit(150);
   }, [symbolQuery, symbolExchangeFilter, symbolPickerOpen]);
 
-  // Theme palette tokens (exact Insiderview Dark, Light & Midnight OLED themes)
+  // Theme palette tokens (exact Insiderview Dark, Light, Midnight OLED & Nebula Cosmic Indigo themes)
   const isLight = appTheme === 'light';
   const isMidnight = appTheme === 'midnight';
+  const isNebula = appTheme === 'nebula';
   const P = useMemo(
     () => ({
-      bg: isLight ? '#FFFFFF' : isMidnight ? '#05070C' : '#090C12',
-      surface: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#0C0F16',
-      surfaceAlt: isLight ? '#F2F2F2' : isMidnight ? '#101520' : '#121722',
-      inputBg: isLight ? '#FFFFFF' : isMidnight ? '#080B11' : '#121722',
-      border: isLight ? '#EBEBEB' : isMidnight ? '#171D2B' : '#181D29',
-      borderStrong: isLight ? '#D6D6D6' : isMidnight ? '#242D40' : '#232A3B',
-      text: isLight ? '#0F0F0F' : isMidnight ? '#B6C0D2' : '#B8BCC7',
-      textStrong: isLight ? '#000000' : isMidnight ? '#E5EBF5' : '#E8EBF2',
-      muted: isLight ? '#787B86' : isMidnight ? '#7A869E' : '#7D8393',
-      accent: '#2962FF',
-      accentSoft: isLight ? '#E3EFFD' : 'rgba(41, 98, 255, 0.22)',
-      accentText: isLight ? '#2962FF' : '#5B9CF6',
-      green: '#089981',
-      red: '#F23645',
-      legendBg: isLight ? 'rgba(255, 255, 255, 0.94)' : isMidnight ? 'rgba(5, 7, 12, 0.88)' : 'rgba(9, 12, 18, 0.88)',
-      dangerText: isLight ? '#F23645' : '#FCA5A5',
+      bg: isLight ? '#FFFFFF' : isNebula ? '#060917' : isMidnight ? '#05070C' : '#090C12',
+      surface: isLight ? '#FFFFFF' : isNebula ? '#090D1F' : isMidnight ? '#080B11' : '#0C0F16',
+      surfaceAlt: isLight ? '#F2F2F2' : isNebula ? '#10162E' : isMidnight ? '#101520' : '#121722',
+      inputBg: isLight ? '#FFFFFF' : isNebula ? '#070B1C' : isMidnight ? '#080B11' : '#121722',
+      border: isLight ? '#EBEBEB' : isNebula ? '#1B2342' : isMidnight ? '#171D2B' : '#181D29',
+      borderStrong: isLight ? '#D6D6D6' : isNebula ? '#28335C' : isMidnight ? '#242D40' : '#232A3B',
+      text: isLight ? '#0F0F0F' : isNebula ? '#BAC5E2' : isMidnight ? '#B6C0D2' : '#B8BCC7',
+      textStrong: isLight ? '#000000' : isNebula ? '#E5ECFF' : isMidnight ? '#E5EBF5' : '#E8EBF2',
+      muted: isLight ? '#787B86' : isNebula ? '#7C89AC' : isMidnight ? '#7A869E' : '#7D8393',
+      accent: isNebula ? '#7C5CFF' : '#2962FF',
+      accentSoft: isLight ? '#E3EFFD' : isNebula ? 'rgba(124, 92, 255, 0.24)' : 'rgba(41, 98, 255, 0.22)',
+      accentText: isLight ? '#2962FF' : isNebula ? '#A78BFA' : '#5B9CF6',
+      green: isNebula ? '#36D6B8' : '#089981',
+      red: isNebula ? '#F87185' : '#F23645',
+      legendBg: isLight
+        ? 'rgba(255, 255, 255, 0.94)'
+        : isNebula
+          ? 'rgba(6, 9, 23, 0.90)'
+          : isMidnight
+            ? 'rgba(5, 7, 12, 0.88)'
+            : 'rgba(9, 12, 18, 0.88)',
+      dangerText: isLight ? '#F23645' : isNebula ? '#F87185' : '#FCA5A5',
       warningText: isLight ? '#D97706' : '#F59E0B',
-      infoIcon: isLight ? '#0284C7' : '#38BDF8',
+      infoIcon: isLight ? '#0284C7' : isNebula ? '#22D3EE' : '#38BDF8',
     }),
-    [isLight, isMidnight],
+    [isLight, isMidnight, isNebula],
   );
 
   const bottomSheetSwipe = useSheetSwipeDismiss(() => setActiveSheet('none'), {
@@ -6863,6 +6870,11 @@ export const MobileApp: React.FC = () => {
           <MobileMenuScreen
             palette={P}
             cloudState={cloudState}
+            activeSymbol={activeSymbol.symbol}
+            activeProvider={activeSymbol.provider}
+            onSelectPaperTrading={() => {
+              setMobilePrimaryTab('trade');
+            }}
             theme={appTheme}
             onChangeTheme={(nextTheme) => {
               triggerMobileHaptic('light', hapticsEnabled);

@@ -1934,6 +1934,10 @@ export function registerIpcHandlers(
       query.set('view', 'scanner');
     } else if (params?.tabType === 'journal') {
       query.set('view', 'journal');
+    } else if (params?.tabType === 'calendar') {
+      query.set('view', 'calendar');
+    } else if (params?.tabType === 'cot') {
+      query.set('view', 'cot');
     }
     query.set('popout', '1');
 
@@ -2088,6 +2092,7 @@ export function registerIpcHandlers(
     currentVersion: typeof app.getVersion === 'function' ? app.getVersion() : '0.1.0',
     appName: typeof app.getName === 'function' ? app.getName() : 'Insiderview Desktop',
     isPackaged: Boolean((app as { isPackaged?: boolean }).isPackaged),
+    enforceOfficialRepo: Boolean((app as { isPackaged?: boolean }).isPackaged),
   });
 
   const broadcastUpdaterState = (snapshot: ReturnType<OfflineUpdaterService['getState']>) => {
@@ -2269,7 +2274,8 @@ export function registerIpcHandlers(
     if (typeof params?.quotaGb !== 'number' || !Number.isFinite(params.quotaGb) || params.quotaGb <= 0) {
       throw new Error('Valid positive numeric quotaGb is required');
     }
-    return await supervisor.setStorageQuotaGb(30);
+    const clampedQuotaGb = Math.max(1, Math.min(500, Math.round(params.quotaGb)));
+    return await supervisor.setStorageQuotaGb(clampedQuotaGb);
   });
 
   handleSecure('storage:purge-symbol', async (_event, params: { instrumentId: string }) => {
@@ -2577,6 +2583,9 @@ export function registerIpcHandlers(
         stopLoss?: number | null;
         takeProfit?: number | null;
         productType?: string;
+        marketType?: 'SPOT' | 'FUTURES';
+        leverage?: number;
+        marginCurrency?: 'INR' | 'USDT';
         clientOrderId?: string;
         allowDuplicateTap?: boolean;
       },
@@ -2636,6 +2645,15 @@ export function registerIpcHandlers(
         safeProductType = upProd;
       }
 
+      const safeMarketType: 'SPOT' | 'FUTURES' | undefined =
+        params?.marketType === 'FUTURES' ? 'FUTURES' : params?.marketType === 'SPOT' ? 'SPOT' : undefined;
+      const safeLeverage =
+        params?.leverage !== undefined && Number.isFinite(Number(params.leverage))
+          ? Math.min(100, Math.max(1, Math.round(Number(params.leverage))))
+          : undefined;
+      const safeMarginCurrency: 'INR' | 'USDT' | undefined =
+        params?.marginCurrency === 'INR' ? 'INR' : params?.marginCurrency === 'USDT' ? 'USDT' : undefined;
+
       const safeClientOrderId =
         typeof params?.clientOrderId === 'string' && params.clientOrderId.trim().length > 0
           ? params.clientOrderId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 36)
@@ -2652,6 +2670,9 @@ export function registerIpcHandlers(
         stopLoss: safeStopLoss,
         takeProfit: safeTakeProfit,
         ...(safeProductType ? { productType: safeProductType } : {}),
+        ...(safeMarketType ? { marketType: safeMarketType } : {}),
+        ...(safeLeverage !== undefined ? { leverage: safeLeverage } : {}),
+        ...(safeMarginCurrency ? { marginCurrency: safeMarginCurrency } : {}),
         ...(safeClientOrderId ? { clientOrderId: safeClientOrderId } : {}),
         ...(params?.allowDuplicateTap === true ? { allowDuplicateTap: true } : {}),
       });
@@ -2663,6 +2684,64 @@ export function registerIpcHandlers(
     async (_event, params: { broker: string }) => {
       const broker = parseTradingBroker(params?.broker);
       return getTradingBrokerManager().fetchOpenOrders(broker);
+    },
+  );
+
+  handleSecure(
+    'trading-broker:get-positions',
+    async (_event, params: { broker: string }) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().fetchPositions(broker);
+    },
+  );
+
+  handleSecure(
+    'trading-broker:modify-order',
+    async (
+      _event,
+      params: {
+        broker: string;
+        brokerOrderId: string;
+        qty?: number;
+        price?: number;
+        stopPrice?: number;
+        stopLoss?: number | null;
+        takeProfit?: number | null;
+        orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+        marketType?: 'SPOT' | 'FUTURES';
+      },
+    ) => {
+      const broker = parseTradingBroker(params?.broker);
+      const brokerOrderId = typeof params?.brokerOrderId === 'string' ? params.brokerOrderId.trim().slice(0, 96) : '';
+      if (!brokerOrderId) throw new Error('brokerOrderId is required.');
+      const parseOptionalPositive = (val: unknown, label: string): number | undefined => {
+        if (val === undefined || val === null) return undefined;
+        const n = Number(val);
+        if (!Number.isFinite(n) || n <= 0) throw new Error(`${label} must be a finite number greater than 0.`);
+        return n;
+      };
+      return getTradingBrokerManager().modifyOrder({
+        broker,
+        brokerOrderId,
+        qty: parseOptionalPositive(params?.qty, 'qty'),
+        price: parseOptionalPositive(params?.price, 'price'),
+        stopPrice: parseOptionalPositive(params?.stopPrice, 'stopPrice'),
+        stopLoss: params?.stopLoss === null ? null : parseOptionalPositive(params?.stopLoss, 'stopLoss'),
+        takeProfit: params?.takeProfit === null ? null : parseOptionalPositive(params?.takeProfit, 'takeProfit'),
+        orderType:
+          params?.orderType === 'MARKET' || params?.orderType === 'LIMIT' || params?.orderType === 'STOP'
+            ? params.orderType
+            : undefined,
+        marketType: params?.marketType === 'FUTURES' ? 'FUTURES' : params?.marketType === 'SPOT' ? 'SPOT' : undefined,
+      });
+    },
+  );
+
+  handleSecure(
+    'trading-broker:refresh-session',
+    async (_event, params: { broker: string }) => {
+      const broker = parseTradingBroker(params?.broker);
+      return getTradingBrokerManager().refreshSession(broker);
     },
   );
 

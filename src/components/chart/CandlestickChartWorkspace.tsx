@@ -9,6 +9,7 @@ import React, {
 import { Activity } from 'lucide-react';
 import {
   CandlestickChartController,
+  resolveEffectiveThemeCandleColors,
   buildPeriodSeparators,
   buildPeriodicBreaks,
   dedupePeriodicBreaksForRender,
@@ -4859,8 +4860,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           activeTimeframe={activeTimeframe}
           isCandleVisible={isCandleVisible}
           priceScalePosition={chartSettings.priceScalePosition}
-          bullishColor={chartSettings.bullishColor}
-          bearishColor={chartSettings.bearishColor}
+          bullishColor={resolveEffectiveThemeCandleColors(chartSettings, appTheme).bullishColor}
+          bearishColor={resolveEffectiveThemeCandleColors(chartSettings, appTheme).bearishColor}
+          pricePillColor={resolveEffectiveThemeCandleColors(chartSettings, appTheme).pricePillColor}
+          pricePillTextColor={resolveEffectiveThemeCandleColors(chartSettings, appTheme).pricePillTextColor}
           plotBounds={plotBounds}
           svgTick={svgTick}
         />

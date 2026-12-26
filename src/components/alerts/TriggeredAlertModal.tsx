@@ -162,7 +162,12 @@ export const TriggeredAlertModal: React.FC = () => {
                       color: accentColor,
                     }}
                   >
-                    ${ua.triggerPrice.toLocaleString()}
+                    {(() => {
+                      const prov = String(ua.provider || '').toUpperCase();
+                      const sym = String(ua.symbol || '').toUpperCase();
+                      const isInr = prov === 'FYERS' || prov === 'NSE' || prov === 'BSE' || prov === 'MCX' || sym.endsWith('INR');
+                      return `${isInr ? '₹' : '$'}${ua.triggerPrice.toLocaleString()}`;
+                    })()}
                   </span>
                 </div>
               )}

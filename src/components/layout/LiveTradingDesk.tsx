@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  Edit3,
   NotebookPen,
   Radio,
+  RefreshCw,
   Settings,
   ShieldCheck,
   XCircle,
@@ -19,7 +21,13 @@ import {
   findBestTickerSnapshot,
   isCandleMatchingChart,
 } from '../../utils/live-price';
-import type { LiveBrokerId, PaperOrderSide, PaperOrderType } from '../../types/market';
+import type {
+  LiveBrokerId,
+  LiveOrderRecord,
+  PaperOrderSide,
+  PaperOrderType,
+  TradingBrokerPositionItem,
+} from '../../types/market';
 
 interface LiveTradingDeskProps {
   currentPrice: number;
@@ -40,6 +48,9 @@ interface LiveTradingDeskProps {
   };
 }
 
+const COINDCX_LEVERAGE_PRESETS = [1, 2, 5, 10, 20, 50] as const;
+const AUTO_RECONCILE_INTERVAL_MS = 12_000;
+
 export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
   currentPrice,
   selectedSymbol,
@@ -51,19 +62,49 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
   const instruments = useAppStore((s) => s.instruments);
   const tickerSnapshots = useAppStore((s) => s.tickerSnapshots);
   const candles = useAppStore((s) => s.candles);
+  const appTheme = useAppStore((s) => s.appTheme);
   const connectedTradingAccount = useAppStore((s) => s.connectedTradingAccount);
   const connectTradingAccount = useAppStore((s) => s.connectTradingAccount);
   const armed = useAppStore((s) => s.isLiveChartOrderArmed);
   const setArmed = useAppStore((s) => s.setLiveChartOrderArmed);
   const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const cancelLiveOrder = useAppStore((s) => s.cancelLiveOrder);
+  const modifyLiveOrder = useAppStore((s) => s.modifyLiveOrder);
   const closeLiveOrder = useAppStore((s) => s.closeLiveOrder);
   const openTradingBrokerLoginModal = useAppStore((s) => s.openTradingBrokerLoginModal);
   const openBottomTradingMode = useAppStore((s) => s.openBottomTradingMode);
   const importPaperTradesToJournal = useAppStore((s) => s.importPaperTradesToJournal);
+  const bumpTradingBrokerVaultVersion = useAppStore((s) => s.bumpTradingBrokerVaultVersion);
   const tradingBrokerVaultVersion = useAppStore((s) => s.tradingBrokerVaultVersion);
 
+  const isLight = appTheme === 'light';
+  const sem = useMemo(
+    () => ({
+      green: isLight ? '#047857' : '#34D399',
+      greenSolid: isLight ? '#059669' : '#10B981',
+      greenBg: isLight ? 'rgba(5, 150, 105, 0.1)' : 'rgba(16, 185, 129, 0.14)',
+      greenBorder: isLight ? 'rgba(5, 150, 105, 0.35)' : 'rgba(16, 185, 129, 0.45)',
+      red: isLight ? '#BE123C' : '#FB7185',
+      redSolid: isLight ? '#DC2626' : '#F43F5E',
+      redBg: isLight ? 'rgba(220, 38, 38, 0.08)' : 'rgba(239, 68, 68, 0.14)',
+      redBorder: isLight ? 'rgba(220, 38, 38, 0.35)' : 'rgba(239, 68, 68, 0.45)',
+      amber: isLight ? '#B45309' : '#FBBF24',
+      amberBg: isLight ? 'rgba(217, 119, 6, 0.1)' : 'rgba(245, 158, 11, 0.16)',
+      amberBorder: isLight ? 'rgba(217, 119, 6, 0.36)' : 'rgba(245, 158, 11, 0.45)',
+      sky: isLight ? '#0369A1' : '#38BDF8',
+      skyBg: isLight ? 'rgba(2, 132, 199, 0.1)' : 'rgba(56, 189, 248, 0.12)',
+      skyBorder: isLight ? 'rgba(2, 132, 199, 0.35)' : 'rgba(56, 189, 248, 0.45)',
+      purple: isLight ? '#6D28D9' : '#C4B5FD',
+      purpleBg: isLight ? 'rgba(109, 40, 217, 0.1)' : 'rgba(167, 139, 250, 0.14)',
+      purpleBorder: isLight ? 'rgba(109, 40, 217, 0.35)' : 'rgba(167, 139, 250, 0.55)',
+      disabledBtnBg: isLight ? '#CBD5E1' : '#334155',
+      disabledBtnText: isLight ? '#475569' : '#E2E8F0',
+    }),
+    [isLight],
+  );
+
   const [fyersConnected, setFyersConnected] = useState(false);
+  const [fyersHasRefreshToken, setFyersHasRefreshToken] = useState(false);
   const [coindcxConnected, setCoindcxConnected] = useState(false);
   const [exnessConnected, setExnessConnected] = useState(false);
   const [broker, setBroker] = useState<LiveBrokerId>(() =>
@@ -82,7 +123,50 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
   const [limitPrice, setLimitPrice] = useState<string>('');
   const [slPrice, setSlPrice] = useState<string>('');
   const [tpPrice, setTpPrice] = useState<string>('');
+  // Desktop CoinDCX Futures controls
+  const [coinDcxMarketType, setCoinDcxMarketType] = useState<'SPOT' | 'FUTURES'>('SPOT');
+  const [coinDcxMargin, setCoinDcxMargin] = useState<'INR' | 'USDT'>('USDT');
+  const [coinDcxLeverage, setCoinDcxLeverage] = useState<number>(5);
   const [notice, setNotice] = useState<string | null>(null);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  // Synced remote broker positions & reconciliation state
+  const [remotePositions, setRemotePositions] = useState<TradingBrokerPositionItem[]>([]);
+  const [syncingPositions, setSyncingPositions] = useState(false);
+  const [reconcilingOrders, setReconcilingOrders] = useState(false);
+  const [refreshingFyers, setRefreshingFyers] = useState(false);
+  const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number | null>(null);
+
+  // Inline Modify Order / SL-TP editor state
+  const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
+  const [editQty, setEditQty] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editSl, setEditSl] = useState('');
+  const [editTp, setEditTp] = useState('');
+  const [savingModify, setSavingModify] = useState(false);
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const pushNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      if (mountedRef.current) {
+        setNotice((prev) => (prev === msg ? null : prev));
+      }
+    }, 4000);
+  }, []);
 
   useEffect(() => {
     if (
@@ -102,6 +186,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
           const list = await window.insiderview.tradingBroker.listAccounts();
           if (active && list) {
             setFyersConnected(Boolean(list.FYERS?.connected));
+            setFyersHasRefreshToken(Boolean(list.FYERS?.hasRefreshToken));
             setCoindcxConnected(Boolean(list.COINDCX?.connected));
             setExnessConnected(Boolean(list.EXNESS?.connected));
           }
@@ -140,50 +225,202 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
       ),
     [openOrders, broker, selectedSymbol],
   );
-  const [reconcilingOrders, setReconcilingOrders] = useState(false);
-
-  const handleVerifyOpenOrders = async (targetBroker: LiveBrokerId) => {
-    const getOpenOrders = window.insiderview?.tradingBroker?.getOpenOrders;
-    if (!getOpenOrders || reconcilingOrders) return;
-    setReconcilingOrders(true);
-    try {
-      const res = await getOpenOrders(targetBroker);
-      if (res?.reauthRequired || res?.code === 'AUTH_EXPIRED') {
-        pushNotice(res.message || `${targetBroker} session expired — please re-authenticate.`);
-        return;
-      }
-      if (res?.ok) {
-        const st = useAppStore.getState();
-        let matchedCount = 0;
-        for (const amb of ambiguousOrders.filter((o) => o.broker === targetBroker)) {
-          const hit = res.orders.find((bo) => amb.clientOrderId && bo.clientOrderId === amb.clientOrderId);
-          if (hit) {
-            matchedCount += 1;
-            st.updateLiveOrderExecution(amb.id, {
-              executionState: 'ACCEPTED',
-              brokerOrderId: hit.brokerOrderId || undefined,
-              status: 'OPEN',
-              note: `Confirmed on ${targetBroker} open-orders sync.`,
-            });
-          }
-        }
-        pushNotice(
-          matchedCount > 0
-            ? `Reconciled ${matchedCount} order(s) on ${targetBroker} order book.`
-            : `${targetBroker} returned ${res.orders.length} active order(s). Verify positions before retrying.`,
-        );
-      } else {
-        pushNotice(res?.message || `Failed to verify ${targetBroker} open orders.`);
-      }
-    } catch (err) {
-      pushNotice(err instanceof Error ? err.message : `Failed to verify ${targetBroker} open orders.`);
-    } finally {
-      setReconcilingOrders(false);
-    }
-  };
 
   const selectedBrokerConnected =
     broker === 'FYERS' ? fyersConnected : broker === 'COINDCX' ? coindcxConnected : exnessConnected;
+
+  const handleSyncPositions = useCallback(
+    async (targetBroker: LiveBrokerId, silent = false) => {
+      const getPositions = window.insiderview?.tradingBroker?.getPositions;
+      if (!getPositions) return;
+      if (!silent) setSyncingPositions(true);
+      try {
+        const res = await getPositions(targetBroker);
+        if (!mountedRef.current) return;
+        if (res?.reauthRequired || res?.code === 'AUTH_EXPIRED') {
+          if (!silent) pushNotice(res.message || `${targetBroker} session expired — please re-authenticate.`);
+          return;
+        }
+        if (res?.ok && Array.isArray(res.positions)) {
+          setRemotePositions(res.positions);
+          setLastSyncedAtMs(Date.now());
+          if (!silent) pushNotice(res.message || `Synced ${res.positions.length} live position(s) from ${targetBroker}.`);
+        } else if (!silent && res?.message) {
+          pushNotice(res.message);
+        }
+      } catch (err) {
+        if (!silent && mountedRef.current) {
+          pushNotice(err instanceof Error ? err.message : `Failed to sync ${targetBroker} positions.`);
+        }
+      } finally {
+        if (!silent && mountedRef.current) setSyncingPositions(false);
+      }
+    },
+    [pushNotice],
+  );
+
+  const handleVerifyOpenOrders = useCallback(
+    async (targetBroker: LiveBrokerId, silent = false) => {
+      const getOpenOrders = window.insiderview?.tradingBroker?.getOpenOrders;
+      if (!getOpenOrders) return;
+      if (!silent) setReconcilingOrders(true);
+      try {
+        const res = await getOpenOrders(targetBroker);
+        if (!mountedRef.current) return;
+        if (res?.reauthRequired || res?.code === 'AUTH_EXPIRED') {
+          if (!silent) pushNotice(res.message || `${targetBroker} session expired — please re-authenticate.`);
+          return;
+        }
+        if (res?.ok) {
+          const st = useAppStore.getState();
+          const currentOpen = st.liveOrders.filter((o) => o.broker === targetBroker && o.status === 'OPEN');
+          let matchedCount = 0;
+          let filledCount = 0;
+          for (const ord of currentOpen) {
+            const hit = res.orders.find(
+              (bo) =>
+                (ord.brokerOrderId && bo.brokerOrderId === ord.brokerOrderId) ||
+                (ord.clientOrderId && bo.clientOrderId === ord.clientOrderId),
+            );
+            if (hit) {
+              const statusUpper = String(hit.status || '').toUpperCase();
+              const isFilled = statusUpper === 'FILLED' || statusUpper === '2' || statusUpper === 'COMPLETE' || statusUpper === 'TRADED';
+              const isCancelled = statusUpper === 'CANCELLED' || statusUpper === '1' || statusUpper === 'REJECTED' || statusUpper === '5';
+              if (isFilled) {
+                filledCount += 1;
+                st.updateLiveOrderExecution(ord.id, {
+                  executionState: 'ACCEPTED',
+                  brokerOrderId: hit.brokerOrderId || ord.brokerOrderId,
+                  status: 'FILLED',
+                  filledAtMs: Date.now(),
+                  ...(hit.price && hit.price > 0 ? { price: hit.price } : {}),
+                  note: `Filled on ${targetBroker} order book.`,
+                });
+              } else if (isCancelled) {
+                st.updateLiveOrderExecution(ord.id, {
+                  executionState: 'CANCELLED',
+                  brokerOrderId: hit.brokerOrderId || ord.brokerOrderId,
+                  status: 'CANCELLED',
+                  note: `Marked ${statusUpper} on ${targetBroker} sync.`,
+                });
+              } else if (ord.executionState === 'AMBIGUOUS_PENDING') {
+                matchedCount += 1;
+                st.updateLiveOrderExecution(ord.id, {
+                  executionState: 'ACCEPTED',
+                  brokerOrderId: hit.brokerOrderId || undefined,
+                  status: 'OPEN',
+                  note: `Confirmed on ${targetBroker} open-orders sync.`,
+                });
+              }
+            }
+          }
+          setLastSyncedAtMs(Date.now());
+          if (!silent) {
+            pushNotice(
+              filledCount > 0
+                ? `Reconciled ${filledCount} filled order(s) from ${targetBroker}.`
+                : matchedCount > 0
+                  ? `Reconciled ${matchedCount} pending order(s) on ${targetBroker} order book.`
+                  : `${targetBroker} returned ${res.orders.length} active order(s).`,
+            );
+          }
+        } else if (!silent) {
+          pushNotice(res?.message || `Failed to verify ${targetBroker} open orders.`);
+        }
+      } catch (err) {
+        if (!silent && mountedRef.current) {
+          pushNotice(err instanceof Error ? err.message : `Failed to verify ${targetBroker} open orders.`);
+        }
+      } finally {
+        if (!silent && mountedRef.current) setReconcilingOrders(false);
+      }
+    },
+    [pushNotice],
+  );
+
+  // Automatic Order Fill Reconciliation & Live Positions Sync loop
+  useEffect(() => {
+    if (!selectedBrokerConnected) {
+      setRemotePositions([]);
+      return;
+    }
+    const hasOpenForBroker = openOrders.some((o) => o.broker === broker);
+    const shouldPoll = hasOpenForBroker || subTab === 'positions' || subTab === 'orders';
+    if (!shouldPoll) return;
+
+    const runSync = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (hasOpenForBroker || subTab === 'orders') {
+        void handleVerifyOpenOrders(broker, true);
+      }
+      if (subTab === 'positions') {
+        void handleSyncPositions(broker, true);
+      }
+    };
+
+    runSync();
+    const timer = window.setInterval(runSync, AUTO_RECONCILE_INTERVAL_MS);
+    return () => window.clearInterval(timer);
+  }, [selectedBrokerConnected, broker, subTab, openOrders.length, handleVerifyOpenOrders, handleSyncPositions]);
+
+  const handleRefreshFyersSession = async () => {
+    const refreshFn = window.insiderview?.tradingBroker?.refreshSession;
+    if (!refreshFn || refreshingFyers) return;
+    setRefreshingFyers(true);
+    try {
+      const res = await refreshFn('FYERS');
+      bumpTradingBrokerVaultVersion();
+      pushNotice(res.message || (res.ok ? 'FYERS session refreshed.' : 'FYERS refresh failed.'));
+    } catch (err) {
+      pushNotice(err instanceof Error ? err.message : 'FYERS session refresh failed.');
+    } finally {
+      if (mountedRef.current) setRefreshingFyers(false);
+    }
+  };
+
+  const startModifyOrder = (ord: LiveOrderRecord) => {
+    setEditingOrderId(ord.id);
+    setEditQty(String(ord.qty));
+    setEditPrice(String(ord.price));
+    setEditSl(ord.stopLoss !== null && ord.stopLoss !== undefined ? String(ord.stopLoss) : '');
+    setEditTp(ord.takeProfit !== null && ord.takeProfit !== undefined ? String(ord.takeProfit) : '');
+  };
+
+  const handleSaveModifyOrder = async (ord: LiveOrderRecord) => {
+    const parsedQty = Number(editQty);
+    const parsedPrice = Number(editPrice);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      pushNotice('Modified quantity must be > 0.');
+      return;
+    }
+    if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+      pushNotice('Modified price must be > 0.');
+      return;
+    }
+    const parsedSl = editSl.trim() ? Number(editSl) : null;
+    const parsedTp = editTp.trim() ? Number(editTp) : null;
+    if (parsedSl !== null && (!Number.isFinite(parsedSl) || parsedSl <= 0)) {
+      pushNotice('Stop Loss must be a positive number.');
+      return;
+    }
+    if (parsedTp !== null && (!Number.isFinite(parsedTp) || parsedTp <= 0)) {
+      pushNotice('Take Profit must be a positive number.');
+      return;
+    }
+    setSavingModify(true);
+    try {
+      const res = await modifyLiveOrder(ord.id, {
+        qty: parsedQty,
+        price: parsedPrice,
+        stopLoss: parsedSl,
+        takeProfit: parsedTp,
+      });
+      pushNotice(res.message);
+      if (res.ok) setEditingOrderId(null);
+    } finally {
+      if (mountedRef.current) setSavingModify(false);
+    }
+  };
 
   const activeInst = useMemo(
     () => instruments.find((i) => i.id === selectedInstrumentId || i.symbol === selectedSymbol) ?? null,
@@ -234,13 +471,6 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
     return fallback;
   };
 
-  const pushNotice = (msg: string) => {
-    setNotice(msg);
-    window.setTimeout(() => {
-      setNotice((prev) => (prev === msg ? null : prev));
-    }, 3500);
-  };
-
   const handleSubmitLiveOrder = (e: React.FormEvent) => {
     e.preventDefault();
     const parsedQty = Number(qty);
@@ -265,10 +495,10 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
 
     const slNum = slPrice.trim() ? Number(slPrice) : null;
     const tpNum = tpPrice.trim() ? Number(tpPrice) : null;
-
     const safeSl = slNum !== null && Number.isFinite(slNum) ? slNum : null;
     const safeTp = tpNum !== null && Number.isFinite(tpNum) ? tpNum : null;
 
+    const isCoinDcxFut = broker === 'COINDCX' && coinDcxMarketType === 'FUTURES';
     const route = placeChartRoutedOrder({
       side,
       type: orderType,
@@ -281,23 +511,44 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
       currency:
         broker === 'FYERS'
           ? 'INR'
-          : broker === 'COINDCX' && (selectedSymbol || '').toUpperCase().endsWith('INR')
-            ? 'INR'
-            : currency || 'USD',
+          : isCoinDcxFut
+            ? coinDcxMargin
+            : broker === 'COINDCX' && (selectedSymbol || '').toUpperCase().endsWith('INR')
+              ? 'INR'
+              : currency || 'USD',
+      ...(broker === 'COINDCX'
+        ? {
+            marketType: coinDcxMarketType,
+            ...(isCoinDcxFut ? { leverage: coinDcxLeverage, marginCurrency: coinDcxMargin } : {}),
+          }
+        : {}),
       entryReferencePrice: execPrice,
     });
     if (!route.ok) {
       pushNotice(route.reason || 'Order was blocked.');
       return;
     }
-    pushNotice(`${broker} ${side} ${orderType} ${parsedQty} ${selectedSymbol} submitted via ${route.routedTo}.`);
+    pushNotice(
+      `${broker}${isCoinDcxFut ? ` Futures ${coinDcxLeverage}x` : ''} ${side} ${orderType} ${parsedQty} ${selectedSymbol} submitted via ${route.routedTo}.`,
+    );
     setSubTab(orderType === 'MARKET' && route.routedTo === 'PAPER' ? 'positions' : 'orders');
   };
+
+  const totalLivePositionCount = activePositions.length + remotePositions.length;
 
   return (
     <div
       data-testid="bottom-live-trading-desk"
-      style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}
+      data-theme={isLight ? 'light' : 'dark'}
+      style={{
+        flex: 1,
+        display: 'flex',
+        flexDirection: 'column',
+        minHeight: 0,
+        overflow: 'hidden',
+        background: colors.bg,
+        color: colors.text,
+      }}
     >
       {/* Live Sub-Nav + Broker Vault Connections */}
       <div
@@ -317,7 +568,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
           {(
             [
               { id: 'ticket', label: 'Live Order Ticket' },
-              { id: 'positions', label: `Live Positions (${activePositions.length})` },
+              { id: 'positions', label: `Live Positions (${totalLivePositionCount})` },
               { id: 'orders', label: `Open Orders (${openOrders.length})` },
               { id: 'closed', label: `History (${closedOrders.length})` },
             ] as const
@@ -332,10 +583,10 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 borderRadius: 5,
                 border: 'none',
                 fontSize: 11,
-                fontWeight: subTab === t.id ? 600 : 400,
+                fontWeight: subTab === t.id ? 700 : 500,
                 cursor: 'pointer',
-                background: subTab === t.id ? 'rgba(245, 158, 11, 0.18)' : 'transparent',
-                color: subTab === t.id ? '#FBBF24' : colors.textSecondary,
+                background: subTab === t.id ? sem.amberBg : 'transparent',
+                color: subTab === t.id ? sem.amber : colors.textSecondary,
               }}
             >
               {t.label}
@@ -344,6 +595,59 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {selectedBrokerConnected && (
+            <button
+              type="button"
+              data-testid="live-sync-all-btn"
+              disabled={syncingPositions || reconcilingOrders}
+              onClick={() => {
+                void handleVerifyOpenOrders(broker, false);
+                void handleSyncPositions(broker, false);
+              }}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 8px',
+                borderRadius: 5,
+                border: `1px solid ${sem.skyBorder}`,
+                background: sem.skyBg,
+                color: sem.sky,
+                fontSize: 10.5,
+                fontWeight: 600,
+                cursor: syncingPositions || reconcilingOrders ? 'wait' : 'pointer',
+              }}
+            >
+              <RefreshCw size={10} />
+              <span>{syncingPositions || reconcilingOrders ? 'Syncing…' : 'Sync Live'}</span>
+            </button>
+          )}
+
+          {fyersHasRefreshToken && (
+            <button
+              type="button"
+              data-testid="live-desk-refresh-fyers-btn"
+              disabled={refreshingFyers}
+              onClick={() => void handleRefreshFyersSession()}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '2px 8px',
+                borderRadius: 5,
+                border: `1px solid ${sem.greenBorder}`,
+                background: sem.greenBg,
+                color: sem.green,
+                fontSize: 10.5,
+                fontWeight: 600,
+                cursor: refreshingFyers ? 'wait' : 'pointer',
+              }}
+            >
+              <RefreshCw size={10} />
+              <span>{refreshingFyers ? 'Refreshing…' : 'Refresh FYERS'}</span>
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="live-config-fyers-btn"
@@ -354,15 +658,15 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               gap: 5,
               padding: '2px 8px',
               borderRadius: 5,
-              border: `1px solid ${fyersConnected ? 'rgba(16, 185, 129, 0.5)' : colors.borderSubtle}`,
-              background: fyersConnected ? 'rgba(16, 185, 129, 0.12)' : 'transparent',
-              color: fyersConnected ? '#34D399' : colors.textSecondary,
+              border: `1px solid ${fyersConnected ? sem.greenBorder : colors.borderSubtle}`,
+              background: fyersConnected ? sem.greenBg : 'transparent',
+              color: fyersConnected ? sem.green : colors.textSecondary,
               fontSize: 10.5,
               fontWeight: 600,
               cursor: 'pointer',
             }}
           >
-            <Radio size={11} color={fyersConnected ? '#34D399' : '#94A3B8'} />
+            <Radio size={11} color={fyersConnected ? sem.green : colors.textMuted} />
             <span>FYERS: {fyersConnected ? 'Connected' : 'Login'}</span>
             <Settings size={10} />
           </button>
@@ -377,15 +681,15 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               gap: 5,
               padding: '2px 8px',
               borderRadius: 5,
-              border: `1px solid ${coindcxConnected ? 'rgba(167, 139, 250, 0.6)' : colors.borderSubtle}`,
-              background: coindcxConnected ? 'rgba(167, 139, 250, 0.14)' : 'transparent',
-              color: coindcxConnected ? '#C4B5FD' : colors.textSecondary,
+              border: `1px solid ${coindcxConnected ? sem.purpleBorder : colors.borderSubtle}`,
+              background: coindcxConnected ? sem.purpleBg : 'transparent',
+              color: coindcxConnected ? sem.purple : colors.textSecondary,
               fontSize: 10.5,
               fontWeight: 600,
               cursor: 'pointer',
             }}
           >
-            <Radio size={11} color={coindcxConnected ? '#C4B5FD' : '#94A3B8'} />
+            <Radio size={11} color={coindcxConnected ? sem.purple : colors.textMuted} />
             <span>CoinDCX: {coindcxConnected ? 'Connected' : 'Login'}</span>
             <Settings size={10} />
           </button>
@@ -400,16 +704,16 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               gap: 5,
               padding: '2px 8px',
               borderRadius: 5,
-              border: `1px solid ${exnessConnected ? 'rgba(16, 185, 129, 0.5)' : colors.borderSubtle}`,
-              background: exnessConnected ? 'rgba(16, 185, 129, 0.12)' : 'transparent',
-              color: exnessConnected ? '#34D399' : colors.textSecondary,
+              border: `1px solid ${exnessConnected ? sem.greenBorder : colors.borderSubtle}`,
+              background: exnessConnected ? sem.greenBg : 'transparent',
+              color: exnessConnected ? sem.green : colors.textSecondary,
               fontSize: 10.5,
               fontWeight: 600,
               cursor: 'pointer',
             }}
           >
-            <Radio size={11} color={exnessConnected ? '#34D399' : '#94A3B8'} />
-            <span>Exness: {exnessConnected ? 'Connected' : 'Login'}</span>
+            <Radio size={11} color={exnessConnected ? sem.green : colors.textMuted} />
+            <span>MT5 / Exness: {exnessConnected ? 'Connected' : 'Login'}</span>
             <Settings size={10} />
           </button>
 
@@ -431,9 +735,9 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 gap: 4,
                 padding: '2px 8px',
                 borderRadius: 5,
-                border: '1px solid rgba(56, 189, 248, 0.45)',
-                background: 'rgba(56, 189, 248, 0.12)',
-                color: '#38BDF8',
+                border: `1px solid ${sem.skyBorder}`,
+                background: sem.skyBg,
+                color: sem.sky,
                 fontSize: 10.5,
                 fontWeight: 600,
                 cursor: 'pointer',
@@ -455,14 +759,15 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               marginBottom: 8,
               padding: '6px 10px',
               borderRadius: 6,
-              background: 'rgba(239, 68, 68, 0.14)',
-              border: '1px solid rgba(239, 68, 68, 0.45)',
-              color: '#FCA5A5',
+              background: sem.redBg,
+              border: `1px solid ${sem.redBorder}`,
+              color: sem.red,
               fontSize: 11,
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
               gap: 8,
+              flexWrap: 'wrap',
             }}
           >
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -471,24 +776,44 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 {authExpiredOrder.note || `${authExpiredOrder.broker} session expired — re-authenticate before placing orders.`}
               </span>
             </div>
-            <button
-              type="button"
-              data-testid="live-desk-reauth-btn"
-              onClick={() => openTradingBrokerLoginModal(authExpiredOrder.broker)}
-              style={{
-                padding: '3px 9px',
-                borderRadius: 5,
-                border: '1px solid rgba(248, 113, 113, 0.6)',
-                background: 'rgba(239, 68, 68, 0.25)',
-                color: '#FFFFFF',
-                fontSize: 10.5,
-                fontWeight: 700,
-                cursor: 'pointer',
-                flexShrink: 0,
-              }}
-            >
-              Re-authenticate {authExpiredOrder.broker}
-            </button>
+            <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+              {authExpiredOrder.broker === 'FYERS' && fyersHasRefreshToken && (
+                <button
+                  type="button"
+                  disabled={refreshingFyers}
+                  onClick={() => void handleRefreshFyersSession()}
+                  style={{
+                    padding: '3px 9px',
+                    borderRadius: 5,
+                    border: `1px solid ${sem.greenBorder}`,
+                    background: sem.greenBg,
+                    color: sem.green,
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {refreshingFyers ? 'Refreshing…' : 'Auto-Refresh Token'}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="live-desk-reauth-btn"
+                onClick={() => openTradingBrokerLoginModal(authExpiredOrder.broker)}
+                style={{
+                  padding: '3px 9px',
+                  borderRadius: 5,
+                  border: `1px solid ${sem.redBorder}`,
+                  background: sem.redSolid,
+                  color: '#FFFFFF',
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                }}
+              >
+                Re-authenticate {authExpiredOrder.broker}
+              </button>
+            </div>
           </div>
         )}
 
@@ -499,9 +824,9 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               marginBottom: 8,
               padding: '6px 10px',
               borderRadius: 6,
-              background: 'rgba(245, 158, 11, 0.14)',
-              border: '1px solid rgba(245, 158, 11, 0.45)',
-              color: '#FCD34D',
+              background: sem.amberBg,
+              border: `1px solid ${sem.amberBorder}`,
+              color: sem.amber,
               fontSize: 11,
               display: 'flex',
               alignItems: 'center',
@@ -512,7 +837,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <AlertTriangle size={13} />
               <span>
-                Broker response timed out — verifying order book before retrying ({ambiguousOrders.length} pending check)
+                Broker response timed out — auto-verifying order book ({ambiguousOrders.length} pending check)
               </span>
             </div>
             <button
@@ -523,9 +848,9 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               style={{
                 padding: '3px 9px',
                 borderRadius: 5,
-                border: '1px solid rgba(251, 191, 36, 0.55)',
-                background: 'rgba(245, 158, 11, 0.22)',
-                color: '#FEF3C7',
+                border: `1px solid ${sem.amberBorder}`,
+                background: sem.amberBg,
+                color: sem.amber,
                 fontSize: 10.5,
                 fontWeight: 700,
                 cursor: reconcilingOrders ? 'wait' : 'pointer',
@@ -544,9 +869,9 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               marginBottom: 8,
               padding: '5px 10px',
               borderRadius: 6,
-              background: 'rgba(245, 158, 11, 0.14)',
-              border: '1px solid rgba(245, 158, 11, 0.4)',
-              color: '#FBBF24',
+              background: sem.amberBg,
+              border: `1px solid ${sem.amberBorder}`,
+              color: sem.amber,
               fontSize: 11,
               display: 'flex',
               alignItems: 'center',
@@ -568,7 +893,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               alignItems: 'start',
             }}
           >
-            {/* Column 1: Broker & Symbol */}
+            {/* Column 1: Broker, Market Mode & Symbol */}
             <div
               style={{
                 padding: 10,
@@ -586,7 +911,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   style={{
                     fontSize: 10,
                     fontWeight: 700,
-                    color: selectedBrokerConnected ? '#34D399' : '#F59E0B',
+                    color: selectedBrokerConnected ? sem.green : sem.amber,
                   }}
                 >
                   {selectedBrokerConnected ? 'VAULT READY' : 'NOT LINKED'}
@@ -612,18 +937,119 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     style={{
                       padding: '6px 6px',
                       borderRadius: 6,
-                      border: `1px solid ${broker === b ? '#F59E0B' : colors.borderSubtle}`,
-                      background: broker === b ? 'rgba(245, 158, 11, 0.16)' : colors.inputBg,
-                      color: broker === b ? '#FBBF24' : colors.textSecondary,
+                      border: `1px solid ${broker === b ? sem.amber : colors.borderSubtle}`,
+                      background: broker === b ? sem.amberBg : colors.inputBg,
+                      color: broker === b ? sem.amber : colors.textSecondary,
                       fontWeight: 700,
                       fontSize: 10.5,
                       cursor: 'pointer',
                     }}
                   >
-                    {b === 'FYERS' ? 'FYERS' : b === 'COINDCX' ? 'CoinDCX' : 'Exness'}
+                    {b === 'FYERS' ? 'FYERS' : b === 'COINDCX' ? 'CoinDCX' : 'MT5'}
                   </button>
                 ))}
               </div>
+
+              {/* CoinDCX Spot vs Perpetual Futures Controls */}
+              {broker === 'COINDCX' && (
+                <div
+                  data-testid="live-coindcx-futures-controls"
+                  style={{
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    background: colors.inputBg,
+                    border: `1px solid ${colors.borderSubtle}`,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4 }}>
+                    <button
+                      type="button"
+                      data-testid="live-coindcx-mode-spot"
+                      onClick={() => setCoinDcxMarketType('SPOT')}
+                      style={{
+                        padding: '3px 6px',
+                        borderRadius: 5,
+                        border: `1px solid ${coinDcxMarketType === 'SPOT' ? sem.purpleBorder : 'transparent'}`,
+                        background: coinDcxMarketType === 'SPOT' ? sem.purpleBg : 'transparent',
+                        color: coinDcxMarketType === 'SPOT' ? sem.purple : colors.textMuted,
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Spot
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="live-coindcx-mode-futures"
+                      onClick={() => setCoinDcxMarketType('FUTURES')}
+                      style={{
+                        padding: '3px 6px',
+                        borderRadius: 5,
+                        border: `1px solid ${coinDcxMarketType === 'FUTURES' ? sem.purpleBorder : 'transparent'}`,
+                        background: coinDcxMarketType === 'FUTURES' ? sem.purpleBg : 'transparent',
+                        color: coinDcxMarketType === 'FUTURES' ? sem.purple : colors.textMuted,
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Futures (SL/TP)
+                    </button>
+                  </div>
+
+                  {coinDcxMarketType === 'FUTURES' && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <div style={{ display: 'inline-flex', gap: 3 }}>
+                        {(['USDT', 'INR'] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            data-testid={`live-coindcx-margin-${m.toLowerCase()}`}
+                            onClick={() => setCoinDcxMargin(m)}
+                            style={{
+                              padding: '2px 6px',
+                              borderRadius: 4,
+                              border: `1px solid ${coinDcxMargin === m ? sem.skyBorder : colors.borderSubtle}`,
+                              background: coinDcxMargin === m ? sem.skyBg : 'transparent',
+                              color: coinDcxMargin === m ? sem.sky : colors.textMuted,
+                              fontSize: 10,
+                              fontWeight: 700,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {m}
+                          </button>
+                        ))}
+                      </div>
+                      <select
+                        data-testid="live-coindcx-leverage-select"
+                        aria-label="CoinDCX Futures Leverage"
+                        value={coinDcxLeverage}
+                        onChange={(e) => setCoinDcxLeverage(Number(e.target.value))}
+                        style={{
+                          padding: '2px 5px',
+                          borderRadius: 4,
+                          background: colors.cardBg,
+                          border: `1px solid ${colors.inputBorder}`,
+                          color: colors.text,
+                          fontSize: 10.5,
+                          fontWeight: 700,
+                        }}
+                      >
+                        {COINDCX_LEVERAGE_PRESETS.map((lev) => (
+                          <option key={lev} value={lev}>
+                            {lev}x Lev
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, paddingTop: 2 }}>
                 <span style={{ color: colors.textMuted }}>Symbol</span>
@@ -639,13 +1065,13 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
 
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, color: colors.textSecondary }}>
                 <span>Est. Leg Fee + Tax</span>
-                <strong data-testid="live-ticket-est-fee" style={{ color: '#FBBF24' }}>
+                <strong data-testid="live-ticket-est-fee" style={{ color: sem.amber }}>
                   {formatMoney(estTicketFee, ticketSpec.currency)}
                 </strong>
               </div>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5 }}>
                 <span style={{ color: colors.textMuted }}>Live LTP</span>
-                <strong style={{ fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: '#38BDF8' }}>
+                <strong style={{ fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: sem.sky }}>
                   {currentPrice > 0 ? currentPrice.toFixed(2) : '--'}
                 </strong>
               </div>
@@ -674,7 +1100,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     fontWeight: 700,
                     fontSize: 11.5,
                     cursor: 'pointer',
-                    background: side === 'BUY' ? '#10B981' : colors.inputBg,
+                    background: side === 'BUY' ? sem.greenSolid : colors.inputBg,
                     color: side === 'BUY' ? '#FFFFFF' : colors.textSecondary,
                   }}
                 >
@@ -690,7 +1116,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     fontWeight: 700,
                     fontSize: 11.5,
                     cursor: 'pointer',
-                    background: side === 'SELL' ? '#F43F5E' : colors.inputBg,
+                    background: side === 'SELL' ? sem.redSolid : colors.inputBg,
                     color: side === 'SELL' ? '#FFFFFF' : colors.textSecondary,
                   }}
                 >
@@ -720,11 +1146,11 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                 </label>
 
                 <label style={{ display: 'flex', flexDirection: 'column', gap: 3, fontSize: 10.5 }}>
-                  <span style={{ color: colors.textMuted }}>{broker === 'FYERS' ? 'Quantity' : 'Lot Size'}</span>
+                  <span style={{ color: colors.textMuted }}>{broker === 'FYERS' ? 'Quantity' : 'Lot / Qty'}</span>
                   <input
                     type="number"
                     step="any"
-                    min="0.01"
+                    min="0.0001"
                     data-testid="live-qty-input"
                     value={qty}
                     onChange={(e) => setQty(e.target.value)}
@@ -762,7 +1188,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
               )}
             </div>
 
-            {/* Column 3: Risk Controls & Safety Arm */}
+            {/* Column 3: Risk Controls, Safety Arm & Disclaimer */}
             <div
               style={{
                 padding: 10,
@@ -780,9 +1206,11 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   <input
                     type="number"
                     step="any"
+                    data-testid="live-sl-input"
                     value={slPrice}
                     onChange={(e) => setSlPrice(e.target.value)}
-                    placeholder="Optional"
+                    placeholder={broker === 'COINDCX' && coinDcxMarketType === 'SPOT' ? 'Futures only' : 'Optional'}
+                    disabled={broker === 'COINDCX' && coinDcxMarketType === 'SPOT'}
                     style={{
                       padding: '5px 6px',
                       borderRadius: 5,
@@ -790,6 +1218,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                       border: `1px solid ${colors.inputBorder}`,
                       color: colors.text,
                       fontSize: 11.5,
+                      opacity: broker === 'COINDCX' && coinDcxMarketType === 'SPOT' ? 0.55 : 1,
                     }}
                   />
                 </label>
@@ -799,9 +1228,11 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   <input
                     type="number"
                     step="any"
+                    data-testid="live-tp-input"
                     value={tpPrice}
                     onChange={(e) => setTpPrice(e.target.value)}
-                    placeholder="Optional"
+                    placeholder={broker === 'COINDCX' && coinDcxMarketType === 'SPOT' ? 'Futures only' : 'Optional'}
+                    disabled={broker === 'COINDCX' && coinDcxMarketType === 'SPOT'}
                     style={{
                       padding: '5px 6px',
                       borderRadius: 5,
@@ -809,6 +1240,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                       border: `1px solid ${colors.inputBorder}`,
                       color: colors.text,
                       fontSize: 11.5,
+                      opacity: broker === 'COINDCX' && coinDcxMarketType === 'SPOT' ? 0.55 : 1,
                     }}
                   />
                 </label>
@@ -820,7 +1252,7 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   alignItems: 'center',
                   gap: 6,
                   fontSize: 11,
-                  color: armed ? '#34D399' : '#F59E0B',
+                  color: armed ? sem.green : sem.amber,
                   cursor: 'pointer',
                 }}
               >
@@ -842,28 +1274,97 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                   padding: '7px 12px',
                   borderRadius: 6,
                   border: 'none',
-                  background: armed && !isSubmittingActiveSymbol ? (side === 'BUY' ? '#059669' : '#DC2626') : '#334155',
-                  color: '#FFFFFF',
+                  background:
+                    armed && !isSubmittingActiveSymbol
+                      ? side === 'BUY'
+                        ? sem.greenSolid
+                        : sem.redSolid
+                      : sem.disabledBtnBg,
+                  color: armed && !isSubmittingActiveSymbol ? '#FFFFFF' : sem.disabledBtnText,
                   fontWeight: 700,
                   fontSize: 11.5,
                   cursor: armed && !isSubmittingActiveSymbol ? 'pointer' : 'not-allowed',
-                  opacity: armed && !isSubmittingActiveSymbol ? 1 : 0.7,
+                  opacity: armed && !isSubmittingActiveSymbol ? 1 : 0.75,
                 }}
               >
-                {isSubmittingActiveSymbol ? `Submitting ${selectedSymbol}…` : `${side} ${selectedSymbol} (${broker})`}
+                {isSubmittingActiveSymbol
+                  ? `Submitting ${selectedSymbol}…`
+                  : `${side} ${selectedSymbol} (${broker}${broker === 'COINDCX' && coinDcxMarketType === 'FUTURES' ? ` ${coinDcxLeverage}x` : ''})`}
               </button>
+
+              <div
+                data-testid="live-desk-risk-disclaimer"
+                style={{ fontSize: 9.5, color: colors.textMuted, lineHeight: 1.35 }}
+              >
+                Real-money execution via your connected broker API. Insiderview is not a SEBI-registered advisor or broker.
+              </div>
             </div>
           </form>
         )}
 
         {subTab === 'positions' && (
-          <div>
-            {activePositions.length === 0 ? (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {/* Synced Broker Positions Table (Live from Broker API) */}
+            {remotePositions.length > 0 && (
+              <div data-testid="live-remote-positions-section">
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+                  <span style={{ fontSize: 10.5, fontWeight: 700, color: sem.sky, textTransform: 'uppercase' }}>
+                    Synced Live Broker Positions ({remotePositions.length})
+                  </span>
+                  {lastSyncedAtMs && (
+                    <span style={{ fontSize: 10, color: colors.textMuted }}>
+                      Updated {new Date(lastSyncedAtMs).toLocaleTimeString()}
+                    </span>
+                  )}
+                </div>
+                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
+                  <thead>
+                    <tr style={{ borderBottom: `1px solid ${colors.border}`, color: colors.textMuted, textAlign: 'left' }}>
+                      <th style={{ padding: '6px 8px' }}>Broker</th>
+                      <th style={{ padding: '6px 8px' }}>Symbol</th>
+                      <th style={{ padding: '6px 8px' }}>Side</th>
+                      <th style={{ padding: '6px 8px' }}>Qty</th>
+                      <th style={{ padding: '6px 8px' }}>Avg Price</th>
+                      <th style={{ padding: '6px 8px' }}>LTP</th>
+                      <th style={{ padding: '6px 8px', textAlign: 'right' }}>Unrealized P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {remotePositions.map((rp) => {
+                      const pnl = rp.unrealizedPnl ?? 0;
+                      const curr = rp.currency || 'USD';
+                      return (
+                        <tr key={rp.positionId} data-testid={`live-remote-pos-${rp.positionId}`} style={{ borderBottom: `1px solid ${colors.border}` }}>
+                          <td style={{ padding: '6px 8px', color: sem.amber, fontWeight: 700 }}>
+                            {rp.broker}
+                            {rp.leverage ? ` ${rp.leverage}x` : ''}
+                          </td>
+                          <td style={{ padding: '6px 8px', fontWeight: 700 }}>{rp.symbol}</td>
+                          <td style={{ padding: '6px 8px', color: rp.side === 'BUY' ? sem.green : sem.red, fontWeight: 700 }}>
+                            {rp.side}
+                          </td>
+                          <td style={{ padding: '6px 8px' }}>{rp.qty}</td>
+                          <td style={{ padding: '6px 8px' }}>{formatSmartPrice(rp.avgPrice)}</td>
+                          <td style={{ padding: '6px 8px' }}>{formatSmartPrice(rp.ltp)}</td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right', fontWeight: 700, color: pnl >= 0 ? sem.green : sem.red }}>
+                            {pnl >= 0 ? '+' : ''}
+                            {formatMoney(pnl, curr)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {/* Session Filled Live Positions */}
+            {activePositions.length === 0 && remotePositions.length === 0 ? (
               <div style={{ padding: '20px 0', textAlign: 'center', color: colors.textMuted, fontSize: 11.5 }}>
                 <Activity size={18} style={{ marginBottom: 4, opacity: 0.6 }} />
                 <div>No active live broker positions recorded in this session.</div>
               </div>
-            ) : (
+            ) : activePositions.length > 0 ? (
               <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 11.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums' }}>
                 <thead>
                   <tr style={{ borderBottom: `1px solid ${colors.border}`, color: colors.textMuted, textAlign: 'left' }}>
@@ -901,64 +1402,67 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     );
                     const curr = pos.currency || effSpec.currency;
                     return (
-                    <tr key={pos.id} style={{ borderBottom: `1px solid ${colors.border}` }}>
-                      <td style={{ padding: '6px 8px', color: '#FBBF24', fontWeight: 700 }}>{pos.broker}</td>
-                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>{pos.symbol}</td>
-                      <td style={{ padding: '6px 8px', color: pos.side === 'BUY' ? '#34D399' : '#FB7185', fontWeight: 700 }}>
-                        {pos.side}
-                      </td>
-                      <td style={{ padding: '6px 8px' }}>
-                        {pos.qty}
-                        {mult !== 1 ? <span style={{ color: colors.textMuted }}> ×{mult}</span> : null}
-                      </td>
-                      <td style={{ padding: '6px 8px' }}>{formatSmartPrice(pos.price, effSpec.pipSize)}</td>
-                      <td style={{ padding: '6px 8px', color: colors.text }}>{formatSmartPrice(ltp, effSpec.pipSize)}</td>
-                      <td style={{ padding: '6px 8px', color: colors.textMuted }}>
-                        {formatMoney(livePnlCalc.estimatedFees, curr)}
-                      </td>
-                      <td
-                        data-testid={`live-pos-pnl-${pos.id}`}
-                        style={{
-                          padding: '6px 8px',
-                          fontWeight: 700,
-                          color: livePnlCalc.netPnl >= 0 ? '#10B981' : '#F43F5E',
-                        }}
-                      >
-                        {livePnlCalc.netPnl >= 0 ? '+' : ''}
-                        {formatMoney(livePnlCalc.netPnl, curr)} ({livePnlCalc.pnlPercent >= 0 ? '+' : ''}
-                        {livePnlCalc.pnlPercent.toFixed(2)}%)
-                      </td>
-                      <td style={{ padding: '6px 8px', color: colors.textMuted }}>
-                        {pos.stopLoss ?? '--'} / {pos.takeProfit ?? '--'}
-                      </td>
-                      <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          data-testid={`live-close-pos-${pos.id}`}
-                          onClick={() => {
-                            closeLiveOrder(pos.id, ltp);
-                            pushNotice(`Closed ${pos.symbol} @ ${formatSmartPrice(ltp, effSpec.pipSize)}. Sync to Journal anytime.`);
-                          }}
+                      <tr key={pos.id} style={{ borderBottom: `1px solid ${colors.border}` }}>
+                        <td style={{ padding: '6px 8px', color: sem.amber, fontWeight: 700 }}>
+                          {pos.broker}
+                          {pos.leverage ? ` ${pos.leverage}x` : ''}
+                        </td>
+                        <td style={{ padding: '6px 8px', fontWeight: 700 }}>{pos.symbol}</td>
+                        <td style={{ padding: '6px 8px', color: pos.side === 'BUY' ? sem.green : sem.red, fontWeight: 700 }}>
+                          {pos.side}
+                        </td>
+                        <td style={{ padding: '6px 8px' }}>
+                          {pos.qty}
+                          {mult !== 1 ? <span style={{ color: colors.textMuted }}> ×{mult}</span> : null}
+                        </td>
+                        <td style={{ padding: '6px 8px' }}>{formatSmartPrice(pos.price, effSpec.pipSize)}</td>
+                        <td style={{ padding: '6px 8px', color: colors.text }}>{formatSmartPrice(ltp, effSpec.pipSize)}</td>
+                        <td style={{ padding: '6px 8px', color: colors.textMuted }}>
+                          {formatMoney(livePnlCalc.estimatedFees, curr)}
+                        </td>
+                        <td
+                          data-testid={`live-pos-pnl-${pos.id}`}
                           style={{
-                            padding: '3px 9px',
-                            borderRadius: 5,
-                            border: '1px solid rgba(244, 63, 94, 0.5)',
-                            background: 'rgba(244, 63, 94, 0.14)',
-                            color: '#FB7185',
-                            fontSize: 10.5,
-                            fontWeight: 600,
-                            cursor: 'pointer',
+                            padding: '6px 8px',
+                            fontWeight: 700,
+                            color: livePnlCalc.netPnl >= 0 ? sem.green : sem.red,
                           }}
                         >
-                          Close @ LTP
-                        </button>
-                      </td>
-                    </tr>
+                          {livePnlCalc.netPnl >= 0 ? '+' : ''}
+                          {formatMoney(livePnlCalc.netPnl, curr)} ({livePnlCalc.pnlPercent >= 0 ? '+' : ''}
+                          {livePnlCalc.pnlPercent.toFixed(2)}%)
+                        </td>
+                        <td style={{ padding: '6px 8px', color: colors.textMuted }}>
+                          {pos.stopLoss ?? '--'} / {pos.takeProfit ?? '--'}
+                        </td>
+                        <td style={{ padding: '6px 8px', textAlign: 'right' }}>
+                          <button
+                            type="button"
+                            data-testid={`live-close-pos-${pos.id}`}
+                            onClick={() => {
+                              closeLiveOrder(pos.id, ltp);
+                              pushNotice(`Closed ${pos.symbol} @ ${formatSmartPrice(ltp, effSpec.pipSize)}. Sync to Journal anytime.`);
+                            }}
+                            style={{
+                              padding: '3px 9px',
+                              borderRadius: 5,
+                              border: `1px solid ${sem.redBorder}`,
+                              background: sem.redBg,
+                              color: sem.red,
+                              fontSize: 10.5,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            Close @ LTP
+                          </button>
+                        </td>
+                      </tr>
                     );
                   })}
                 </tbody>
               </table>
-            )}
+            ) : null}
           </div>
         )}
 
@@ -977,48 +1481,194 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     <th style={{ padding: '6px 8px' }}>Type / Side</th>
                     <th style={{ padding: '6px 8px' }}>Qty</th>
                     <th style={{ padding: '6px 8px' }}>Price</th>
-                    <th style={{ padding: '6px 8px', textAlign: 'right' }}>Cancel</th>
+                    <th style={{ padding: '6px 8px' }}>SL / TP</th>
+                    <th style={{ padding: '6px 8px', textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {openOrders.map((ord) => (
-                    <tr key={ord.id} style={{ borderBottom: `1px solid ${colors.border}` }}>
-                      <td style={{ padding: '6px 8px', color: '#FBBF24' }}>{ord.broker}</td>
-                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>
-                        {ord.symbol}
-                        <div style={{ marginTop: 3, color: colors.textMuted, fontSize: 9.5, fontWeight: 500 }}>
-                          {ord.executionState || 'LOCAL'}{ord.brokerOrderId ? ` · ${ord.brokerOrderId}` : ''}
-                          {ord.note ? ` · ${ord.note}` : ''}
-                        </div>
-                      </td>
-                      <td style={{ padding: '6px 8px' }}>
-                        {ord.orderType} · {ord.side}
-                      </td>
-                      <td style={{ padding: '6px 8px' }}>{ord.qty}</td>
-                      <td style={{ padding: '6px 8px' }}>{ord.price.toFixed(2)}</td>
-                      <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                        <button
-                          type="button"
-                          onClick={() => cancelLiveOrder(ord.id)}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '2px 8px',
-                            borderRadius: 4,
-                            border: `1px solid ${colors.borderSubtle}`,
-                            background: 'transparent',
-                            color: '#FB7185',
-                            fontSize: 10.5,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <XCircle size={12} />
-                          <span>Cancel</span>
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {openOrders.map((ord) => {
+                    const isEditing = editingOrderId === ord.id;
+                    return (
+                      <React.Fragment key={ord.id}>
+                        <tr style={{ borderBottom: `1px solid ${colors.border}` }}>
+                          <td style={{ padding: '6px 8px', color: sem.amber, fontWeight: 600 }}>
+                            {ord.broker}
+                            {ord.marketType === 'FUTURES' ? ` FUT ${ord.leverage || 5}x` : ''}
+                          </td>
+                          <td style={{ padding: '6px 8px', fontWeight: 700 }}>
+                            {ord.symbol}
+                            <div style={{ marginTop: 3, color: colors.textMuted, fontSize: 9.5, fontWeight: 500 }}>
+                              {ord.executionState || 'LOCAL'}
+                              {ord.brokerOrderId ? ` · ${ord.brokerOrderId}` : ''}
+                              {ord.note ? ` · ${ord.note}` : ''}
+                            </div>
+                          </td>
+                          <td style={{ padding: '6px 8px' }}>
+                            {ord.orderType} ·{' '}
+                            <span style={{ color: ord.side === 'BUY' ? sem.green : sem.red, fontWeight: 700 }}>
+                              {ord.side}
+                            </span>
+                          </td>
+                          <td style={{ padding: '6px 8px' }}>{ord.qty}</td>
+                          <td style={{ padding: '6px 8px' }}>{ord.price.toFixed(2)}</td>
+                          <td style={{ padding: '6px 8px', color: colors.textMuted }}>
+                            {ord.stopLoss ?? '--'} / {ord.takeProfit ?? '--'}
+                          </td>
+                          <td style={{ padding: '6px 8px', textAlign: 'right', whiteSpace: 'nowrap' }}>
+                            <div style={{ display: 'inline-flex', gap: 5 }}>
+                              <button
+                                type="button"
+                                data-testid={`live-modify-open-${ord.id}`}
+                                onClick={() => (isEditing ? setEditingOrderId(null) : startModifyOrder(ord))}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 3,
+                                  padding: '2px 8px',
+                                  borderRadius: 4,
+                                  border: `1px solid ${sem.skyBorder}`,
+                                  background: sem.skyBg,
+                                  color: sem.sky,
+                                  fontSize: 10.5,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <Edit3 size={11} />
+                                <span>{isEditing ? 'Close' : 'Modify'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-testid={`live-cancel-order-${ord.id}`}
+                                onClick={() => cancelLiveOrder(ord.id)}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  padding: '2px 8px',
+                                  borderRadius: 4,
+                                  border: `1px solid ${colors.borderSubtle}`,
+                                  background: 'transparent',
+                                  color: sem.red,
+                                  fontSize: 10.5,
+                                  cursor: 'pointer',
+                                }}
+                              >
+                                <XCircle size={12} />
+                                <span>Cancel</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {isEditing && (
+                          <tr
+                            data-testid={`live-modify-row-${ord.id}`}
+                            style={{ background: colors.cardBg, borderBottom: `1px solid ${colors.border}` }}
+                          >
+                            <td colSpan={7} style={{ padding: '8px 10px' }}>
+                              <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10 }}>
+                                  <span style={{ color: colors.textMuted }}>Qty</span>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    data-testid={`live-modify-qty-${ord.id}`}
+                                    value={editQty}
+                                    onChange={(e) => setEditQty(e.target.value)}
+                                    style={{
+                                      width: 82,
+                                      padding: '4px 6px',
+                                      borderRadius: 5,
+                                      background: colors.inputBg,
+                                      border: `1px solid ${colors.inputBorder}`,
+                                      color: colors.text,
+                                      fontSize: 11,
+                                    }}
+                                  />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10 }}>
+                                  <span style={{ color: colors.textMuted }}>Price</span>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    data-testid={`live-modify-price-${ord.id}`}
+                                    value={editPrice}
+                                    onChange={(e) => setEditPrice(e.target.value)}
+                                    style={{
+                                      width: 98,
+                                      padding: '4px 6px',
+                                      borderRadius: 5,
+                                      background: colors.inputBg,
+                                      border: `1px solid ${colors.inputBorder}`,
+                                      color: colors.text,
+                                      fontSize: 11,
+                                    }}
+                                  />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10 }}>
+                                  <span style={{ color: colors.textMuted }}>Stop Loss</span>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    data-testid={`live-modify-sl-${ord.id}`}
+                                    value={editSl}
+                                    onChange={(e) => setEditSl(e.target.value)}
+                                    placeholder="None"
+                                    style={{
+                                      width: 92,
+                                      padding: '4px 6px',
+                                      borderRadius: 5,
+                                      background: colors.inputBg,
+                                      border: `1px solid ${colors.inputBorder}`,
+                                      color: colors.text,
+                                      fontSize: 11,
+                                    }}
+                                  />
+                                </label>
+                                <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: 10 }}>
+                                  <span style={{ color: colors.textMuted }}>Take Profit</span>
+                                  <input
+                                    type="number"
+                                    step="any"
+                                    data-testid={`live-modify-tp-${ord.id}`}
+                                    value={editTp}
+                                    onChange={(e) => setEditTp(e.target.value)}
+                                    placeholder="None"
+                                    style={{
+                                      width: 92,
+                                      padding: '4px 6px',
+                                      borderRadius: 5,
+                                      background: colors.inputBg,
+                                      border: `1px solid ${colors.inputBorder}`,
+                                      color: colors.text,
+                                      fontSize: 11,
+                                    }}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  data-testid={`live-modify-save-${ord.id}`}
+                                  disabled={savingModify}
+                                  onClick={() => void handleSaveModifyOrder(ord)}
+                                  style={{
+                                    padding: '5px 12px',
+                                    borderRadius: 5,
+                                    border: 'none',
+                                    background: sem.greenSolid,
+                                    color: '#FFFFFF',
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    cursor: savingModify ? 'wait' : 'pointer',
+                                  }}
+                                >
+                                  {savingModify ? 'Saving…' : 'Save Modify'}
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
                 </tbody>
               </table>
             )}
@@ -1051,38 +1701,39 @@ export const LiveTradingDesk: React.FC<LiveTradingDeskProps> = ({
                     const curr = c.currency || bSpec.currency;
                     const mult = c.multiplier ?? bSpec.contractMultiplier ?? 1;
                     return (
-                    <tr key={c.id} style={{ borderBottom: `1px solid ${colors.border}` }}>
-                      <td style={{ padding: '6px 8px', color: '#FBBF24' }}>{c.broker}</td>
-                      <td style={{ padding: '6px 8px', fontWeight: 700 }}>{c.symbol}</td>
-                      <td style={{ padding: '6px 8px' }}>{c.side}</td>
-                      <td style={{ padding: '6px 8px' }}>
-                        {c.qty}
-                        {mult !== 1 ? <span style={{ color: colors.textMuted }}> ×{mult}</span> : null}
-                      </td>
-                      <td style={{ padding: '6px 8px' }}>
-                        {formatSmartPrice(c.price, bSpec.pipSize)} → {formatSmartPrice(c.exitPrice ?? c.price, bSpec.pipSize)}
-                      </td>
-                      <td style={{ padding: '6px 8px', color: colors.textMuted }}>
-                        {formatMoney(c.feesPaid ?? 0, curr)}
-                      </td>
-                      <td
-                        data-testid={`live-closed-pnl-${c.id}`}
-                        style={{
-                          padding: '6px 8px',
-                          textAlign: 'right',
-                          fontWeight: 700,
-                          color: (c.realizedPnl ?? 0) >= 0 ? '#10B981' : '#F43F5E',
-                        }}
-                      >
-                        {c.status === 'CANCELLED' ? c.executionState || 'CANCELLED' : <>
-                          {(c.realizedPnl ?? 0) >= 0 ? '+' : ''}
-                          {formatMoney(c.realizedPnl ?? 0, curr)}
-                          {typeof c.realizedPnlPercent === 'number'
-                            ? ` (${c.realizedPnlPercent >= 0 ? '+' : ''}${c.realizedPnlPercent.toFixed(2)}%)`
-                            : ''}
-                        </>}
-                      </td>
-                    </tr>
+                      <tr key={c.id} style={{ borderBottom: `1px solid ${colors.border}` }}>
+                        <td style={{ padding: '6px 8px', color: sem.amber }}>{c.broker}</td>
+                        <td style={{ padding: '6px 8px', fontWeight: 700 }}>{c.symbol}</td>
+                        <td style={{ padding: '6px 8px', color: c.side === 'BUY' ? sem.green : sem.red }}>{c.side}</td>
+                        <td style={{ padding: '6px 8px' }}>
+                          {c.qty}
+                          {mult !== 1 ? <span style={{ color: colors.textMuted }}> ×{mult}</span> : null}
+                        </td>
+                        <td style={{ padding: '6px 8px' }}>
+                          {formatSmartPrice(c.price, bSpec.pipSize)}
+                          {typeof c.exitPrice === 'number' ? ` → ${formatSmartPrice(c.exitPrice, bSpec.pipSize)}` : ''}
+                        </td>
+                        <td style={{ padding: '6px 8px', color: colors.textMuted }}>
+                          {formatMoney(c.feesPaid || 0, curr)}
+                        </td>
+                        <td
+                          style={{
+                            padding: '6px 8px',
+                            textAlign: 'right',
+                            fontWeight: 700,
+                            color:
+                              c.status === 'CANCELLED'
+                                ? colors.textMuted
+                                : (c.realizedPnl ?? 0) >= 0
+                                  ? sem.green
+                                  : sem.red,
+                          }}
+                        >
+                          {c.status === 'CANCELLED'
+                            ? c.executionState || 'CANCELLED'
+                            : `${(c.realizedPnl ?? 0) >= 0 ? '+' : ''}${formatMoney(c.realizedPnl ?? 0, curr)}`}
+                        </td>
+                      </tr>
                     );
                   })}
                 </tbody>

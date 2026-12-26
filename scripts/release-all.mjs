@@ -196,6 +196,7 @@ automatically in one pipeline:
    - ANDROID_STORE_PASSWORD         = <value from android/keystore.properties>
    - ANDROID_KEY_ALIAS              = insiderview-upload
    - ANDROID_KEY_PASSWORD           = <value from android/keystore.properties>
+   - ANDROID_PLAY_SIGNING_CERT_SHA256 = <64-hex SHA-256 of Google Play App Signing key from Play Console -> App Integrity -> App Signing (NOT upload key!)>
    - ANDROID_GOOGLE_SERVICES_BASE64 = <optional base64 of Firebase android/app/google-services.json for killed-app FCM push>
    - (Cloudflare Worker secret)     = npx wrangler secret put FCM_SERVICE_ACCOUNT_JSON  (inside cloudflare/worker/)
 ${
@@ -224,6 +225,7 @@ function parseCliArgs(argv) {
     skipWindows: false,
     skipAndroid: false,
     skipCloud: false,
+    allowUnsignedWindows: false,
     push: false,
     prepareSecrets: false,
   };
@@ -243,6 +245,8 @@ function parseCliArgs(argv) {
       opts.skipAndroid = true;
     } else if (a === '--skip-cloud') {
       opts.skipCloud = true;
+    } else if (a === '--allow-unsigned-windows') {
+      opts.allowUnsignedWindows = true;
     } else if (a === '--push') {
       opts.push = true;
     } else if (a === '--prepare-secrets') {
@@ -340,8 +344,19 @@ function main() {
     }
   }
 
-  // 4. Build Windows NSIS Installer
+  // 4. Build Windows NSIS Installer (enforce Authenticode signing on stable builds or whenever cert is configured)
   if (!opts.skipWindows) {
+    const hasWinSigningCert = Boolean(
+      (process.env.WIN_CSC_LINK || '').trim() || (process.env.CSC_LINK || '').trim(),
+    );
+    const requireWinSigning = hasWinSigningCert || (!effectiveVersion.includes('-') && !opts.allowUnsignedWindows);
+    if (requireWinSigning) {
+      runStep('Verify Windows Code-Signing Configuration', 'node', ['scripts/verify-windows-signing.mjs']);
+    } else {
+      console.warn(
+        '\n[WARN] WIN_CSC_LINK not set — packaging unsigned prerelease Windows installer. Stable releases require Authenticode signing.',
+      );
+    }
     runStep('Package Windows NSIS Installer (.exe + latest.yml)', npxCmd, [
       'electron-builder',
       '--win',
@@ -349,6 +364,15 @@ function main() {
       '--publish',
       'never',
     ]);
+    if (requireWinSigning && process.platform === 'win32') {
+      runStep('Verify Windows Installer & Binary Authenticode Signatures', 'powershell.exe', [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        'scripts/verify-windows-artifact-signatures.ps1',
+      ]);
+    }
     for (const name of fs.readdirSync(RELEASE_DIR)) {
       if (name.endsWith('.exe') || name === 'latest.yml') {
         checksumTargets.push(path.join(RELEASE_DIR, name));

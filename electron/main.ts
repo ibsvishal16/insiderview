@@ -188,7 +188,10 @@ if (!gotTheLock) {
 
     appWindows.add(mainWindow);
     mainWindow.on('closed', () => {
-      if (mainWindow) appWindows.delete(mainWindow);
+      if (mainWindow) {
+        appWindows.delete(mainWindow);
+        mainWindow = null;
+      }
     });
 
     if (savedWindowState.isFullScreen) {
@@ -200,7 +203,7 @@ if (!gotTheLock) {
       flushNow?: () => void;
     });
 
-    applySecurityPolicy(mainWindow, isDev);
+    applySecurityPolicy(mainWindow, isDev, appWindows);
     orchestrator = new ShutdownOrchestrator(
       () => mainWindow,
       () => supervisor,
@@ -265,7 +268,9 @@ if (!gotTheLock) {
       }
       if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
         event.preventDefault();
-        mainWindow?.webContents.toggleDevTools();
+        if (isDev) {
+          mainWindow?.webContents.toggleDevTools();
+        }
       }
     });
 

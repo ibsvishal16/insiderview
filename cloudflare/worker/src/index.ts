@@ -122,6 +122,7 @@ import {
 } from './pushNotifications';
 import {
   deleteAccountByEmailAndPassword,
+  exportUserAccountData,
   permanentlyDeleteUserAccount,
   renderPrivacyPolicyHtml,
   renderTermsAndDisclaimerHtml,
@@ -135,10 +136,30 @@ import {
   fetchPersonalBrokerNseBulkQuotes,
   fetchPersonalBrokerNseQuote,
   isValidIndianBrokerId,
+  listTopBrokerRequests,
   listUserBrokerConnections,
   renderBrokerOAuthCallbackHtml,
   setPrimaryUserBroker,
+  submitBrokerIntegrationRequest,
 } from './userBrokers';
+import {
+  cancelIndianBrokerOrder,
+  fetchIndianBrokerOrders,
+  fetchIndianBrokerPositions,
+  modifyIndianBrokerOrder,
+  placeIndianBrokerOrder,
+} from './indianBrokerTrading';
+import {
+  cancelDeltaOrder,
+  connectDeltaLiveApi,
+  disconnectDeltaLiveApi,
+  fetchDeltaOpenOrders,
+  fetchDeltaPositions,
+  fetchDeltaWalletBalances,
+  getDeltaLiveStatus,
+  modifyDeltaOrder,
+  placeDeltaOrder,
+} from './deltaExchangeTrading';
 import {
   cancelCoinDcxLiveOrder,
   connectCoinDcxLiveAccount,
@@ -291,9 +312,11 @@ function extractBearerToken(request: Request): string | null {
   return match ? match[1].trim() : null;
 }
 
-async function readJsonBody<T>(request: Request): Promise<T | null> {
+async function readJsonBody<T>(request: Request, maxBytes = 1_048_576): Promise<T | null> {
   try {
-    return (await request.json()) as T;
+    const text = await readBoundedText(request, maxBytes);
+    if (text === null || !text.trim()) return null;
+    return JSON.parse(text) as T;
   } catch {
     return null;
   }
@@ -845,23 +868,36 @@ export async function handleWorkerRequest(
     return jsonResponse(out.payload, out.status, cors);
   }
 
-  // 5. Cloud Sync: Pull (Full or Delta by sinceMs)
+  // 5. Cloud Sync: Pull (Full or Delta by sinceMs, bounded pagination + rate-limited)
   if (pathname === '/api/sync/pull' && request.method === 'GET') {
     const claims = await authenticateRequest(request, env);
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
+    const pullRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `sync:pull:${claims.sub}`,
+      maxAttempts: 120,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!pullRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Sync pull rate limit exceeded.' }, 429, cors, {
+        'Retry-After': String(pullRl.retryAfterSec),
+      });
+    }
     const sinceMs = Math.max(0, Number(url.searchParams.get('sinceMs') || '0') || 0);
     const typeFilter = url.searchParams.get('entityType') as SyncEntityType | null;
+    const rawLimit = Number(url.searchParams.get('limit') || '2000');
+    const pageLimit = Math.min(2000, Math.max(1, Number.isFinite(rawLimit) ? Math.floor(rawLimit) : 2000));
 
     const query =
       typeFilter && VALID_ENTITY_TYPES.has(typeFilter)
         ? env.DB.prepare(
-            'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id FROM sync_entities WHERE user_id = ? AND entity_type = ? AND updated_at_ms >= ? ORDER BY updated_at_ms ASC',
-          ).bind(claims.sub, typeFilter, sinceMs)
+            'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id FROM sync_entities WHERE user_id = ? AND entity_type = ? AND updated_at_ms >= ? ORDER BY updated_at_ms ASC LIMIT ?',
+          ).bind(claims.sub, typeFilter, sinceMs, pageLimit)
         : env.DB.prepare(
-            'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id FROM sync_entities WHERE user_id = ? AND updated_at_ms >= ? ORDER BY updated_at_ms ASC',
-          ).bind(claims.sub, sinceMs);
+            'SELECT entity_type, entity_key, payload_json, deleted, updated_at_ms, device_id FROM sync_entities WHERE user_id = ? AND updated_at_ms >= ? ORDER BY updated_at_ms ASC LIMIT ?',
+          ).bind(claims.sub, sinceMs, pageLimit);
 
     const rows = await query.all<{
       entity_type: SyncEntityType;
@@ -901,13 +937,24 @@ export async function handleWorkerRequest(
     );
   }
 
-  // 6. Cloud Sync: Push (Per-Entity Last-Write-Wins Upsert)
+  // 6. Cloud Sync: Push (Per-Entity Last-Write-Wins Upsert, bounded & rate-limited)
   if (pathname === '/api/sync/push' && request.method === 'POST') {
     const claims = await authenticateRequest(request, env);
     if (!claims) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
-    const body = await readJsonBody<SyncPushPayload>(request);
+    const pushRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `sync:push:${claims.sub}`,
+      maxAttempts: 60,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!pushRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Sync push rate limit exceeded.' }, 429, cors, {
+        'Retry-After': String(pushRl.retryAfterSec),
+      });
+    }
+    const body = await readJsonBody<SyncPushPayload>(request, 4 * 1024 * 1024);
     if (!body || !Array.isArray(body.entities)) {
       return jsonResponse({ ok: false, error: 'Expected { entities: [...] } payload.' }, 400, cors);
     }
@@ -1117,9 +1164,21 @@ export async function handleWorkerRequest(
   }
 
   if (pathname === '/api/market/buffer-stats' && request.method === 'GET') {
+    const ipHash = await getHashedClientIp(request);
+    const statsRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `market:buffer_stats:${ipHash}`,
+      maxAttempts: 30,
+      windowMs: 5 * 60 * 1000,
+      blockMs: 5 * 60 * 1000,
+    });
+    if (!statsRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many buffer-stats requests.' }, 429, cors, {
+        'Retry-After': String(statsRl.retryAfterSec),
+      });
+    }
     try {
       const stats = await getHotOhlcBufferStats(env.DB);
-      return jsonResponse({ ok: true, ...stats }, 200, cors);
+      return jsonResponse({ ok: true, ...stats }, 200, cors, { 'Cache-Control': 'public, max-age=60' });
     } catch (err) {
       return jsonResponse(
         { ok: false, error: err instanceof Error ? err.message : 'Buffer stats unavailable' },
@@ -1828,13 +1887,14 @@ export async function handleWorkerRequest(
     }
   }
 
-  // 9b. Google Play Compliance: Public Legal Pages & Permanent Account Deletion
+  // 9b. Google Play / GDPR / DPDP Compliance: Public Legal Pages, Data Export & Permanent Account Deletion
   if (pathname === '/privacy' && request.method === 'GET') {
     return new Response(renderPrivacyPolicyHtml(url.origin), {
       status: 200,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'public, max-age=3600',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ...SECURITY_RESPONSE_HEADERS,
       },
     });
@@ -1845,6 +1905,7 @@ export async function handleWorkerRequest(
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'public, max-age=3600',
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
         ...SECURITY_RESPONSE_HEADERS,
       },
     });
@@ -1855,10 +1916,30 @@ export async function handleWorkerRequest(
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store',
-        'Content-Security-Policy': "frame-ancestors 'none'",
+        'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ...SECURITY_RESPONSE_HEADERS,
       },
     });
+  }
+  if (pathname === '/api/auth/account/export' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const expRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:export:${session.sub}`,
+      maxAttempts: 5,
+      windowMs: 60 * 60 * 1000,
+      blockMs: 60 * 60 * 1000,
+    });
+    if (!expRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Account export rate limit exceeded. Please try again later.' }, 429, cors, {
+        'Retry-After': String(expRl.retryAfterSec),
+        'Cache-Control': 'no-store',
+      });
+    }
+    const res = await exportUserAccountData(env, session.sub);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/auth/account' && request.method === 'DELETE') {
     const session = await authenticateRequest(request, env);
@@ -1902,7 +1983,7 @@ export async function handleWorkerRequest(
     return jsonResponse(res.body, res.status, cors);
   }
 
-  // 9c. Public Multi-Broker BYO Direct Connect Vault (Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi)
+  // 9c. Public Multi-Broker BYO Direct Connect Vault (Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi, Angel One, Motilal Oswal)
   if (pathname === '/api/brokers/catalog' && request.method === 'GET') {
     return jsonResponse(
       { ok: true, brokers: INDIAN_BROKER_CATALOG },
@@ -1910,6 +1991,44 @@ export async function handleWorkerRequest(
       cors,
       { 'Cache-Control': 'public, max-age=3600' },
     );
+  }
+  if (pathname === '/api/brokers/requests' && request.method === 'GET') {
+    const limitParam = Number(url.searchParams.get('limit') || '25');
+    const requests = await listTopBrokerRequests(env, limitParam);
+    return jsonResponse(
+      { ok: true, requests },
+      200,
+      cors,
+      { 'Cache-Control': 'public, max-age=30' },
+    );
+  }
+  if (pathname === '/api/brokers/request' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    const voterKey = session
+      ? `user:${session.sub}`
+      : `ip:${await getHashedClientIp(request)}`;
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `broker:request:${voterKey}`,
+      maxAttempts: 12,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many broker requests. Please wait a few minutes.' },
+        429,
+        cors,
+        { 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+    const body = await readJsonBody<{ brokerName?: string; platform?: string }>(request);
+    const res = await submitBrokerIntegrationRequest(
+      env,
+      voterKey,
+      String(body?.brokerName || ''),
+      body?.platform,
+    );
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/brokers/oauth-callback' && request.method === 'GET') {
     const brokerParam = url.searchParams.get('broker') || '';
@@ -2047,6 +2166,365 @@ export async function handleWorkerRequest(
       });
     }
     return jsonResponse(res.body, res.status, cors);
+  }
+
+  // 9c-ii. Live Order Execution, Modify, Cancel, Order Book & Positions for Top Indian Brokers (Dhan, Zerodha, Upstox)
+  if (pathname === '/api/brokers/order' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `brokers:order:${session.sub}`,
+      maxAttempts: 15,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, code: 'RATE_LIMITED', error: 'Order rate limit reached. Please wait.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
+    const integrity = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/brokers/order',
+    );
+    if (!integrity.ok) {
+      return jsonResponse(
+        { ok: false, error: integrity.error || 'Device integrity check failed.' },
+        integrity.status || 403,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const body = await readJsonBody<{
+      brokerId?: string;
+      symbol?: string;
+      side?: 'BUY' | 'SELL';
+      orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+      qty?: number;
+      price?: number;
+      triggerPrice?: number;
+      product?: 'INTRADAY' | 'DELIVERY' | 'MARGIN';
+      exchange?: 'NSE' | 'BSE' | 'NFO' | 'MCX';
+      securityId?: string | number;
+      instrumentToken?: string;
+      clientOrderId?: string;
+    }>(request);
+    const res = await placeIndianBrokerOrder(
+      env,
+      session.sub,
+      {
+        brokerId: String(body?.brokerId || ''),
+        symbol: String(body?.symbol || ''),
+        side: body?.side === 'SELL' ? 'SELL' : 'BUY',
+        orderType: body?.orderType === 'LIMIT' ? 'LIMIT' : body?.orderType === 'STOP' ? 'STOP' : 'MARKET',
+        qty: Number(body?.qty ?? 0),
+        price: body?.price,
+        triggerPrice: body?.triggerPrice,
+        product: body?.product,
+        exchange: body?.exchange,
+        securityId: body?.securityId,
+        instrumentToken: body?.instrumentToken,
+        clientOrderId: body?.clientOrderId,
+      },
+      fetchFn,
+    );
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'INDIAN_BROKER_ORDER_PLACED',
+        severity: 'info',
+        summary: `Placed live order via ${String(body?.brokerId || '').toUpperCase()} (${String(body?.side || 'BUY')} ${String(body?.qty || 0)} ${String(body?.symbol || '')})`,
+        metadata: { brokerId: String(body?.brokerId || ''), orderId: String(res.body.orderId || '') },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/brokers/order' && request.method === 'PUT') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `brokers:order:${session.sub}`,
+      maxAttempts: 20,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, code: 'RATE_LIMITED', error: 'Modify rate limit reached. Please wait.' }, 429, cors);
+    }
+    const body = await readJsonBody<{
+      brokerId?: string;
+      orderId?: string;
+      qty?: number;
+      price?: number;
+      triggerPrice?: number;
+      orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+    }>(request);
+    const res = await modifyIndianBrokerOrder(
+      env,
+      session.sub,
+      {
+        brokerId: String(body?.brokerId || ''),
+        orderId: String(body?.orderId || ''),
+        qty: body?.qty,
+        price: body?.price,
+        triggerPrice: body?.triggerPrice,
+        orderType: body?.orderType,
+      },
+      fetchFn,
+    );
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/brokers/order' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const brokerId = url.searchParams.get('brokerId') || '';
+    const orderId = url.searchParams.get('orderId') || '';
+    const res = await cancelIndianBrokerOrder(env, session.sub, brokerId, orderId, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/brokers/orders' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, orders: [], error: 'Unauthorized' }, 401, cors);
+    }
+    const brokerId = url.searchParams.get('brokerId') || '';
+    const res = await fetchIndianBrokerOrders(env, session.sub, brokerId, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/brokers/positions' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, positions: [], error: 'Unauthorized' }, 401, cors);
+    }
+    const brokerId = url.searchParams.get('brokerId') || '';
+    const res = await fetchIndianBrokerPositions(env, session.sub, brokerId, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+
+  // 9c-iii. Delta Exchange India v2 Live Crypto Futures & Options API (Encrypted Per-User Vault + HMAC-SHA256)
+  if (pathname === '/api/delta/status' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const status = await getDeltaLiveStatus(env, session.sub);
+    return jsonResponse({ ok: true, status }, 200, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/connect' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `delta:connect:${session.sub}`,
+      maxAttempts: 8,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many Delta connect attempts. Please wait.' }, 429, cors);
+    }
+    const integrity = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/delta/connect',
+    );
+    if (!integrity.ok) {
+      return jsonResponse({ ok: false, error: integrity.error || 'Device integrity check failed.' }, integrity.status || 403, cors);
+    }
+    const body = await readJsonBody<{
+      apiKey?: string;
+      apiSecret?: string;
+      environment?: 'india' | 'global';
+      defaultLeverage?: number;
+    }>(request);
+    const res = await connectDeltaLiveApi(
+      env,
+      session.sub,
+      {
+        apiKey: String(body?.apiKey || ''),
+        apiSecret: String(body?.apiSecret || ''),
+        environment: body?.environment,
+        defaultLeverage: body?.defaultLeverage,
+      },
+      fetchFn,
+    );
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'DELTA_CONNECTED',
+        severity: 'info',
+        summary: `Connected Delta Exchange (${body?.environment === 'global' ? 'Global' : 'India'}) API vault`,
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/disconnect' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const res = await disconnectDeltaLiveApi(env, session.sub);
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'DELTA_DISCONNECTED',
+        severity: 'warn',
+        summary: 'Disconnected & wiped Delta Exchange API vault',
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/balances' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, balances: [], error: 'Unauthorized' }, 401, cors);
+    }
+    const res = await fetchDeltaWalletBalances(env, session.sub, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/orders' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, orders: [], error: 'Unauthorized' }, 401, cors);
+    }
+    const res = await fetchDeltaOpenOrders(env, session.sub, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/positions' && request.method === 'GET') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, positions: [], error: 'Unauthorized' }, 401, cors);
+    }
+    const res = await fetchDeltaPositions(env, session.sub, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/order' && request.method === 'POST') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `delta:order:${session.sub}`,
+      maxAttempts: 15,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, code: 'RATE_LIMITED', error: 'Delta order rate limit reached.' }, 429, cors);
+    }
+    const integrity = await verifyPlayIntegrityRequest(
+      request,
+      env,
+      session.sub,
+      getJwtSecret(env),
+      fetchFn,
+      Date.now(),
+      '/api/delta/order',
+    );
+    if (!integrity.ok) {
+      return jsonResponse({ ok: false, error: integrity.error || 'Device integrity check failed.' }, integrity.status || 403, cors);
+    }
+    const body = await readJsonBody<{
+      symbol?: string;
+      productId?: number;
+      side?: 'BUY' | 'SELL';
+      orderType?: 'MARKET' | 'LIMIT' | 'STOP';
+      size?: number;
+      limitPrice?: number;
+      stopPrice?: number;
+      stopLoss?: number;
+      takeProfit?: number;
+      reduceOnly?: boolean;
+      clientOrderId?: string;
+    }>(request);
+    const res = await placeDeltaOrder(
+      env,
+      session.sub,
+      {
+        symbol: String(body?.symbol || ''),
+        productId: body?.productId,
+        side: body?.side === 'SELL' ? 'SELL' : 'BUY',
+        orderType: body?.orderType === 'LIMIT' ? 'LIMIT' : body?.orderType === 'STOP' ? 'STOP' : 'MARKET',
+        size: Number(body?.size ?? 0),
+        limitPrice: body?.limitPrice,
+        stopPrice: body?.stopPrice,
+        stopLoss: body?.stopLoss,
+        takeProfit: body?.takeProfit,
+        reduceOnly: body?.reduceOnly,
+        clientOrderId: body?.clientOrderId,
+      },
+      fetchFn,
+    );
+    if (res.body.ok) {
+      await appendSecurityAuditEvent(env, {
+        userId: session.sub,
+        eventType: 'DELTA_ORDER_PLACED',
+        severity: 'info',
+        summary: `Placed Delta Exchange order (${String(body?.side || 'BUY')} ${String(body?.size || 0)} ${String(body?.symbol || '')})`,
+        metadata: { orderId: String(res.body.orderId || '') },
+        ipHash: await getHashedClientIp(request),
+        deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
+      });
+    }
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/order' && request.method === 'PUT') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const body = await readJsonBody<{
+      orderId?: string;
+      productId?: number;
+      size?: number;
+      limitPrice?: number;
+      stopPrice?: number;
+    }>(request);
+    const res = await modifyDeltaOrder(
+      env,
+      session.sub,
+      {
+        orderId: String(body?.orderId || ''),
+        productId: Number(body?.productId ?? 0),
+        size: body?.size,
+        limitPrice: body?.limitPrice,
+        stopPrice: body?.stopPrice,
+      },
+      fetchFn,
+    );
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
+  }
+  if (pathname === '/api/delta/order' && request.method === 'DELETE') {
+    const session = await authenticateRequest(request, env);
+    if (!session) {
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const orderId = url.searchParams.get('orderId') || '';
+    const productId = url.searchParams.get('productId') || '';
+    const res = await cancelDeltaOrder(env, session.sub, orderId, productId, fetchFn);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   // 9c. CoinDCX Live Trading API (Encrypted Per-User Vault + HMAC-SHA256 Spot & Futures Execution)
@@ -3696,7 +4174,6 @@ export default {
           (normPath === '/api/market/tickers' && (scopeParam === 'NSE' || scopeParam === 'ALL' || !scopeParam)));
       const isCacheableMarketGet =
         request.method === 'GET' &&
-        !isLiveBypass &&
         !isPersonalBrokerRoute &&
         (normPath === '/api/market/candles' ||
           normPath === '/api/market/quote' ||
@@ -3704,6 +4181,7 @@ export default {
           normPath === '/api/market/tickers' ||
           normPath === '/api/market/symbols' ||
           normPath === '/api/market/instruments' ||
+          normPath === '/api/market/buffer-stats' ||
           normPath === '/api/options/chain' ||
           normPath === '/api/app/latest-release' ||
           normPath === '/api/coindcx/instrument' ||
@@ -3720,7 +4198,9 @@ export default {
 
       if (edgeCache) {
         let bypassRead =
-          url.searchParams.get('refresh') === 'true' || url.searchParams.get('forceRefresh') === 'true';
+          isLiveBypass ||
+          url.searchParams.get('refresh') === 'true' ||
+          url.searchParams.get('forceRefresh') === 'true';
         const cacheUrl = new URL(url.toString());
         cacheUrl.pathname = normPath;
         if (normPath === '/api/app/latest-release') {
@@ -3744,6 +4224,19 @@ export default {
         } else {
           cacheUrl.searchParams.delete('refresh');
           cacheUrl.searchParams.delete('forceRefresh');
+          cacheUrl.searchParams.delete('live');
+          if (bypassRead) {
+            const ipHash = await getHashedClientIp(request);
+            const bypassRl = await checkSlidingWindowRateLimit(env, {
+              bucketKey: `edge:bypass:${ipHash}`,
+              maxAttempts: 15,
+              windowMs: 60 * 1000,
+              blockMs: 60 * 1000,
+            });
+            if (!bypassRl.allowed) {
+              bypassRead = false;
+            }
+          }
         }
         const cacheKey = new Request(cacheUrl.toString(), { method: 'GET' });
         if (!bypassRead) {
@@ -3803,6 +4296,8 @@ export default {
     if (cronExpr === '*/5 * * * *') {
       tasks.push(evaluateBackgroundAlertsAndPush(env));
     } else {
+      // Do NOT duplicate evaluateBackgroundAlertsAndPush here: `*/5 * * * *` already runs at
+      // 00:00 / 06:00 / 12:00 / 18:00 UTC, so running it in both causes duplicate FCM pushes & D1 races.
       tasks.push(
         pruneExpiredOhlcBuffer(env.DB),
         pruneExpiredTickArchive(env.DB),
@@ -3811,7 +4306,6 @@ export default {
         pruneSecurityTables(env),
         pruneExpiredAiQuotaRows(env.DB),
         ensureCentralFyersTokenFresh(env),
-        evaluateBackgroundAlertsAndPush(env),
       );
     }
     const task = Promise.allSettled(tasks).then((results) => {

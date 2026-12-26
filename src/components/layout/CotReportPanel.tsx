@@ -476,6 +476,7 @@ export const CotReportPanel: React.FC = () => {
 
   const isLight = appTheme === 'light';
   const isMidnight = appTheme === 'midnight';
+  const isNebula = appTheme === 'nebula';
 
   const [marketsData, setMarketsData] = useState<CotMarketData[]>([]);
   const [latestDate, setLatestDate] = useState<string | null>(null);
@@ -752,15 +753,15 @@ export const CotReportPanel: React.FC = () => {
         headerBg: '#F8FAFC',
       }
     : {
-        bg: isMidnight ? '#060910' : '#0E121B',
-        surface: isMidnight ? '#0B101D' : '#131722',
-        surfaceAlt: isMidnight ? '#0F1627' : '#181E2D',
-        border: isMidnight ? '#1D2940' : '#252D3F',
-        text: '#E2E8F0',
-        muted: '#8B95A8',
-        rowHover: isMidnight ? '#131D33' : '#1C2436',
-        rowSelected: 'rgba(41, 98, 255, 0.16)',
-        headerBg: isMidnight ? '#0D1424' : '#161C2B',
+        bg: isNebula ? '#060917' : isMidnight ? '#060910' : '#0E121B',
+        surface: isNebula ? '#090D1F' : isMidnight ? '#0B101D' : '#131722',
+        surfaceAlt: isNebula ? '#10162E' : isMidnight ? '#0F1627' : '#181E2D',
+        border: isNebula ? '#1B2342' : isMidnight ? '#1D2940' : '#252D3F',
+        text: isNebula ? '#D9E2F5' : '#E2E8F0',
+        muted: isNebula ? '#7C89AC' : '#8B95A8',
+        rowHover: isNebula ? '#161E3D' : isMidnight ? '#131D33' : '#1C2436',
+        rowSelected: isNebula ? 'rgba(124, 92, 255, 0.2)' : 'rgba(41, 98, 255, 0.16)',
+        headerBg: isNebula ? '#0D132B' : isMidnight ? '#0D1424' : '#161C2B',
       };
 
   const renderSortIcon = (col: SortColumn) => {

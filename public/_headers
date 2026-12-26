@@ -4,7 +4,7 @@
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(self), geolocation=(), payment=()
   Strict-Transport-Security: max-age=31536000; includeSubDomains
-  Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' https: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://lh3.googleusercontent.com https:; font-src 'self' data: https:; connect-src 'self' https://insiderview-cloud-sync.insiderview-app.workers.dev https://insiderview-web.pages.dev https://insiderview.pages.dev https://app.insiderview.in https://data-api.binance.vision https://api.binance.com https://fapi.binance.com https://api.coindcx.com https://public.coindcx.com https://forex-data-feed.swissquote.com https://api.telegram.org wss://stream.binance.com:9443 wss://data-stream.binance.vision wss://fstream.binance.com wss://stream.coindcx.com; form-action 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'
 
 /assets/*
   Cache-Control: public, max-age=31536000, immutable

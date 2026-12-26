@@ -12,6 +12,7 @@ import {
   isCandleMatchingChart,
   resolveActiveInstrument,
 } from '../../utils/live-price';
+import { mapDesktopLiveIdToUnified } from '../../services/trading/brokerCatalog';
 import {
   getBrokerSpecification,
   convertAmountToAccountCurrency,
@@ -84,6 +85,7 @@ export type LiveBrokerAndJournalSlice = Pick<
   | 'setLiveChartOrderArmed'
   | 'setPaperBrokerProfile'
   | 'openTradingBrokerLoginModal'
+  | 'openUnifiedBrokerModal'
   | 'closeTradingBrokerLoginModal'
   | 'bumpTradingBrokerVaultVersion'
   | 'setSmartDomAtmConfig'
@@ -108,6 +110,7 @@ export type LiveBrokerAndJournalSlice = Pick<
   | 'recordLiveOrder'
   | 'updateLiveOrderExecution'
   | 'cancelLiveOrder'
+  | 'modifyLiveOrder'
   | 'closeLiveOrder'
   | 'addJournalEntry'
   | 'updateJournalEntry'
@@ -318,8 +321,22 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
     }
     set({ paperBrokerProfile });
   },
-  openTradingBrokerLoginModal: (broker) => set({ tradingBrokerLoginModalBroker: broker }),
-  closeTradingBrokerLoginModal: () => set({ tradingBrokerLoginModalBroker: null }),
+  openTradingBrokerLoginModal: (broker) =>
+    set({
+      tradingBrokerLoginModalBroker: broker,
+      unifiedBrokerModalId: mapDesktopLiveIdToUnified(broker),
+    }),
+  openUnifiedBrokerModal: (brokerId) =>
+    set({
+      unifiedBrokerModalId: brokerId,
+      tradingBrokerLoginModalBroker:
+        brokerId === 'fyers' ? 'FYERS' : brokerId === 'coindcx' ? 'COINDCX' : brokerId === 'mt5' ? 'EXNESS' : null,
+    }),
+  closeTradingBrokerLoginModal: () =>
+    set({
+      tradingBrokerLoginModalBroker: null,
+      unifiedBrokerModalId: null,
+    }),
   bumpTradingBrokerVaultVersion: () =>
     set((prev) => ({ tradingBrokerVaultVersion: prev.tradingBrokerVaultVersion + 1 })),
 
@@ -779,6 +796,9 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       executionState: 'SUBMITTING',
       clientOrderId,
       currency: resolvedCurrency,
+      ...(order.marketType ? { marketType: order.marketType } : {}),
+      ...(order.leverage ? { leverage: order.leverage } : {}),
+      ...(order.marginCurrency ? { marginCurrency: order.marginCurrency } : {}),
     });
 
     // Dispatch asynchronously to isolated Electron Trading Broker REST Adapter (separate from Chart Data APIs)
@@ -795,6 +815,9 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
           price: execPrice,
           stopLoss: order.stopLoss ?? null,
           takeProfit: order.takeProfit ?? null,
+          ...(order.marketType ? { marketType: order.marketType } : {}),
+          ...(order.leverage ? { leverage: order.leverage } : {}),
+          ...(order.marginCurrency ? { marginCurrency: order.marginCurrency } : {}),
           clientOrderId,
           ...(order.allowDuplicateTap ? { allowDuplicateTap: true } : {}),
         })
@@ -942,6 +965,67 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       }
       return { liveOrders: next };
     }),
+
+  modifyLiveOrder: async (id, patch) => {
+    const state = get();
+    const target = state.liveOrders.find((o) => o.id === id && (o.status === 'OPEN' || o.status === 'FILLED'));
+    if (!target) return { ok: false, message: 'Order not found or already closed.' };
+
+    const nextQty = patch.qty !== undefined && Number.isFinite(patch.qty) && patch.qty > 0 ? patch.qty : target.qty;
+    const nextPrice =
+      patch.price !== undefined && Number.isFinite(patch.price) && patch.price > 0 ? patch.price : target.price;
+    const nextSl = patch.stopLoss !== undefined ? patch.stopLoss : target.stopLoss;
+    const nextTp = patch.takeProfit !== undefined ? patch.takeProfit : target.takeProfit;
+
+    if (
+      target.brokerOrderId &&
+      typeof window !== 'undefined' &&
+      window.insiderview?.tradingBroker?.modifyOrder
+    ) {
+      try {
+        const res = await window.insiderview.tradingBroker.modifyOrder({
+          broker: target.broker,
+          brokerOrderId: target.brokerOrderId,
+          qty: nextQty,
+          price: nextPrice,
+          stopLoss: nextSl,
+          takeProfit: nextTp,
+          orderType:
+            target.orderType === 'LIMIT' ? 'LIMIT' : target.orderType === 'STOP' || target.orderType === 'STOP_LIMIT' ? 'STOP' : 'MARKET',
+          ...(target.marketType ? { marketType: target.marketType } : {}),
+        });
+        if (!res.ok) {
+          if (res.reauthRequired || res.code === 'AUTH_EXPIRED') {
+            get().updateLiveOrderExecution(id, {
+              executionState: 'AUTH_EXPIRED',
+              note: res.message || `${target.broker} session expired — re-authenticate before modifying orders.`,
+            });
+            get().bumpTradingBrokerVaultVersion();
+          }
+          return { ok: false, message: res.message || `Failed to modify order on ${target.broker}.` };
+        }
+        get().updateLiveOrderExecution(id, {
+          qty: nextQty,
+          price: nextPrice,
+          stopLoss: nextSl,
+          takeProfit: nextTp,
+          note: res.message || `Modified on ${target.broker}.`,
+        });
+        return { ok: true, message: res.message || `Modified order on ${target.broker}.` };
+      } catch (err) {
+        return { ok: false, message: err instanceof Error ? err.message : `Failed to modify ${target.broker} order.` };
+      }
+    }
+
+    get().updateLiveOrderExecution(id, {
+      qty: nextQty,
+      price: nextPrice,
+      stopLoss: nextSl,
+      takeProfit: nextTp,
+      note: 'Modified locally in Live Desk.',
+    });
+    return { ok: true, message: `Updated ${target.symbol} order parameters.` };
+  },
 
   cancelLiveOrder: (id) =>
     set((prev) => {
