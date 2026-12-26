@@ -72,6 +72,12 @@ export const LiveStrategyBuildCard: React.FC<LiveStrategyBuildCardProps> = ({
     };
   }, []);
 
+  const safeNum = (v: unknown, fallback = 0): number => {
+    const n = typeof v === 'number' ? v : Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const thoughts = Array.isArray(build.thoughts) ? build.thoughts : [];
+
   const isRunning =
     build.phase === 'thinking' ||
     build.phase === 'coding' ||
@@ -176,7 +182,7 @@ export const LiveStrategyBuildCard: React.FC<LiveStrategyBuildCardProps> = ({
         <div style={{ backgroundColor: codeBg, padding: '8px 10px' }}>
           {build.phase === 'thinking' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-              {build.thoughts.map((th, idx) => (
+              {thoughts.map((th, idx) => (
                 <div
                   key={idx}
                   style={{
@@ -184,7 +190,7 @@ export const LiveStrategyBuildCard: React.FC<LiveStrategyBuildCardProps> = ({
                     alignItems: 'center',
                     gap: 6,
                     fontSize: 11.5,
-                    color: idx === build.thoughts.length - 1 ? '#E2E8F0' : '#94A3B8',
+                    color: idx === thoughts.length - 1 ? '#E2E8F0' : '#94A3B8',
                   }}
                 >
                   <span style={{ color: '#38BDF8' }}>—</span>
@@ -254,15 +260,15 @@ export const LiveStrategyBuildCard: React.FC<LiveStrategyBuildCardProps> = ({
           </span>
           <span style={{ fontVariantNumeric: 'tabular-nums' }}>
             Net{' '}
-            <strong style={{ color: metrics.netProfitPct >= 0 ? '#10B981' : '#F43F5E' }}>
-              {metrics.netProfitPct >= 0 ? '+' : ''}
-              {metrics.netProfitPct.toFixed(2)}%
+            <strong style={{ color: safeNum(metrics.netProfitPct) >= 0 ? '#10B981' : '#F43F5E' }}>
+              {safeNum(metrics.netProfitPct) >= 0 ? '+' : ''}
+              {safeNum(metrics.netProfitPct).toFixed(2)}%
             </strong>
-            {' · '}PF <strong>{metrics.profitFactor.toFixed(2)}</strong>
-            {' · '}Win <strong>{metrics.winRatePct.toFixed(1)}%</strong>
-            {' · '}DD <strong>{metrics.maxDrawdownPct.toFixed(1)}%</strong>
+            {' · '}PF <strong>{safeNum(metrics.profitFactor).toFixed(2)}</strong>
+            {' · '}Win <strong>{safeNum(metrics.winRatePct).toFixed(1)}%</strong>
+            {' · '}DD <strong>{safeNum(metrics.maxDrawdownPct).toFixed(1)}%</strong>
             {' · '}
-            <strong>{metrics.totalTrades}</strong> trades
+            <strong>{Math.round(safeNum(metrics.totalTrades))}</strong> trades
           </span>
         </div>
       )}

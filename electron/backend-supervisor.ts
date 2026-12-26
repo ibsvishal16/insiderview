@@ -1,11 +1,19 @@
-import { spawn, ChildProcess, execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
-import net from 'node:net';
 import path from 'node:path';
 import fs from 'node:fs';
 import { app, safeStorage, shell } from 'electron';
 import { runBrowserOAuthFlow } from './brokers/oauth-loopback';
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_MODELS,
+  ELECTRON_SECURITY_REFUSAL_REPLY,
+  STRICT_GEMINI_TAPE_SYSTEM_INSTRUCTION,
+  isGeminiPromptBlocked,
+  parseAndSortGeminiModels,
+  redactElectronGeminiSecrets,
+  scrubGeminiOutput,
+} from './gemini-policy';
 import { logDesktopEvent } from './logger';
 import {
   LargeOrderEvent,
@@ -41,83 +49,6 @@ import {
 
 export type BackendConnectionState = 'STARTING' | 'CONNECTED' | 'DISCONNECTED' | 'ERROR';
 
-export interface V2EndpointsInfo {
-  enabled: boolean;
-  apiBaseUrl: string | null;
-}
-
-function parseBoolEnvFlag(raw: string | undefined): boolean | null {
-  if (raw === undefined) return null;
-  const clean = raw.trim().replace(/^["']|["']$/g, '').toLowerCase();
-  if (['1', 'true', 'yes', 'on'].includes(clean)) return true;
-  if (['0', 'false', 'no', 'off'].includes(clean)) return false;
-  return null;
-}
-
-export function readRootDotEnvMap(projectRoot: string): Record<string, string> {
-  const envPath = path.join(projectRoot, '.env');
-  const parsed: Record<string, string> = {};
-  try {
-    if (fs.existsSync(envPath)) {
-      const content = fs.readFileSync(envPath, 'utf8');
-      for (const line of content.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) continue;
-        const eqIdx = trimmed.indexOf('=');
-        if (eqIdx <= 0) continue;
-        const key = trimmed.slice(0, eqIdx).trim();
-        const val = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, '');
-        parsed[key] = val;
-      }
-    }
-  } catch {
-    // Ignore unreadable .env file safely
-  }
-  return parsed;
-}
-
-/**
- * Resolve writable SQLite path for platform_v2:
- * - In packaged builds (installed under read-only Program Files), always use Electron userData/AppData.
- * - In local workspace mode, allow explicit override or default to workspace platform_v2/data/platform_v2.db.
- */
-export function resolveV2DatabasePath(
-  projectRoot: string,
-  isPackaged = app.isPackaged,
-  userDataDir?: string,
-): string {
-  const explicit = process.env.PLATFORM_V2_DB_PATH?.trim();
-  if (explicit) return explicit;
-  if (isPackaged) {
-    const baseDir = userDataDir || app.getPath('userData');
-    return path.join(baseDir, 'platform_v2', 'platform_v2.db');
-  }
-  return path.join(projectRoot, 'platform_v2', 'data', 'platform_v2.db');
-}
-
-/**
- * Resolve USE_PLATFORM_V2 explicitly from process.env or root `.env` file,
- * defaulting to `true` when unset so Electron Main & Vite stay synchronized.
- */
-export function resolveUsePlatformV2FromEnv(projectRoot: string): boolean {
-  const fromProc =
-    parseBoolEnvFlag(process.env.USE_PLATFORM_V2) ??
-    parseBoolEnvFlag(process.env.VITE_USE_PLATFORM_V2);
-  if (fromProc !== null) {
-    return fromProc;
-  }
-
-  const parsed = readRootDotEnvMap(projectRoot);
-  const fromFile =
-    parseBoolEnvFlag(parsed.USE_PLATFORM_V2) ??
-    parseBoolEnvFlag(parsed.VITE_USE_PLATFORM_V2);
-  if (fromFile !== null) {
-    return fromFile;
-  }
-
-  return true;
-}
-
 export interface BackendHealthStatus {
   state: BackendConnectionState;
   port: number | null;
@@ -140,16 +71,14 @@ export interface BackendHealthStatus {
 }
 
 /**
- * Supervises the local Python 3.12 FastAPI sidecar process.
+ * Supervises the local TypeScript 3-tier storage engine, market data feeds,
+ * orderflow engine, and DPAPI-encrypted broker/AI credential vaults inside Electron Main.
  *
  * Security Boundary:
- * - Allocates an ephemeral loopback port on 127.0.0.1.
- * - Generates a 256-bit cryptographically secure session token.
- * - Never exposes the session token outside this supervisor class.
- * - Executes authenticated loopback requests on behalf of validated IPC handlers.
+ * - Never exposes raw vault secrets or session tokens to the renderer process.
+ * - Executes authenticated broker/cloud/AI requests on behalf of validated IPC handlers.
  */
 export class BackendSupervisor {
-  private child: ChildProcess | null = null;
   private port: number | null = null;
   private readonly sessionToken: string;
   private state: BackendConnectionState = 'STARTING';
@@ -163,31 +92,28 @@ export class BackendSupervisor {
   private isShuttingDown = false;
   private startPromise: Promise<BackendHealthStatus> | null = null;
   private stopPromise: Promise<void> | null = null;
-  private lastStderrTail = '';
-  private consecutiveHealthFailures = 0;
   private healthMonitorTimer: NodeJS.Timeout | null = null;
   private unexpectedRestartTimer: NodeJS.Timeout | null = null;
   private unexpectedRestartAttempts = 0;
   private readonly rendererLeaseOwners: Set<string> = new Set();
   private readonly projectRoot: string;
-  private readonly usePlatformV2: boolean;
   private storage: StorageEngine | null = null;
   private liveBatcher: LiveEventBatcher | null = null;
   private feedManager: MarketFeedManager | null = null;
   private forexBootstrapSync: ForexBootstrapSyncService | null = null;
   private forexSyncStartedAfterAuth = false;
   private forexSyncDeferTimer: NodeJS.Timeout | null = null;
+  private initialDiskScanDone = false;
 
   private scheduleDeferredBackgroundSync(): void {
-    if (this.forexSyncStartedAfterAuth || this.isShuttingDown) return;
+    if (this.forexSyncStartedAfterAuth || this.isShuttingDown || this.forexSyncDeferTimer) return;
     if (process.env.VITEST || process.env.NODE_ENV === 'test') return;
-    this.forexSyncStartedAfterAuth = true;
-    if (this.forexSyncDeferTimer) clearTimeout(this.forexSyncDeferTimer);
     this.forexSyncDeferTimer = setTimeout(() => {
       this.forexSyncDeferTimer = null;
       if (this.isShuttingDown || !this.activeLocalUserId) return;
+      this.forexSyncStartedAfterAuth = true;
       this.forexBootstrapSync?.start();
-    }, 5_000);
+    }, 20_000);
     this.forexSyncDeferTimer.unref?.();
   }
   private orderflowEngine: OrderflowEngine | null = null;
@@ -241,23 +167,10 @@ export class BackendSupervisor {
     ) => void,
   ) {
     this.projectRoot = projectRoot;
-    this.usePlatformV2 = resolveUsePlatformV2FromEnv(projectRoot);
     this.sessionToken = crypto.randomBytes(32).toString('hex');
     this.onStateChange = onStateChange;
     this.onStreamEvent = onStreamEvent;
     this.onStreamBatch = onStreamBatch;
-  }
-
-  public isPlatformV2Enabled(): boolean {
-    return this.usePlatformV2;
-  }
-
-  public getV2Endpoints(): V2EndpointsInfo {
-    const canServe = this.usePlatformV2 && this.port !== null && !this.isShuttingDown;
-    return {
-      enabled: this.usePlatformV2,
-      apiBaseUrl: canServe ? `http://127.0.0.1:${this.port}` : null,
-    };
   }
 
   public getStatus(): BackendHealthStatus {
@@ -265,7 +178,7 @@ export class BackendSupervisor {
       this.lastUptime = Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000));
     }
     let dbStatus = this.lastHealth;
-    if (dbStatus && this.storage?.isStarted()) {
+    if (dbStatus && this.initialDiskScanDone && this.storage?.isStarted()) {
       const sizes = this.storage.getDatabaseSizeSummary(5_000);
       dbStatus = {
         ...dbStatus,
@@ -288,109 +201,12 @@ export class BackendSupervisor {
   }
 
   private setState(newState: BackendConnectionState, errorMessage: string | null = null): void {
+    const changed = this.state !== newState || this.lastError !== errorMessage;
     this.state = newState;
     this.lastError = errorMessage;
-    if (this.onStateChange) {
+    if (changed && this.onStateChange) {
       this.onStateChange(this.getStatus());
     }
-  }
-
-  private async allocateFreePort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const srv = net.createServer();
-      srv.unref();
-      srv.on('error', reject);
-      srv.listen(0, '127.0.0.1', () => {
-        const address = srv.address();
-        if (address && typeof address === 'object') {
-          const allocatedPort = address.port;
-          srv.close(() => resolve(allocatedPort));
-        } else {
-          srv.close(() => reject(new Error('Failed to allocate dynamic loopback port')));
-        }
-      });
-    });
-  }
-
-  private resolvePythonExecutable(): { executable: string; cwd: string; argsPrefix: string[] } {
-    const exeName = process.platform === 'win32' ? 'insiderview-backend.exe' : 'insiderview-backend';
-    const backendDir = path.join(this.projectRoot, 'backend');
-    const venvPython =
-      process.platform === 'win32'
-        ? path.join(backendDir, '.venv', 'Scripts', 'python.exe')
-        : path.join(backendDir, '.venv', 'bin', 'python');
-
-    // In development / workspace mode, always prefer the active virtualenv python
-    // so code changes and hot updates are loaded immediately without needing a rebuild.
-    if (!app.isPackaged && fs.existsSync(venvPython)) {
-      if (!this.port || this.usePlatformV2) {
-        return {
-          executable: venvPython,
-          cwd: this.projectRoot,
-          argsPrefix: ['-m', 'platform_v2.server'],
-        };
-      }
-      return {
-        executable: venvPython,
-        cwd: backendDir,
-        argsPrefix: [path.join(backendDir, 'main.py')],
-      };
-    }
-
-    const v2ExeName = process.platform === 'win32' ? 'insiderview-v2-backend.exe' : 'insiderview-v2-backend';
-    const packagedCandidates = this.usePlatformV2
-      ? [
-          process.resourcesPath ? path.join(process.resourcesPath, 'platform_v2', v2ExeName) : '',
-          path.join(this.projectRoot, 'platform_v2', 'dist', 'insiderview-v2-backend', v2ExeName),
-        ].filter(Boolean)
-      : [
-          process.resourcesPath ? path.join(process.resourcesPath, 'backend', exeName) : '',
-          path.join(this.projectRoot, 'backend', 'dist', 'insiderview-backend', exeName),
-        ].filter(Boolean);
-
-    for (const candidate of packagedCandidates) {
-      if (fs.existsSync(candidate)) {
-        return {
-          executable: candidate,
-          cwd: path.dirname(candidate),
-          argsPrefix: [],
-        };
-      }
-    }
-
-    if (fs.existsSync(venvPython)) {
-      if (!this.port || this.usePlatformV2) {
-        return {
-          executable: venvPython,
-          cwd: fs.existsSync(path.join(this.projectRoot, 'platform_v2'))
-            ? this.projectRoot
-            : process.resourcesPath || this.projectRoot,
-          argsPrefix: ['-m', 'platform_v2.server'],
-        };
-      }
-      return {
-        executable: venvPython,
-        cwd: backendDir,
-        argsPrefix: [path.join(backendDir, 'main.py')],
-      };
-    }
-    throw new Error(
-      `Backend executable not found in packaged resources or venv (${venvPython}). Build the backend or run from workspace.`,
-    );
-  }
-
-  private attachChildPipeDrains(proc: ChildProcess): void {
-    // Drain stdout/stderr continuously so the 64 KB Windows OS pipe buffer never fills and blocks Python I/O.
-    proc.stdout?.on('data', () => {
-      // Drained intentionally; structured logs already persist to rotating backend.jsonl.
-    });
-    proc.stderr?.on('data', (chunk: Buffer) => {
-      const text = chunk.toString('utf8').trim();
-      if (text) {
-        const combined = this.lastStderrTail ? `${this.lastStderrTail}\n${text}` : text;
-        this.lastStderrTail = combined.slice(-500);
-      }
-    });
   }
 
   private async fetchWithTimeout(
@@ -452,8 +268,7 @@ export class BackendSupervisor {
 
   private async performStart(): Promise<BackendHealthStatus> {
     this.isShuttingDown = false;
-    this.lastStderrTail = '';
-    this.consecutiveHealthFailures = 0;
+    this.initialDiskScanDone = false;
     this.port = null;
     this.startedAtMs = Date.now();
 
@@ -461,6 +276,9 @@ export class BackendSupervisor {
       this.storage = new StorageEngine({ baseDir: this.resolveStorageDir() });
     }
     await this.storage.start();
+    if (this.isShuttingDown) {
+      return this.getStatus();
+    }
     if (this.liveBatcher) {
       this.liveBatcher.stop();
     }
@@ -581,6 +399,7 @@ export class BackendSupervisor {
         exnessAdapter: exnessAdapterForSync,
         ohlcLookbackDays: 730,
         bidAskLookbackDays: 30,
+        startupDelayMs: 0,
       });
       // Defer 730-day Forex backfill until AFTER the user signs in so the login screen stays 100% responsive
       this.forexSyncStartedAfterAuth = false;
@@ -720,6 +539,7 @@ export class BackendSupervisor {
       if (this.isShuttingDown || !this.storage?.isStarted()) return;
       try {
         const sizeSummary = this.storage.getDatabaseSizeSummary(0);
+        this.initialDiskScanDone = true;
         if (this.lastHealth) {
           this.lastHealth = {
             ...this.lastHealth,
@@ -749,33 +569,18 @@ export class BackendSupervisor {
     return this.getStatus();
   }
 
-  private async waitForHealthy(timeoutMs: number): Promise<void> {
-    const startTime = Date.now();
-    while (Date.now() - startTime < timeoutMs) {
-      if (!this.child || this.child.exitCode !== null) {
-        throw new Error('Backend process terminated before passing health check');
-      }
-      try {
-        await this.checkHealth(true);
-        if (this.state === 'CONNECTED') {
-          return;
-        }
-      } catch {
-        // Retry until timeout
-      }
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    throw new Error(`Timed out waiting for backend health check after ${timeoutMs}ms`);
-  }
-
   public async checkHealth(suppressAutoRecover = false): Promise<BackendHealthStatus> {
     if (this.isShuttingDown) {
       return this.getStatus();
     }
+    if (this.state === 'STARTING' && this.startPromise) {
+      return this.getStatus();
+    }
     if (!this.port && this.storage?.isStarted()) {
       const sqStats = this.storage.appStore.stats();
-      const sizeSummary = this.storage.getDatabaseSizeSummary(2_000);
-      this.consecutiveHealthFailures = 0;
+      const sizeSummary = this.initialDiskScanDone
+        ? this.storage.getDatabaseSizeSummary(2_000)
+        : null;
       this.lastUptime = this.startedAtMs
         ? Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000))
         : 0;
@@ -786,102 +591,24 @@ export class BackendSupervisor {
         foreignKeys: sqStats.foreignKeys,
         schemaVersion: '1',
         instrumentCount: sqStats.instrumentCount,
-        totalSizeBytes: sizeSummary.totalBytes,
-        sqliteSizeBytes: sizeSummary.sqliteBytes,
-        duckdbSizeBytes: sizeSummary.duckdbBytes,
-        parquetSizeBytes: sizeSummary.parquetBytes,
-        parquetFilesCount: sizeSummary.parquetFilesCount,
+        totalSizeBytes: sizeSummary?.totalBytes ?? this.lastHealth?.totalSizeBytes ?? 0,
+        sqliteSizeBytes: sizeSummary?.sqliteBytes ?? this.lastHealth?.sqliteSizeBytes ?? 0,
+        duckdbSizeBytes: sizeSummary?.duckdbBytes ?? this.lastHealth?.duckdbSizeBytes ?? 0,
+        parquetSizeBytes: sizeSummary?.parquetBytes ?? this.lastHealth?.parquetSizeBytes ?? 0,
+        parquetFilesCount: sizeSummary?.parquetFilesCount ?? this.lastHealth?.parquetFilesCount ?? 0,
       };
       this.setState('CONNECTED', null);
       return this.getStatus();
     }
-    if (!this.port || !this.child || this.child.exitCode !== null) {
-      if (!suppressAutoRecover && this.state !== 'STARTING') {
-        try {
-          return await this.restart();
-        } catch {
-          // Fall through to report status
-        }
+    if (!suppressAutoRecover && !this.port && this.state !== 'STARTING') {
+      try {
+        return await this.restart();
+      } catch {
+        // Fall through to report status
       }
-      this.setState('DISCONNECTED', 'Backend is not running');
-      return this.getStatus();
     }
-
-    try {
-      if (!this.port || this.usePlatformV2) {
-        const resp = await this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/health`, {
-          method: 'GET',
-        });
-        if (!resp.ok) {
-          throw new Error(`HTTP ${resp.status} on /api/v2/health`);
-        }
-        const v2Health = (await resp.json()) as {
-          status: string;
-          database_path?: string;
-          active_subscriptions?: number;
-        };
-        if (v2Health.status !== 'ok') {
-          throw new Error(`platform_v2 health status is ${v2Health.status}`);
-        }
-        this.consecutiveHealthFailures = 0;
-        this.lastUptime = this.startedAtMs
-          ? Math.max(0, Math.floor((Date.now() - this.startedAtMs) / 1000))
-          : 0;
-        this.lastHealth = {
-          connected: true,
-          path: v2Health.database_path ?? 'platform_v2/data/platform_v2.db',
-          journalMode: 'wal',
-          foreignKeys: true,
-          schemaVersion: 'v2',
-          instrumentCount: Number(v2Health.active_subscriptions ?? 0),
-        };
-        this.setState('CONNECTED', null);
-        return this.getStatus();
-      }
-
-      const data = await this.authenticatedGet<{
-        status: string;
-        uptimeSeconds: number;
-        database: NonNullable<BackendHealthStatus['database']>;
-      }>('/api/v1/health');
-
-      this.consecutiveHealthFailures = 0;
-      this.lastUptime = data.uptimeSeconds;
-      this.lastHealth = data.database;
-      const shouldSyncExness =
-        this.exnessSyncState === 'IDLE' ||
-        (this.exnessSyncState === 'FAILED' && this.exnessSyncRetryCount < this.maxExnessSyncRetries);
-      this.setState('CONNECTED', null);
-      if (shouldSyncExness) {
-        this.syncExnessSecureCredentials().catch(() => {});
-      }
-      const shouldSyncFyers =
-        this.fyersSyncState === 'IDLE' ||
-        (this.fyersSyncState === 'FAILED' && this.fyersSyncRetryCount < this.maxFyersSyncRetries);
-      if (shouldSyncFyers) {
-        this.syncFyersSecureCredentials().catch(() => {});
-      }
-      return this.getStatus();
-    } catch (err) {
-      this.consecutiveHealthFailures += 1;
-      const msg = err instanceof Error ? err.message : String(err);
-      if (
-        !suppressAutoRecover &&
-        this.state !== 'STARTING' &&
-        this.consecutiveHealthFailures >= 2
-      ) {
-        logDesktopEvent('backend_health_auto_recover', `Restarting unresponsive backend after ${this.consecutiveHealthFailures} health failures: ${msg}`, 'WARN');
-        try {
-          return await this.restart();
-        } catch {
-          // Fall through to report error
-        }
-      }
-      if (this.state === 'CONNECTED') {
-        this.setState('ERROR', msg);
-      }
-      throw err;
-    }
+    this.setState('DISCONNECTED', 'Backend storage is not running');
+    return this.getStatus();
   }
 
   public async listInstruments(params?: {
@@ -938,55 +665,6 @@ export class BackendSupervisor {
         };
       }
       return { count: 0, instruments: [] };
-    }
-    if (this.usePlatformV2 && this.port) {
-      const resp = await this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/instruments`, {
-        method: 'GET',
-      });
-      if (!resp.ok) {
-        return { count: 0, instruments: [] };
-      }
-      const data = (await resp.json()) as {
-        count: number;
-        instruments: Array<{
-          canonical_instrument_id: string;
-          exchange: string;
-          broker: string;
-          symbol: string;
-          name: string;
-          is_active: boolean;
-          metadata?: {
-            asset_class?: string;
-            base_currency?: string;
-            quote_currency?: string;
-            pip_size?: number;
-            price_precision?: number;
-          };
-        }>;
-      };
-      const mapped = (data.instruments ?? []).map((item) => {
-        const ac = item.metadata?.asset_class === 'CRYPTO' ? 'CRYPTO' : 'FOREX';
-        return {
-          id: item.canonical_instrument_id,
-          symbol: item.symbol,
-          displayName: item.name || item.canonical_instrument_id,
-          assetCategory: ac as 'FOREX' | 'CRYPTO',
-          baseCurrency: item.metadata?.base_currency ?? item.symbol,
-          quoteCurrency: item.metadata?.quote_currency ?? 'USD',
-          dataProvider: item.broker,
-          productType: (ac === 'FOREX' ? 'FOREX' : 'SPOT') as 'SPOT' | 'FUTURES' | 'FOREX',
-          providerSymbol: item.symbol,
-          providerPair: item.canonical_instrument_id,
-          marginCurrency: null,
-          pipSize: item.metadata?.pip_size ?? 0.0001,
-          pricePrecision: item.metadata?.price_precision ?? 5,
-          quantityPrecision: 2,
-          isActive: item.is_active,
-          feedStatus: 'LIVE',
-          lastDiscoveredAt: null,
-        };
-      });
-      return { count: mapped.length, instruments: mapped };
     }
 
     const query = new URLSearchParams();
@@ -2859,7 +2537,7 @@ export class BackendSupervisor {
       totalMs: number;
     };
   }> {
-    if (!this.port || this.usePlatformV2) {
+    if (!this.port) {
       if (this.feedManager && this.storage?.isStarted()) {
         const res = await this.feedManager.getCandles(params);
         return {
@@ -3258,6 +2936,7 @@ export class BackendSupervisor {
         errors: ['Local DuckDB storage engine is not started.'],
       };
     }
+    await this.storage.ensureMarketStoreReady();
     const marketStore = this.storage.marketStore;
     return archiveCloudHotBufferToLocalDb({
       workerUrl: params.workerUrl,
@@ -3366,15 +3045,6 @@ export class BackendSupervisor {
         };
       }
       return { mode: 'standalone_frontend', count: 0, instruments: [] };
-    }
-    if (this.usePlatformV2 && this.port) {
-      const [hResp, mResp] = await Promise.all([
-        this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/health`, { method: 'GET' }),
-        this.fetchWithTimeout(`http://127.0.0.1:${this.port}/api/v2/metrics`, { method: 'GET' }),
-      ]);
-      const health = hResp.ok ? await hResp.json() : {};
-      const metrics = mResp.ok ? await mResp.json() : {};
-      return { mode: 'platform_v2', health, metrics };
     }
     return this.authenticatedGet('/api/v1/diagnostics');
   }
@@ -3501,7 +3171,7 @@ export class BackendSupervisor {
     }
     try {
       this.storage.appStore.checkpointPassive();
-      await this.storage.marketStore.checkpoint();
+      await this.storage.checkpointAndCommitTickJournal();
     } catch {
       // Non-fatal
     }
@@ -4071,14 +3741,14 @@ export class BackendSupervisor {
 
   public async getAiConfig(): Promise<Record<string, unknown>> {
     if (!this.port) {
-      const supportedModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
+      const supportedModels = [...DEFAULT_GEMINI_MODELS];
       const cfg = this.storage?.isStarted()
         ? (this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null)
         : null;
       const rawKey = this.readAiSecureApiKey(cfg);
       const hasApiKey = Boolean(rawKey);
       const model =
-        typeof cfg?.model === 'string' && cfg.model.trim() ? cfg.model.trim() : 'gemini-2.5-flash';
+        typeof cfg?.model === 'string' && cfg.model.trim() ? cfg.model.trim() : DEFAULT_GEMINI_MODEL;
       const defaultMode =
         cfg?.defaultMode === 'api' && hasApiKey ? 'api' : 'normal';
       return {
@@ -4095,9 +3765,49 @@ export class BackendSupervisor {
     return this.authenticatedGet<Record<string, unknown>>('/api/v1/ai/config');
   }
 
+  public async listAiModels(payload?: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const fallback = [...DEFAULT_GEMINI_MODELS];
+    const savedCfg = this.storage?.isStarted()
+      ? (this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null)
+      : null;
+    const savedKey = this.readAiSecureApiKey(savedCfg);
+    const overrideKey = typeof payload?.apiKey === 'string' ? payload.apiKey.trim() : '';
+    const apiKey = overrideKey || savedKey;
+    if (!apiKey) {
+      return { ok: true, synced: false, models: fallback };
+    }
+    try {
+      const resp = await this.fetchWithTimeout(
+        'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+        {
+          method: 'GET',
+          headers: {
+            'x-goog-api-key': apiKey,
+          },
+        },
+        12_000,
+      );
+      if (!resp.ok) {
+        return { ok: false, synced: false, models: fallback, error: `HTTP ${resp.status}` };
+      }
+      const json = (await resp.json().catch(() => null)) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      } | null;
+      const models = parseAndSortGeminiModels(json?.models);
+      return { ok: true, synced: true, models };
+    } catch (err) {
+      return {
+        ok: false,
+        synced: false,
+        models: fallback,
+        error: err instanceof Error ? err.message : 'Unable to sync Gemini models',
+      };
+    }
+  }
+
   public async saveAiConfig(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
     if (!this.port) {
-      const supportedModels = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
+      const supportedModels = [...DEFAULT_GEMINI_MODELS];
       const prev = this.storage?.isStarted()
         ? ((this.storage.appStore.getSetting('ai_config').value as Record<string, unknown> | null) ?? {})
         : {};
@@ -4110,7 +3820,7 @@ export class BackendSupervisor {
           ? payload.model.trim()
           : typeof prev.model === 'string' && prev.model.trim()
             ? prev.model.trim()
-            : 'gemini-2.5-flash';
+            : DEFAULT_GEMINI_MODEL;
       if (clearApiKey || incomingKey) {
         const persisted = this.saveAiSecureApiKey(nextKey);
         if (!persisted && nextKey) {
@@ -4172,48 +3882,112 @@ export class BackendSupervisor {
           ? (payload.chartContext as Record<string, unknown>)
           : {};
 
+      // Layer 1: Pre-LLM Security Firewall runs across BOTH API and offline fallback paths
+      const historyRaw = Array.isArray(payload.history) ? payload.history : [];
+      const priorUserTexts: string[] = [];
+      for (const h of historyRaw.slice(-6)) {
+        if (h && typeof h === 'object' && (h as { role?: string }).role === 'user') {
+          const txt = String((h as { text?: string }).text ?? '').trim().slice(0, 800);
+          if (!txt) continue;
+          if (isGeminiPromptBlocked(txt)) continue;
+          priorUserTexts.push(txt);
+        }
+      }
+      const recentPriorUsers = priorUserTexts.slice(-4);
+      const combinedProbeText = `${recentPriorUsers.join(' ')} ${message}`.trim();
+      const rawChartContextScan = [
+        String(chartCtx.symbol ?? ''),
+        String(chartCtx.timeframe ?? ''),
+        Array.isArray(chartCtx.activeIndicators) ? chartCtx.activeIndicators.slice(0, 16).join(' ') : '',
+        typeof chartCtx.marketTapeText === 'string' ? chartCtx.marketTapeText : '',
+        typeof chartCtx.liveSnapshotText === 'string' ? chartCtx.liveSnapshotText : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      if (
+        (combinedProbeText && isGeminiPromptBlocked(combinedProbeText)) ||
+        (rawChartContextScan && isGeminiPromptBlocked(rawChartContextScan))
+      ) {
+        return {
+          ok: true,
+          reply: ELECTRON_SECURITY_REFUSAL_REPLY,
+          modeUsed: (requestedMode === 'api' || requestedMode === 'auto') && apiKey ? 'api' : 'normal',
+          blockedBySecurity: true,
+          suggestedCode: null,
+          suggestedMode: 'indicator',
+        };
+      }
+
       // Direct pure-TS Gemini REST API call when user selects API mode with a valid API key
       if ((requestedMode === 'api' || requestedMode === 'auto') && apiKey) {
         try {
-          const liveSnapshot =
-            typeof chartCtx.liveSnapshotText === 'string' && chartCtx.liveSnapshotText.trim()
-              ? `\nLive Market Telemetry:\n${chartCtx.liveSnapshotText.trim()}`
-              : '';
-          const positionsSummary =
-            typeof chartCtx.positionsSummary === 'string' && chartCtx.positionsSummary.trim()
-              ? `\nOpen Positions: ${chartCtx.positionsSummary.trim()}`
-              : '';
-          const journalSummary =
-            typeof chartCtx.journalSummary === 'string' && chartCtx.journalSummary.trim()
-              ? `\nTrader Journal Stats:\n${chartCtx.journalSummary.trim()}`
-              : '';
-          const systemPrompt = [
-            'You are Insiderview Gemini AI Assistant inside Insiderview Desktop (Intraday, Swing & Positional Trading, Orderflow, Options, Macro COT/News & Journal terminal).',
-            'Key Insiderview Features: Big Trade Bubbles (Auto/Scalp/Day/Swing modes, Sweep Merge & ATR Price-Bin Clustering, Split Buy/Sell Delta Pie + hover breakdown, Trapped/Absorption Ring, Key-Level Dimming & Swing Institutional Rays), Advanced Periodic Volume Profile (PVP: 15m-3M, 1x-12x multiplier, UTC/NY/IST boundary), Higher Timeframe (HTF) Candles Overlay (Single/Custom/Auto with live countdown), Unified Period Separators Matrix (Day/Week/Month/Year breaks & Prev High/Low), Dedicated Indicator Templates menu (2-way Cloud Synced), Forex Factory-Style full-tab Economic Calendar + bottom-chart hover News Icons (Actual/Forecast/Previous & live countdown), Institutional CFTC COT Report Dashboard + On-Chart COT Sub-Pane Overlay (with auto USD-base pair inversion), Price-Axis + Quick Alert/Line/Order Action, Smooth Multi-Timeframe Sub-Bar (SUB) Bar Replay, TradingView-style Long/Short Position Sizer with hover labels & 1-Click SL/TP orders, Footprint Clusters/Imbalances/Delta Divergence, Volume/Delta/Market Profile & VWAP, ETH/RTH, Compare Overlay, Multi-Window Color Linking, MTF Indicators, Bottom-bar Paper Trading (Dual USD/INR) + Full-tab Trading Journal, Dynamic Trendline/Indicator/Telegram Alerts, Local Zero-Server Python Studio, Mobile App parity with Save-to-Gallery, and Cross-System Cloud Sync (including Favorite & Custom Timeframes). Note: Historical Orderbook Heatmap is not implemented yet (planned for future server storage).',
-            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}, ActiveOverlays/Indicators=${Array.isArray(chartCtx.activeIndicators) && chartCtx.activeIndicators.length > 0 ? chartCtx.activeIndicators.join(', ') : 'None'}.${liveSnapshot}${positionsSummary}${journalSummary}`,
-            'Answer concisely and practically in the user language (Hinglish/English) grounded strictly in the telemetry/chart image provided. If asked for indicator/strategy code, wrap clean Python in ```python ... ```.',
-          ].join(' ');
-          const historyRaw = Array.isArray(payload.history) ? payload.history : [];
-          const contents: Array<{
-            role: string;
-            parts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }>;
-          }> = [];
-          for (const h of historyRaw.slice(-6)) {
-            if (h && typeof h === 'object') {
-              const role = (h as { role?: string }).role === 'assistant' ? 'model' : 'user';
-              const txt = String((h as { text?: string }).text ?? '').trim();
-              if (txt) contents.push({ role, parts: [{ text: txt }] });
-            }
-          }
-          const userParts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [
-            { text: `${systemPrompt}\n\n${message}` },
-          ];
+          // Layer 2: Strict Market-Tape-Only Telemetry (ZERO positions, journal, DB, or credentials)
+          const marketTapeText =
+            typeof chartCtx.marketTapeText === 'string' && chartCtx.marketTapeText.trim()
+              ? chartCtx.marketTapeText.trim().slice(0, 3800)
+              : typeof chartCtx.liveSnapshotText === 'string' && chartCtx.liveSnapshotText.trim()
+                ? chartCtx.liveSnapshotText.trim().slice(0, 2600)
+                : '';
+          const activeIndicatorsList =
+            Array.isArray(chartCtx.activeIndicators) && chartCtx.activeIndicators.length > 0
+              ? chartCtx.activeIndicators.slice(0, 16).join(', ')
+              : 'None';
+          const contextHeader = [
+            `Active Chart: Symbol=${String(chartCtx.symbol ?? 'BTCUSDT')}, Timeframe=${String(chartCtx.timeframe ?? '15m')}, ChartType=${String(chartCtx.chartType ?? 'candlestick')}, Candles=${String(chartCtx.candleCount ?? 0)}, ActiveOverlays=${activeIndicatorsList}.`,
+            marketTapeText ? `\n${marketTapeText}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n');
+
           const imageBase64 = typeof payload.imageBase64 === 'string' ? payload.imageBase64.trim() : '';
           const imageMimeType =
             typeof payload.imageMimeType === 'string' && payload.imageMimeType.startsWith('image/')
               ? payload.imageMimeType
               : 'image/jpeg';
-          if (imageBase64 && imageBase64.length <= 4_500_000) {
+          const audioBase64 = typeof payload.audioBase64 === 'string' ? payload.audioBase64.trim() : '';
+          const audioMimeType =
+            typeof payload.audioMimeType === 'string' && payload.audioMimeType.startsWith('audio/')
+              ? payload.audioMimeType
+              : 'audio/webm';
+
+          if (imageBase64 && imageBase64.length > 4_500_000) {
+            return {
+              ok: false,
+              reply: 'Chart Vision image is too large (>3.3 MB). Please retry with a smaller chart view.',
+              modeUsed: 'api',
+              suggestedCode: null,
+              suggestedMode: 'indicator',
+              error: 'Image payload too large',
+            };
+          }
+          if (audioBase64 && audioBase64.length > 6_000_000) {
+            return {
+              ok: false,
+              reply: 'Voice clip is too large (>4.5 MB). Please record a shorter clip (under 45 seconds).',
+              modeUsed: 'api',
+              suggestedCode: null,
+              suggestedMode: 'indicator',
+              error: 'Audio payload too large',
+            };
+          }
+
+          const effectiveUserPrompt =
+            message ||
+            (audioBase64
+              ? 'Listen to the attached voice question from the trader (Hinglish/Hindi/English) and answer strictly using the live Market Tape telemetry provided.'
+              : 'Analyze the active chart and live Market Tape.');
+
+          // Layer 4: Embed sanitized prior user context into a single `user` turn
+          // (avoids Gemini HTTP 400 consecutive-user-role errors AND blocks assistant prefill attacks)
+          const priorContextBlock =
+            recentPriorUsers.length > 0
+              ? `\n\nRECENT TRADER FOLLOW-UP CONTEXT (previous user questions):\n${recentPriorUsers.map((t, idx) => `${idx + 1}. ${t}`).join('\n')}`
+              : '';
+
+          const userParts: Array<{ text?: string; inline_data?: { mime_type: string; data: string } }> = [
+            { text: `${contextHeader}${priorContextBlock}\n\nTrader Request:\n${effectiveUserPrompt}` },
+          ];
+          if (imageBase64) {
             userParts.push({
               inline_data: {
                 mime_type: imageMimeType,
@@ -4221,43 +3995,83 @@ export class BackendSupervisor {
               },
             });
           }
-          contents.push({ role: 'user', parts: userParts });
-
-          const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-          const resp = await this.fetchWithTimeout(
-            url,
-            {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey,
+          if (audioBase64) {
+            userParts.push({
+              inline_data: {
+                mime_type: audioMimeType,
+                data: audioBase64,
               },
-              body: JSON.stringify({ contents }),
+            });
+          }
+
+          const requestBodyStr = JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: STRICT_GEMINI_TAPE_SYSTEM_INSTRUCTION }],
             },
-            25_000,
-          );
+            contents: [{ role: 'user', parts: userParts }],
+          });
+
+          const callGeminiModel = (targetModel: string) =>
+            this.fetchWithTimeout(
+              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`,
+              {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'x-goog-api-key': apiKey,
+                },
+                body: requestBodyStr,
+              },
+              30_000,
+            );
+
+          // Layer 3: Official Gemini `systemInstruction` Security Lock + 1-hop fallback for unavailable preview IDs
+          let usedModel = model;
+          let resp = await callGeminiModel(usedModel);
+          if (!resp.ok && (resp.status === 404 || resp.status === 400) && usedModel !== DEFAULT_GEMINI_MODEL) {
+            const firstErr = await resp.text().catch(() => '');
+            if (resp.status === 404 || /not found|not supported|invalid model|unknown model/i.test(firstErr)) {
+              usedModel = DEFAULT_GEMINI_MODEL;
+              resp = await callGeminiModel(usedModel);
+            } else {
+              return {
+                ok: false,
+                reply: `Gemini API HTTP ${resp.status}. Please check your API key or model in API Settings.`,
+                modeUsed: 'api',
+                suggestedCode: null,
+                suggestedMode: 'indicator',
+                error: redactElectronGeminiSecrets(firstErr).slice(0, 240) || `HTTP ${resp.status}`,
+              };
+            }
+          }
           if (resp.ok) {
             const json = (await resp.json()) as {
               candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
             };
-            const text =
+            const rawText =
               json.candidates?.[0]?.content?.parts
                 ?.map((p) => p.text ?? '')
                 .join('\n')
                 .trim() || 'No response generated by Gemini API.';
-            const codeMatch = /```(?:python)?\s*([\s\S]*?)```/i.exec(text);
+            // Layer 5: Output Leak Scrubber
+            const scrubbed = scrubGeminiOutput(rawText);
+            const codeMatch = !scrubbed.blockedBySecurity
+              ? /```(?:python|py)?\s*\r?\n([\s\S]*?)```/i.exec(scrubbed.reply)
+              : null;
             const suggestedCode = codeMatch ? codeMatch[1].trim() : null;
             const suggestedMode =
               suggestedCode && suggestedCode.includes('backtest(') ? 'backtest' : 'indicator';
             return {
               ok: true,
-              reply: text,
+              reply: scrubbed.reply,
               modeUsed: 'api',
+              modelUsed: usedModel,
+              blockedBySecurity: scrubbed.blockedBySecurity,
               suggestedCode,
               suggestedMode,
             };
           }
-          const errBody = (await resp.text().catch(() => '')).replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+          const errBody = redactElectronGeminiSecrets(await resp.text().catch(() => ''));
           return {
             ok: false,
             reply: `Gemini API HTTP ${resp.status}. Please check your API key or model in API Settings.`,
@@ -4274,7 +4088,7 @@ export class BackendSupervisor {
             modeUsed: 'api',
             suggestedCode: null,
             suggestedMode: 'indicator',
-            error: rawErr.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]'),
+            error: redactElectronGeminiSecrets(rawErr),
           };
         }
       }
@@ -4400,7 +4214,7 @@ export class BackendSupervisor {
     const backoffMs = Math.min(8000, 750 * 2 ** (this.unexpectedRestartAttempts - 1));
     this.unexpectedRestartTimer = setTimeout(() => {
       this.unexpectedRestartTimer = null;
-      if (this.isShuttingDown || this.child) return;
+      if (this.isShuttingDown) return;
       void this.restart().catch(() => {});
     }, backoffMs);
     if (typeof (this.unexpectedRestartTimer as { unref?: () => void }).unref === 'function') {
@@ -4592,71 +4406,6 @@ export class BackendSupervisor {
     return `Authentication request failed (HTTP ${response.status})`;
   }
 
-  private async submitAuthRequest(
-    endpointPath: '/api/v1/auth/register' | '/api/v1/auth/login',
-    params: Record<string, unknown>,
-    rememberMe?: boolean,
-  ): Promise<Record<string, unknown>> {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (!this.port || !this.child || this.child.exitCode !== null) {
-        try {
-          await this.restart();
-        } catch {
-          return { ok: false, error: 'Local security backend is unavailable. Please retry.' };
-        }
-      }
-      if (!this.port) {
-        return { ok: false, error: 'Backend service is still starting.' };
-      }
-      try {
-        const response = await this.fetchWithTimeout(`http://127.0.0.1:${this.port}${endpointPath}`, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${this.sessionToken}`,
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify(params),
-        });
-        if (!response.ok) {
-          return {
-            ok: false,
-            statusCode: response.status,
-            error: await this.extractErrorMessage(response),
-          };
-        }
-        const data = (await response.json()) as Record<string, unknown>;
-        const rawToken = typeof data.userSessionToken === 'string' ? data.userSessionToken : null;
-        this.activeUserSessionToken = rawToken;
-        if (rawToken && rememberMe) {
-          this.persistRememberedToken(rawToken);
-        } else {
-          this.clearRememberedToken();
-        }
-        return {
-          ok: true,
-          ...this.stripTokenFromAuthPayload(data),
-        };
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (attempt === 0) {
-          logDesktopEvent('auth_request_retry', `Auth request to ${endpointPath} failed (${msg}); recovering backend sidecar.`, 'WARN');
-          try {
-            await this.restart();
-            continue;
-          } catch {
-            // Fall through to return clean message
-          }
-        }
-        return {
-          ok: false,
-          error: 'Local security backend was interrupted. Please click Sign In again.',
-        };
-      }
-    }
-    return { ok: false, error: 'Unable to reach local security backend.' };
-  }
-
   private async authenticateOrProvisionCloudEmailAccount(params: {
     mode: 'login' | 'register';
     email: string;
@@ -4784,6 +4533,9 @@ export class BackendSupervisor {
     rememberMe?: boolean;
     serverUrl?: string;
   }): Promise<Record<string, unknown>> {
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
     if (!this.port && this.storage?.isStarted()) {
       const result = await this.storage.appStore.registerUserAsync(params);
       if (result.authenticated && typeof result.userSessionToken === 'string') {
@@ -4818,7 +4570,7 @@ export class BackendSupervisor {
       }
       return result;
     }
-    return this.submitAuthRequest('/api/v1/auth/register', params, params.rememberMe);
+    return { ok: false, authenticated: false, error: 'Local storage backend is unavailable.' };
   }
 
   public async loginUserAccount(params: {
@@ -4827,6 +4579,9 @@ export class BackendSupervisor {
     rememberMe?: boolean;
     serverUrl?: string;
   }): Promise<Record<string, unknown>> {
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
     if (!this.port && this.storage?.isStarted()) {
       const result = await this.storage.appStore.loginUserAsync(params);
       if (result.authenticated && typeof result.userSessionToken === 'string') {
@@ -4903,7 +4658,7 @@ export class BackendSupervisor {
 
       return result;
     }
-    return this.submitAuthRequest('/api/v1/auth/login', params, params.rememberMe);
+    return { ok: false, authenticated: false, error: 'Local storage backend is unavailable.' };
   }
 
   /**
@@ -5379,6 +5134,12 @@ export class BackendSupervisor {
     const token = this.activeUserSessionToken ?? this.readRememberedToken();
     this.activeUserSessionToken = null;
     this.activeLocalUserId = null;
+    if (this.forexSyncDeferTimer) {
+      clearTimeout(this.forexSyncDeferTimer);
+      this.forexSyncDeferTimer = null;
+    }
+    this.forexBootstrapSync?.stop();
+    this.forexSyncStartedAfterAuth = false;
     this.clearRememberedToken();
     if (!this.port) {
       const revoked =
@@ -5619,161 +5380,43 @@ export class BackendSupervisor {
 
   private async performStop(): Promise<void> {
     this.isShuttingDown = true;
+    if (this.startPromise) {
+      await this.startPromise.catch(() => undefined);
+    }
     this.stopMainHealthMonitor();
     if (this.forexSyncDeferTimer) {
       clearTimeout(this.forexSyncDeferTimer);
       this.forexSyncDeferTimer = null;
     }
     this.forexBootstrapSync?.stop();
+    this.forexSyncStartedAfterAuth = false;
     this.exnessSyncState = 'IDLE';
     this.exnessSyncPromise = null;
     this.exnessSyncRetryCount = 0;
     this.fyersSyncState = 'IDLE';
     this.fyersSyncPromise = null;
     this.fyersSyncRetryCount = 0;
-    const proc = this.child;
-
-    const teardownLocalSubsystems = async (): Promise<void> => {
-      try {
-        this.feedManager?.stop();
-      } catch {
-        // Non-fatal
-      }
-      try {
-        this.liveBatcher?.stop();
-      } catch {
-        // Non-fatal
-      }
-      this.liveBatcher = null;
-      if (this.storage?.isStarted()) {
-        try {
-          await this.storage.stop();
-        } catch {
-          // Non-fatal
-        }
-      }
-    };
-
-    if (!proc || proc.exitCode !== null || !proc.pid) {
-      this.child = null;
-      this.port = null;
-      await teardownLocalSubsystems();
-      this.setState('DISCONNECTED', null);
-      return;
-    }
-
-    const pid = proc.pid;
-    logDesktopEvent('backend_shutdown_initiated', `Stopping Python backend PID ${pid}`, 'INFO', { pid });
-
-    const waitForExit = (timeoutMs: number): Promise<boolean> =>
-      new Promise((resolve) => {
-        if (proc.exitCode !== null || proc.signalCode !== null) {
-          resolve(true);
-          return;
-        }
-        const onExit = () => {
-          clearTimeout(timeout);
-          resolve(true);
-        };
-        const timeout = setTimeout(() => {
-          proc.removeListener('exit', onExit);
-          resolve(proc.exitCode !== null || proc.signalCode !== null);
-        }, timeoutMs);
-        proc.once('exit', onExit);
-      });
 
     try {
-      // 1. First attempt: Authenticated graceful HTTP shutdown request
-      let gracefulSent = false;
-      if (this.port) {
-        try {
-          const url = this.usePlatformV2
-            ? `http://127.0.0.1:${this.port}/api/v2/shutdown`
-            : `http://127.0.0.1:${this.port}/api/v1/system/shutdown`;
-          const resp = await fetch(url, {
-            method: 'POST',
-            headers: this.usePlatformV2
-              ? { 'Content-Type': 'application/json' }
-              : {
-                  Authorization: `Bearer ${this.sessionToken}`,
-                  'Content-Type': 'application/json',
-                },
-            signal: AbortSignal.timeout(800),
-          });
-          if (resp.ok) {
-            gracefulSent = true;
-            logDesktopEvent(
-              'backend_graceful_shutdown_sent',
-              `Graceful shutdown HTTP request acknowledged by Python backend PID ${pid}`,
-              'INFO',
-              { pid },
-            );
-          }
-        } catch {
-          // Backend HTTP may already be unavailable or timing out; proceed to wait / process signals
-        }
-      }
-
-      // On Unix or if HTTP failed, dispatch SIGTERM
-      if (!gracefulSent && process.platform !== 'win32') {
-        try {
-          proc.kill('SIGTERM');
-        } catch {
-          // Process may already have exited
-        }
-      }
-
-      // 2. Allow bounded graceful exit period (up to 1800ms)
-      let exited = await waitForExit(1800);
-      const shutdownMode: 'GRACEFUL' | 'FORCED' = exited ? 'GRACEFUL' : 'FORCED';
-
-      // 3. Controlled escalation: If not exited within graceful budget, terminate process tree
-      if (!exited) {
-        logDesktopEvent(
-          'backend_forced_escalation',
-          `Python backend PID ${pid} did not exit within graceful timeout; escalating to forced termination`,
-          'WARN',
-          { pid },
-        );
-        try {
-          if (process.platform === 'win32') {
-            await promisify(execFile)('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
-              timeout: 1500,
-              windowsHide: true,
-            });
-          } else {
-            proc.kill('SIGKILL');
-          }
-        } catch {
-          // Verify process exit below; never assume termination succeeded
-        }
-        exited = await waitForExit(1500);
-      }
-
-      if (!exited) {
-        const message = `Python backend PID ${pid} survived forced shutdown.`;
-        this.setState('ERROR', message);
-        logDesktopEvent('backend_shutdown_incomplete', message, 'ERROR', { pid });
-        throw new Error(message);
-      }
-
-      if (this.child === proc) {
-        this.child = null;
-      }
-      this.port = null;
-      this.setState('DISCONNECTED', null);
-      logDesktopEvent(
-        'backend_shutdown_complete',
-        `Python backend PID ${pid} terminated (${shutdownMode})`,
-        'INFO',
-        {
-          pid,
-          mode: shutdownMode,
-          clean: shutdownMode === 'GRACEFUL',
-        },
-      );
-    } finally {
-      await teardownLocalSubsystems();
+      this.feedManager?.stop();
+    } catch {
+      // Non-fatal
     }
+    try {
+      this.liveBatcher?.stop();
+    } catch {
+      // Non-fatal
+    }
+    this.liveBatcher = null;
+    if (this.storage) {
+      try {
+        await this.storage.stop();
+      } catch {
+        // Non-fatal
+      }
+    }
+
+    this.port = null;
+    this.setState('DISCONNECTED', null);
   }
 }

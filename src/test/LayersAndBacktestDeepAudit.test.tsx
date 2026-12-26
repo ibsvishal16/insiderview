@@ -5,7 +5,6 @@ import { ObjectTreePanel } from '../components/layout/ObjectTreePanel';
 import { getExchangeSpecification, INDIAN_INDEX_LOT_SIZES } from '../services/trading/ExchangeSpecEngine';
 import { NSE_OPTION_LOT_SIZES } from '../services/trading/DualPaperAccounts';
 import { runLocalPythonStrategy, type LocalPythonCandleInput } from '../chart-engine/local-python-strategy-engine';
-import { BacktestClient, BacktestClientError } from '../v2/backtest/BacktestClient';
 import { analyzeStrategyPayoff, type StrategyLeg } from '../components/scanner/payoff-engine';
 import { getVisibleMultiChartTabs } from '../utils/multiChartSyncBus';
 import { rendererFrameCapController } from '../utils/frameRateLimiter';
@@ -407,24 +406,6 @@ describe('Layers, Object Tree, Multi-Chart & Backtest Deep Audit Regressions', (
       expect(res.plots[1].data.length).toBeLessThan(30);
       expect(res.plots[2].data).toHaveLength(0);
       expect(res.plots[3].data).toHaveLength(0);
-    });
-
-    it('BacktestClient throws INVALID_RESPONSE on HTTP 200 non-JSON or malformed payload', async () => {
-      const htmlClient = new BacktestClient({
-        baseUrl: 'https://example.test',
-        fetchFn: async () => new Response('<html>502 Bad Gateway</html>', { status: 200 }),
-      });
-      await expect(
-        htmlClient.runBacktest({ instrument_id: 'BTC', timeframe: '1h', code: 'x=1' }),
-      ).rejects.toMatchObject({ name: 'BacktestClientError', code: 'INVALID_RESPONSE' });
-
-      const emptyObjClient = new BacktestClient({
-        baseUrl: 'https://example.test',
-        fetchFn: async () => new Response('{}', { status: 200 }),
-      });
-      await expect(
-        emptyObjClient.runBacktest({ instrument_id: 'BTC', timeframe: '1h', code: 'x=1' }),
-      ).rejects.toBeInstanceOf(BacktestClientError);
     });
 
     it('analyzeStrategyPayoff uses consistent 0DTE time-to-expiry across T+0 MTM, Greeks, and POP', () => {

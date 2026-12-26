@@ -30,7 +30,6 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, './src'),
-      '@v2': path.resolve(__dirname, './src/v2'),
     },
   },
   server: {
@@ -77,7 +76,13 @@ export default defineConfig({
       ignored: [
         '**/data/**',
         '**/logs/**',
+        '**/dist/**',
+        '**/dist-mobile/**',
         '**/dist-electron/**',
+        '**/release/**',
+        '**/android/**',
+        '**/coverage/**',
+        '**/.wrangler/**',
         '**/tauri_terminal/**',
         '**/*.duckdb*',
         '**/*.sqlite*',
@@ -123,16 +128,28 @@ export default defineConfig({
             normalized.includes('/src/utils/timeframe') ||
             normalized.includes('/src/utils/timezones') ||
             normalized.includes('/src/utils/candle-merge') ||
-            normalized.includes('/src/utils/live-price')
+            normalized.includes('/src/utils/live-price') ||
+            normalized.includes('/src/utils/geminiPolicy') ||
+            normalized.includes('/src/utils/aiSecurityGuard')
           ) {
             return 'trading-core';
+          }
+          if (normalized.includes('/src/chart-engine/local-python-strategy-engine')) {
+            return 'python-engine';
           }
           if (normalized.includes('/src/chart-engine/')) {
             return 'chart-engine';
           }
+          if (normalized.includes('/src/web/installWebBridge')) {
+            return 'web-bridge';
+          }
           if (
             normalized.includes('/src/services/cloudSyncClient') ||
+            normalized.includes('/src/services/coindcxLiveClient') ||
+            normalized.includes('/src/services/cloudTickArchiveClient') ||
             normalized.includes('/src/services/trading/MobilePaperBrokerEngine') ||
+            normalized.includes('/src/utils/alert-audio') ||
+            normalized.includes('/src/mobile/mobileTelemetry') ||
             normalized.includes('/src/mobile/mobileMarketFeed') ||
             normalized.includes('/src/mobile/webHistoryCache') ||
             normalized.includes('/src/mobile/mobileTimeframeAlign') ||
@@ -148,6 +165,18 @@ export default defineConfig({
             normalized.includes('/src/mobile/MobileOptionStrikeSheet')
           ) {
             return 'mobile-screens';
+          }
+          if (
+            normalized.includes('/src/services/quant-agent-engine') ||
+            normalized.includes('/src/services/quant-prop-montecarlo') ||
+            normalized.includes('/src/services/ai-strategy-builder') ||
+            normalized.includes('/src/services/cloudTapeAiClient') ||
+            normalized.includes('/src/utils/aiVoiceTalk') ||
+            normalized.includes('/src/utils/offlineAiKnowledge') ||
+            normalized.includes('/src/utils/marketTapeSnapshot') ||
+            normalized.includes('/src/utils/aiLiveContext')
+          ) {
+            return 'ai-engine';
           }
           if (normalized.includes('/src/store/') || normalized.includes('/src/services/')) {
             return 'app-core';

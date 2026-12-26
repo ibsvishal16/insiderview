@@ -28,6 +28,16 @@ import {
   sharedCloudSyncClient,
   type CloudSyncUser,
 } from '../services/cloudSyncClient';
+import { CLIENT_SECURITY_REFUSAL_REPLY, checkClientSecurityGuardrail } from '../utils/aiSecurityGuard';
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_MODELS,
+  STRICT_GEMINI_TAPE_SYSTEM_INSTRUCTION,
+  parseAndSortGeminiModelList,
+  redactGeminiSecrets,
+  sanitizeGeminiHistory,
+  scrubGeminiOutputForLeaks,
+} from '../utils/geminiPolicy';
 import {
   fetchMobileOhlcCandles,
   fetchWatchlistLiveQuotes,
@@ -1040,7 +1050,6 @@ export function createWebBridge(): InsiderviewBridge {
         }
         return { polledCount: activeStreams.size };
       },
-      getV2Endpoints: async () => ({ enabled: false, apiBaseUrl: null }),
       compactAndArchive: async (options) => {
         const maxBarsPerSeries = 2_000;
         const cutoffMs =
@@ -2693,6 +2702,12 @@ export function createWebBridge(): InsiderviewBridge {
       },
 
       logout: async () => {
+        try {
+          if (typeof sessionStorage !== 'undefined') sessionStorage.removeItem(WEB_AI_CONFIG_KEY);
+          localStorage.removeItem(WEB_AI_CONFIG_KEY);
+        } catch {
+          // Ignore storage cleanup error
+        }
         sharedCloudSyncClient.logout();
         return { status: 'LOGGED_OUT', revoked: true };
       },
@@ -2879,18 +2894,70 @@ export function createWebBridge(): InsiderviewBridge {
           return {
             hasApiKey: hasKey,
             maskedKey: hasKey ? `${cfg.apiKey!.slice(0, 4)}••••${cfg.apiKey!.slice(-4)}` : '',
-            model: cfg.model || 'gemini-2.5-flash',
+            model: cfg.model || DEFAULT_GEMINI_MODEL,
             defaultMode: cfg.defaultMode || (hasKey ? 'api' : 'normal'),
-            supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+            supportedModels: [...DEFAULT_GEMINI_MODELS],
           };
         } catch {
           return {
             hasApiKey: false,
             maskedKey: '',
-            model: 'gemini-2.5-flash',
+            model: DEFAULT_GEMINI_MODEL,
             defaultMode: 'normal',
-            supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+            supportedModels: [...DEFAULT_GEMINI_MODELS],
           };
+        }
+      },
+      listModels: async (payload) => {
+        let storedKey = '';
+        try {
+          const raw =
+            (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem(WEB_AI_CONFIG_KEY) : null) ??
+            localStorage.getItem(WEB_AI_CONFIG_KEY);
+          storedKey = raw ? (JSON.parse(raw) as { apiKey?: string }).apiKey || '' : '';
+        } catch {
+          storedKey = '';
+        }
+        const apiKey = payload?.apiKey?.trim() || storedKey;
+        if (!apiKey) {
+          return { ok: true, synced: false, models: [...DEFAULT_GEMINI_MODELS] };
+        }
+        const listController = new AbortController();
+        const listTimer = setTimeout(() => listController.abort(), 12_000);
+        try {
+          const res = await fetch(
+            'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',
+            {
+              method: 'GET',
+              headers: { 'x-goog-api-key': apiKey },
+              signal: listController.signal,
+            },
+          );
+          if (!res.ok) {
+            return {
+              ok: false,
+              synced: false,
+              models: [...DEFAULT_GEMINI_MODELS],
+              error: `HTTP ${res.status}`,
+            };
+          }
+          const json = (await res.json().catch(() => null)) as {
+            models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+          } | null;
+          return {
+            ok: true,
+            synced: true,
+            models: parseAndSortGeminiModelList(json?.models),
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            synced: false,
+            models: [...DEFAULT_GEMINI_MODELS],
+            error: redactGeminiSecrets(err instanceof Error ? err.message : 'Unable to sync Gemini models'),
+          };
+        } finally {
+          clearTimeout(listTimer);
         }
       },
       saveConfig: async (payload) => {
@@ -2938,19 +3005,76 @@ export function createWebBridge(): InsiderviewBridge {
         const effectiveKey = payload.apiKey?.trim() || storedKey;
         const useApi = (payload.mode === 'api' || (payload.mode !== 'normal' && cfg.defaultMode === 'api')) && Boolean(effectiveKey);
         if (useApi && effectiveKey) {
+          // Layer 4 + Layer 1: Sanitize history & scan combined history + message + chartContext
+          const safeHistory = sanitizeGeminiHistory(payload.history);
+          const combinedProbe = `${safeHistory.map((h) => h.text).join(' ')} ${payload.message || ''}`.trim();
+          const ctxProbe = [
+            payload.chartContext?.symbol || '',
+            payload.chartContext?.timeframe || '',
+            (payload.chartContext?.activeIndicators || []).slice(0, 16).join(' '),
+            payload.chartContext?.marketTapeText || '',
+            payload.chartContext?.liveSnapshotText || '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          if (
+            (combinedProbe && checkClientSecurityGuardrail(combinedProbe).blocked) ||
+            (ctxProbe && checkClientSecurityGuardrail(ctxProbe).blocked)
+          ) {
+            return {
+              ok: true,
+              modeUsed: 'api',
+              blockedBySecurity: true,
+              reply: CLIENT_SECURITY_REFUSAL_REPLY,
+              suggestedCode: null,
+              suggestedMode: 'indicator',
+            };
+          }
+          if (payload.imageBase64 && payload.imageBase64.length > 4_500_000) {
+            return {
+              ok: false,
+              modeUsed: 'api',
+              reply: 'Chart Vision image is too large (>3.3 MB). Please retry with a smaller chart view.',
+              error: 'Image payload too large',
+              suggestedCode: null,
+              suggestedMode: 'indicator',
+            };
+          }
+          if (payload.audioBase64 && payload.audioBase64.length > 6_000_000) {
+            return {
+              ok: false,
+              modeUsed: 'api',
+              reply: 'Voice clip is too large (>4.5 MB). Please record a shorter clip (under 45 seconds).',
+              error: 'Audio payload too large',
+              suggestedCode: null,
+              suggestedMode: 'indicator',
+            };
+          }
           try {
-            const model = payload.model || cfg.model || 'gemini-2.5-flash';
+            const requestedModel = payload.model || cfg.model || DEFAULT_GEMINI_MODEL;
+            // Layer 2: Strict Market-Tape-Only telemetry (ZERO positions/journal/credentials)
+            const tapeBlock =
+              payload.chartContext?.marketTapeText?.trim() ||
+              payload.chartContext?.liveSnapshotText?.trim() ||
+              '';
             const ctxParts = [
               payload.chartContext
-                ? `Active Chart: ${payload.chartContext.symbol || ''} ${payload.chartContext.timeframe || ''} (${payload.chartContext.chartType || ''}), Indicators: ${(payload.chartContext.activeIndicators || []).join(', ') || 'None'}.`
+                ? `Active Chart: ${payload.chartContext.symbol || ''} ${payload.chartContext.timeframe || ''} (${payload.chartContext.chartType || ''}), ActiveOverlays: ${(payload.chartContext.activeIndicators || []).slice(0, 16).join(', ') || 'None'}.`
                 : '',
-              payload.chartContext?.liveSnapshotText || '',
-              payload.chartContext?.positionsSummary || '',
-              payload.chartContext?.journalSummary || '',
+              tapeBlock.slice(0, 3800),
             ].filter(Boolean);
             const ctxNote = ctxParts.join('\n');
+            const priorContextBlock =
+              safeHistory.length > 0
+                ? `\n\nRECENT TRADER FOLLOW-UP CONTEXT (previous user questions):\n${safeHistory.map((h, idx) => `${idx + 1}. ${h.text}`).join('\n')}`
+                : '';
+            const effectivePrompt =
+              payload.message?.trim() ||
+              (payload.audioBase64
+                ? 'Listen to the attached voice question from the trader (Hinglish/Hindi/English) and answer strictly using the live Market Tape telemetry provided.'
+                : 'Analyze the active chart and live Market Tape.');
             const userParts: Array<Record<string, unknown>> = [
-              { text: `${ctxNote}\n${payload.message}`.trim() },
+              { text: `${ctxNote}${priorContextBlock}\n\nTrader Request:\n${effectivePrompt}`.trim() },
             ];
             if (payload.imageBase64) {
               userParts.push({
@@ -2960,31 +3084,58 @@ export function createWebBridge(): InsiderviewBridge {
                 },
               });
             }
-            const res = await fetch(
-              `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-              {
-                method: 'POST',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'x-goog-api-key': effectiveKey,
+            if (payload.audioBase64) {
+              userParts.push({
+                inline_data: {
+                  mime_type:
+                    payload.audioMimeType && payload.audioMimeType.startsWith('audio/')
+                      ? payload.audioMimeType
+                      : 'audio/webm',
+                  data: payload.audioBase64,
                 },
-                body: JSON.stringify({
-                  contents: [
-                    ...(payload.history || []).slice(-6).map((h) => ({
-                      role: h.role === 'assistant' ? 'model' : 'user',
-                      parts: [{ text: h.text }],
-                    })),
-                    {
-                      role: 'user',
-                      parts: userParts,
-                    },
-                  ],
-                }),
+              });
+            }
+            const reqBody = JSON.stringify({
+              systemInstruction: {
+                parts: [{ text: STRICT_GEMINI_TAPE_SYSTEM_INSTRUCTION }],
               },
-            );
-            const rawText = await res.text();
+              contents: [{ role: 'user', parts: userParts }],
+            });
+            const fetchGeminiWithTimeout = async (targetModel: string) => {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 30_000);
+              try {
+                return await fetch(
+                  `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent`,
+                  {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      'x-goog-api-key': effectiveKey,
+                    },
+                    body: reqBody,
+                    signal: ctrl.signal,
+                  },
+                );
+              } finally {
+                clearTimeout(timer);
+              }
+            };
+            // Layer 3: Official Gemini `systemInstruction` Security Lock + 1-hop fallback for preview/unavailable models
+            let usedModel = requestedModel;
+            let res = await fetchGeminiWithTimeout(usedModel);
+            let rawText = await res.text();
+            if (
+              !res.ok &&
+              (res.status === 404 || (res.status === 400 && /not found|not supported|invalid model|unknown model/i.test(rawText))) &&
+              usedModel !== DEFAULT_GEMINI_MODEL
+            ) {
+              usedModel = DEFAULT_GEMINI_MODEL;
+              res = await fetchGeminiWithTimeout(usedModel);
+              rawText = await res.text();
+            }
             type GeminiApiResponseBody = {
-              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              candidates?: Array<{ content?: { parts?: Array<{ text?: string }> }; finishReason?: string }>;
               error?: { message?: string };
             };
             let data: GeminiApiResponseBody | null = null;
@@ -2999,24 +3150,42 @@ export function createWebBridge(): InsiderviewBridge {
                   ok: false,
                   modeUsed: 'api',
                   reply: '',
-                  error: data?.error?.message || `Gemini API returned HTTP ${res.status}`,
+                  error: redactGeminiSecrets(data?.error?.message || `Gemini API returned HTTP ${res.status}`),
                   suggestedCode: null,
                   suggestedMode: 'indicator',
                 };
               }
             } else {
-              const reply = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text || '').join('') || '';
-              if (reply) {
-                const codeMatch = /```(?:python|py)?\s*\n([\s\S]*?)```/i.exec(reply);
+              const rawReply = data?.candidates?.[0]?.content?.parts?.map((p: { text?: string }) => p.text || '').join('') || '';
+              if (rawReply) {
+                // Layer 5: Output Leak Scrubber
+                const scrubbed = scrubGeminiOutputForLeaks(rawReply);
+                const codeMatch = !scrubbed.blockedBySecurity
+                  ? /```(?:python|py)?\s*\r?\n([\s\S]*?)```/i.exec(scrubbed.reply)
+                  : null;
                 const suggestedCode = codeMatch ? codeMatch[1].trim() : null;
                 const suggestedMode: 'indicator' | 'backtest' =
                   suggestedCode && /backtest\s*\(/i.test(suggestedCode) ? 'backtest' : 'indicator';
                 return {
                   ok: true,
                   modeUsed: 'api',
-                  reply,
+                  blockedBySecurity: scrubbed.blockedBySecurity,
+                  reply: scrubbed.reply,
                   suggestedCode,
                   suggestedMode,
+                };
+              }
+              if (payload.mode === 'api') {
+                const finishReason = data?.candidates?.[0]?.finishReason;
+                return {
+                  ok: true,
+                  modeUsed: 'api',
+                  reply:
+                    finishReason === 'SAFETY'
+                      ? 'Gemini API filtered this response for safety. Please rephrase your chart or orderflow question.'
+                      : 'Gemini API returned an empty response. Please try again.',
+                  suggestedCode: null,
+                  suggestedMode: 'indicator',
                 };
               }
             }
@@ -3027,7 +3196,7 @@ export function createWebBridge(): InsiderviewBridge {
                 ok: false,
                 modeUsed: 'api',
                 reply: '',
-                error: msg.replace(/([?&]key=)[^&\s]+/gi, '$1***'),
+                error: redactGeminiSecrets(msg),
                 suggestedCode: null,
                 suggestedMode: 'indicator',
               };
@@ -3035,17 +3204,29 @@ export function createWebBridge(): InsiderviewBridge {
             // Fall through cleanly to offline Insiderview Assistant in auto/normal mode
           }
         }
-        const { answerOfflineInsiderviewQuestion } = await import('../utils/offlineAiKnowledge');
-        const localAns = answerOfflineInsiderviewQuestion(payload.message, payload.chartContext);
-        return {
-          ok: true,
-          modeUsed: 'normal',
-          reply: localAns.reply,
-          suggestedCode: localAns.suggestedCode ?? null,
-          suggestedMode: localAns.suggestedMode ?? 'indicator',
-          followUps: localAns.followUps,
-          requiresApiKey: localAns.requiresApiKey,
-        };
+        try {
+          const { answerOfflineInsiderviewQuestion } = await import('../utils/offlineAiKnowledge');
+          const localAns = answerOfflineInsiderviewQuestion(payload.message, payload.chartContext);
+          return {
+            ok: true,
+            modeUsed: 'normal',
+            blockedBySecurity: Boolean(localAns.blockedBySecurity),
+            reply: localAns.reply,
+            suggestedCode: localAns.suggestedCode ?? null,
+            suggestedMode: localAns.suggestedMode ?? 'indicator',
+            followUps: localAns.followUps,
+            requiresApiKey: localAns.requiresApiKey,
+          };
+        } catch {
+          return {
+            ok: false,
+            modeUsed: 'normal',
+            reply: 'Offline assistant module is temporarily unavailable. Please reload the page.',
+            suggestedCode: null,
+            suggestedMode: 'indicator',
+            error: 'Offline knowledge chunk failed to load',
+          };
+        }
       },
     },
 

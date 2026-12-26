@@ -3475,6 +3475,200 @@ export async function handleWorkerRequest(
     );
   }
 
+  // Isolated Cloudflare Whisper Voice-to-Text for Hands-Free Trader Talk (Desktop/Web/Mobile)
+  if (pathname === '/api/ai/transcribe' && request.method === 'POST') {
+    const hasBearer = Boolean(extractBearerToken(request));
+    const claims = await authenticateRequest(request, env);
+    if (hasBearer && !claims) {
+      return jsonResponse(
+        { ok: false, code: 'AUTH_TOKEN_INVALID', error: 'Session expired. Please sign in again.' },
+        401,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+    const ipHash = await getHashedClientIp(request);
+    const subjectKey = claims ? `user:${claims.sub}` : `ip:${ipHash}`;
+
+    const burstRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `ai:voice:burst:${subjectKey}`,
+      maxAttempts: 5,
+      windowMs: 60 * 1000,
+      blockMs: 60 * 1000,
+      failClosed: true,
+    });
+    if (!burstRl.allowed) {
+      return jsonResponse(
+        { ok: false, error: 'Too many voice requests. Please wait a few seconds.' },
+        429,
+        cors,
+        { 'Retry-After': String(burstRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    const dailyVoiceRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `ai:voice:daily:${subjectKey}`,
+      maxAttempts: claims ? 30 : 12,
+      windowMs: 24 * 60 * 60 * 1000,
+      blockMs: 60 * 60 * 1000,
+      failClosed: true,
+    });
+    if (!dailyVoiceRl.allowed) {
+      return jsonResponse(
+        {
+          ok: false,
+          quotaExceeded: true,
+          error: 'Daily free voice transcription limit reached. Connect your Gemini API Key for direct voice talk.',
+        },
+        429,
+        cors,
+        { 'Retry-After': String(dailyVoiceRl.retryAfterSec), 'Cache-Control': 'no-store' },
+      );
+    }
+
+    const rawBodyText = await readBoundedText(request, 1_000_000);
+    if (rawBodyText === null) {
+      return jsonResponse({ ok: false, error: 'Voice clip too large (max ~45 seconds / 700 KB).' }, 413, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    let body: { audioBase64?: string; audioMimeType?: string } | null = null;
+    try {
+      body = JSON.parse(rawBodyText) as { audioBase64?: string; audioMimeType?: string };
+    } catch {
+      return jsonResponse({ ok: false, error: 'Invalid JSON body.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    const rawAudio = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const cleanBase64 = rawAudio.replace(/^data:audio\/[^;]+;base64,/i, '').replace(/\s+/g, '');
+    if (
+      !cleanBase64 ||
+      cleanBase64.length < 64 ||
+      cleanBase64.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanBase64)
+    ) {
+      return jsonResponse({ ok: false, error: 'Missing or invalid audioBase64 payload.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    // Validate audio container header magic bytes before spending Workers AI neurons
+    let headerBytes = '';
+    try {
+      headerBytes = atob(cleanBase64.slice(0, 24));
+    } catch {
+      return jsonResponse({ ok: false, error: 'Malformed base64 audio payload.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+    const b0 = headerBytes.charCodeAt(0);
+    const b1 = headerBytes.charCodeAt(1);
+    const b2 = headerBytes.charCodeAt(2);
+    const b3 = headerBytes.charCodeAt(3);
+    const isValidAudioMagic =
+      // WebM / Matroska (EBML: 1A 45 DF A3)
+      (b0 === 0x1a && b1 === 0x45 && b2 === 0xdf && b3 === 0xa3) ||
+      // Ogg (OggS)
+      headerBytes.startsWith('OggS') ||
+      // WAV (RIFF)
+      headerBytes.startsWith('RIFF') ||
+      // FLAC (fLaC)
+      headerBytes.startsWith('fLaC') ||
+      // MP3 (ID3 or MPEG frame sync)
+      headerBytes.startsWith('ID3') ||
+      (b0 === 0xff && (b1 & 0xe0) === 0xe0) ||
+      // MP4 / M4A (....ftyp)
+      headerBytes.slice(4, 8) === 'ftyp';
+    if (!isValidAudioMagic) {
+      return jsonResponse({ ok: false, error: 'Unsupported audio container format.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
+    }
+
+    if (!env.AI) {
+      return jsonResponse(
+        { ok: false, aiUnavailable: true, error: 'Cloudflare Workers AI binding is not configured yet.' },
+        503,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+
+    try {
+      let transcript = '';
+      try {
+        const res = (await env.AI.run('@cf/openai/whisper-large-v3-turbo', {
+          audio: cleanBase64,
+          task: 'transcribe',
+          vad_filter: true,
+        })) as { text?: string } | null;
+        transcript = typeof res?.text === 'string' ? res.text.trim() : '';
+      } catch (turboErr) {
+        const turboMsg = turboErr instanceof Error ? turboErr.message : String(turboErr);
+        const isModelUnavailable = /not found|unavailable|unknown model|no such model|5006|5007/i.test(turboMsg);
+        const estimatedDecodedBytes = Math.floor((cleanBase64.length * 3) / 4);
+        if (!isModelUnavailable || estimatedDecodedBytes > 524_288) {
+          throw turboErr;
+        }
+        // Fallback to standard Whisper ONLY when turbo model is unavailable on this POP and clip <= 512 KB
+        const bin = atob(cleanBase64);
+        const bytes = new Array<number>(bin.length);
+        for (let i = 0; i < bin.length; i += 1) {
+          bytes[i] = bin.charCodeAt(i);
+        }
+        const fallbackRes = (await env.AI.run('@cf/openai/whisper', {
+          audio: bytes,
+        })) as { text?: string } | null;
+        transcript = typeof fallbackRes?.text === 'string' ? fallbackRes.text.trim() : '';
+      }
+
+      transcript = transcript.slice(0, MAX_AI_MESSAGE_CHARS).trim();
+      if (!transcript) {
+        return jsonResponse(
+          { ok: false, error: 'Could not detect clear speech. Please try speaking again.' },
+          422,
+          cors,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+
+      // Layer 2: Run the exact same Security Firewall on voice transcripts
+      const fw = inspectSecurityFirewall(transcript);
+      if (fw.blocked) {
+        return jsonResponse(
+          {
+            ok: true,
+            blockedBySecurity: true,
+            text: '',
+            reply: fw.refusalText || SECURITY_REFUSAL_REPLY,
+          },
+          200,
+          cors,
+          { 'Cache-Control': 'no-store' },
+        );
+      }
+
+      return jsonResponse({ ok: true, text: transcript }, 200, cors, {
+        'Cache-Control': 'no-store',
+      });
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          event: 'voice_transcribe_ai_failed',
+          reason: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return jsonResponse(
+        { ok: false, error: 'Voice transcription temporarily unavailable. Please try again.' },
+        502,
+        cors,
+        { 'Cache-Control': 'no-store' },
+      );
+    }
+  }
+
   return jsonResponse({ ok: false, error: `Route not found: ${pathname}` }, 404, cors);
 }
 

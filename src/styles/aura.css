@@ -110,20 +110,6 @@ body,
   background-color: var(--bg-hover);
 }
 
-.titlebar-brand-group {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.titlebar-brand-user-divider {
-  width: 1px;
-  height: 15px;
-  background-color: var(--border-strong);
-  margin: 0 3px;
-  flex-shrink: 0;
-}
-
 .titlebar-user-name-pill {
   display: inline-flex;
   align-items: center;
@@ -356,46 +342,6 @@ body,
   border-radius: 6px;
   gap: 5px;
   font-size: 12.5px;
-}
-
-.workspace-nav-popover {
-  min-width: 158px;
-  padding: 5px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  z-index: 1000;
-}
-
-.workspace-nav-popover .menu-option-row {
-  width: 100%;
-  border: none;
-  background: transparent;
-  color: var(--text-primary);
-  border-radius: 0;
-  padding: 7px 10px;
-  margin-bottom: 0;
-  font-size: 12.5px;
-  font-weight: var(--font-weight-ui);
-  cursor: pointer;
-}
-
-.workspace-nav-popover .menu-option-row:hover {
-  background-color: var(--bg-hover);
-  color: var(--text-bright);
-}
-
-.workspace-nav-popover .menu-option-row.active {
-  background-color: var(--accent-primary-muted);
-  color: var(--accent-primary);
-}
-
-.workspace-nav-popover .menu-option-main {
-  padding: 0;
-  font-size: inherit;
-  font-weight: inherit;
-  color: inherit;
-  gap: 8px;
 }
 
 .toolbar-symbol-pill {

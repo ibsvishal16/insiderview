@@ -26,8 +26,7 @@ import {
 } from './trading/OptionPricingEngine';
 import type { InstrumentTickerSnapshot, OptionPositionMeta } from '../types/market';
 import { mergeCandlePreservingRange } from '../utils/candle-merge';
-import { answerOfflineInsiderviewQuestion } from '../utils/offlineAiKnowledge';
-import { runLocalPythonStrategy } from '../chart-engine/local-python-strategy-engine';
+import { DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_MODELS } from '../utils/geminiPolicy';
 import { sharedCloudSyncClient } from './cloudSyncClient';
 import {
   fetchCloudFootprintArchive,
@@ -72,12 +71,6 @@ import type {
   UserWorkspacePreferences,
   WorkspaceLayoutSettings,
 } from '../types/market';
-import type {
-  ScannerConfig,
-  ScannerRuntimeStatus,
-  ScannerValidationResult,
-  UnifiedAlertEvent,
-} from '../types/scanner';
 
 /**
  * Frontend REST & IPC Client Service with Bounded In-Memory Tier-1 Cache.
@@ -98,7 +91,7 @@ export class BackendCommunicationClient {
       cachedAtMs: number;
     }
   >();
-  private readonly maxCachedSeries = 32;
+  private readonly maxCachedSeries = 12;
   private readonly inFlightWorkspaceSaves = new Map<string, Promise<boolean>>();
   private readonly pendingWorkspaceSaves = new Map<
     string,
@@ -1997,23 +1990,6 @@ export class BackendCommunicationClient {
       }
     }
 
-    if (!result && !this.isWebRuntime()) {
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      try {
-        const query = new URLSearchParams({ underlying, provider });
-        if (params.expiry) query.set('expiry', params.expiry);
-        if (typeof passedSpot === 'number' && Number.isFinite(passedSpot)) {
-          query.set('spot_price', String(passedSpot));
-        }
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/options/chain?${query.toString()}`);
-        if (res.ok) {
-          result = await res.json();
-        }
-      } catch {
-        // IPC and HTTP both failed or unavailable
-      }
-    }
-
     if (result) {
       this.syncOptionChainStrikesToStore(result);
       return result;
@@ -2091,17 +2067,6 @@ export class BackendCommunicationClient {
       if (window.insiderview?.scanner?.nseMovers) {
         return await window.insiderview.scanner.nseMovers({ universe, limit });
       }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          universe,
-          limit: String(limit),
-        });
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/nse-movers?${query.toString()}`);
-        if (res.ok) {
-          return await res.json();
-        }
-      }
     } catch (err) {
       console.warn('[BackendClient] fetchNseTopMovers error:', err);
     }
@@ -2143,31 +2108,13 @@ export class BackendCommunicationClient {
           ? { market, thresholdPct, wallFilter, forceRefresh: true }
           : { market, thresholdPct, wallFilter };
         const ipcWalls = await window.insiderview.scanner.optionWalls(ipcParams);
-        if (ipcWalls && Array.isArray(ipcWalls.results) && (ipcWalls.results.length > 0 || this.isWebRuntime())) {
+        const isWebBridge =
+          typeof window !== 'undefined' && Boolean(window.insiderview?.__isWebRuntime);
+        if (ipcWalls && Array.isArray(ipcWalls.results) && (ipcWalls.results.length > 0 || isWebBridge)) {
           if (ipcWalls.results.length > 0) {
             this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: ipcWalls });
           }
           return ipcWalls;
-        }
-      } else if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          market,
-          thresholdPct: String(thresholdPct),
-          wallFilter,
-        });
-        if (forceRefresh) {
-          query.set('forceRefresh', 'true');
-        }
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/option-walls?${query.toString()}`, {
-          signal: typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(6000) : undefined,
-        });
-        if (res.ok) {
-          const json = (await res.json()) as import('../types/market').OptionWallScanResponse;
-          if (json && Array.isArray(json.results) && json.results.length > 0) {
-            this.optionWallScanCache.set(cacheKey, { atMs: Date.now(), data: json });
-          }
-          return json;
         }
       }
     } catch {
@@ -2354,17 +2301,6 @@ export class BackendCommunicationClient {
       if (window.insiderview?.scanner?.fiiDii) {
         return await window.insiderview.scanner.fiiDii({ days, refresh });
       }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          days: String(days),
-          refresh: refresh ? 'true' : 'false',
-        });
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/scanner/fii-dii?${query.toString()}`);
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').FiiDiiFlowResponse;
-        }
-      }
     } catch (err) {
       console.warn('[BackendClient] fetchFiiDiiFlow failed:', err);
     }
@@ -2403,19 +2339,6 @@ export class BackendCommunicationClient {
     try {
       if (window.insiderview?.scanner?.sectorRotation) {
         return await window.insiderview.scanner.sectorRotation({ timeframe, refresh });
-      }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          timeframe,
-          refresh: refresh ? 'true' : 'false',
-        });
-        const res = await fetch(
-          `http://127.0.0.1:${port}/api/v1/scanner/sector-rotation?${query.toString()}`,
-        );
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').SectorRotationResponse;
-        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchSectorRotation failed:', err);
@@ -2465,21 +2388,6 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          horizon,
-          bucketFilter,
-          scope,
-          refresh: refresh ? 'true' : 'false',
-        });
-        const res = await fetch(
-          `http://127.0.0.1:${port}/api/v1/scanner/fo-buildup?${query.toString()}`,
-        );
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').FoBuildupScanResponse;
-        }
-      }
     } catch (err) {
       console.warn('[BackendClient] fetchFoBuildupScan failed:', err);
     }
@@ -2525,22 +2433,6 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          universe,
-          minDelivPct: String(minDelivPct),
-          minVolRatio: String(minVolRatio),
-          signalFilter,
-          refresh: refresh ? 'true' : 'false',
-        });
-        const res = await fetch(
-          `http://127.0.0.1:${port}/api/v1/scanner/delivery?${query.toString()}`,
-        );
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').DeliveryScanResponse;
-        }
-      }
     } catch (err) {
       console.warn('[BackendClient] fetchDeliveryScan failed:', err);
     }
@@ -2582,20 +2474,6 @@ export class BackendCommunicationClient {
           sortBy,
           refresh,
         });
-      }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          viewFilter,
-          sortBy,
-          refresh: refresh ? 'true' : 'false',
-        });
-        const res = await fetch(
-          `http://127.0.0.1:${port}/api/v1/scanner/fo-ban?${query.toString()}`,
-        );
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').FoBanMwplResponse;
-        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchFoBanMwpl failed:', err);
@@ -2640,21 +2518,6 @@ export class BackendCommunicationClient {
           categoryFilter,
           refresh,
         });
-      }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          windowDays: String(windowDays),
-          universe,
-          categoryFilter,
-          refresh: refresh ? 'true' : 'false',
-        });
-        const res = await fetch(
-          `http://127.0.0.1:${port}/api/v1/scanner/events?${query.toString()}`,
-        );
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').CorporateEventsResponse;
-        }
       }
     } catch (err) {
       console.warn('[BackendClient] fetchEventCalendar failed:', err);
@@ -2796,20 +2659,6 @@ export class BackendCommunicationClient {
           refresh,
         });
       }
-      if (!this.isWebRuntime()) {
-        const port = useAppStore.getState().backendStatus?.port || 64359;
-        const query = new URLSearchParams({
-          market,
-          signalFilter,
-          refresh: String(refresh),
-        });
-        const res = await fetch(
-          `http://127.0.0.1:${port}/api/v1/scanner/orderflow?${query.toString()}`,
-        );
-        if (res.ok) {
-          return (await res.json()) as import('../types/market').OrderflowScannerResponse;
-        }
-      }
     } catch (err) {
       console.warn('[BackendClient] fetchOrderflowScanner failed:', err);
     }
@@ -2839,18 +2688,6 @@ export class BackendCommunicationClient {
     let prov = (provider || 'COINDCX').toUpperCase();
     if (prov !== 'NSE' && prov !== 'FYERS') {
       prov = 'COINDCX';
-    }
-    if (!this.isWebRuntime()) {
-      const port = useAppStore.getState().backendStatus?.port || 64359;
-      try {
-        const query = new URLSearchParams({ provider: prov });
-        const res = await fetch(`http://127.0.0.1:${port}/api/v1/options/underlyings?${query.toString()}`);
-        if (res.ok) {
-          return await res.json();
-        }
-      } catch {
-        // IPC or HTTP fallback
-      }
     }
 
     const coinDcxUnderlyings = ['BTC', 'ETH', 'SOL', 'XRP', 'AVAX', 'TRX', 'HYPE'];
@@ -3173,229 +3010,6 @@ export class BackendCommunicationClient {
   // Phase 6 Declarative Scanner & Unified Alert Engine Client APIs (ISTS-6.5)
   // =========================================================================
 
-  private isWebRuntime(): boolean {
-    return Boolean(typeof window !== 'undefined' && window.insiderview?.__isWebRuntime);
-  }
-
-  private getBaseApiUrl(): string {
-    const port = useAppStore.getState().backendStatus?.port || 64359;
-    return `http://127.0.0.1:${port}/api/v1`;
-  }
-
-  public async fetchScanners(filter?: {
-    provider?: string;
-    product_type?: string;
-  }): Promise<ScannerConfig[]> {
-    if (this.isWebRuntime()) return [];
-    try {
-      const url = new URL(`${this.getBaseApiUrl()}/scanners`);
-      if (filter?.provider) url.searchParams.set('provider', filter.provider);
-      if (filter?.product_type) url.searchParams.set('product_type', filter.product_type);
-      const res = await fetch(url.toString());
-      if (res.ok) {
-        return (await res.json()) as ScannerConfig[];
-      }
-    } catch {}
-    return [];
-  }
-
-  public async fetchScanner(scannerId: string): Promise<ScannerConfig | null> {
-    if (this.isWebRuntime()) return null;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`);
-      if (res.ok) {
-        return (await res.json()) as ScannerConfig;
-      }
-    } catch {}
-    return null;
-  }
-
-  public async createScanner(
-    config: ScannerConfig,
-  ): Promise<{ success: boolean; config?: ScannerConfig; error?: string }> {
-    if (this.isWebRuntime()) {
-      return { success: false, error: 'Declarative Scanners require Insiderview Desktop.' };
-    }
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
-      });
-      if (res.ok) {
-        const saved = (await res.json()) as ScannerConfig;
-        return { success: true, config: saved };
-      }
-      const err = await res.json().catch(() => ({ detail: 'Creation failed' }));
-      return { success: false, error: String(err?.detail || 'Failed to create scanner') };
-    } catch (exc) {
-      return { success: false, error: String(exc) };
-    }
-  }
-
-  public async updateScanner(
-    scannerId: string,
-    config: ScannerConfig,
-  ): Promise<{ success: boolean; config?: ScannerConfig; error?: string }> {
-    if (this.isWebRuntime()) {
-      return { success: false, error: 'Declarative Scanners require Insiderview Desktop.' };
-    }
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config),
-      });
-      if (res.ok) {
-        const updated = (await res.json()) as ScannerConfig;
-        return { success: true, config: updated };
-      }
-      const err = await res.json().catch(() => ({ detail: 'Update failed' }));
-      return { success: false, error: String(err?.detail || 'Failed to update scanner') };
-    } catch (exc) {
-      return { success: false, error: String(exc) };
-    }
-  }
-
-  public async deleteScanner(scannerId: string): Promise<boolean> {
-    if (this.isWebRuntime()) return false;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}`, {
-        method: 'DELETE',
-      });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  }
-
-  public async validateScanner(
-    scannerId: string,
-  ): Promise<ScannerValidationResult> {
-    if (this.isWebRuntime()) {
-      return { valid: false, status: 'NOT_SUPPORTED', message: 'Declarative Scanners require Insiderview Desktop.' };
-    }
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/validate`, {
-        method: 'POST',
-      });
-      if (res.ok) {
-        return (await res.json()) as ScannerValidationResult;
-      }
-    } catch {}
-    return { valid: false, status: 'NOT_SUPPORTED', message: 'Validation request failed' };
-  }
-
-  public async startScanner(scannerId: string): Promise<ScannerRuntimeStatus | null> {
-    if (this.isWebRuntime()) return null;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/start`, {
-        method: 'POST',
-      });
-      if (res.ok) {
-        return (await res.json()) as ScannerRuntimeStatus;
-      }
-    } catch {}
-    return null;
-  }
-
-  public async stopScanner(scannerId: string): Promise<ScannerRuntimeStatus | null> {
-    if (this.isWebRuntime()) return null;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/stop`, {
-        method: 'POST',
-      });
-      if (res.ok) {
-        return (await res.json()) as ScannerRuntimeStatus;
-      }
-    } catch {}
-    return null;
-  }
-
-  public async fetchScannerStatus(scannerId: string): Promise<ScannerRuntimeStatus | null> {
-    if (this.isWebRuntime()) return null;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/${encodeURIComponent(scannerId)}/status`);
-      if (res.ok) {
-        return (await res.json()) as ScannerRuntimeStatus;
-      }
-    } catch {}
-    return null;
-  }
-
-  public async fetchScannerRuntimeStatuses(): Promise<ScannerRuntimeStatus[]> {
-    if (this.isWebRuntime()) return [];
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/scanners/runtime/statuses`);
-      if (res.ok) {
-        return (await res.json()) as ScannerRuntimeStatus[];
-      }
-    } catch {}
-    return [];
-  }
-
-  public async fetchAlerts(params?: {
-    instrument_id?: string;
-    severity?: string;
-    category?: string;
-    source_type?: string;
-    status?: string;
-    limit?: number;
-    offset?: number;
-  }): Promise<{ alerts: UnifiedAlertEvent[]; count: number }> {
-    if (this.isWebRuntime()) return { alerts: [], count: 0 };
-    try {
-      const url = new URL(`${this.getBaseApiUrl()}/alerts`);
-      if (params?.instrument_id) url.searchParams.set('instrument_id', params.instrument_id);
-      if (params?.severity) url.searchParams.set('severity', params.severity);
-      if (params?.category) url.searchParams.set('category', params.category);
-      if (params?.source_type) url.searchParams.set('source_type', params.source_type);
-      if (params?.status) url.searchParams.set('status', params.status);
-      if (params?.limit) url.searchParams.set('limit', String(params.limit));
-      if (params?.offset) url.searchParams.set('offset', String(params.offset));
-      const res = await fetch(url.toString());
-      if (res.ok) {
-        return (await res.json()) as { alerts: UnifiedAlertEvent[]; count: number };
-      }
-    } catch {}
-    return { alerts: [], count: 0 };
-  }
-
-  public async fetchAlertStats(): Promise<Record<string, unknown>> {
-    if (this.isWebRuntime()) return {};
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/alerts/stats`);
-      if (res.ok) {
-        return (await res.json()) as Record<string, unknown>;
-      }
-    } catch {}
-    return {};
-  }
-
-  public async acknowledgeAlert(alertId: string): Promise<boolean> {
-    if (this.isWebRuntime()) return true;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/alerts/${encodeURIComponent(alertId)}/acknowledge`, {
-        method: 'POST',
-      });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  }
-
-  public async dismissAlert(alertId: string): Promise<boolean> {
-    if (this.isWebRuntime()) return true;
-    try {
-      const res = await fetch(`${this.getBaseApiUrl()}/alerts/${encodeURIComponent(alertId)}/dismiss`, {
-        method: 'POST',
-      });
-      return res.ok;
-    } catch {
-      return false;
-    }
-  }
-
   public async fetchPythonScripts(): Promise<import('../types/market').PythonScriptListResponse> {
     try {
       if (window.insiderview?.scripts?.list) {
@@ -3404,10 +3018,6 @@ export class BackendCommunicationClient {
           templates: Array.isArray(raw?.templates) ? raw.templates : [],
           scripts: Array.isArray(raw?.scripts) ? raw.scripts : [],
         };
-      }
-      const res = await fetch(`${this.getBaseApiUrl()}/scripts`);
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').PythonScriptListResponse;
       }
     } catch (err) {
       console.warn('[BackendClient] fetchPythonScripts failed:', err);
@@ -3436,18 +3046,6 @@ export class BackendCommunicationClient {
           scripts: Array.isArray(raw?.scripts) ? raw.scripts : [],
         };
       }
-      const res = await fetch(`${this.getBaseApiUrl()}/scripts`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        return (await res.json()) as {
-          ok: boolean;
-          script?: import('../types/market').PythonScriptDefinition;
-          scripts: import('../types/market').PythonScriptDefinition[];
-        };
-      }
     } catch (err) {
       console.warn('[BackendClient] savePythonScript failed:', err);
     }
@@ -3464,16 +3062,6 @@ export class BackendCommunicationClient {
           ok: Boolean(raw?.ok ?? (raw as unknown as { status?: string })?.status === 'OK'),
           deletedId: raw?.deletedId || scriptId,
           scripts: Array.isArray(raw?.scripts) ? raw.scripts : [],
-        };
-      }
-      const res = await fetch(`${this.getBaseApiUrl()}/scripts/${encodeURIComponent(scriptId)}`, {
-        method: 'DELETE',
-      });
-      if (res.ok) {
-        return (await res.json()) as {
-          ok: boolean;
-          deletedId: string;
-          scripts: import('../types/market').PythonScriptDefinition[];
         };
       }
     } catch (err) {
@@ -3593,6 +3181,8 @@ export class BackendCommunicationClient {
       }
 
       checkAborted();
+      const { runLocalPythonStrategy } = await import('../chart-engine/local-python-strategy-engine');
+      checkAborted();
       return runLocalPythonStrategy({
         code: payload.code,
         candles: effectiveCandles,
@@ -3637,16 +3227,6 @@ export class BackendCommunicationClient {
         (this as { _pythonSidecarUnavailable?: boolean })._pythonSidecarUnavailable = true;
         return await runLocally();
       }
-      const res = await fetch(`${this.getBaseApiUrl()}/scripts/run`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(serializablePayload),
-        signal,
-      });
-      checkAborted();
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').PythonScriptRunResponse;
-      }
       return await runLocally();
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError' || signal?.aborted) {
@@ -3663,17 +3243,13 @@ export class BackendCommunicationClient {
         return {
           hasApiKey: Boolean(raw?.hasApiKey),
           maskedKey: typeof raw?.maskedKey === 'string' ? raw.maskedKey : '',
-          model: typeof raw?.model === 'string' && raw.model ? raw.model : 'gemini-2.5-flash',
+          model: typeof raw?.model === 'string' && raw.model ? raw.model : DEFAULT_GEMINI_MODEL,
           defaultMode: raw?.defaultMode === 'api' && raw?.hasApiKey ? 'api' : 'normal',
           supportedModels:
             Array.isArray(raw?.supportedModels) && raw.supportedModels.length > 0
               ? raw.supportedModels
-              : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+              : [...DEFAULT_GEMINI_MODELS],
         };
-      }
-      const res = await fetch(`${this.getBaseApiUrl()}/ai/config`);
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').AiConfigStatus;
       }
     } catch (err) {
       console.warn('[BackendClient] fetchAiConfig failed:', err);
@@ -3681,10 +3257,37 @@ export class BackendCommunicationClient {
     return {
       hasApiKey: false,
       maskedKey: '',
-      model: 'gemini-2.5-flash',
+      model: DEFAULT_GEMINI_MODEL,
       defaultMode: 'normal',
-      supportedModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+      supportedModels: [...DEFAULT_GEMINI_MODELS],
     };
+  }
+
+  public async listAiModels(apiKey?: string): Promise<{
+    ok: boolean;
+    synced: boolean;
+    models: string[];
+    error?: string;
+  }> {
+    try {
+      if (window.insiderview?.ai?.listModels) {
+        const raw = await window.insiderview.ai.listModels(
+          apiKey && apiKey.trim() ? { apiKey: apiKey.trim() } : undefined,
+        );
+        return {
+          ok: Boolean(raw?.ok),
+          synced: Boolean(raw?.synced),
+          models:
+            Array.isArray(raw?.models) && raw.models.length > 0
+              ? raw.models
+              : [...DEFAULT_GEMINI_MODELS],
+          error: typeof raw?.error === 'string' ? raw.error : undefined,
+        };
+      }
+    } catch (err) {
+      console.warn('[BackendClient] listAiModels failed:', err);
+    }
+    return { ok: false, synced: false, models: [...DEFAULT_GEMINI_MODELS] };
   }
 
   public async saveAiConfig(payload: {
@@ -3700,21 +3303,13 @@ export class BackendCommunicationClient {
           ok: Boolean(raw?.ok ?? true),
           hasApiKey: Boolean(raw?.hasApiKey),
           maskedKey: typeof raw?.maskedKey === 'string' ? raw.maskedKey : '',
-          model: typeof raw?.model === 'string' && raw.model ? raw.model : payload.model || 'gemini-2.5-flash',
+          model: typeof raw?.model === 'string' && raw.model ? raw.model : payload.model || DEFAULT_GEMINI_MODEL,
           defaultMode: raw?.defaultMode === 'api' ? 'api' : 'normal',
           supportedModels:
             Array.isArray(raw?.supportedModels) && raw.supportedModels.length > 0
               ? raw.supportedModels
-              : ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+              : [...DEFAULT_GEMINI_MODELS],
         };
-      }
-      const res = await fetch(`${this.getBaseApiUrl()}/ai/config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').AiConfigStatus & { ok?: boolean };
       }
     } catch (err) {
       console.warn('[BackendClient] saveAiConfig failed:', err);
@@ -3723,7 +3318,7 @@ export class BackendCommunicationClient {
       ok: false,
       hasApiKey: false,
       maskedKey: '',
-      model: payload.model || 'gemini-2.5-flash',
+      model: payload.model || DEFAULT_GEMINI_MODEL,
       defaultMode: payload.defaultMode || 'normal',
     };
   }
@@ -3736,19 +3331,35 @@ export class BackendCommunicationClient {
     history?: Array<{ role: 'user' | 'assistant'; text: string }>;
     imageBase64?: string;
     imageMimeType?: string;
+    audioBase64?: string;
+    audioMimeType?: string;
     chartContext?: {
       symbol?: string;
       timeframe?: string;
       chartType?: string;
       candleCount?: number;
       activeIndicators?: string[];
+      marketTapeText?: string;
       liveSnapshotText?: string;
       positionsSummary?: string;
       journalSummary?: string;
     };
   }): Promise<import('../types/market').AiChatResponse> {
     if (payload.mode === 'normal') {
-      return answerOfflineInsiderviewQuestion(payload.message, payload.chartContext);
+      try {
+        const { answerOfflineInsiderviewQuestion } = await import('../utils/offlineAiKnowledge');
+        return answerOfflineInsiderviewQuestion(payload.message, payload.chartContext);
+      } catch (err) {
+        console.warn('[BackendClient] Failed to lazy-load offlineAiKnowledge:', err);
+        return {
+          ok: false,
+          modeUsed: 'normal',
+          reply: 'Offline assistant knowledge module failed to load. Please retry or reload.',
+          suggestedCode: null,
+          suggestedMode: 'indicator',
+          error: 'Offline module unavailable',
+        };
+      }
     }
     try {
       if (window.insiderview?.ai?.chat) {
@@ -3760,16 +3371,10 @@ export class BackendCommunicationClient {
           suggestedCode: typeof raw?.suggestedCode === 'string' ? raw.suggestedCode : null,
           suggestedMode: raw?.suggestedMode === 'backtest' ? 'backtest' : 'indicator',
           followUps: Array.isArray(raw?.followUps) ? raw.followUps : undefined,
+          requiresApiKey: Boolean((raw as { requiresApiKey?: boolean } | null)?.requiresApiKey),
+          blockedBySecurity: Boolean(raw?.blockedBySecurity),
           error: typeof raw?.error === 'string' ? raw.error : undefined,
         };
-      }
-      const res = await fetch(`${this.getBaseApiUrl()}/ai/chat`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (res.ok) {
-        return (await res.json()) as import('../types/market').AiChatResponse;
       }
     } catch (err) {
       console.warn('[BackendClient] sendAiChat failed:', err);

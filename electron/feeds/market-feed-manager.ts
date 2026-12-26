@@ -1370,11 +1370,11 @@ export class MarketFeedManager {
     ): Promise<StoredCandle[]> => {
       const hotRows = this.storage.hotCache?.getRecentCandles?.(instrumentId, targetTf, reqLimit);
       const isHydrated = Boolean(this.storage.hotCache?.isCandleSeriesHydrated?.(instrumentId, targetTf));
-      if (
-        hotRows &&
-        hotRows.length > 0 &&
-        (isHydrated || startMs <= 0 || hotRows[0].openTimeMs <= startMs + stepMs * 2)
-      ) {
+      const ringCap = this.storage.hotCache?.getCandleRingCapacity?.(instrumentId, targetTf) ?? 3_000;
+      const ringCoversStart =
+        startMs <= 0 ||
+        (hotRows && hotRows.length > 0 && (hotRows[0].openTimeMs <= startMs + stepMs * 2 || (isHydrated && hotRows.length < ringCap)));
+      if (hotRows && hotRows.length > 0 && ringCoversStart) {
         const sliced = startMs > 0 ? hotRows.filter((r) => r.openTimeMs >= startMs) : hotRows;
         if (sliced.length > 0) {
           return sanitizeForexSeriesCandles(sliced, targetTf, stepMs, symbol).candles;

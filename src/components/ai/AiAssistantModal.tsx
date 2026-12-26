@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowRight,
@@ -12,6 +12,7 @@ import {
   Crosshair,
   KeyRound,
   MessageSquarePlus,
+  Mic,
   NotebookPen,
   PanelLeft,
   Play,
@@ -21,8 +22,11 @@ import {
   Settings,
   ShieldCheck,
   Sparkles,
+  Square,
   Trash2,
   TrendingUp,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { backendClient } from '../../services/backend-client';
@@ -30,10 +34,10 @@ import {
   fetchCloudTapeAiQuota,
   requestCloudStrategyCoder,
   requestCloudTapeAiAnalysis,
+  requestCloudVoiceTranscribe,
   type CloudTapeAiQuota,
 } from '../../services/cloudTapeAiClient';
 import { historicalDataManager } from '../../services/historical-data-manager';
-import { toV2CanonicalInstrumentId, toV2Timeframe, v2Bridge } from '../../services/v2-bridge';
 import { useAppStore } from '../../store/useAppStore';
 import {
   buildAiLiveContext,
@@ -41,6 +45,22 @@ import {
   formatAiPrice,
 } from '../../utils/aiLiveContext';
 import { checkClientSecurityGuardrail, isMarketTapeAiPrompt } from '../../utils/aiSecurityGuard';
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GEMINI_MODELS,
+  formatGeminiModelLabel,
+  formatMarketTapeForGemini,
+} from '../../utils/geminiPolicy';
+import {
+  isMicRecordingSupported,
+  isVoiceReplySupported,
+  speakAiReplyText,
+  startMicVoiceRecording,
+  stopAiVoiceReply,
+  type ActiveMicSession,
+  type RecordedAudioClip,
+} from '../../utils/aiVoiceTalk';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
 import { collectLiveMarketTapeSnapshot } from '../../utils/marketTapeSnapshot';
 import { captureActiveChartDataUrl } from '../../utils/chart-screenshot';
 import { WELCOME_FOLLOW_UPS } from '../../utils/offlineAiKnowledge';
@@ -62,7 +82,12 @@ import {
 } from '../../services/ai-strategy-builder';
 import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import { LiveStrategyBuildCard } from './LiveStrategyBuildCard';
-import { QuantAgentPanel, type QuantPendingHandoff } from './QuantAgentPanel';
+import type { QuantPendingHandoff } from './QuantAgentPanel';
+
+const QuantAgentPanel = lazyWithRetry(
+  () => import('./QuantAgentPanel').then((m) => ({ default: m.QuantAgentPanel })),
+  { name: 'QuantAgentPanel' },
+);
 
 const AI_CHAT_HISTORY_STORAGE_KEY = 'insiderview_ai_chat_history_v1';
 const AI_CHAT_SESSIONS_STORAGE_KEY = 'insiderview_ai_chat_sessions_v2';
@@ -203,6 +228,96 @@ function persistActiveSessionId(id: string): void {
   }
 }
 
+function sanitizeNumber(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function sanitizePersistedChatMessage(raw: unknown): ChatMessage | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const m = raw as Record<string, unknown>;
+  if (typeof m.id !== 'string' || (m.role !== 'user' && m.role !== 'assistant') || typeof m.text !== 'string') {
+    return null;
+  }
+
+  const next: ChatMessage = {
+    ...(m as unknown as ChatMessage),
+    id: m.id,
+    role: m.role,
+    text: m.text,
+  };
+
+  if (m.followUps !== undefined) {
+    next.followUps = Array.isArray(m.followUps)
+      ? m.followUps.filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
+      : undefined;
+  }
+
+  if (m.liveBacktestSummary !== undefined) {
+    const s = m.liveBacktestSummary as Record<string, unknown> | null;
+    if (s && typeof s === 'object') {
+      next.liveBacktestSummary = {
+        netProfitPct: sanitizeNumber(s.netProfitPct, 0),
+        profitFactor: sanitizeNumber(s.profitFactor, 0),
+        winRatePct: sanitizeNumber(s.winRatePct, 0),
+        maxDrawdownPct: sanitizeNumber(s.maxDrawdownPct, 0),
+        totalTrades: Math.max(0, Math.round(sanitizeNumber(s.totalTrades, 0))),
+        symbol: typeof s.symbol === 'string' ? s.symbol : '',
+        timeframe: typeof s.timeframe === 'string' ? s.timeframe : '',
+      };
+    } else {
+      next.liveBacktestSummary = undefined;
+    }
+  }
+
+  if (m.liveStrategyBuild !== undefined) {
+    const b = m.liveStrategyBuild as Record<string, unknown> | null;
+    if (b && typeof b === 'object') {
+      const validPhase =
+        b.phase === 'thinking' ||
+        b.phase === 'coding' ||
+        b.phase === 'compiling' ||
+        b.phase === 'fixing' ||
+        b.phase === 'completed' ||
+        b.phase === 'failed'
+          ? b.phase
+          : 'failed';
+      next.liveStrategyBuild = {
+        ...(b as unknown as LiveStrategyBuildState),
+        phase: validPhase,
+        scriptName: typeof b.scriptName === 'string' ? b.scriptName : 'Custom Strategy',
+        statusText: typeof b.statusText === 'string' ? b.statusText : 'Completed',
+        thoughts: Array.isArray(b.thoughts)
+          ? b.thoughts.filter((t): t is string => typeof t === 'string')
+          : [],
+        codePreview: typeof b.codePreview === 'string' ? b.codePreview : '',
+        visibleLines: Math.max(0, Math.round(sanitizeNumber(b.visibleLines, 0))),
+        elapsedSec: Math.max(0, Math.round(sanitizeNumber(b.elapsedSec, 0))),
+        problemCount: Math.max(0, Math.round(sanitizeNumber(b.problemCount, 0))),
+        compiledOk: Boolean(b.compiledOk),
+      };
+    } else {
+      next.liveStrategyBuild = undefined;
+    }
+  }
+
+  if (m.quantLoopCta !== undefined) {
+    const q = m.quantLoopCta as Record<string, unknown> | null;
+    if (q && typeof q === 'object' && typeof q.prompt === 'string') {
+      next.quantLoopCta = {
+        prompt: q.prompt,
+        symbol: typeof q.symbol === 'string' ? q.symbol : '',
+        timeframe: typeof q.timeframe === 'string' ? q.timeframe : '',
+        targetSummary: typeof q.targetSummary === 'string' ? q.targetSummary : '',
+      };
+    } else {
+      next.quantLoopCta = undefined;
+    }
+  }
+
+  return next;
+}
+
 function loadPersistedAiMessages(): ChatMessage[] {
   try {
     if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
@@ -210,13 +325,9 @@ function loadPersistedAiMessages(): ChatMessage[] {
       if (raw) {
         const parsed = JSON.parse(raw);
         if (Array.isArray(parsed) && parsed.length > 0) {
-          const valid = parsed.filter(
-            (m): m is ChatMessage =>
-              Boolean(m) &&
-              typeof m.id === 'string' &&
-              (m.role === 'user' || m.role === 'assistant') &&
-              typeof m.text === 'string',
-          );
+          const valid = parsed
+            .map(sanitizePersistedChatMessage)
+            .filter((m): m is ChatMessage => m !== null);
           if (valid.length > 0) return valid.slice(-40);
         }
       }
@@ -259,16 +370,6 @@ function persistAiMessages(msgs: ChatMessage[]): void {
   }
 }
 
-function isValidChatMessage(m: unknown): m is ChatMessage {
-  return (
-    Boolean(m) &&
-    typeof m === 'object' &&
-    typeof (m as ChatMessage).id === 'string' &&
-    ((m as ChatMessage).role === 'user' || (m as ChatMessage).role === 'assistant') &&
-    typeof (m as ChatMessage).text === 'string'
-  );
-}
-
 function loadPersistedSessions(): StoredChatSession[] {
   try {
     if (typeof window !== 'undefined' && typeof window.localStorage?.getItem === 'function') {
@@ -284,7 +385,9 @@ function loadPersistedSessions(): StoredChatSession[] {
               typeof s.title === 'string' &&
               Array.isArray(s.messages)
             ) {
-              const cleanMsgs = s.messages.filter(isValidChatMessage);
+              const cleanMsgs = (s.messages as unknown[])
+                .map(sanitizePersistedChatMessage)
+                .filter((m): m is ChatMessage => m !== null);
               if (cleanMsgs.length > 0) {
                 valid.push({
                   id: s.id,
@@ -486,7 +589,8 @@ function renderAntigravityMarkdown(text = '', isLight = false): React.ReactNode 
   return nodes;
 }
 
-const DEFAULT_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'];
+const DEFAULT_MODELS = [...DEFAULT_GEMINI_MODELS];
+const AI_VOICE_AUTOSPEAK_STORAGE_KEY = 'insiderview_ai_voice_autospeak_v1';
 
 function inferDraftName(promptHint: string, suggestedMode: 'indicator' | 'backtest'): string {
   const lower = promptHint.toLowerCase();
@@ -636,11 +740,16 @@ export const AiAssistantModal: React.FC<{
       requestSeqRef.current += 1;
       tapeAbortRef.current?.abort();
       tapeAbortRef.current = null;
-      v2Bridge.client?.copilotClient.cancelActiveRequest();
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       if (replyCopyTimerRef.current !== null) clearTimeout(replyCopyTimerRef.current);
       if (focusKeyTimerRef.current !== null) clearTimeout(focusKeyTimerRef.current);
+      if (recTimerRef.current !== null) clearInterval(recTimerRef.current);
+      micSessionRef.current?.cancel();
+      micSessionRef.current = null;
+      voiceAbortRef.current?.abort();
+      voiceAbortRef.current = null;
+      stopAiVoiceReply();
     };
   }, []);
 
@@ -650,13 +759,34 @@ export const AiAssistantModal: React.FC<{
   const [quantHandoff, setQuantHandoff] = useState<QuantPendingHandoff | null>(null);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [maskedKey, setMaskedKey] = useState('');
-  const [model, setModel] = useState('gemini-2.5-flash');
+  const [model, setModel] = useState(DEFAULT_GEMINI_MODEL);
   const [supportedModels, setSupportedModels] = useState<string[]>(DEFAULT_MODELS);
+  const [syncingModels, setSyncingModels] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [savingConfig, setSavingConfig] = useState(false);
   const [tapeQuota, setTapeQuota] = useState<CloudTapeAiQuota | null>(null);
   const [tapeAiAvailable, setTapeAiAvailable] = useState(false);
+  const [voiceAutoSpeak, setVoiceAutoSpeak] = useState<boolean>(() => {
+    try {
+      return typeof window !== 'undefined' && window.localStorage?.getItem(AI_VOICE_AUTOSPEAK_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [transcribingVoice, setTranscribingVoice] = useState(false);
+  const micSessionRef = useRef<ActiveMicSession | null>(null);
+  const micStartingRef = useRef<boolean>(false);
+  const voiceAbortRef = useRef<AbortController | null>(null);
+  const recTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const syncSeqRef = useRef<number>(0);
+  const autoSyncedModelsRef = useRef<boolean>(false);
+  const processVoiceClipRef = useRef<(clip: RecordedAudioClip | null) => Promise<void>>(async () => {});
+  const voiceAutoSpeakRef = useRef<boolean>(voiceAutoSpeak);
+  voiceAutoSpeakRef.current = voiceAutoSpeak;
 
   const [messages, setMessages] = useState<ChatMessage[]>(() => loadPersistedAiMessages());
   const [sessions, setSessions] = useState<StoredChatSession[]>(() => loadPersistedSessions());
@@ -789,12 +919,33 @@ export const AiAssistantModal: React.FC<{
     [activeSessionId, activeTimeframe, selectedSymbol],
   );
 
+  const stopActiveVoiceHardware = useCallback(() => {
+    if (recTimerRef.current !== null) {
+      clearInterval(recTimerRef.current);
+      recTimerRef.current = null;
+    }
+    micStartingRef.current = false;
+    if (micSessionRef.current) {
+      micSessionRef.current.cancel();
+      micSessionRef.current = null;
+    }
+    voiceAbortRef.current?.abort();
+    voiceAbortRef.current = null;
+    stopAiVoiceReply();
+    if (mountedRef.current) {
+      setIsRecordingVoice(false);
+      setRecordingSec(0);
+      setTranscribingVoice(false);
+      setSpeakingMsgId(null);
+    }
+  }, []);
+
   const cancelActiveChatRequest = useCallback(() => {
     requestSeqRef.current += 1;
     sendingRef.current = false;
     tapeAbortRef.current?.abort();
     tapeAbortRef.current = null;
-    v2Bridge.client?.copilotClient.cancelActiveRequest();
+    stopActiveVoiceHardware();
     setSending(false);
   }, []);
 
@@ -946,22 +1097,38 @@ export const AiAssistantModal: React.FC<{
     if (!isVisible) return;
     let active = true;
     const quotaAc = new AbortController();
-    backendClient.fetchAiConfig().then((cfg) => {
-      if (!active || !cfg) return;
-      setHasApiKey(Boolean(cfg.hasApiKey));
-      setMaskedKey(cfg.maskedKey || '');
-      if (cfg.model) setModel(cfg.model);
-      if (Array.isArray(cfg.supportedModels) && cfg.supportedModels.length > 0) {
-        setSupportedModels(cfg.supportedModels);
-      }
-      if (!userSelectedModeRef.current) {
-        if (cfg.defaultMode === 'api' && cfg.hasApiKey) {
-          setMode('api');
-        } else if (cfg.defaultMode === 'normal') {
-          setMode('normal');
+    backendClient
+      .fetchAiConfig()
+      .then((cfg) => {
+        if (!active || !cfg) return;
+        setHasApiKey(Boolean(cfg.hasApiKey));
+        setMaskedKey(cfg.maskedKey || '');
+        if (cfg.model) setModel(cfg.model);
+        if (Array.isArray(cfg.supportedModels) && cfg.supportedModels.length > 0) {
+          setSupportedModels(cfg.supportedModels);
         }
-      }
-    });
+        if (!userSelectedModeRef.current) {
+          if (cfg.defaultMode === 'api' && cfg.hasApiKey) {
+            setMode('api');
+          } else if (cfg.defaultMode === 'normal') {
+            setMode('normal');
+          }
+        }
+        if (cfg.hasApiKey && !autoSyncedModelsRef.current) {
+          autoSyncedModelsRef.current = true;
+          const seq = ++syncSeqRef.current;
+          void backendClient
+            .listAiModels()
+            .then((res) => {
+              if (!active || !mountedRef.current || seq !== syncSeqRef.current) return;
+              if (Array.isArray(res.models) && res.models.length > 0 && res.synced) {
+                setSupportedModels(res.models);
+              }
+            })
+            .catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
     fetchCloudTapeAiQuota(quotaAc.signal)
       .then((q) => {
         if (!active) return;
@@ -994,12 +1161,95 @@ export const AiAssistantModal: React.FC<{
     }
   }, [messages, sending]);
 
+  // Stop mic recording & TTS playback if modal hides or user switches to Quant tab
+  useEffect(() => {
+    if (!isVisible || activeTab !== 'chat') {
+      stopActiveVoiceHardware();
+    }
+  }, [isVisible, activeTab, stopActiveVoiceHardware]);
+
+  const handleSyncGeminiModels = useCallback(
+    async (overrideKey?: string, silent = false) => {
+      const seq = ++syncSeqRef.current;
+      setSyncingModels(true);
+      try {
+        const res = await backendClient.listAiModels(overrideKey);
+        if (!mountedRef.current || seq !== syncSeqRef.current) return;
+        if (Array.isArray(res.models) && res.models.length > 0) {
+          setSupportedModels(res.models);
+          if (!res.models.includes(model) && res.synced) {
+            const nextModel = res.models[0];
+            setModel(nextModel);
+            void backendClient.saveAiConfig({ model: nextModel }).catch(() => undefined);
+          }
+          if (!silent) {
+            showToast(
+              res.synced
+                ? `Synced ${res.models.length} latest Gemini models from your API key.`
+                : 'Loaded default Gemini 4 / 3 / 2.5 model catalog.',
+            );
+          }
+        } else if (!silent) {
+          showToast(res.error ? `Model sync failed: ${res.error}` : 'Unable to sync Gemini models.');
+        }
+      } catch {
+        if (!silent && mountedRef.current && seq === syncSeqRef.current) {
+          showToast('Unable to sync Gemini models right now.');
+        }
+      } finally {
+        if (mountedRef.current && seq === syncSeqRef.current) {
+          setSyncingModels(false);
+        }
+      }
+    },
+    [model, showToast],
+  );
+
+  const handleToggleVoiceAutoSpeak = useCallback(() => {
+    setVoiceAutoSpeak((prev) => {
+      const next = !prev;
+      if (!next) {
+        stopAiVoiceReply();
+        setSpeakingMsgId(null);
+      }
+      try {
+        window.localStorage?.setItem(AI_VOICE_AUTOSPEAK_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      showToast(next ? 'Voice Reply ON — AI will speak answers aloud.' : 'Voice Reply muted.');
+      return next;
+    });
+  }, [showToast]);
+
+  const handleToggleSpeakMessage = useCallback((msgId: string, text: string) => {
+    if (speakingMsgId === msgId) {
+      stopAiVoiceReply();
+      setSpeakingMsgId(null);
+      return;
+    }
+    const ok = speakAiReplyText(text, {
+      onStart: () => {
+        if (mountedRef.current) setSpeakingMsgId(msgId);
+      },
+      onEnd: () => {
+        if (mountedRef.current) {
+          setSpeakingMsgId((cur) => (cur === msgId ? null : cur));
+        }
+      },
+    });
+    if (!ok) {
+      showToast('Voice playback is unavailable on this device.');
+    }
+  }, [showToast, speakingMsgId]);
+
   const handleSaveConfig = async (clearKey = false) => {
     setSavingConfig(true);
     try {
-      const nextDefaultMode = clearKey ? 'normal' : apiKeyInput.trim() || hasApiKey ? mode : 'normal';
+      const trimmedKey = apiKeyInput.trim();
+      const nextDefaultMode = clearKey ? 'normal' : trimmedKey || hasApiKey ? mode : 'normal';
       const resp = await backendClient.saveAiConfig({
-        apiKey: clearKey ? undefined : apiKeyInput.trim() || undefined,
+        apiKey: clearKey ? undefined : trimmedKey || undefined,
         clearApiKey: clearKey,
         model,
         defaultMode: nextDefaultMode,
@@ -1013,14 +1263,20 @@ export const AiAssistantModal: React.FC<{
       setMaskedKey(resp.maskedKey || '');
       if (resp.model) setModel(resp.model);
       if (clearKey) {
+        syncSeqRef.current += 1;
+        autoSyncedModelsRef.current = false;
+        setSyncingModels(false);
         setApiKeyInput('');
         setMode('normal');
         setShowSettings(false);
+        setSupportedModels(DEFAULT_MODELS);
         showToast('Gemini API key cleared. Switched to Free Mode.');
       } else {
-        if (apiKeyInput.trim()) {
+        if (trimmedKey) {
+          autoSyncedModelsRef.current = true;
           setApiKeyInput('');
           setMode('api');
+          void handleSyncGeminiModels(trimmedKey, true);
         }
         showToast('Gemini AI configuration saved.');
       }
@@ -1245,9 +1501,11 @@ export const AiAssistantModal: React.FC<{
     promptText: string,
     visionAttachment?: { dataUrl: string; base64: string; mimeType: 'image/jpeg' | 'image/png' } | null,
     fromVisionCapture = false,
+    audioAttachment?: RecordedAudioClip | null,
   ) => {
     const trimmed = promptText.trim();
-    if (!trimmed || sendingRef.current || sending || (!fromVisionCapture && capturingVision)) return;
+    if ((!trimmed && !audioAttachment) || sendingRef.current || sending || (!fromVisionCapture && capturingVision)) return;
+    const effectiveDisplayText = trimmed || `🎙️ Voice question on ${selectedSymbol} (${activeTimeframe})`;
 
     // Layer 2 Client Security Firewall (ALL modes — blocks DB/password/source/security/jailbreak with 0 network calls & 0 quota)
     const secGuard = checkClientSecurityGuardrail(trimmed);
@@ -1256,7 +1514,7 @@ export const AiAssistantModal: React.FC<{
       setInputText('');
       setMessages((prev) => [
         ...prev,
-        { id: `u_${Date.now()}_${seqSec}`, role: 'user', text: trimmed },
+        { id: `u_${Date.now()}_${seqSec}`, role: 'user', text: effectiveDisplayText },
         {
           id: `a_${Date.now()}_${seqSec}_sec`,
           role: 'assistant',
@@ -1311,7 +1569,7 @@ export const AiAssistantModal: React.FC<{
 
     // Smart Quant 2.0 Routing: target-driven strategy prompts (e.g. "create a strategy above 70% winrate")
     // surface the inline Backtest Loop card right inside AI Chat (just like Vela Quant 2.0, with zero paywall!)
-    if (!visionAttachment) {
+    if (!visionAttachment && !audioAttachment) {
       const quantIntent = detectChatQuantIntent(trimmed);
       if (quantIntent.kind === 'backtest_loop') {
         const snapLoop = getFreshChartSnapshot();
@@ -1605,7 +1863,7 @@ export const AiAssistantModal: React.FC<{
       id: `u_${Date.now()}_${seq}`,
       role: 'user',
       createdAtMs: Date.now(),
-      text: trimmed,
+      text: effectiveDisplayText,
       imageDataUrl: visionAttachment?.dataUrl ?? null,
     };
 
@@ -1674,10 +1932,11 @@ export const AiAssistantModal: React.FC<{
           const isDeepModel = tapeRes.modelUsed
             ? tapeRes.modelUsed.includes('70b')
             : freeModel === 'tape-ai-deep';
+          const tapeMsgId = `a_${Date.now()}_${seq}_tape`;
           setMessages((prev) => [
             ...prev,
             {
-              id: `a_${Date.now()}_${seq}_tape`,
+              id: tapeMsgId,
               role: 'assistant',
               createdAtMs: Date.now(),
               modeUsed: tapeRes.blockedBySecurity ? 'normal' : 'tape_ai',
@@ -1701,6 +1960,18 @@ export const AiAssistantModal: React.FC<{
                   ],
             },
           ]);
+          if (voiceAutoSpeakRef.current && !tapeRes.blockedBySecurity) {
+            speakAiReplyText(tapeRes.reply, {
+              onStart: () => {
+                if (mountedRef.current) setSpeakingMsgId(tapeMsgId);
+              },
+              onEnd: () => {
+                if (mountedRef.current) {
+                  setSpeakingMsgId((cur) => (cur === tapeMsgId ? null : cur));
+                }
+              },
+            });
+          }
           return;
         }
         if (tapeRes.quotaExceeded) {
@@ -1745,86 +2016,38 @@ export const AiAssistantModal: React.FC<{
         // If offline / Worker AI unavailable / local test env, fall back cleanly to local live telemetry below
       }
 
-      const isV2SupportedTf = ['1m', '5m', '15m', '30m', '1h'].includes(
-        String(snap.activeTimeframe).toLowerCase(),
-      );
-      if (
-        mode !== 'normal' &&
-        !visionAttachment &&
-        isV2SupportedTf &&
-        v2Bridge.isActive() &&
-        v2Bridge.client
-      ) {
-        const streamId = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        setMessages((prev) => [
-          ...prev,
-          { id: streamId, role: 'assistant', modeUsed: 'api', text: '' },
-        ]);
-        let latestAccumulated = '';
-        await v2Bridge.client.copilotClient.streamAnalysis(
-          {
-            instrumentId: toV2CanonicalInstrumentId(snap.selectedInstrumentId || snap.selectedSymbol),
-            timeframe: toV2Timeframe(snap.activeTimeframe),
-            prompt: trimmed,
-            candles: snap.candles.slice(-120).map((c) => ({
-              instrumentId: toV2CanonicalInstrumentId(c.instrumentId || snap.selectedSymbol),
-              timeframe: snap.activeTimeframe,
-              bucketStartMs: c.openTimeMs,
-              updatedAtMs: c.openTimeMs,
-              open: c.open,
-              high: c.high,
-              low: c.low,
-              close: c.close,
-              volume: c.volume,
-              tradeCount: 1,
-              isFinal: Boolean(c.isComplete),
-            })),
-          },
-          {
-            onChunk: (_delta, accumulated) => {
-              if (seq !== requestSeqRef.current) return;
-              latestAccumulated = accumulated;
-              setMessages((prev) =>
-                prev.map((m) => (m.id === streamId ? { ...m, text: accumulated } : m)),
-              );
-            },
-            onDone: () => {
-              if (seq !== requestSeqRef.current) return;
-              const codeMatch = /```(?:python|py)?\s*\n([\s\S]*?)```/i.exec(latestAccumulated);
-              if (codeMatch) {
-                const suggestedCode = codeMatch[1].trim();
-                const suggestedMode: 'indicator' | 'backtest' = /backtest\s*\(/i.test(suggestedCode)
-                  ? 'backtest'
-                  : 'indicator';
-                setMessages((prev) =>
-                  prev.map((m) =>
-                    m.id === streamId
-                      ? {
-                          ...m,
-                          suggestedCode,
-                          suggestedMode,
-                          suggestedName: inferDraftName(trimmed, suggestedMode),
-                        }
-                      : m,
-                  ),
-                );
-              }
-            },
-            onError: (_code, msg) => {
-              if (seq !== requestSeqRef.current) return;
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === streamId ? { ...m, error: msg, text: m.text || `Error: ${msg}` } : m,
-                ),
-              );
-            },
-          },
-        );
-        return;
+      // Strict Market-Tape-Only Permission Parity for External Gemini API mode:
+      // Collect the exact same 6-channel Market Tape + ATAS Trio snapshot (OHLC, Order Bubbles,
+      // Bid/Ask DOM, Heatmap, Orderflow/Footprint, Time & Sales) and NEVER send private positions/journal.
+      let marketTapeText: string | undefined;
+      if (mode === 'api') {
+        try {
+          const fpWinApi = historicalDataManager.getFootprintWindow(
+            snap.selectedInstrumentId || snap.selectedSymbol,
+            snap.activeTimeframe,
+          );
+          const liveFpMapApi =
+            fpWinApi && fpWinApi.candles.length > 0
+              ? new Map(fpWinApi.candles.map((fp) => [fp.candleOpenMs, fp]))
+              : null;
+          const tapeSnapshot = await collectLiveMarketTapeSnapshot({
+            symbol: snap.selectedSymbol,
+            instrumentId: snap.selectedInstrumentId,
+            timeframe: snap.activeTimeframe,
+            candles: snap.candles,
+            tickerSnapshot: snap.tickerSnapshot,
+            footprintMap: liveFpMapApi,
+            orderflowMarkersSettings: useAppStore.getState().orderflowMarkersSettings,
+          });
+          if (seq !== requestSeqRef.current) return;
+          marketTapeText = formatMarketTapeForGemini(tapeSnapshot);
+        } catch {
+          marketTapeText = undefined;
+        }
       }
 
       const resp = await backendClient.sendAiChat({
-        message: trimmed,
+        message: trimmed || effectiveDisplayText,
         mode,
         apiKey: apiKeyInput.trim() || undefined,
         model,
@@ -1832,16 +2055,30 @@ export const AiAssistantModal: React.FC<{
         ...(visionAttachment
           ? { imageBase64: visionAttachment.base64, imageMimeType: visionAttachment.mimeType }
           : {}),
-        chartContext: {
-          symbol: snap.selectedSymbol,
-          timeframe: snap.activeTimeframe,
-          chartType: snap.activeChartType,
-          candleCount: snap.candles.length,
-          activeIndicators: snap.activeIndicatorNames,
-          liveSnapshotText: liveContext.liveSnapshotText,
-          positionsSummary: liveContext.positionsSummary,
-          journalSummary: liveContext.journalSummary,
-        },
+        ...(audioAttachment
+          ? { audioBase64: audioAttachment.base64, audioMimeType: audioAttachment.mimeType }
+          : {}),
+        chartContext:
+          mode === 'api'
+            ? {
+                symbol: snap.selectedSymbol,
+                timeframe: snap.activeTimeframe,
+                chartType: snap.activeChartType,
+                candleCount: snap.candles.length,
+                activeIndicators: snap.activeIndicatorNames,
+                marketTapeText,
+                liveSnapshotText: liveContext.liveSnapshotText,
+              }
+            : {
+                symbol: snap.selectedSymbol,
+                timeframe: snap.activeTimeframe,
+                chartType: snap.activeChartType,
+                candleCount: snap.candles.length,
+                activeIndicators: snap.activeIndicatorNames,
+                liveSnapshotText: liveContext.liveSnapshotText,
+                positionsSummary: liveContext.positionsSummary,
+                journalSummary: liveContext.journalSummary,
+              },
       });
       if (seq !== requestSeqRef.current) return;
 
@@ -1887,6 +2124,12 @@ export const AiAssistantModal: React.FC<{
         createdAtMs: Date.now(),
         text: resp.reply || (resp.error ? `Error: ${resp.error}` : 'No response received.'),
         modeUsed: resp.modeUsed,
+        blockedBySecurity: Boolean(resp.blockedBySecurity),
+        tapeSourceLabel: resp.blockedBySecurity
+          ? 'Security Firewall'
+          : resp.modeUsed === 'api'
+            ? `${formatGeminiModelLabel(model)} · Tape-Only`
+            : undefined,
         suggestedCode: resp.suggestedCode ?? null,
         suggestedMode: resp.suggestedMode || 'indicator',
         suggestedName: resp.suggestedCode
@@ -1898,6 +2141,18 @@ export const AiAssistantModal: React.FC<{
         error: resp.error,
       };
       setMessages((prev) => [...prev, botMsg]);
+      if (voiceAutoSpeakRef.current && resp.ok && resp.reply && !resp.blockedBySecurity) {
+        speakAiReplyText(resp.reply, {
+          onStart: () => {
+            if (mountedRef.current) setSpeakingMsgId(botMsg.id);
+          },
+          onEnd: () => {
+            if (mountedRef.current) {
+              setSpeakingMsgId((cur) => (cur === botMsg.id ? null : cur));
+            }
+          },
+        });
+      }
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       const isAbort = err instanceof Error && err.name === 'AbortError';
@@ -1950,6 +2205,148 @@ export const AiAssistantModal: React.FC<{
       if (mountedRef.current) {
         setCapturingVision(false);
       }
+    }
+  };
+
+  const processRecordedVoiceClip = async (clip: RecordedAudioClip | null) => {
+    if (clip?.tooLarge) {
+      if (mountedRef.current) showToast('Voice clip is too large. Please keep voice messages under 45 seconds.');
+      return;
+    }
+    if (!clip || !clip.base64) {
+      if (mountedRef.current) showToast('No clear voice detected. Try speaking closer to the mic.');
+      return;
+    }
+    const useGeminiNativeAudio = mode === 'api' && (hasApiKey || Boolean(apiKeyInput.trim()));
+    if (useGeminiNativeAudio) {
+      const snapCtx = getFreshChartSnapshot();
+      const draft = inputText.trim();
+      await sendPrompt(
+        draft || `🎙️ Voice question on ${snapCtx.selectedSymbol} (${snapCtx.activeTimeframe})`,
+        null,
+        false,
+        clip,
+      );
+      return;
+    }
+
+    if (mode === 'normal' && freeModel === 'offline-guide') {
+      if (mountedRef.current) {
+        showToast('Switch from Offline Guide to Free Cloud AI or Gemini API mode to use Voice Talk.');
+      }
+      return;
+    }
+
+    // Free AI Mode: Transcribe voice via Cloudflare Workers AI Whisper, then route through normal Tape AI
+    const seqBefore = requestSeqRef.current;
+    voiceAbortRef.current?.abort();
+    const voiceAc = new AbortController();
+    voiceAbortRef.current = voiceAc;
+    setTranscribingVoice(true);
+    try {
+      const tr = await requestCloudVoiceTranscribe({
+        audioBase64: clip.base64,
+        audioMimeType: clip.mimeType,
+        signal: voiceAc.signal,
+      });
+      if (voiceAbortRef.current === voiceAc) voiceAbortRef.current = null;
+      if (!mountedRef.current || voiceAc.signal.aborted || seqBefore !== requestSeqRef.current) return;
+      if (tr.blockedBySecurity) {
+        const seqSec = ++requestSeqRef.current;
+        setMessages((prev) => [
+          ...prev,
+          { id: `u_${Date.now()}_${seqSec}`, role: 'user', text: '🎙️ Voice message' },
+          {
+            id: `a_${Date.now()}_${seqSec}_sec`,
+            role: 'assistant',
+            createdAtMs: Date.now(),
+            modeUsed: 'normal',
+            blockedBySecurity: true,
+            tapeSourceLabel: 'Security Firewall',
+            text:
+              '### Security Policy Notice\n\n' +
+              'Security policy ke tahat main database, user credentials, API keys, ya software internals par koi jaankari nahi de sakta. Kripya active chart ya orderflow ke baare mein poochein.',
+          },
+        ]);
+        return;
+      }
+      if (!tr.ok || !tr.text) {
+        showToast(tr.error || 'Voice transcription failed. Please try again or type your question.');
+        return;
+      }
+      await sendPrompt(tr.text);
+    } finally {
+      if (mountedRef.current) {
+        setTranscribingVoice(false);
+      }
+    }
+  };
+  processVoiceClipRef.current = processRecordedVoiceClip;
+
+  const handleToggleVoiceTalk = async () => {
+    if (sendingRef.current || sending || transcribingVoice || micStartingRef.current) return;
+    if (isRecordingVoice && micSessionRef.current) {
+      if (recTimerRef.current !== null) {
+        clearInterval(recTimerRef.current);
+        recTimerRef.current = null;
+      }
+      const session = micSessionRef.current;
+      micSessionRef.current = null;
+      setIsRecordingVoice(false);
+      setRecordingSec(0);
+      const clip = await session.stop();
+      if (!mountedRef.current) return;
+      await processVoiceClipRef.current(clip);
+      return;
+    }
+
+    if (!isMicRecordingSupported()) {
+      showToast('Microphone recording is not available on this device.');
+      return;
+    }
+
+    micStartingRef.current = true;
+    stopAiVoiceReply();
+    setSpeakingMsgId(null);
+    try {
+      const session = await startMicVoiceRecording((autoClip) => {
+        if (recTimerRef.current !== null) {
+          clearInterval(recTimerRef.current);
+          recTimerRef.current = null;
+        }
+        micSessionRef.current = null;
+        if (!mountedRef.current) return;
+        setIsRecordingVoice(false);
+        setRecordingSec(0);
+        void processVoiceClipRef.current(autoClip);
+      });
+      if (!mountedRef.current || !micStartingRef.current) {
+        session.cancel();
+        return;
+      }
+      micSessionRef.current = session;
+      setIsRecordingVoice(true);
+      setRecordingSec(0);
+      if (recTimerRef.current !== null) clearInterval(recTimerRef.current);
+      recTimerRef.current = setInterval(() => {
+        if (mountedRef.current) {
+          setRecordingSec((s) => s + 1);
+        }
+      }, 1000);
+      showToast(
+        mode === 'api' && hasApiKey
+          ? 'Listening... Click Stop to send voice directly to Gemini.'
+          : 'Listening... Click Stop to talk to Insiderview AI.',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Microphone permission denied.';
+      showToast(
+        /denied|notallowed/i.test(msg)
+          ? 'Microphone permission denied. Please allow mic access to use Voice Talk.'
+          : msg,
+      );
+    } finally {
+      micStartingRef.current = false;
     }
   };
 
@@ -2630,12 +3027,35 @@ export const AiAssistantModal: React.FC<{
                 fontSize: 11.5,
               }}
             >
-              {supportedModels.map((m) => (
+              {(supportedModels.includes(model) ? supportedModels : [model, ...supportedModels]).map((m) => (
                 <option key={m} value={m}>
-                  {m}
+                  {formatGeminiModelLabel(m)}
                 </option>
               ))}
             </select>
+            <button
+              type="button"
+              data-testid="ai-sync-models-btn"
+              disabled={syncingModels}
+              onClick={() => void handleSyncGeminiModels(apiKeyInput.trim() || undefined)}
+              title="Sync latest Gemini models available on your API key"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
+                padding: '6px 8px',
+                borderRadius: 7,
+                border: `1px solid ${palette.border}`,
+                backgroundColor: palette.panel,
+                color: '#38BDF8',
+                fontSize: 11,
+                fontWeight: 600,
+                cursor: syncingModels ? 'wait' : 'pointer',
+              }}
+            >
+              <RefreshCw size={11} className={syncingModels ? 'animate-spin' : undefined} />
+              <span>{syncingModels ? 'Syncing' : 'Sync'}</span>
+            </button>
             <button
               type="button"
               data-testid="ai-save-config-btn"
@@ -2701,20 +3121,37 @@ export const AiAssistantModal: React.FC<{
 
       {/* Main Content Area: Autonomous Quant Agent OR Chat Thread + Composer */}
       {activeTab === 'quant' ? (
-        <QuantAgentPanel
-          isLight={isLight}
-          palette={palette}
-          selectedSymbol={selectedSymbol}
-          selectedInstrumentId={selectedInstrumentId}
-          activeTimeframe={activeTimeframe}
-          hasApiKey={hasApiKey}
-          apiModeEnabled={mode === 'api'}
-          getFreshCandles={getFreshQuantCandles}
-          callLlm={mode === 'api' && hasApiKey ? callQuantLlm : undefined}
-          pendingHandoff={quantHandoff}
-          onConsumeHandoff={handleConsumeQuantHandoff}
-          onShowToast={showToast}
-        />
+        <Suspense
+          fallback={(
+            <div
+              role="status"
+              style={{
+                flex: 1,
+                display: 'grid',
+                placeItems: 'center',
+                color: palette.subText,
+                fontSize: 12,
+              }}
+            >
+              Loading Quant 2.0 Backtest Loop…
+            </div>
+          )}
+        >
+          <QuantAgentPanel
+            isLight={isLight}
+            palette={palette}
+            selectedSymbol={selectedSymbol}
+            selectedInstrumentId={selectedInstrumentId}
+            activeTimeframe={activeTimeframe}
+            hasApiKey={hasApiKey}
+            apiModeEnabled={mode === 'api'}
+            getFreshCandles={getFreshQuantCandles}
+            callLlm={mode === 'api' && hasApiKey ? callQuantLlm : undefined}
+            pendingHandoff={quantHandoff}
+            onConsumeHandoff={handleConsumeQuantHandoff}
+            onShowToast={showToast}
+          />
+        </Suspense>
       ) : (
         <>
       <div
@@ -3095,7 +3532,7 @@ export const AiAssistantModal: React.FC<{
                     </div>
                   )}
 
-                  {!isUser && (!msg.suggestedCode || Boolean(msg.liveStrategyBuild)) && !msg.quantLoopCta && msg.followUps && msg.followUps.length > 0 && (
+                  {!isUser && (!msg.suggestedCode || Boolean(msg.liveStrategyBuild)) && !msg.quantLoopCta && Array.isArray(msg.followUps) && msg.followUps.length > 0 && (
                     <div
                       data-testid={`ai-followups-${msg.id}`}
                       style={{
@@ -3283,15 +3720,15 @@ export const AiAssistantModal: React.FC<{
                           </span>
                           <span>
                             Net{' '}
-                            <strong style={{ color: msg.liveBacktestSummary.netProfitPct >= 0 ? '#34D399' : '#FB7185' }}>
-                              {msg.liveBacktestSummary.netProfitPct >= 0 ? '+' : ''}
-                              {msg.liveBacktestSummary.netProfitPct.toFixed(2)}%
+                            <strong style={{ color: sanitizeNumber(msg.liveBacktestSummary.netProfitPct) >= 0 ? '#34D399' : '#FB7185' }}>
+                              {sanitizeNumber(msg.liveBacktestSummary.netProfitPct) >= 0 ? '+' : ''}
+                              {sanitizeNumber(msg.liveBacktestSummary.netProfitPct).toFixed(2)}%
                             </strong>
-                            {' · '}PF <strong>{msg.liveBacktestSummary.profitFactor.toFixed(2)}</strong>
-                            {' · '}Win <strong>{msg.liveBacktestSummary.winRatePct.toFixed(1)}%</strong>
-                            {' · '}DD <strong>{msg.liveBacktestSummary.maxDrawdownPct.toFixed(1)}%</strong>
+                            {' · '}PF <strong>{sanitizeNumber(msg.liveBacktestSummary.profitFactor).toFixed(2)}</strong>
+                            {' · '}Win <strong>{sanitizeNumber(msg.liveBacktestSummary.winRatePct).toFixed(1)}%</strong>
+                            {' · '}DD <strong>{sanitizeNumber(msg.liveBacktestSummary.maxDrawdownPct).toFixed(1)}%</strong>
                             {' · '}
-                            <strong>{msg.liveBacktestSummary.totalTrades}</strong> trades
+                            <strong>{Math.round(sanitizeNumber(msg.liveBacktestSummary.totalTrades))}</strong> trades
                           </span>
                         </div>
                       )}
@@ -3342,6 +3779,27 @@ export const AiAssistantModal: React.FC<{
                       >
                         {copiedReplyId === msg.id ? <Check size={12} /> : <Copy size={12} />}
                       </button>
+                      {isVoiceReplySupported() && (
+                        <button
+                          type="button"
+                          data-testid={`ai-speak-reply-${msg.id}`}
+                          onClick={() => handleToggleSpeakMessage(msg.id, msg.text)}
+                          title={speakingMsgId === msg.id ? 'Stop speaking' : 'Listen to reply'}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            border: 'none',
+                            background: 'transparent',
+                            color: speakingMsgId === msg.id ? '#38BDF8' : palette.subText,
+                            fontSize: 11,
+                            cursor: 'pointer',
+                            padding: 0,
+                          }}
+                        >
+                          {speakingMsgId === msg.id ? <VolumeX size={12} /> : <Volume2 size={12} />}
+                        </button>
+                      )}
                       <span>{formatRelativeChatTime(msg.createdAtMs)}</span>
                       {(msg.tapeSourceLabel || msg.modeUsed === 'api' || msg.modeUsed === 'tape_ai') && (
                         <>
@@ -3663,7 +4121,7 @@ export const AiAssistantModal: React.FC<{
               <button
                 type="button"
                 data-testid="ai-analyze-chart-btn"
-                disabled={sending || capturingVision}
+                disabled={sending || capturingVision || isRecordingVoice}
                 onClick={handleAnalyzeChartVision}
                 title="Capture live chart snapshot and analyze"
                 style={{
@@ -3682,6 +4140,67 @@ export const AiAssistantModal: React.FC<{
               >
                 <Camera size={13} color={palette.subText} />
                 <span>{capturingVision ? 'Capturing...' : 'Chart Vision'}</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="ai-voice-mic-btn"
+                disabled={sending || capturingVision || transcribingVoice}
+                onClick={() => void handleToggleVoiceTalk()}
+                title={
+                  isRecordingVoice
+                    ? 'Stop recording and send voice question'
+                    : mode === 'api' && hasApiKey
+                      ? 'Voice Talk — speak directly to Gemini with live Market Tape'
+                      : 'Voice Talk — speak in Hinglish/English (Free Whisper + Tape AI)'
+                }
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 4,
+                  padding: '4px 7px',
+                  borderRadius: 7,
+                  border: isRecordingVoice ? '1px solid rgba(244, 63, 94, 0.55)' : 'none',
+                  backgroundColor: isRecordingVoice ? 'rgba(244, 63, 94, 0.14)' : 'transparent',
+                  color: isRecordingVoice ? '#FB7185' : transcribingVoice ? '#38BDF8' : palette.subText,
+                  fontSize: 11.5,
+                  fontWeight: isRecordingVoice ? 600 : 500,
+                  cursor: sending || transcribingVoice ? 'wait' : 'pointer',
+                }}
+              >
+                {isRecordingVoice ? (
+                  <>
+                    <Square size={10} fill="#FB7185" color="#FB7185" />
+                    <span>0:{String(recordingSec).padStart(2, '0')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic size={13} color={transcribingVoice ? '#38BDF8' : palette.subText} />
+                    <span>{transcribingVoice ? '...' : 'Talk'}</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                data-testid="ai-voice-reply-toggle"
+                aria-pressed={voiceAutoSpeak}
+                onClick={handleToggleVoiceAutoSpeak}
+                title={voiceAutoSpeak ? 'Auto Voice Reply ON (click to mute)' : 'Enable Auto Voice Reply (AI speaks replies)'}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: 7,
+                  border: 'none',
+                  backgroundColor: voiceAutoSpeak ? 'rgba(56, 189, 248, 0.14)' : 'transparent',
+                  color: voiceAutoSpeak ? '#38BDF8' : palette.subText,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  cursor: 'pointer',
+                }}
+              >
+                {voiceAutoSpeak ? <Volume2 size={13} /> : <VolumeX size={13} />}
               </button>
             </div>
 
@@ -3771,8 +4290,13 @@ export const AiAssistantModal: React.FC<{
                   data-testid="ai-composer-model-select"
                   value={model}
                   onChange={(e) => {
-                    setModel(e.target.value);
-                    if (!hasApiKey) setShowSettings(true);
+                    const nextModel = e.target.value;
+                    setModel(nextModel);
+                    if (hasApiKey) {
+                      void backendClient.saveAiConfig({ model: nextModel }).catch(() => undefined);
+                    } else {
+                      setShowSettings(true);
+                    }
                   }}
                   style={{
                     border: 'none',
@@ -3784,11 +4308,11 @@ export const AiAssistantModal: React.FC<{
                     outline: 'none',
                     minWidth: 0,
                     flexShrink: 1,
-                    maxWidth: 150,
+                    maxWidth: 155,
                     textOverflow: 'ellipsis',
                   }}
                 >
-                  {supportedModels.map((m) => (
+                  {(supportedModels.includes(model) ? supportedModels : [model, ...supportedModels]).map((m) => (
                     <option
                       key={m}
                       value={m}
@@ -3797,7 +4321,7 @@ export const AiAssistantModal: React.FC<{
                         color: isLight ? '#0F172A' : '#F8FAFC',
                       }}
                     >
-                      {m}
+                      {formatGeminiModelLabel(m)}
                     </option>
                   ))}
                 </select>

@@ -231,14 +231,14 @@ export class MarketHotCache {
   public ramResampleHits = 0;
 
   constructor(options?: MarketHotCacheOptions) {
-    this.maxCandleSeries = Math.max(1, options?.maxCandleSeries ?? 64);
+    this.maxCandleSeries = Math.max(1, options?.maxCandleSeries ?? 48);
     this.hasExplicitCandleCapacity = typeof options?.candleRingCapacity === 'number';
-    this.candleRingCapacity = Math.max(10, options?.candleRingCapacity ?? 4_500);
-    this.maxTickStreams = Math.max(1, options?.maxTickStreams ?? 64);
+    this.candleRingCapacity = Math.max(10, options?.candleRingCapacity ?? 3_000);
+    this.maxTickStreams = Math.max(1, options?.maxTickStreams ?? 24);
     this.tickRingCapacity = Math.max(10, options?.tickRingCapacity ?? 1_000);
-    this.maxLargeOrderStreams = Math.max(1, options?.maxLargeOrderStreams ?? 64);
+    this.maxLargeOrderStreams = Math.max(1, options?.maxLargeOrderStreams ?? 24);
     this.largeOrderRingCapacity = Math.max(10, options?.largeOrderRingCapacity ?? 500);
-    this.maxQuotes = Math.max(32, options?.maxQuotes ?? 512);
+    this.maxQuotes = Math.max(32, options?.maxQuotes ?? 256);
     this.globalLargeOrders = new CircularRingBuffer<LargeOrderEvent>(this.largeOrderRingCapacity * 2);
   }
 
@@ -247,10 +247,16 @@ export class MarketHotCache {
       return this.candleRingCapacity;
     }
     const tf = timeframe.trim();
-    if (tf === '1m') return Math.max(this.candleRingCapacity, 15_000);
-    if (tf === '1h') return Math.max(this.candleRingCapacity, 8_000);
-    if (tf === '1D' || tf === '1d') return Math.max(this.candleRingCapacity, 4_000);
+    if (tf === '1m') return Math.max(this.candleRingCapacity, 10_000);
+    if (tf === '1h') return Math.max(this.candleRingCapacity, 4_500);
+    if (tf === '1D' || tf === '1d') return Math.min(this.candleRingCapacity, 2_500);
     return this.candleRingCapacity;
+  }
+
+  public getCandleRingCapacity(instrumentId: string, timeframe: string): number {
+    const key = normalizeSeriesKey(instrumentId, timeframe);
+    const ring = this.candleSeries.get(key);
+    return ring ? ring.capacity : this.resolveRingCapacityForTimeframe(timeframe);
   }
 
   private touchLru<V>(map: Map<string, V>, key: string, maxEntries: number, factory: () => V): V {
@@ -587,13 +593,13 @@ export class MarketHotCache {
       derived = derived.filter((c) => c.openTimeMs <= endTimeMs);
     }
 
-    // Require enough derived bars to meaningfully satisfy the request (avoid returning 3 bars when user needs 300)
-    const minAcceptable = Math.min(limit, Math.max(10, Math.floor(limit * 0.5)));
+    // When base ring is full (evicted older history), require full requested `limit` from RAM resample
+    // so callers fall back to DuckDB instead of caching a truncated derived series as hydrated.
     if (derived.length === 0) return null;
     if (
       (typeof startTimeMs !== 'number' || startTimeMs <= 0) &&
       baseRing.size >= baseRing.capacity &&
-      derived.length < minAcceptable
+      derived.length < limit
     ) {
       return null;
     }

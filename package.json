@@ -32,11 +32,7 @@
     "test": "npm.cmd run test:frontend"
   },
   "dependencies": {
-    "@duckdb/node-api": "2.0.1-r.1",
-    "lucide-react": "^0.475.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0",
-    "zustand": "^5.0.0"
+    "@duckdb/node-api": "2.0.1-r.1"
   },
   "devDependencies": {
     "@capacitor/android": "9.2.0",
@@ -55,8 +51,12 @@
     "electron": "^35.0.0",
     "electron-builder": "^26.0.0",
     "jsdom": "^26.0.0",
+    "lucide-react": "^0.475.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
     "typescript": "^5.7.3",
     "vite": "^6.2.0",
-    "vitest": "^3.0.7"
+    "vitest": "^3.0.7",
+    "zustand": "^5.0.0"
   }
 }

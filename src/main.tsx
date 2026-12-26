@@ -4,14 +4,22 @@ import { ErrorBoundary } from './components/common/ErrorBoundary';
 import './styles/globals.css';
 import './styles/aura.css';
 
-const DesktopEntry = lazy(() => import('./desktopEntry'));
-const MobileWebEntry = lazy(() =>
-  import('./mobile/MobileWebEntry').then((m) => ({ default: m.MobileWebEntry })),
-);
-
 const isWebRuntime =
   typeof window !== 'undefined' &&
   !(window as unknown as { insiderview?: unknown }).insiderview;
+
+// Load browser WebBridge strictly on Web runtimes BEFORE App/store/services evaluate;
+// Electron Desktop skips loading and parsing the ~80 KB web-bridge chunk entirely.
+const DesktopEntry = lazy(async () => {
+  if (isWebRuntime) {
+    const { installWebBridgeIfNeeded } = await import('./web/installWebBridge');
+    installWebBridgeIfNeeded();
+  }
+  return import('./desktopEntry');
+});
+const MobileWebEntry = lazy(() =>
+  import('./mobile/MobileWebEntry').then((m) => ({ default: m.MobileWebEntry })),
+);
 
 if (isWebRuntime && typeof window !== 'undefined') {
   window.addEventListener('vite:preloadError', (event) => {
@@ -22,10 +30,22 @@ if (isWebRuntime && typeof window !== 'undefined') {
       if (!last || Date.now() - last > 15_000) {
         window.sessionStorage.setItem(key, String(Date.now()));
         const cacheStorage = typeof caches !== 'undefined' ? caches : null;
-        if (cacheStorage) {
-          cacheStorage.keys().then((keys) => Promise.all(keys.map((k) => cacheStorage.delete(k)))).finally(() => {
+        if (cacheStorage && typeof cacheStorage.keys === 'function') {
+          let reloaded = false;
+          const doReload = () => {
+            if (reloaded) return;
+            reloaded = true;
             window.location.reload();
-          });
+          };
+          const safetyTimer = window.setTimeout(doReload, 1500);
+          Promise.resolve()
+            .then(() => cacheStorage.keys())
+            .then((keys) => Promise.all(keys.map((k) => cacheStorage.delete(k))))
+            .catch(() => undefined)
+            .finally(() => {
+              window.clearTimeout(safetyTimer);
+              doReload();
+            });
           return;
         }
         window.location.reload();

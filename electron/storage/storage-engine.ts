@@ -126,6 +126,8 @@ export class StorageEngine {
   private flushInFlight: Promise<void> | null = null;
   private checkpointInFlight: Promise<void> | null = null;
   private maintenanceInFlight: Promise<void> | null = null;
+  private marketInitPromise: Promise<void> | null = null;
+  private marketBootstrapState: 'idle' | 'running' | 'ready' | 'failed' = 'idle';
   private stopInFlight: Promise<void> | null = null;
   private flushesCompleted = 0;
   private started = false;
@@ -138,7 +140,7 @@ export class StorageEngine {
     const duckPath = options.duckDbPath ?? path.join(this.baseDir, 'market_analytics.duckdb');
     const parquetDir = options.parquetRootDir ?? path.join(this.baseDir, 'parquet');
 
-    this.flushIntervalMs = Math.max(25, options.flushIntervalMs ?? 500);
+    this.flushIntervalMs = Math.max(25, options.flushIntervalMs ?? 1_000);
     this.maxBatchSize = Math.max(50, options.maxBatchSize ?? 500);
     this.enableBootBackup = options.enableBootBackup ?? sqlitePath !== ':memory:';
 
@@ -166,8 +168,8 @@ export class StorageEngine {
     if (this.started || this.stopping) return;
     this.appStore.open();
     this.continuityLedger.attachStore(this.appStore);
+    const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
     if (this.enableBootBackup && this.appStore.shouldAllowBootBackup()) {
-      const isTestEnv = Boolean(process.env.VITEST || process.env.NODE_ENV === 'test');
       if (isTestEnv) {
         this.appStore.createVerifiedBackup(3);
       } else {
@@ -186,107 +188,23 @@ export class StorageEngine {
         this.bootBackupTimer.unref?.();
       }
     }
-    await this.marketStore.open();
 
-    // Crash-safe Tick Tape WAL replay: rotate active segment first so no live writes ever share
-    // a segment with replay, and set `this.started = true` only AFTER replay & migrations finish.
-    if (this.tickJournal.isEnabled()) {
-      try {
-        await this.tickJournal.rotateForCheckpointAsync();
-        const recovered = await this.tickJournal.readAllPendingTicksAsync();
-        if (recovered.ticks.length > 0) {
-          this.hotCache.pushTicksBatch(recovered.ticks);
-          await this.marketStore.insertTimeSalesBatch(recovered.ticks);
-          const checkpointOk = await this.marketStore.checkpoint();
-          if (checkpointOk) {
-            this.tickJournal.commitFiles(recovered.files);
-          }
-        } else if (recovered.files.length > 0) {
-          this.tickJournal.commitFiles(recovered.files);
-        }
-      } catch {
-        // Keep journal files intact on replay error so next boot can retry
-      }
+    this.marketBootstrapState = 'idle';
+
+    if (isTestEnv) {
+      await this.runMarketBootstrap(true);
+      this.started = true;
+    } else {
+      // Non-blocking DuckDB startup on Desktop: SQLite is already open (<5ms), so Auth,
+      // StartupSplash, Watchlists, and UI Shell unlock immediately while DuckDB opens in parallel.
+      this.started = true;
+      void this.ensureMarketStoreReady().catch((err) => {
+        this.logAsyncError('background marketStore init', err);
+      });
     }
-
-    // One-time automatic purge of legacy Yahoo Finance Exness/FYERS candles & Parquet archives -> fresh Dukascopy Swiss ECN data
-    try {
-      const mig = this.appStore.getSetting('migration_purged_legacy_yahoo_v2');
-      if (!mig.value || mig.value.done !== true) {
-        await this.marketStore.purgeLegacyYahooExnessCandles();
-        this.appStore.saveSetting('migration_purged_legacy_yahoo_v2', { done: true, at: new Date().toISOString() }, 'system');
-      }
-    } catch {
-      // Non-fatal — retry on next startup
-    }
-
-    // One-time automatic purge of off-grid legacy custom timeframe rows (e.g. v0.2.0-beta.2 1m rows stored under 20m)
-    try {
-      const migCustom = this.appStore.getSetting('migration_purge_offgrid_custom_tf_v1');
-      if (!migCustom.value || migCustom.value.done !== true) {
-        await this.marketStore.purgeOffGridCustomTimeframeCandles();
-        this.appStore.saveSetting(
-          'migration_purge_offgrid_custom_tf_v1',
-          { done: true, at: new Date().toISOString() },
-          'system',
-        );
-      }
-    } catch {
-      // Non-fatal — retry on next startup
-    }
-
-    // One-time automatic purge of fake Saturday/Sunday weekend Forex candles persisted before NY-close gating
-    try {
-      const migForexWknd = this.appStore.getSetting('migration_clean_forex_weekend_v1');
-      if (!migForexWknd.value || migForexWknd.value.done !== true) {
-        await this.marketStore.purgeCorruptForexWeekendCandles();
-        this.appStore.saveSetting(
-          'migration_clean_forex_weekend_v1',
-          { done: true, at: new Date().toISOString() },
-          'system',
-        );
-      }
-    } catch {
-      // Non-fatal — retry on next startup
-    }
-
-    // One-time automatic purge of off-grid non-Monday 1W bars, unmerged Sunday Forex 1D rows,
-    // and mixed Dukascopy rows on BTCUSD/ETHUSD (eliminates artificial desktop chart gaps)
-    try {
-      const migContinuity = this.appStore.getSetting('migration_clean_candle_continuity_v1');
-      if (!migContinuity.value || migContinuity.value.done !== true) {
-        await this.marketStore.purgeCorruptOffGridAndMixedCandles();
-        this.appStore.saveSetting(
-          'migration_clean_candle_continuity_v1',
-          { done: true, at: new Date().toISOString() },
-          'system',
-        );
-      }
-    } catch {
-      // Non-fatal — retry on next startup
-    }
-
-    // One-time automatic purge of stale UTC-aligned Forex multi-hour (`2h/4h/6h/8h/12h`) rows
-    // (including commodity/energy/index CFDs such as USOIL/USTEC/XNGUSD) so legacy UTC bars
-    // never mix with DST-aware NY 17:00 rollover bars.
-    try {
-      const migForexNyMultiHour = this.appStore.getSetting('migration_clean_forex_ny_multihour_v2');
-      if (!migForexNyMultiHour.value || migForexNyMultiHour.value.done !== true) {
-        await this.marketStore.purgeMisalignedForexMultiHourCandles();
-        this.appStore.saveSetting(
-          'migration_clean_forex_ny_multihour_v2',
-          { done: true, at: new Date().toISOString() },
-          'system',
-        );
-      }
-    } catch {
-      // Non-fatal — retry on next startup
-    }
-
-    this.started = true;
 
     this.flushTimer = setInterval(() => {
-      if (!this.isStarted()) return;
+      if (!this.isStarted() || this.marketInitPromise || this.marketBootstrapState !== 'ready') return;
       void this.flushWriteBuffer().catch((err) => {
         this.logAsyncError('periodic flushWriteBuffer', err);
       });
@@ -321,6 +239,102 @@ export class StorageEngine {
 
   public isStarted(): boolean {
     return this.started && !this.stopping;
+  }
+
+  public isMarketStoreReady(): boolean {
+    return this.marketBootstrapState === 'ready' && this.marketStore.isOpen();
+  }
+
+  private async runMarketBootstrap(throwOnOpenFailure: boolean): Promise<void> {
+    if (this.stopping) return;
+    this.marketBootstrapState = 'running';
+    try {
+      await this.marketStore.open();
+      if (this.stopping) return;
+
+      // Crash-safe Tick Tape WAL replay: rotate active segment first, then read ONLY inflight
+      // segments (`inflightOnly: true`) so live concurrent writes to `tick_tape_wal.ndjson`
+      // are NEVER read out-of-order or deleted by `commitFiles()`.
+      if (this.tickJournal.isEnabled()) {
+        try {
+          await this.tickJournal.rotateForCheckpointAsync();
+          if (this.stopping) return;
+          const recovered = await this.tickJournal.readAllPendingTicksAsync({ inflightOnly: true });
+          if (this.stopping) return;
+          if (recovered.ticks.length > 0) {
+            // Only seed streams that don't already have newer live ticks in RAM hotCache
+            const coldTicks = recovered.ticks.filter(
+              (t) => !this.hotCache.getRecentTicks(t.instrumentId, 1),
+            );
+            if (coldTicks.length > 0) {
+              this.hotCache.pushTicksBatch(coldTicks);
+            }
+            await this.marketStore.insertTimeSalesBatch(recovered.ticks);
+            const checkpointOk = await this.marketStore.checkpoint();
+            if (checkpointOk) {
+              this.tickJournal.commitFiles(recovered.files);
+            }
+          } else if (recovered.files.length > 0) {
+            this.tickJournal.commitFiles(recovered.files);
+          }
+        } catch {
+          // Keep journal files intact on replay error so next boot can retry
+        }
+      }
+
+      const migrations: Array<{ key: string; run: () => Promise<unknown> }> = [
+        { key: 'migration_purged_legacy_yahoo_v2', run: () => this.marketStore.purgeLegacyYahooExnessCandles() },
+        { key: 'migration_purge_offgrid_custom_tf_v1', run: () => this.marketStore.purgeOffGridCustomTimeframeCandles() },
+        { key: 'migration_clean_forex_weekend_v1', run: () => this.marketStore.purgeCorruptForexWeekendCandles() },
+        { key: 'migration_clean_candle_continuity_v1', run: () => this.marketStore.purgeCorruptOffGridAndMixedCandles() },
+        { key: 'migration_clean_forex_ny_multihour_v2', run: () => this.marketStore.purgeMisalignedForexMultiHourCandles() },
+      ];
+      for (const m of migrations) {
+        if (this.stopping) return;
+        try {
+          const prev = this.appStore.getSetting(m.key);
+          if (!prev.value || prev.value.done !== true) {
+            await m.run();
+            if (this.stopping) return;
+            this.appStore.saveSetting(m.key, { done: true, at: new Date().toISOString() }, 'system');
+          }
+        } catch {
+          // Non-fatal — retry on next startup
+        }
+      }
+
+      if (!this.stopping) {
+        this.marketBootstrapState = 'ready';
+      }
+    } catch (err) {
+      this.marketBootstrapState = 'failed';
+      if (throwOnOpenFailure) {
+        throw err;
+      }
+      this.logAsyncError('background marketStore init', err);
+    }
+  }
+
+  /**
+   * Ensures DuckDB is opened, WAL replay has finished, and one-time migrations have run.
+   * Retries cleanly if an earlier background open hit a transient lock (e.g. AV/EBUSY).
+   */
+  public async ensureMarketStoreReady(): Promise<void> {
+    if (this.marketBootstrapState === 'ready' && this.marketStore.isOpen()) {
+      return;
+    }
+    if (this.marketInitPromise) {
+      await this.marketInitPromise;
+      return;
+    }
+    if (this.stopping) return;
+    const run = this.runMarketBootstrap(false).finally(() => {
+      if (this.marketInitPromise === run) {
+        this.marketInitPromise = null;
+      }
+    });
+    this.marketInitPromise = run;
+    await run;
   }
 
   public getDroppedWriteBufferCounts(): Record<PendingBufferKind, number> & { total: number } {
@@ -411,6 +425,13 @@ export class StorageEngine {
       }
 
       try {
+        if (this.marketInitPromise) {
+          try {
+            await this.marketInitPromise;
+          } catch (err) {
+            this.logAsyncError('shutdown await marketInitPromise', err);
+          }
+        }
         if (this.maintenanceInFlight) {
           try {
             await this.maintenanceInFlight;
@@ -469,6 +490,7 @@ export class StorageEngine {
       } finally {
         this.started = false;
         this.stopping = false;
+        this.marketBootstrapState = 'idle';
         this.cachedSizeSummary = null;
       }
     };
@@ -494,6 +516,11 @@ export class StorageEngine {
       return;
     }
     const run = (async () => {
+      if (!allowDuringShutdown) {
+        await this.ensureMarketStoreReady();
+        if (!this.isStarted()) return;
+      }
+      if (!this.marketStore.isOpen()) return;
       const rotated = await this.tickJournal.rotateForCheckpointAsync();
       await this.flushWriteBuffer();
       const checkpointOk = await this.marketStore.checkpoint();
@@ -513,6 +540,8 @@ export class StorageEngine {
    */
   public async persistHistoricalTicksBulk(ticks: readonly TimeSalesTick[]): Promise<void> {
     if (!this.isStarted() || ticks.length === 0) return;
+    await this.ensureMarketStoreReady();
+    if (!this.isStarted()) return;
     const chunkSize = 5_000;
     for (let i = 0; i < ticks.length; i += chunkSize) {
       const slice = ticks.slice(i, i + chunkSize);
@@ -533,7 +562,7 @@ export class StorageEngine {
     return { ...this.qualityGateTotals };
   }
 
-  public ingestCandles(candles: readonly StoredCandle[]): void {
+  public ingestCandles(candles: readonly StoredCandle[], options?: { skipHotCache?: boolean }): void {
     if (!this.isStarted() || candles.length === 0) return;
 
     // Pre-Storage 3-Layer Quality Gate: sanitize per `(instrumentId, timeframe)` series
@@ -570,14 +599,18 @@ export class StorageEngine {
 
     if (sanitizedAll.length === 0) return;
 
-    this.hotCache.upsertCandlesBatch(sanitizedAll);
+    // Background historical bulk sync can pass `skipHotCache: true` so it writes straight
+    // to DuckDB without evicting active chart series from Tier-1 RAM LRU!
+    if (!options?.skipHotCache) {
+      this.hotCache.upsertCandlesBatch(sanitizedAll);
+    }
     for (const c of sanitizedAll) {
       this.pendingCandles.push(c);
     }
 
     // Live single-bar roll-up: when a live 1m or 1h bar updates, keep all warm derived
     // timeframe ring buffers in Tier-1 RAM mathematically synchronized in < 0.1ms!
-    if (sanitizedAll.length <= 4) {
+    if (!options?.skipHotCache && sanitizedAll.length <= 4) {
       for (const c of sanitizedAll) {
         if (c.timeframe === '1m' || c.timeframe === '1h') {
           this.hotCache.rollUpLiveCandleToCachedDerived(c);
@@ -586,21 +619,23 @@ export class StorageEngine {
     }
 
     // Record verified continuity watermark per ingested series batch
-    for (const batch of grouped.values()) {
-      const sample = batch[0];
-      const recent = this.hotCache.getRecentCandles(sample.instrumentId, sample.timeframe, 120);
-      if (recent && recent.length > 0) {
-        this.continuityLedger.recordVerifiedSeries(
-          sample.instrumentId,
-          sample.symbol,
-          sample.timeframe,
-          recent,
-        );
+    if (!options?.skipHotCache) {
+      for (const batch of grouped.values()) {
+        const sample = batch[0];
+        const recent = this.hotCache.getRecentCandles(sample.instrumentId, sample.timeframe, 120);
+        if (recent && recent.length > 0) {
+          this.continuityLedger.recordVerifiedSeries(
+            sample.instrumentId,
+            sample.symbol,
+            sample.timeframe,
+            recent,
+          );
+        }
       }
     }
 
     this.capPendingBuffer('candles', this.pendingCandles);
-    if (this.pendingCandles.length >= this.maxBatchSize) {
+    if (this.pendingCandles.length >= this.maxBatchSize && !this.marketInitPromise && !this.flushInFlight) {
       void this.flushWriteBuffer().catch((err) => {
         this.logAsyncError('threshold candle flush', err);
       });
@@ -654,7 +689,7 @@ export class StorageEngine {
 
     this.capPendingBuffer('ticks', this.pendingTicks);
     this.capPendingBuffer('largeOrders', this.pendingLargeOrders);
-    if (this.pendingTicks.length >= this.maxBatchSize) {
+    if (this.pendingTicks.length >= this.maxBatchSize && !this.marketInitPromise && !this.flushInFlight) {
       void this.flushWriteBuffer().catch((err) => {
         this.logAsyncError('threshold tick flush', err);
       });
@@ -668,7 +703,7 @@ export class StorageEngine {
       this.pendingLargeOrders.push(ev);
     }
     this.capPendingBuffer('largeOrders', this.pendingLargeOrders);
-    if (this.pendingLargeOrders.length >= this.maxBatchSize) {
+    if (this.pendingLargeOrders.length >= this.maxBatchSize && !this.marketInitPromise && !this.flushInFlight) {
       void this.flushWriteBuffer().catch((err) => {
         this.logAsyncError('threshold large-order flush', err);
       });
@@ -699,7 +734,7 @@ export class StorageEngine {
     if (normalized.bids.length === 0 && normalized.asks.length === 0) return;
     this.pendingDepthSnapshots.push(normalized);
     this.capPendingBuffer('depthSnapshots', this.pendingDepthSnapshots);
-    if (this.pendingDepthSnapshots.length >= this.maxBatchSize) {
+    if (this.pendingDepthSnapshots.length >= this.maxBatchSize && !this.marketInitPromise && !this.flushInFlight) {
       void this.flushWriteBuffer().catch((err) => {
         this.logAsyncError('threshold depth-snapshot flush', err);
       });
@@ -707,6 +742,8 @@ export class StorageEngine {
   }
 
   public async getDepthSnapshots(filter: DepthSnapshotQueryFilter): Promise<StoredDepthSnapshot[]> {
+    if (!this.isStarted()) return [];
+    await this.ensureMarketStoreReady();
     if (!this.isStarted()) return [];
     if (this.pendingDepthSnapshots.length > 0) await this.flushWriteBuffer();
     const effectiveEndMs =
@@ -732,6 +769,12 @@ export class StorageEngine {
 
   /** Deterministically drain all queued market writes into DuckDB (safe under concurrent callers). */
   public async flushWriteBuffer(): Promise<void> {
+    if (!this.stopping) {
+      await this.ensureMarketStoreReady();
+    } else if (this.marketInitPromise) {
+      await this.marketInitPromise;
+    }
+    if (!this.marketStore.isOpen()) return;
     while (this.flushInFlight) {
       try {
         await this.flushInFlight;
@@ -877,7 +920,11 @@ export class StorageEngine {
     if (isUnboundedRecent && this.hotCache.hasCandleSeries(filter.instrumentId, filter.timeframe)) {
       const cached = this.hotCache.getRecentCandles(filter.instrumentId, filter.timeframe, limit);
       if (cached) {
-        if (this.hotCache.isCandleSeriesHydrated(filter.instrumentId, filter.timeframe) || cached.length >= limit) {
+        const ringCap = this.hotCache.getCandleRingCapacity(filter.instrumentId, filter.timeframe);
+        const ringSatisfiesLimit =
+          cached.length >= limit ||
+          (this.hotCache.isCandleSeriesHydrated(filter.instrumentId, filter.timeframe) && cached.length < ringCap);
+        if (ringSatisfiesLimit) {
           if (canonicalBaseTf && cached.length > 0 && tfMs > 0) {
             const baseTail = this.hotCache.getRecentCandles(filter.instrumentId, canonicalBaseTf, 1)?.[0];
             const directTailMs = cached[cached.length - 1].openTimeMs;
@@ -914,6 +961,7 @@ export class StorageEngine {
           }
         }
         // Check DuckDB/Parquet for any older history WITHOUT forcing a synchronous write flush
+        await this.ensureMarketStoreReady();
         let historicalRows = await this.marketStore.queryCandles(filter);
         let histSource: 'duckdb' | 'duckdb_resampled' = 'duckdb';
         if (historicalRows.length === 0 && cleanTf !== '1m' && cleanTf !== '1h') {
@@ -972,6 +1020,7 @@ export class StorageEngine {
 
     // 3. Read DuckDB directly without stalling on unrelated pending write flushes;
     // merge any un-flushed matching candles for this series cleanly in memory.
+    await this.ensureMarketStoreReady();
     let rows = this.mergeMatchingPendingCandles(await this.marketStore.queryCandles(filter), filter);
     let source: 'duckdb' | 'duckdb_resampled' = 'duckdb';
 
@@ -1041,6 +1090,7 @@ export class StorageEngine {
         if (this.hotCache.isTickStreamHydrated(filter.instrumentId) || cached.length >= limit) {
           return { ticks: cached, source: 'ring_buffer' };
         }
+        await this.ensureMarketStoreReady();
         const historicalTicks = await this.marketStore.queryTimeSales(filter);
         if (historicalTicks.length === 0) {
           this.hotCache.markTickStreamHydrated(filter.instrumentId);
@@ -1064,6 +1114,7 @@ export class StorageEngine {
       }
     }
 
+    await this.ensureMarketStoreReady();
     if (this.pendingTicks.length > 0) {
       await this.flushWriteBuffer();
     }
@@ -1096,6 +1147,7 @@ export class StorageEngine {
         if (isHydrated || cached.length >= limit) {
           return { events: cached, source: 'ring_buffer' };
         }
+        await this.ensureMarketStoreReady();
         const historicalEvents = await this.marketStore.queryLargeOrders(filter);
         if (historicalEvents.length === 0) {
           this.hotCache.markLargeOrderStreamHydrated(filter?.instrumentId);
@@ -1116,6 +1168,7 @@ export class StorageEngine {
       }
     }
 
+    await this.ensureMarketStoreReady();
     if (this.pendingLargeOrders.length > 0) {
       await this.flushWriteBuffer();
     }
@@ -1131,16 +1184,22 @@ export class StorageEngine {
 
   public async upsertFootprintClusters(clusters: readonly StoredFootprintCluster[]): Promise<number> {
     if (!this.isStarted() || clusters.length === 0) return 0;
+    await this.ensureMarketStoreReady();
+    if (!this.isStarted()) return 0;
     this.cachedSizeSummary = null;
     return this.marketStore.upsertFootprintClustersBatch(clusters);
   }
 
   public async getFootprintClusters(filter: FootprintClusterQueryFilter): Promise<StoredFootprintCluster[]> {
     if (!this.isStarted()) return [];
+    await this.ensureMarketStoreReady();
+    if (!this.isStarted()) return [];
     return this.marketStore.queryFootprintClusters(filter);
   }
 
   public async clearFootprintClusters(instrumentId?: string): Promise<number> {
+    if (!this.isStarted()) return 0;
+    await this.ensureMarketStoreReady();
     if (!this.isStarted()) return 0;
     this.cachedSizeSummary = null;
     return this.marketStore.clearFootprintClusters(instrumentId);
@@ -1218,6 +1277,17 @@ export class StorageEngine {
         totalBytesAfter: 0,
       };
     }
+    await this.ensureMarketStoreReady();
+    if (!this.started || (this.stopping && !this.maintenanceInFlight)) {
+      return {
+        enforced: false,
+        quotaBytes,
+        evictedFiles: 0,
+        bytesFreed: 0,
+        totalBytesBefore: 0,
+        totalBytesAfter: 0,
+      };
+    }
     const sq = this.appStore.getDiskUsageBytes();
     const walBytes = this.tickJournal.getStats().sizeBytes;
     const res = await this.marketStore.enforceDiskQuota(quotaBytes, sq.totalBytes + walBytes);
@@ -1242,6 +1312,16 @@ export class StorageEngine {
         bytesFreed: 0,
       };
     }
+    await this.ensureMarketStoreReady();
+    if (!this.started || (this.stopping && !this.maintenanceInFlight)) {
+      return {
+        prunedCandles: 0,
+        prunedFootprintClusters: 0,
+        prunedLargeOrders: 0,
+        prunedParquetFiles: 0,
+        bytesFreed: 0,
+      };
+    }
     const res = await this.marketStore.enforceRollingWindowRollover(options);
     this.cachedSizeSummary = null;
     return res;
@@ -1252,6 +1332,8 @@ export class StorageEngine {
     if (!this.isStarted()) return;
     this.maintenanceInFlight = (async () => {
       try {
+        await this.ensureMarketStoreReady();
+        if (!this.isStarted()) return;
         await this.flushWriteBuffer();
         // Floor cutoff to UTC midnight so each completed UTC day archives ONCE instead of 48 tiny fragments/day
         const tickCutoffMs = Math.floor((Date.now() - 3 * 86_400_000) / 86_400_000) * 86_400_000;
@@ -1279,6 +1361,7 @@ export class StorageEngine {
       quotaBytes > 0 ? Math.round((summary.totalBytes / quotaBytes) * 1000) / 10 : 0;
     const integrity = this.appStore.getIntegrityStatus();
     const journalStats = this.tickJournal.getStats();
+    await this.ensureMarketStoreReady();
     const symbols = this.isStarted() ? await this.marketStore.getSymbolStorageInventory(limit) : [];
     return {
       summary,
@@ -1304,7 +1387,8 @@ export class StorageEngine {
 
   public async purgeInstrumentCache(instrumentId: string): Promise<InstrumentPurgeResult> {
     const normInst = instrumentId.trim().toUpperCase();
-    // Wait for any in-flight flush or maintenance to settle first so spliced batches cannot re-insert purged rows
+    // Wait for initial WAL replay/migrations and any in-flight flush/maintenance so purged rows cannot resurrect
+    await this.ensureMarketStoreReady();
     if (this.maintenanceInFlight) {
       await this.maintenanceInFlight.catch(() => {});
     }
@@ -1356,6 +1440,8 @@ export class StorageEngine {
         ),
     );
     this.hotCache.removeCandleOpenTimes(normInst, cleanTf, openTimesMs);
+    if (!this.isStarted()) return 0;
+    await this.ensureMarketStoreReady();
     if (!this.isStarted()) return 0;
     if (this.flushInFlight) {
       await this.flushInFlight.catch(() => {});
@@ -1434,6 +1520,7 @@ export class StorageEngine {
 
   public async getTelemetry(): Promise<StorageTelemetry> {
     const sqlite = this.appStore.stats();
+    await this.ensureMarketStoreReady();
     const duckdb = await this.marketStore.stats();
     const hotCache = this.hotCache.stats();
     const integrity = this.appStore.getIntegrityStatus();

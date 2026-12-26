@@ -1,6 +1,8 @@
 appId: com.insiderview.desktop
 productName: Insiderview Desktop
 copyright: "Copyright © 2026 Insiderview Technologies"
+electronLanguages:
+  - en-US
 directories:
   output: release
   buildResources: build

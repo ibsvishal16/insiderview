@@ -346,14 +346,14 @@ describe('Full Insiderview Desktop App Running Natively on Web Browser (TradingV
       return new Response('[]', { status: 200 });
     });
     window.insiderview = createWebBridge();
-    const [scanners, alerts, wallScan, optChain] = await Promise.all([
-      backendClient.fetchScanners(),
-      backendClient.fetchAlerts(),
+    const [scriptsRes, aiCfg, wallScan, optChain] = await Promise.all([
+      backendClient.fetchPythonScripts(),
+      backendClient.fetchAiConfig(),
       backendClient.fetchOptionWallScan({ market: 'ALL' }),
       backendClient.fetchOptionChain({ underlying: 'BTC', provider: 'DERIBIT' }),
     ]);
-    expect(scanners).toEqual([]);
-    expect(alerts.alerts).toEqual([]);
+    expect(Array.isArray(scriptsRes.scripts)).toBe(true);
+    expect(aiCfg.defaultMode).toBe('normal');
     expect(wallScan.results).toEqual([]);
     expect(optChain.status).toBe('UNAVAILABLE');
     const localhostCalls = fetchSpy.mock.calls.filter((c) => String(c[0]).includes('127.0.0.1'));

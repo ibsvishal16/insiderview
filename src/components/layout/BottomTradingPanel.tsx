@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import React, { Suspense, useState, useMemo, useRef, useCallback, useEffect } from 'react';
 import {
   Wallet,
   RotateCcw,
@@ -19,10 +19,14 @@ import { BrokerConnectPanel } from './BrokerConnectPanel';
 import { TradingBrokerLoginModal } from './TradingBrokerLoginModal';
 import { PanelErrorBoundary } from './PanelErrorBoundary';
 import { TradingJournalPanel } from '../journal/TradingJournalPanel';
-import { BottomStrategyTesterPanel } from '../ai/BottomStrategyTesterPanel';
+import { lazyWithRetry } from '../../utils/lazyWithRetry';
+
+const BottomStrategyTesterPanel = lazyWithRetry(
+  () => import('../ai/BottomStrategyTesterPanel').then((m) => ({ default: m.BottomStrategyTesterPanel })),
+  { name: 'BottomStrategyTesterPanel' },
+);
 import { useAppStore, formatPnlAmount, formatPnlPercent } from '../../store/useAppStore';
 import { backendClient } from '../../services/backend-client';
-import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
 import {
   extractPaperOptionDisplay,
   formatPaperTradeDateTime,
@@ -435,37 +439,6 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
     const tpVal = enableTp && tpPrice ? parseFloat(tpPrice) : null;
     const replayNowMs =
       isReplayActive && candles.length > 0 ? candles[candles.length - 1]?.openTimeMs : undefined;
-
-    if (!isReplayActive && v2Bridge.isActive() && v2Bridge.client) {
-      void v2Bridge.client.tradingStore
-        .submitFromUi({
-          instrumentId: toV2CanonicalInstrumentId(
-            activeInst?.id || selectedInstrumentId || selectedSymbol,
-            activeInst?.dataProvider,
-          ),
-          side,
-          orderType: orderType === 'STOP_LIMIT' ? 'STOP' : orderType,
-          lotSize: qty,
-          contractSize: spec.contractMultiplier || undefined,
-          entryReferencePrice: targetPrice,
-          requestedPrice: orderType === 'MARKET' ? null : targetPrice,
-          stopLossPrice: Number.isFinite(slVal) ? slVal : null,
-          takeProfitPrice: Number.isFinite(tpVal) ? tpVal : null,
-          pipSize: spec.pipSize,
-        })
-        .catch(() => {});
-      showTimedOrderNotice(
-        'success',
-        `Placed ${side} ${orderType} ${qty} ${selectedSymbol} @ ${formatPrice(targetPrice)}`,
-        3500,
-      );
-      if (orderType === 'MARKET') {
-        setActiveTab('positions');
-      } else {
-        setActiveTab('orders');
-      }
-      return;
-    }
 
     const res = placePaperOrder({
       side,
@@ -1123,7 +1096,24 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
         </PanelErrorBoundary>
       ) : bottomTradingMode === 'strategy_tester' ? (
         <PanelErrorBoundary panelName="Strategy Tester" resetKey="strategy_tester">
-          <BottomStrategyTesterPanel />
+          <Suspense
+            fallback={(
+              <div
+                role="status"
+                style={{
+                  flex: 1,
+                  display: 'grid',
+                  placeItems: 'center',
+                  fontSize: 12,
+                  color: colors.textSecondary,
+                }}
+              >
+                Loading Strategy Tester…
+              </div>
+            )}
+          >
+            <BottomStrategyTesterPanel />
+          </Suspense>
         </PanelErrorBoundary>
       ) : (
       <>

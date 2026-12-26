@@ -326,8 +326,6 @@ export const useAppStore = create<AppState>((set, get) => {
   liveUpdatesCount: 0,
   latestLiveCandle: null,
   tickerSnapshots: {},
-  v2FeedStatus: null,
-  v2RightPanel: null,
   v2TimezoneSelection:
     initialUiSnapshot?.chartTimezone &&
     VALID_CHART_TIMEZONES.has(initialUiSnapshot.chartTimezone)

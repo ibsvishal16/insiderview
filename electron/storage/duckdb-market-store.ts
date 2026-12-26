@@ -9,6 +9,7 @@
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DuckDBConnection, DuckDBInstance } from '@duckdb/node-api';
 import { getTimeframeDurationMs, parseCanonicalTimeframe } from '../feeds/timeframe-utils';
@@ -458,7 +459,7 @@ export class DuckDbMarketStore {
 
   public async open(): Promise<void> {
     this.closed = false;
-    await this.ensureConnected();
+    await this.withLock(async () => {});
   }
 
   private isLikelyDuckDbCorruptionError(err: unknown): boolean {
@@ -566,9 +567,11 @@ export class DuckDbMarketStore {
     fs.mkdirSync(this.parquetRootDir, { recursive: true });
     this.pruneOldCorruptFilesAndTmpParquet();
 
+    const adaptiveMemLimit = os.totalmem() >= 8 * 1024 * 1024 * 1024 ? '384MB' : '256MB';
     const duckOpts: Record<string, string> = {
       threads: String(this.threads),
-      memory_limit: '512MB',
+      memory_limit: adaptiveMemLimit,
+      preserve_insertion_order: 'false',
     };
     if (this.dbPath !== ':memory:') {
       duckOpts.checkpoint_threshold = '16MB';
@@ -604,10 +607,11 @@ export class DuckDbMarketStore {
         throw openErr;
       }
     }
-    this.instance = inst;
-    const conn = await inst.connect();
+    let conn: DuckDBConnection | null = null;
+    try {
+      conn = await inst.connect();
 
-    await conn.run(`
+      await conn.run(`
       CREATE TABLE IF NOT EXISTS candles (
         instrument_id VARCHAR NOT NULL,
         symbol VARCHAR NOT NULL,
@@ -700,7 +704,23 @@ export class DuckDbMarketStore {
       ALTER TABLE order_book_snapshots ADD COLUMN IF NOT EXISTS window_min_bid_idx BIGINT;
       ALTER TABLE order_book_snapshots ADD COLUMN IF NOT EXISTS window_max_ask_idx BIGINT;
     `);
+    } catch (ddlErr) {
+      try {
+        conn?.closeSync();
+      } catch {
+        // ignore cleanup error
+      }
+      try {
+        inst.closeSync();
+      } catch {
+        // ignore cleanup error
+      }
+      this.instance = null;
+      this.conn = null;
+      throw ddlErr;
+    }
 
+    this.instance = inst;
     this.conn = conn;
     return conn;
   }
@@ -738,12 +758,16 @@ export class DuckDbMarketStore {
   }
 
   public async checkpoint(): Promise<boolean> {
-    if (!this.conn || this.dbPath === ':memory:') return true;
+    if (this.dbPath === ':memory:') return true;
+    if (!this.conn) return false;
     return this.withLock(async (conn) => {
       try {
         await conn.run('CHECKPOINT;');
         return true;
-      } catch {
+      } catch (err) {
+        console.warn(
+          `[DuckDbMarketStore] CHECKPOINT failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
         return false;
       } finally {
         this.cachedDiskUsage = null;
@@ -2008,7 +2032,7 @@ export class DuckDbMarketStore {
     return this.withLock(async (conn) => {
       const whereClause = `
         ((provider = 'EXNESS_API' OR instrument_id LIKE 'EXNESS:%')
-          AND source NOT IN ('dukascopy_ecn', 'exness_rest_gateway', 'exness_live_1s', 'binance_rest'))
+          AND source NOT IN ('dukascopy_ecn', 'exness_rest_gateway', 'exness_live_1s', 'binance_rest', 'cloudflare_48h_archive'))
         OR (provider = 'FYERS' AND source = 'fyers_public_rest')
       `;
       const countRow = (

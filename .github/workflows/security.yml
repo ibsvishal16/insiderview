@@ -38,8 +38,8 @@ jobs:
           npm ci
           npm --prefix cloudflare/worker ci
 
-      - name: Audit production npm dependencies (Root)
-        run: npm audit --omit=dev --audit-level=high
+      - name: Audit npm dependencies (Root — includes bundled frontend UI packages)
+        run: npm audit --audit-level=high
 
       - name: Audit npm dependencies (Cloudflare Worker)
         working-directory: cloudflare/worker

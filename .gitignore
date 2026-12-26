@@ -2,20 +2,13 @@
 node_modules/
 dist/
 dist-electron/
+dist-mobile/
 release/
 *.tsbuildinfo
 
-# Python / Backend
-backend/.venv/
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-backend/build/
-backend/dist/
-*.spec
+# Cloudflare Wrangler local state
+.wrangler/
+cloudflare/worker/.wrangler/
 
 # Local Runtime Data & Databases
 data/
@@ -38,6 +31,7 @@ build/team-seed/team-keys-seed.json
 *.p12
 *.key
 *.pem
+certs/
 
 # OS / IDE
 .DS_Store
@@ -46,29 +40,9 @@ Thumbs.db
 !.vscode/settings.json
 !.vscode/extensions.json
 
-# Local backup archives
+# Local archives & test outputs
 *.zip
-
-# Audit evidence bundles
-BENCH*_BUNDLE/
-BENCH*_AUDIT/
-BENCH*_EXPORT/
-
-# Local test artifacts
 dpapi-test-results.json
-backend/.pytest-tmp/
-
-# Local directory dumps
-project_structure.txt
-
-# Certificate material
-certs/
-
-# Standalone audit evidence manifest
-/BENCH_003I_H_SOURCE_EVIDENCE_MANIFEST.json
-
-# Experimental prototype directory
-tauri_terminal/
 
 # Android Play Store signing secrets & local builds
 android/keystore.properties
@@ -77,4 +51,3 @@ android/*.keystore
 *.jks
 *.keystore
 android/app/google-services.json
-dist-mobile/

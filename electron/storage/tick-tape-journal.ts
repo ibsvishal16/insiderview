@@ -385,11 +385,18 @@ export class TickTapeJournal {
 
   /**
    * Recover all valid ticks from pending journal segments (tolerates torn trailing lines).
+   * Pass `{ inflightOnly: true }` after `rotateForCheckpointAsync()` so concurrent live ticks
+   * writing to the new active `tick_tape_wal.ndjson` are never read or deleted during replay.
    */
-  public readAllPendingTicks(): { ticks: TimeSalesTick[]; files: string[] } {
+  public readAllPendingTicks(options?: { inflightOnly?: boolean }): { ticks: TimeSalesTick[]; files: string[] } {
     if (!this.enabled) return { ticks: [], files: [] };
-    this.flushNow();
-    const files = this.listPendingFiles();
+    if (!options?.inflightOnly) {
+      this.flushNow();
+    }
+    const allFiles = this.listPendingFiles();
+    const files = options?.inflightOnly
+      ? allFiles.filter((f) => f !== this.activeFilePath)
+      : allFiles;
     if (files.length === 0) return { ticks: [], files: [] };
 
     const seen = new Set<string>();
@@ -467,9 +474,11 @@ export class TickTapeJournal {
     return { ticks: recovered, files };
   }
 
-  public async readAllPendingTicksAsync(): Promise<{ ticks: TimeSalesTick[]; files: string[] }> {
-    await this.flushPendingAsync();
-    return this.readAllPendingTicks();
+  public async readAllPendingTicksAsync(options?: { inflightOnly?: boolean }): Promise<{ ticks: TimeSalesTick[]; files: string[] }> {
+    if (!options?.inflightOnly) {
+      await this.flushPendingAsync();
+    }
+    return this.readAllPendingTicks(options);
   }
 
   /**

@@ -14,6 +14,7 @@ export interface OfflineAiChartContext {
 export interface OfflineAiReply {
   ok: true;
   modeUsed: 'normal';
+  blockedBySecurity?: boolean;
   reply: string;
   suggestedCode: string | null;
   suggestedMode: 'indicator' | 'backtest';
@@ -717,6 +718,7 @@ export function answerOfflineInsiderviewQuestion(
     return {
       ok: true,
       modeUsed: 'normal',
+      blockedBySecurity: true,
       suggestedCode: null,
       suggestedMode: 'indicator',
       reply: securityCheck.refusalReply,
@@ -1046,7 +1048,7 @@ export function answerOfflineInsiderviewQuestion(
       `### Advanced AI Query — Gemini API Optional\n\n` +
       `Yeh query built-in **Free Software Guide** se bahar hai (open-ended AI reasoning, macro/news research, ya Chart Vision ke liye **API** mode chahiye).\n\n` +
       '• **Free Built-In (No Key Needed):** Live **Market Tape AI (`15/day`)**, `Backtest Loop`, 1-prompt Strategy Builder, `Mark key levels`, aur saare software guides.\n' +
-      '• **With Gemini API Key:** Chart Vision screenshot analysis, deep journal coaching, custom Python coding, aur koi bhi open-ended sawaal.',
+      '• **With Gemini API Key:** Chart Vision screenshot analysis, direct Voice Talk, custom Python coding, aur koi bhi open-ended market/orderflow sawaal.',
     followUps: [
       'What can you do?',
       'Backtest Loop kaise use karein?',

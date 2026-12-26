@@ -5,7 +5,7 @@ import type {
   RiskManagerState,
 } from '../utils/smartDomAtm';
 import type { PaperAccountId } from '../services/trading/DualPaperAccounts';
-import type { FeedStatusBadgeState, RightPanelViewModel, TimezoneDisplaySelection } from '@v2/index';
+import type { TimezoneDisplaySelection } from '../types/market';
 import type { ScannerConfig, ScannerRuntimeStatus, UnifiedAlertEvent } from '../types/scanner';
 import {
   type ActiveStrategyTesterSession,
@@ -585,8 +585,6 @@ export interface AppState {
   liveUpdatesCount: number;
   latestLiveCandle: CanonicalCandle | null;
   tickerSnapshots: Record<string, InstrumentTickerSnapshot>;
-  v2FeedStatus: FeedStatusBadgeState | null;
-  v2RightPanel: RightPanelViewModel | null;
   v2TimezoneSelection: TimezoneDisplaySelection;
   oneClickRequireConfirmation: boolean;
 
@@ -608,12 +606,8 @@ export interface AppState {
   setHotkeyModalOpen: (open: boolean) => void;
 
   // Actions
-  setV2FeedStatus: (status: FeedStatusBadgeState | null) => void;
-  setV2RightPanel: (viewModel: RightPanelViewModel | null) => void;
   setV2TimezoneSelection: (selection: TimezoneDisplaySelection) => void;
   setOneClickRequireConfirmation: (requireConfirmation: boolean) => void;
-  applyV2PaperOrder: (order: PaperOrder) => void;
-  applyV2PaperPosition: (position: PaperPosition) => void;
   setBackendStatus: (status: BackendStatus) => void;
   setConnectionState: (state: BackendConnectionState, errorMessage?: string | null) => void;
   setInstruments: (instruments: Instrument[]) => void;

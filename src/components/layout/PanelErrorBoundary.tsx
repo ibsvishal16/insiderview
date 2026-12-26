@@ -1,5 +1,6 @@
 import React from 'react';
 import { AlertTriangle, RotateCcw, X } from 'lucide-react';
+import { PanelRetryEpochContext } from '../../utils/lazyWithRetry';
 
 export interface PanelErrorBoundaryProps {
   panelName: string;
@@ -12,6 +13,7 @@ export interface PanelErrorBoundaryProps {
 interface PanelErrorBoundaryState {
   hasError: boolean;
   errorMessage: string;
+  retryCount: number;
 }
 
 function isDynamicChunkLoadError(message: string): boolean {
@@ -19,9 +21,61 @@ function isDynamicChunkLoadError(message: string): boolean {
   return (
     m.includes('failed to fetch dynamically imported module') ||
     m.includes('importing a module script failed') ||
+    m.includes('error loading dynamically imported module') ||
     m.includes('loading chunk') ||
-    m.includes('chunkloaderror')
+    m.includes('chunkloaderror') ||
+    m.includes('outdated optimize dep') ||
+    m.includes('failed to load module script')
   );
+}
+
+function isWebBrowserRuntime(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.location?.protocol === 'file:') return false;
+  if (typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent || '')) {
+    return false;
+  }
+  const bridge = (window as unknown as { insiderview?: { __isWebRuntime?: boolean } }).insiderview;
+  if (bridge && !bridge.__isWebRuntime) {
+    // Native Electron Desktop runtime: NEVER auto-reload the whole window on a single panel error
+    return false;
+  }
+  return true;
+}
+
+function clearCachesAndReloadSafely(): void {
+  if (typeof window === 'undefined') return;
+  // Never wipe PWA CacheStorage while offline — reloading offline would strand the user on a blank page
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  let reloaded = false;
+  const triggerReload = () => {
+    if (reloaded) return;
+    reloaded = true;
+    try {
+      window.location.reload();
+    } catch {
+      // Ignore reload restrictions in test/sandboxed environments
+    }
+  };
+
+  try {
+    const cacheStorage = typeof caches !== 'undefined' ? caches : null;
+    if (cacheStorage && typeof cacheStorage.keys === 'function') {
+      const safetyTimer = window.setTimeout(triggerReload, 1500);
+      Promise.resolve()
+        .then(() => cacheStorage.keys())
+        .then((keys) => Promise.all(keys.map((k) => cacheStorage.delete(k))))
+        .catch(() => undefined)
+        .finally(() => {
+          window.clearTimeout(safetyTimer);
+          triggerReload();
+        });
+      return;
+    }
+  } catch {
+    // CacheStorage throws SecurityError on opaque/file:// origins — fall through to reload
+  }
+  triggerReload();
 }
 
 /**
@@ -29,16 +83,26 @@ function isDynamicChunkLoadError(message: string): boolean {
  * Prevents a render exception in any individual panel, workspace tab, or modal
  * from taking down the entire trading terminal into the full-screen Recovery Mode.
  */
+let nextRetryEpochSeed = 1;
+
+function allocateRetryEpoch(): number {
+  nextRetryEpochSeed += 1;
+  return nextRetryEpochSeed;
+}
+
 export class PanelErrorBoundary extends React.Component<
   PanelErrorBoundaryProps,
   PanelErrorBoundaryState
 > {
+  private epochId: number;
+
   constructor(props: PanelErrorBoundaryProps) {
     super(props);
-    this.state = { hasError: false, errorMessage: '' };
+    this.epochId = allocateRetryEpoch();
+    this.state = { hasError: false, errorMessage: '', retryCount: 0 };
   }
 
-  static getDerivedStateFromError(error: Error): PanelErrorBoundaryState {
+  static getDerivedStateFromError(error: Error): Partial<PanelErrorBoundaryState> {
     return {
       hasError: true,
       errorMessage: error?.message || String(error) || 'Unexpected rendering error',
@@ -48,20 +112,16 @@ export class PanelErrorBoundary extends React.Component<
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo): void {
     console.error(`[PanelErrorBoundary:${this.props.panelName}] Isolated panel error:`, error, errorInfo);
     const msg = error?.message || String(error) || '';
-    if (isDynamicChunkLoadError(msg) && typeof window !== 'undefined') {
+    // On Web/PWA deployments only, auto-refresh once when an old tab references a pruned Vite chunk.
+    // On Electron Desktop, keep the failure strictly isolated inside this panel so the main chart
+    // never flashes or reloads into a blank screen.
+    if (isDynamicChunkLoadError(msg) && isWebBrowserRuntime()) {
       try {
         const key = 'insiderview:chunk-reload-ts';
         const last = Number(window.sessionStorage.getItem(key) || '0');
         if (!last || Date.now() - last > 15_000) {
           window.sessionStorage.setItem(key, String(Date.now()));
-          const cacheStorage = typeof caches !== 'undefined' ? caches : null;
-          if (cacheStorage) {
-            cacheStorage.keys().then((keys) => Promise.all(keys.map((k) => cacheStorage.delete(k)))).finally(() => {
-              window.location.reload();
-            });
-            return;
-          }
-          window.location.reload();
+          clearCachesAndReloadSafely();
         }
       } catch {
         // ignore storage restrictions
@@ -75,26 +135,49 @@ export class PanelErrorBoundary extends React.Component<
       this.props.resetKey !== undefined &&
       this.props.resetKey !== prevProps.resetKey
     ) {
-      this.setState({ hasError: false, errorMessage: '' });
+      this.epochId = allocateRetryEpoch();
+      this.setState((prev) => ({
+        hasError: false,
+        errorMessage: '',
+        retryCount: prev.retryCount + 1,
+      }));
     }
   }
 
   private handleRetry = (): void => {
-    if (isDynamicChunkLoadError(this.state.errorMessage) && typeof window !== 'undefined') {
-      window.location.reload();
+    // Re-mount the isolated panel first (works seamlessly with lazyWithRetry without wiping the workspace).
+    // Only fall back to a full page reload on Web/PWA if in-place retry already failed for a chunk error.
+    if (
+      isDynamicChunkLoadError(this.state.errorMessage) &&
+      isWebBrowserRuntime() &&
+      this.state.retryCount >= 1
+    ) {
+      clearCachesAndReloadSafely();
       return;
     }
-    this.setState({ hasError: false, errorMessage: '' });
+    this.epochId = allocateRetryEpoch();
+    this.setState((prev) => ({
+      hasError: false,
+      errorMessage: '',
+      retryCount: prev.retryCount + 1,
+    }));
   };
 
   private handleDismiss = (): void => {
-    this.setState({ hasError: false, errorMessage: '' });
+    this.epochId = allocateRetryEpoch();
+    this.setState((prev) => ({ hasError: false, errorMessage: '', retryCount: prev.retryCount + 1 }));
     this.props.onDismiss?.();
   };
 
   render(): React.ReactNode {
     if (!this.state.hasError) {
-      return this.props.children;
+      return (
+        <PanelRetryEpochContext.Provider value={this.epochId}>
+          <React.Fragment key={this.epochId}>
+            {this.props.children}
+          </React.Fragment>
+        </PanelRetryEpochContext.Provider>
+      );
     }
 
     const { panelName, variant = 'panel', onDismiss } = this.props;

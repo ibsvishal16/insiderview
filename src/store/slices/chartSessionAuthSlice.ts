@@ -5,10 +5,9 @@ import {
   sharedCloudSyncClient,
 } from '../../services/cloudSyncClient';
 import { resolveExchangeIanaTimezone, toChartTimezoneId, toV2TimezoneSelection } from '../../utils/timezones';
-import { v2Bridge } from '../../services/v2-bridge';
 import { isCandleMatchingChart, resolveActiveInstrument } from '../../utils/live-price';
 import { isOptionSymbolLike } from '../../services/trading/OptionPricingEngine';
-import type { TimezoneDisplaySelection } from '@v2/index';
+import type { TimezoneDisplaySelection } from '../../types/market';
 import {
   type CanonicalCandle,
   type ChartSettings,
@@ -109,8 +108,6 @@ import {
 
 export type ChartSessionAuthSlice = Pick<
   AppState,
-  | 'setV2FeedStatus'
-  | 'setV2RightPanel'
   | 'setV2TimezoneSelection'
   | 'setOneClickRequireConfirmation'
   | 'setBackendStatus'
@@ -294,8 +291,6 @@ function markToMarketReplayPositions(
 }
 
 export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): ChartSessionAuthSlice => ({
-  setV2FeedStatus: (v2FeedStatus) => set({ v2FeedStatus }),
-  setV2RightPanel: (v2RightPanel) => set({ v2RightPanel }),
   setV2TimezoneSelection: (v2TimezoneSelection) =>
     set((prev) => {
       const mappedTz = toChartTimezoneId(v2TimezoneSelection);
@@ -1378,9 +1373,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         );
         const exchangeIana = resolveExchangeIanaTimezone(activeInst);
         const nextV2Tz = toV2TimezoneSelection(nextSettings.timezone, new Date(), exchangeIana);
-        v2Bridge.client?.workspaceStore.setActiveTimezone(
-          nextSettings.timezone === 'UTC' ? 'UTC' : nextV2Tz.label || nextSettings.timezone,
-        );
         return {
           chartSettings: nextSettings,
           v2TimezoneSelection: nextV2Tz,
@@ -1410,11 +1402,6 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         DEFAULT_CHART_SETTINGS.timezone,
         new Date(),
         resolveExchangeIanaTimezone(activeInst),
-      );
-      v2Bridge.client?.workspaceStore.setActiveTimezone(
-        DEFAULT_CHART_SETTINGS.timezone === 'UTC'
-          ? 'UTC'
-          : nextV2Tz.label || DEFAULT_CHART_SETTINGS.timezone,
       );
       return {
         chartSettings: { ...DEFAULT_CHART_SETTINGS },

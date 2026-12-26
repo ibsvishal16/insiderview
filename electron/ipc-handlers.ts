@@ -296,10 +296,6 @@ export function registerIpcHandlers(
     return await supervisor.getDiagnostics();
   });
 
-  handleSecure('system:get-v2-endpoints', async () => {
-    return supervisor.getV2Endpoints();
-  });
-
   handleSecure(
     'market:archive-cloud-hot-buffer',
     async (
@@ -1498,6 +1494,10 @@ export function registerIpcHandlers(
     return await supervisor.getAiConfig();
   });
 
+  handleSecure('ai:list-models', async (_event, payload?: Record<string, unknown>) => {
+    return await supervisor.listAiModels(payload && typeof payload === 'object' ? payload : undefined);
+  });
+
   handleSecure('ai:save-config', async (_event, payload: Record<string, unknown>) => {
     return await supervisor.saveAiConfig(payload && typeof payload === 'object' ? payload : {});
   });
@@ -1938,7 +1938,7 @@ export function registerIpcHandlers(
     query.set('popout', '1');
 
     const queryString = query.toString();
-    const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
+    const isDev = !app.isPackaged && process.env.INSIDERVIEW_DEV === '1';
 
     // Preserve negative coordinates for monitors positioned left/above the primary display
     const posX = typeof params?.x === 'number' && Number.isFinite(params.x) ? Math.round(params.x - 160) : undefined;

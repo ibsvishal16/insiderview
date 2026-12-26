@@ -1391,7 +1391,7 @@ export const RightMarketDock: React.FC = () => {
     const pollTimer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void pollVisibleLive();
-    }, isWebRuntime ? 6_000 : 3_500);
+    }, 6_000);
 
     return () => {
       isCancelled = true;

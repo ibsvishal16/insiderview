@@ -2,7 +2,6 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Eye, EyeOff, Lock, ShieldCheck, Sliders } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
 import { getExchangeSpecification } from '../../services/trading/ExchangeSpecEngine';
 import {
   findBestTickerSnapshot,
@@ -135,29 +134,7 @@ const ChartBuySellWidgetComponent: React.FC = () => {
 
   const currentQty = Math.max(spec.minStep, parseFloat(qtyInput) || paperDefaultQty || spec.defaultQty);
 
-  const submitV2OrLegacy = (side: 'BUY' | 'SELL', entryRef: number) => {
-    if (!isReplayActive && v2Bridge.isActive() && v2Bridge.client) {
-      const store = useAppStore.getState();
-      v2Bridge.client.tradingStore.setRequireConfirmation(store.oneClickRequireConfirmation);
-      void v2Bridge.client.tradingStore
-        .submitFromUi({
-          instrumentId: toV2CanonicalInstrumentId(
-            resolvedInstrumentId || selectedInstrumentId || selectedSymbol,
-            inst?.dataProvider,
-          ),
-          side,
-          orderType: 'MARKET',
-          lotSize: currentQty,
-          contractSize: spec.contractMultiplier || undefined,
-          entryReferencePrice: entryRef,
-          pipSize: spec.pipSize,
-          pricePrecision: spec.pipSize < 0.01 ? 4 : 2,
-        })
-        .catch(() => {
-          // Rejection / confirmation state tracked in tradingStore
-        });
-      return;
-    }
+  const submitChartOrder = (side: 'BUY' | 'SELL', entryRef: number) => {
     const res = placeChartRoutedOrder({
       side,
       type: 'MARKET',
@@ -177,11 +154,11 @@ const ChartBuySellWidgetComponent: React.FC = () => {
   };
 
   const handleBuy = () => {
-    submitV2OrLegacy('BUY', askPrice);
+    submitChartOrder('BUY', askPrice);
   };
 
   const handleSell = () => {
-    submitV2OrLegacy('SELL', bidPrice);
+    submitChartOrder('SELL', bidPrice);
   };
 
   const handleSetQty = (amount: number) => {

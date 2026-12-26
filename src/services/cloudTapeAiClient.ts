@@ -49,10 +49,20 @@ export interface CloudStrategyCoderResponse {
   error?: string;
 }
 
+export interface CloudVoiceTranscribeResponse {
+  ok: boolean;
+  text?: string;
+  blockedBySecurity?: boolean;
+  rateLimited?: boolean;
+  aiUnavailable?: boolean;
+  error?: string;
+}
+
 const QUOTA_TIMEOUT_MS = 5_000;
 const TAPE_AI_FAST_TIMEOUT_MS = 16_000;
 const TAPE_AI_DEEP_TIMEOUT_MS = 24_000;
 const STRATEGY_AI_TIMEOUT_MS = 22_000;
+const VOICE_TRANSCRIBE_TIMEOUT_MS = 22_000;
 
 function getWorkerBaseUrl(): string {
   const st = sharedCloudSyncClient.getState();
@@ -317,6 +327,70 @@ export async function requestCloudStrategyCoder(params: {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Unable to reach Strategy Coder AI',
+    };
+  }
+}
+
+export async function requestCloudVoiceTranscribe(params: {
+  audioBase64: string;
+  audioMimeType?: string;
+  signal?: AbortSignal;
+}): Promise<CloudVoiceTranscribeResponse> {
+  if (params.signal?.aborted) {
+    return { ok: false, error: 'Request cancelled.' };
+  }
+  const base = getWorkerBaseUrl();
+  let headers = await buildAuthHeaders(true);
+  if (params.signal?.aborted) {
+    return { ok: false, error: 'Request cancelled.' };
+  }
+
+  const payloadBody = JSON.stringify({
+    audioBase64: params.audioBase64,
+    audioMimeType: params.audioMimeType || 'audio/webm',
+  });
+
+  const attempt = async (hdrs: Record<string, string>) => {
+    const { signal, cleanup } = createTimedSignal(VOICE_TRANSCRIBE_TIMEOUT_MS, params.signal);
+    try {
+      return await fetch(`${base}/api/ai/transcribe`, {
+        method: 'POST',
+        headers: hdrs,
+        body: payloadBody,
+        signal,
+      });
+    } finally {
+      cleanup();
+    }
+  };
+
+  try {
+    let res = await attempt(headers);
+    if (res.status === 401 && sharedCloudSyncClient.getState().refreshToken && !params.signal?.aborted) {
+      headers = await buildAuthHeaders(true, true);
+      if (!params.signal?.aborted) {
+        res = await attempt(headers);
+      }
+    }
+    const json = (await res.json().catch(() => null)) as CloudVoiceTranscribeResponse | null;
+    if (!json) {
+      return {
+        ok: false,
+        rateLimited: res.status === 429,
+        aiUnavailable: res.status === 503,
+        error:
+          res.status === 429
+            ? 'Too many voice requests. Please wait a few seconds.'
+            : `Voice AI returned HTTP ${res.status}`,
+      };
+    }
+    if (res.status === 429) return { ...json, ok: false, rateLimited: true };
+    if (res.status === 503) return { ...json, ok: false, aiUnavailable: true };
+    return json;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to reach Voice Transcription AI',
     };
   }
 }

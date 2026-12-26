@@ -7,7 +7,6 @@ import {
 } from '../../../chart-engine';
 import { backendClient } from '../../../services/backend-client';
 import { CoalescedCandleFlusher, CoalescedQuoteFlusher, liveMarketBus } from '../../../services/live-market-bus';
-import { v2Bridge } from '../../../services/v2-bridge';
 import { historicalDataManager } from '../../../services/historical-data-manager';
 import { mergeCandlePreservingRange } from '../../../utils/candle-merge';
 import { getOptionStrikeMeta, isOptionSymbolLike, parseOptionContract } from '../../../services/trading/OptionPricingEngine';
@@ -98,34 +97,9 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
 
   // 2b. Listen to real-time WebSocket stream events via contextBridge without React re-render storms
   useEffect(() => {
-    // Also subscribe to platform_v2 60fps RafChartRenderBuffer sink when active
-    const targetInst = effectiveInstrumentId || selectedSymbol;
-    const provider = activeInstrument?.dataProvider;
-    const detachV2Sink = v2Bridge.addCandleSink((rendered) => {
-      if (useAppStore.getState().isReplayActive) return;
-      for (const candle of rendered) {
-        if (isSameTimeframe(candle.timeframe, activeTimeframe)) {
-          controllerRef.current?.updateCandle(candle);
-          chartPricePublisherRef.current();
-          if (isOrderflowBarFootprintActiveRef.current) {
-            const nowSync = Date.now();
-            if (nowSync - lastDerivedFpSyncMsRef.current >= 120) {
-              lastDerivedFpSyncMsRef.current = nowSync;
-              syncDerivedBarFootprintsRef.current();
-            }
-          }
-        }
-      }
-    });
-    if (v2Bridge.isActive() && targetInst) {
-      void v2Bridge.switchChart(targetInst, activeTimeframe, provider).catch(() => {});
-    }
-
     const streamApi = window.insiderview?.stream;
     if (!streamApi?.onEvent) {
-      return () => {
-        detachV2Sink();
-      };
+      return;
     }
     const targetKey = (effectiveInstrumentId || selectedSymbol).trim().toUpperCase();
     const expectedProduct = activeInstrument?.productType;
@@ -717,7 +691,6 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
         clearTimeout(footprintSummaryTimerRef.current);
         footprintSummaryTimerRef.current = null;
       }
-      detachV2Sink();
       unsubscribe();
     };
   }, [

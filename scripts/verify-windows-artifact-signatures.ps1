@@ -10,14 +10,13 @@ if (-not $releaseRoot.StartsWith(($projectRoot.TrimEnd('\') + '\'), [System.Stri
 }
 
 $package = Get-Content -LiteralPath (Join-Path $projectRoot 'package.json') -Raw | ConvertFrom-Json
-$installerMatches = @(Get-ChildItem -LiteralPath $releaseRoot -File -Filter "*Setup-$($package.version).exe")
+$installerMatches = @(Get-ChildItem -LiteralPath $releaseRoot -File -Filter "*Setup*$($package.version).exe")
 if ($installerMatches.Count -ne 1) {
     throw "Expected exactly one version $($package.version) setup executable in the release directory; found $($installerMatches.Count)."
 }
 $requiredExecutables = @(
     $installerMatches[0].FullName,
-    (Join-Path $releaseRoot 'win-unpacked/Insiderview Desktop.exe'),
-    (Join-Path $releaseRoot 'win-unpacked/resources/backend/insiderview-backend.exe')
+    (Join-Path $releaseRoot 'win-unpacked/Insiderview Desktop.exe')
 )
 
 foreach ($executablePath in $requiredExecutables) {

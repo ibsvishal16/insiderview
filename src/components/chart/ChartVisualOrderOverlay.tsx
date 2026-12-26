@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, MoveVertical, ShieldAlert, Target, X } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
-import { toV2CanonicalInstrumentId, v2Bridge } from '../../services/v2-bridge';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import { getBrokerSpecification, calculatePnL } from '../../services/trading/ExchangeSpecEngine';
 import type { DraftVisualOrder } from '../../types/market';
@@ -330,27 +329,6 @@ export const ChartVisualOrderOverlay: React.FC<ChartVisualOrderOverlayProps> = (
   };
 
   const handleExecute = () => {
-    if (v2Bridge.isActive() && v2Bridge.client) {
-      void v2Bridge.client.tradingStore
-        .submitFromUi({
-          instrumentId: toV2CanonicalInstrumentId(
-            inst?.id || selectedInstrumentId || selectedSymbol,
-            inst?.dataProvider,
-          ),
-          side,
-          orderType: 'LIMIT',
-          lotSize: qty,
-          contractSize: spec.contractMultiplier || undefined,
-          entryReferencePrice: entryPrice,
-          requestedPrice: entryPrice,
-          stopLossPrice: stopLoss,
-          takeProfitPrice: takeProfit,
-          pipSize: spec.pipSize,
-        })
-        .catch(() => {});
-      toggleVisualOrder();
-      return;
-    }
     placeChartRoutedOrder({
       side,
       type: 'LIMIT',

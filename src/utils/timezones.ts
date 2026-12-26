@@ -1,5 +1,5 @@
 import type { ChartTimezoneId } from '../types/market';
-import type { TimezoneDisplaySelection } from '@v2/index';
+import type { TimezoneDisplaySelection } from '../types/market';
 
 export type TimezoneRegion = 'Special' | 'Americas' | 'Europe & Middle East' | 'Asia-Pacific';
 

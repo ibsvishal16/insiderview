@@ -2978,10 +2978,6 @@ export interface InsiderviewBridge {
     }>;
     clearFootprintClusters?: (instrumentId?: string) => Promise<{ deletedRows: number }>;
     forceReconnectFeeds?: () => Promise<{ polledCount: number }>;
-    getV2Endpoints?: () => Promise<{
-      enabled: boolean;
-      apiBaseUrl: string | null;
-    }>;
     onStatusChanged: (callback: (status: BackendStatus) => void) => () => void;
   };
   instruments: {
@@ -3305,6 +3301,12 @@ export interface InsiderviewBridge {
   };
   ai?: {
     getConfig?: () => Promise<AiConfigStatus>;
+    listModels?: (payload?: { apiKey?: string }) => Promise<{
+      ok: boolean;
+      synced: boolean;
+      models: string[];
+      error?: string;
+    }>;
     saveConfig?: (payload: {
       apiKey?: string;
       clearApiKey?: boolean;
@@ -3318,6 +3320,8 @@ export interface InsiderviewBridge {
       model?: string;
       imageBase64?: string;
       imageMimeType?: string;
+      audioBase64?: string;
+      audioMimeType?: string;
       history?: Array<{ role: 'user' | 'assistant'; text: string }>;
       chartContext?: {
         symbol?: string;
@@ -3325,6 +3329,7 @@ export interface InsiderviewBridge {
         chartType?: string;
         candleCount?: number;
         activeIndicators?: string[];
+        marketTapeText?: string;
         liveSnapshotText?: string;
         positionsSummary?: string;
         journalSummary?: string;
@@ -3825,6 +3830,11 @@ export interface PythonScriptListResponse {
   scripts: PythonScriptDefinition[];
 }
 
+export type TimezoneDisplaySelection =
+  | { mode: 'UTC'; label?: string }
+  | { mode: 'OFFSET'; offsetMinutes: number; label?: string }
+  | { mode: 'IANA'; timeZone: string; label?: string };
+
 export interface AiConfigStatus {
   hasApiKey: boolean;
   maskedKey: string;
@@ -3840,6 +3850,7 @@ export interface AiChatResponse {
   suggestedCode: string | null;
   suggestedMode: 'indicator' | 'backtest';
   followUps?: string[];
+  blockedBySecurity?: boolean;
   /** True when the user asked for an advanced/paid LLM capability in Free Mode without a Gemini API key */
   requiresApiKey?: boolean;
   error?: string;

@@ -28,7 +28,8 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isFadingOut, setIsFadingOut] = useState(false);
 
-  const hasStartedRef = useRef(false);
+  const runIdRef = useRef(0);
+  const fadeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isMountedRef = useRef(true);
 
   const setBackendStatus = useAppStore((s) => s.setBackendStatus);
@@ -38,19 +39,25 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
     (s) => s.clearAuthSessionAndResetWorkspace,
   );
 
-  const safeUpdate = (pct: number, msg: string) => {
-    if (!isMountedRef.current) return;
-    setProgress(Math.min(100, Math.max(0, pct)));
-    setStatusMessage(msg);
-  };
-
   const isTestEnv =
     typeof process !== 'undefined' &&
     (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true');
 
   const executeStartupSequence = async () => {
+    const runId = ++runIdRef.current;
+    const isActiveRun = () => isMountedRef.current && runIdRef.current === runId;
+    const safeUpdate = (pct: number, msg: string) => {
+      if (!isActiveRun()) return;
+      setProgress(Math.min(100, Math.max(0, pct)));
+      setStatusMessage(msg);
+    };
+
+    if (fadeTimerRef.current !== null) {
+      clearTimeout(fadeTimerRef.current);
+      fadeTimerRef.current = null;
+    }
+    setIsFadingOut(false);
     setErrorMessage(null);
-    hasStartedRef.current = true;
 
     try {
       // -------------------------------------------------------------
@@ -63,10 +70,12 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
         // Pure browser or decoupled environment: proceed with defaults
         safeUpdate(50, 'Configuring browser workspace...');
         if (!isTestEnv) await new Promise((r) => setTimeout(r, 60));
+        if (!isActiveRun()) return;
         safeUpdate(100, 'Terminal ready');
         setIsFadingOut(true);
-        setTimeout(() => {
-          if (isMountedRef.current) {
+        fadeTimerRef.current = setTimeout(() => {
+          fadeTimerRef.current = null;
+          if (isActiveRun()) {
             onComplete();
           }
         }, isTestEnv ? 10 : 250);
@@ -85,7 +94,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       let resolveWake: (() => void) | null = null;
 
       const unsubStatus = bridge.system.onStatusChanged?.((pushed) => {
-        if (!isMountedRef.current || !pushed) return;
+        if (!isActiveRun() || !pushed) return;
         setBackendStatus(pushed as never);
         if (pushed.state === 'CONNECTED') {
           backendReady = true;
@@ -104,7 +113,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
           } catch {
             // Ignore transient IPC error while backend process is spawning
           }
-          if (!isMountedRef.current) return;
+          if (!isActiveRun()) return;
 
           if (status) {
             setBackendStatus(status as never);
@@ -124,6 +133,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
               r();
             }, isTestEnv ? 10 : 60);
           });
+          if (!isActiveRun()) return;
         }
       } finally {
         unsubStatus?.();
@@ -143,7 +153,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       // Stage 3: Secure Session Retrieval & Verification (25–40%)
       // -------------------------------------------------------------
       const session = await backendClient.getAuthSession();
-      if (!isMountedRef.current) return;
+      if (!isActiveRun()) return;
 
       if (!session.authenticated || !session.user) {
         // First-time launch or returning after explicit logout
@@ -217,25 +227,19 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       safeUpdate(75, 'Restoring watchlists & catalog...');
 
       // -------------------------------------------------------------
-      // Stage 6 & 7 (Parallel): Watchlists/Scanners + Instrument Catalog (75–100%)
+      // Stage 6 & 7: Instrument Catalog Hydration (75–100%)
       // -------------------------------------------------------------
-      const [, catalogOutcome] = await Promise.allSettled([
-        bridge.__isWebRuntime ? Promise.resolve([]) : backendClient.fetchScanners(),
-        bridge.instruments.list(),
-      ]);
-      if (
-        isMountedRef.current &&
-        catalogOutcome.status === 'fulfilled' &&
-        catalogOutcome.value?.instruments
-      ) {
-        setInstruments(catalogOutcome.value.instruments);
+      const catalogOutcome = await bridge.instruments.list().catch(() => null);
+      if (isActiveRun() && catalogOutcome?.instruments) {
+        setInstruments(catalogOutcome.instruments);
       }
 
+      if (!isActiveRun()) return;
       safeUpdate(100, 'Terminal ready');
 
       // On Web runtime, exit splash immediately to maximize Core Web Vitals (LCP / TTID)
       if (bridge.__isWebRuntime) {
-        if (isMountedRef.current) {
+        if (isActiveRun()) {
           onComplete();
         }
         return;
@@ -243,16 +247,17 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
 
       // Snappy fade-out once Desktop workspace is ready
       if (!isTestEnv) await new Promise((r) => setTimeout(r, 50));
-      if (!isMountedRef.current) return;
+      if (!isActiveRun()) return;
 
       setIsFadingOut(true);
-      setTimeout(() => {
-        if (isMountedRef.current) {
+      fadeTimerRef.current = setTimeout(() => {
+        fadeTimerRef.current = null;
+        if (isActiveRun()) {
           onComplete();
         }
       }, isTestEnv ? 10 : 130);
     } catch (err) {
-      if (!isMountedRef.current) return;
+      if (!isActiveRun()) return;
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMessage(msg);
       if (onError) {
@@ -263,16 +268,20 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
 
   useEffect(() => {
     isMountedRef.current = true;
-    if (autoAdvance && !hasStartedRef.current) {
+    if (autoAdvance) {
       void executeStartupSequence();
     }
     return () => {
       isMountedRef.current = false;
+      runIdRef.current += 1;
+      if (fadeTimerRef.current !== null) {
+        clearTimeout(fadeTimerRef.current);
+        fadeTimerRef.current = null;
+      }
     };
   }, [autoAdvance]);
 
   const handleRetry = () => {
-    hasStartedRef.current = false;
     setProgress(0);
     setStatusMessage('Restarting initialization...');
     void executeStartupSequence();

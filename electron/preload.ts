@@ -138,10 +138,6 @@ const insiderviewBridge = Object.freeze({
       ipcRenderer.invoke('storage:clear-footprint-clusters', instrumentId),
     forceReconnectFeeds: (): Promise<Record<string, unknown>> =>
       ipcRenderer.invoke('feeds:force-reconnect'),
-    getV2Endpoints: (): Promise<{
-      enabled: boolean;
-      apiBaseUrl: string | null;
-    }> => ipcRenderer.invoke('system:get-v2-endpoints'),
     getAboutInfo: (): Promise<{
       appName: string;
       version: string;
@@ -435,6 +431,7 @@ const insiderviewBridge = Object.freeze({
   }),
   ai: Object.freeze({
     getConfig: () => ipcRenderer.invoke('ai:get-config'),
+    listModels: (payload?: { apiKey?: string }) => ipcRenderer.invoke('ai:list-models', payload),
     saveConfig: (payload: Record<string, unknown>) => ipcRenderer.invoke('ai:save-config', payload),
     chat: (payload: Record<string, unknown>) => ipcRenderer.invoke('ai:chat', payload),
   }),

@@ -73,8 +73,6 @@ import {
 export type PaperTradingSlice = Pick<
   AppState,
   | 'dismissPaperOrderNotice'
-  | 'applyV2PaperOrder'
-  | 'applyV2PaperPosition'
   | 'placePaperOrder'
   | 'closePaperPosition'
   | 'cancelPaperOrder'
@@ -92,41 +90,6 @@ export type PaperTradingSlice = Pick<
 
 export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
   dismissPaperOrderNotice: () => set({ paperOrderNotice: null }),
-
-  applyV2PaperOrder: (order) =>
-    set((prev) => {
-      const idx = prev.paperOrders.findIndex((o) => o.id === order.id);
-      const nextOrders =
-        idx >= 0
-          ? prev.paperOrders.map((o, i) => (i === idx ? order : o))
-          : [order, ...prev.paperOrders];
-      persistPaperTrading(
-        prev.paperAccount,
-        prev.paperPositions,
-        nextOrders,
-        prev.paperTradeHistory,
-        prev.activePaperAccountId,
-        prev.paperAccountsById,
-      );
-      return { paperOrders: nextOrders };
-    }),
-  applyV2PaperPosition: (position) =>
-    set((prev) => {
-      const idx = prev.paperPositions.findIndex((p) => p.id === position.id);
-      const nextPositions =
-        idx >= 0
-          ? prev.paperPositions.map((p, i) => (i === idx ? position : p))
-          : [position, ...prev.paperPositions];
-      persistPaperTrading(
-        prev.paperAccount,
-        nextPositions,
-        prev.paperOrders,
-        prev.paperTradeHistory,
-        prev.activePaperAccountId,
-        prev.paperAccountsById,
-      );
-      return { paperPositions: nextPositions };
-    }),
 
   placePaperOrder: (order) => {
     let outcome: PaperOrderActionResult = { ok: true };

@@ -216,8 +216,34 @@ export function applySecurityPolicy(mainWindow: BrowserWindow, isDev: boolean): 
       callback({ responseHeaders: nextHeaders });
     });
 
-    // Deny all browser permission requests (camera, microphone, geolocation, notifications, etc.)
-    targetSession.setPermissionRequestHandler((_webContents, permission, callback) => {
+    // Deny all browser permission requests EXCEPT audio-only microphone on our trusted app origin
+    // (enables Insiderview AI Voice Talk while strictly blocking camera, geolocation, notifications, etc.)
+    targetSession.setPermissionCheckHandler?.((webContents, permission, requestingOrigin, details) => {
+      const originUrl =
+        (typeof webContents?.getURL === 'function' ? webContents.getURL() : '') || requestingOrigin || '';
+      if (!isAllowedApplicationNavigation(originUrl, isDev)) {
+        return false;
+      }
+      if (permission === 'media') {
+        const mediaType = (details as { mediaType?: string } | undefined)?.mediaType;
+        return !mediaType || mediaType === 'audio';
+      }
+      return false;
+    });
+
+    targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+      const originUrl = typeof webContents?.getURL === 'function' ? webContents.getURL() : '';
+      const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes;
+      const isAudioOnlyMic =
+        permission === 'media' &&
+        isAllowedApplicationNavigation(originUrl, isDev) &&
+        Array.isArray(mediaTypes) &&
+        mediaTypes.length > 0 &&
+        mediaTypes.every((t) => t === 'audio');
+      if (isAudioOnlyMic) {
+        callback(true);
+        return;
+      }
       logDesktopEvent('security_permission_blocked', `Blocked permission request: ${permission}`, 'WARN', {
         permission,
       });

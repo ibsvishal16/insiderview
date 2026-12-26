@@ -24,7 +24,6 @@ import { getGpuRendererTelemetry } from '../../tv-engine';
 import { orderflowWorkerClient } from '../../workers/orderflowWorkerClient';
 import { BottomTradingLeftTabs } from './BottomTradingDockControls';
 import { backendClient } from '../../services/backend-client';
-import { isPlatformV2Enabled } from '../../services/v2-bridge';
 import { resolveStatusBarFeedLabel } from '../../utils/liveDataSource';
 import {
   buildSanitizedDiagnosticReport,
@@ -355,8 +354,6 @@ export const StatusBar: React.FC = () => {
     [instruments.length, backendStatus?.database?.instrumentCount],
   );
   const streamState = useAppStore((s) => s.streamState);
-  const streamChannel = useAppStore((s) => s.streamChannel);
-  const v2FeedStatus = useAppStore((s) => s.v2FeedStatus);
   const updaterState = useAppStore((s) => s.updaterState);
   const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
@@ -520,7 +517,7 @@ export const StatusBar: React.FC = () => {
     const intervalId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void runAutoSync();
-    }, 15_000);
+    }, 60_000);
 
     return () => {
       unsubClient();
@@ -704,24 +701,14 @@ export const StatusBar: React.FC = () => {
   const label = STATUS_LABELS[connectionState];
   const dotClass = connectionState.toLowerCase();
 
-  const v2ActiveBadge = isPlatformV2Enabled() ? v2FeedStatus : null;
-  const streamColor = v2ActiveBadge
-    ? v2ActiveBadge.tone === 'green'
-      ? 'var(--color-bullish)'
-      : v2ActiveBadge.tone === 'amber'
-        ? 'var(--color-warning)'
-        : v2ActiveBadge.tone === 'red'
-          ? 'var(--color-bearish)'
-          : 'var(--text-secondary)'
-    : streamState === 'CONNECTED'
+  const streamColor =
+    streamState === 'CONNECTED'
       ? 'var(--color-bullish)'
       : streamState === 'RECONNECTING' || streamState === 'CONNECTING'
         ? 'var(--color-warning)'
         : 'var(--text-secondary)';
 
-  const streamLabel = v2ActiveBadge
-    ? `${v2ActiveBadge.status}${streamChannel ? ` · ${streamChannel}` : ''}`
-    : `${activeProvider} · ${streamState === 'CONNECTED' ? 'LIVE' : streamState}`;
+  const streamLabel = `${activeProvider} · ${streamState === 'CONNECTED' ? 'LIVE' : streamState}`;
 
   const engineHealthyLabel =
     connectionState === 'ERROR'
@@ -845,7 +832,7 @@ export const StatusBar: React.FC = () => {
                   style={{
                     backgroundColor: streamColor,
                     boxShadow:
-                      streamState === 'CONNECTED' || v2ActiveBadge?.status === 'LIVE REST'
+                      streamState === 'CONNECTED'
                         ? '0 0 6px rgba(16, 185, 129, 0.45)'
                         : 'none',
                   }}

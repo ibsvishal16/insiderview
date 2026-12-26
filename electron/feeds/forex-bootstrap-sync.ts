@@ -77,8 +77,8 @@ export interface ForexBootstrapSyncOptions {
 const SETTING_KEY = 'forex_bootstrap_sync_v1';
 const DEFAULT_OHLC_LOOKBACK_DAYS = 730; // 2 years
 const DEFAULT_BIDASK_LOOKBACK_DAYS = 30; // 30 days
-const DEFAULT_CHUNK_DELAY_MS = 4_500; // ~12-13 req/min max: comfortably below freeserv.dukascopy.com's IP rate limit
-const DEFAULT_STARTUP_DELAY_MS = 4_000;
+const DEFAULT_CHUNK_DELAY_MS = 8_000; // Gentle background pacing to keep CPU/disk/DuckDB and Dukascopy rate limits light
+const DEFAULT_STARTUP_DELAY_MS = 20_000;
 const DEFAULT_MIN_DELTA_GAP_MS = 15 * 60_000; // 15 minutes
 const PERIODIC_DELTA_CHECK_MS = 60 * 60_000; // Check every 60 min (catches sleep/hibernate wakes too)
 const CHUNK_BARS = 1_000; // Dukascopy & Binance both support 1,000 bars/req (~2.85x fewer HTTP calls & 3x faster sync)
@@ -738,7 +738,7 @@ export class ForexBootstrapSyncService {
         this.lastError = null;
 
         if (bars.length === 0) return true;
-        this.storage.ingestCandles(bars);
+        this.storage.ingestCandles(bars, { skipHotCache: true });
         cp.barsDownloaded += bars.length;
         cp.updatedAtMs = Date.now();
 
@@ -759,7 +759,7 @@ export class ForexBootstrapSyncService {
         this.lastError = msg;
         this.emitStatus();
         if (consecutiveErrors >= 3) return false;
-        await this.sleepYield(Math.max(500, this.chunkDelayMs * 5));
+        await this.sleepYield(Math.min(15_000, Math.max(500, this.chunkDelayMs * 2)));
       }
     }
     return true;
@@ -795,7 +795,7 @@ export class ForexBootstrapSyncService {
         this.lastError = null;
 
         if (bars.length === 0) return true;
-        this.storage.ingestCandles(bars);
+        this.storage.ingestCandles(bars, { skipHotCache: true });
         cp.barsDownloaded += bars.length;
         cp.updatedAtMs = Date.now();
 
@@ -816,7 +816,7 @@ export class ForexBootstrapSyncService {
         this.lastError = msg;
         this.emitStatus();
         if (consecutiveErrors >= 3) return false;
-        await this.sleepYield(Math.max(500, this.chunkDelayMs * 5));
+        await this.sleepYield(Math.min(15_000, Math.max(500, this.chunkDelayMs * 2)));
       }
     }
     return true;
@@ -877,7 +877,7 @@ export class ForexBootstrapSyncService {
         }
         consecutiveEmpty = 0;
 
-        this.storage.ingestCandles(bars);
+        this.storage.ingestCandles(bars, { skipHotCache: true });
         cp.barsDownloaded += bars.length;
         const earliestMs = bars[0].openTimeMs;
         if (earliestMs >= cursorEndMs) {
@@ -920,7 +920,7 @@ export class ForexBootstrapSyncService {
           // Return false so runLoop defers this symbol and rotates cleanly to the next symbol
           return false;
         }
-        await this.sleepYield(Math.max(500, this.chunkDelayMs * 3));
+        await this.sleepYield(Math.min(15_000, Math.max(500, this.chunkDelayMs * 2)));
       }
     }
     return true;
@@ -972,7 +972,7 @@ export class ForexBootstrapSyncService {
         }
         consecutiveEmpty = 0;
 
-        this.storage.ingestCandles(bars);
+        this.storage.ingestCandles(bars, { skipHotCache: true });
         cp.barsDownloaded += bars.length;
         const earliestMs = bars[0].openTimeMs;
         if (earliestMs >= cursorEndMs) {
@@ -1009,7 +1009,7 @@ export class ForexBootstrapSyncService {
         if (consecutiveErrors >= 3) {
           return false;
         }
-        await this.sleepYield(Math.max(500, this.chunkDelayMs * 3));
+        await this.sleepYield(Math.min(15_000, Math.max(500, this.chunkDelayMs * 2)));
       }
     }
     return true;

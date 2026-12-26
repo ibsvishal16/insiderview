@@ -1,18 +1,11 @@
-import React, { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowUpCircle, Minimize2, Minus, Square, WifiOff, X } from 'lucide-react';
 import { AuthScreen } from './components/auth/AuthScreen';
 import { TitleBar } from './components/layout/TitleBar';
 import { PanelErrorBoundary } from './components/layout/PanelErrorBoundary';
 import { StartupSplash } from './components/startup/StartupSplash';
+import { lazyWithRetry } from './utils/lazyWithRetry';
 import { backendClient } from './services/backend-client';
-import {
-  fetchWebV2HealthAndCatalog,
-  getStoredWebAccessToken,
-  isPlatformV2Enabled,
-  resolveWebBrowserV2Endpoints,
-  setStoredWebAccessToken,
-  v2Bridge,
-} from './services/v2-bridge';
 import { historicalDataManager } from './services/historical-data-manager';
 import { rendererFrameCapController } from './utils/frameRateLimiter';
 import { persistUiSessionSnapshot, useAppStore } from './store/useAppStore';
@@ -25,29 +18,29 @@ import { matchHotkeyAction, sanitizeHotkeyBindings } from './utils/hotkeyManager
 import { multiWindowLinkBus } from './utils/multiWindowLinkBus';
 import { computeAtmBracketPrices } from './utils/smartDomAtm';
 
-const TopToolbar = lazy(() => import('./components/layout/TopToolbar').then((module) => ({ default: module.TopToolbar })));
-const LeftDrawingBar = lazy(() => import('./components/layout/LeftDrawingBar').then((module) => ({ default: module.LeftDrawingBar })));
-const ChartViewportSlot = lazy(() => import('./components/chart/ChartViewportSlot').then((module) => ({ default: module.ChartViewportSlot })));
-const LegacyImportBanner = lazy(() => import('./components/layout/LegacyImportBanner').then((module) => ({ default: module.LegacyImportBanner })));
-const RightMarketDock = lazy(() => import('./components/layout/RightMarketDock').then((module) => ({ default: module.RightMarketDock })));
-const StatusBar = lazy(() => import('./components/layout/StatusBar').then((module) => ({ default: module.StatusBar })));
-const BottomTradingPanel = lazy(() => import('./components/layout/BottomTradingPanel').then((module) => ({ default: module.BottomTradingPanel })));
-const TradingJournalPanel = lazy(() => import('./components/journal/TradingJournalPanel').then((module) => ({ default: module.TradingJournalPanel })));
-const EconomicCalendarPanel = lazy(() => import('./components/layout/EconomicCalendarPanel').then((module) => ({ default: module.EconomicCalendarPanel })));
-const CotReportPanel = lazy(() => import('./components/layout/CotReportPanel').then((module) => ({ default: module.CotReportPanel })));
-const CreateAlertDialog = lazy(() => import('./components/alerts/CreateAlertDialog').then((module) => ({ default: module.CreateAlertDialog })));
-const TriggeredAlertModal = lazy(() => import('./components/alerts/TriggeredAlertModal').then((module) => ({ default: module.TriggeredAlertModal })));
-const FyersSettingsModal = lazy(() => import('./components/settings/FyersSettingsModal').then((module) => ({ default: module.FyersSettingsModal })));
-const ExnessSettingsModal = lazy(() => import('./components/settings/ExnessSettingsModal').then((module) => ({ default: module.ExnessSettingsModal })));
-const AppUpdateModal = lazy(() => import('./components/settings/AppUpdateModal').then((module) => ({ default: module.AppUpdateModal })));
-const AboutModal = lazy(() => import('./components/help/AboutModal').then((module) => ({ default: module.AboutModal })));
-const UserManualModal = lazy(() => import('./components/help/UserManualModal').then((module) => ({ default: module.UserManualModal })));
-const PythonStudioModal = lazy(() => import('./components/scripts/PythonStudioModal').then((module) => ({ default: module.PythonStudioModal })));
-const AiAssistantModal = lazy(() => import('./components/ai/AiAssistantModal').then((module) => ({ default: module.AiAssistantModal })));
-const OptionChainModal = lazy(() => import('./components/options/OptionChainModal').then((module) => ({ default: module.OptionChainModal })));
-const ScannerWorkspace = lazy(() => import('./components/scanner/ScannerWorkspace').then((module) => ({ default: module.ScannerWorkspace })));
-const CommandPaletteModal = lazy(() => import('./components/layout/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })));
-const HotkeyManagerModal = lazy(() => import('./components/settings/HotkeyManagerModal').then((module) => ({ default: module.HotkeyManagerModal })));
+const TopToolbar = lazyWithRetry(() => import('./components/layout/TopToolbar').then((module) => ({ default: module.TopToolbar })), { name: 'TopToolbar' });
+const LeftDrawingBar = lazyWithRetry(() => import('./components/layout/LeftDrawingBar').then((module) => ({ default: module.LeftDrawingBar })), { name: 'LeftDrawingBar' });
+const ChartViewportSlot = lazyWithRetry(() => import('./components/chart/ChartViewportSlot').then((module) => ({ default: module.ChartViewportSlot })), { name: 'ChartViewportSlot' });
+const LegacyImportBanner = lazyWithRetry(() => import('./components/layout/LegacyImportBanner').then((module) => ({ default: module.LegacyImportBanner })), { name: 'LegacyImportBanner' });
+const RightMarketDock = lazyWithRetry(() => import('./components/layout/RightMarketDock').then((module) => ({ default: module.RightMarketDock })), { name: 'RightMarketDock' });
+const StatusBar = lazyWithRetry(() => import('./components/layout/StatusBar').then((module) => ({ default: module.StatusBar })), { name: 'StatusBar' });
+const BottomTradingPanel = lazyWithRetry(() => import('./components/layout/BottomTradingPanel').then((module) => ({ default: module.BottomTradingPanel })), { name: 'BottomTradingPanel' });
+const TradingJournalPanel = lazyWithRetry(() => import('./components/journal/TradingJournalPanel').then((module) => ({ default: module.TradingJournalPanel })), { name: 'TradingJournalPanel' });
+const EconomicCalendarPanel = lazyWithRetry(() => import('./components/layout/EconomicCalendarPanel').then((module) => ({ default: module.EconomicCalendarPanel })), { name: 'EconomicCalendarPanel' });
+const CotReportPanel = lazyWithRetry(() => import('./components/layout/CotReportPanel').then((module) => ({ default: module.CotReportPanel })), { name: 'CotReportPanel' });
+const CreateAlertDialog = lazyWithRetry(() => import('./components/alerts/CreateAlertDialog').then((module) => ({ default: module.CreateAlertDialog })), { name: 'CreateAlertDialog' });
+const TriggeredAlertModal = lazyWithRetry(() => import('./components/alerts/TriggeredAlertModal').then((module) => ({ default: module.TriggeredAlertModal })), { name: 'TriggeredAlertModal' });
+const FyersSettingsModal = lazyWithRetry(() => import('./components/settings/FyersSettingsModal').then((module) => ({ default: module.FyersSettingsModal })), { name: 'FyersSettingsModal' });
+const ExnessSettingsModal = lazyWithRetry(() => import('./components/settings/ExnessSettingsModal').then((module) => ({ default: module.ExnessSettingsModal })), { name: 'ExnessSettingsModal' });
+const AppUpdateModal = lazyWithRetry(() => import('./components/settings/AppUpdateModal').then((module) => ({ default: module.AppUpdateModal })), { name: 'AppUpdateModal' });
+const AboutModal = lazyWithRetry(() => import('./components/help/AboutModal').then((module) => ({ default: module.AboutModal })), { name: 'AboutModal' });
+const UserManualModal = lazyWithRetry(() => import('./components/help/UserManualModal').then((module) => ({ default: module.UserManualModal })), { name: 'UserManualModal' });
+const PythonStudioModal = lazyWithRetry(() => import('./components/scripts/PythonStudioModal').then((module) => ({ default: module.PythonStudioModal })), { name: 'PythonStudioModal' });
+const AiAssistantModal = lazyWithRetry(() => import('./components/ai/AiAssistantModal').then((module) => ({ default: module.AiAssistantModal })), { name: 'AiAssistantModal' });
+const OptionChainModal = lazyWithRetry(() => import('./components/options/OptionChainModal').then((module) => ({ default: module.OptionChainModal })), { name: 'OptionChainModal' });
+const ScannerWorkspace = lazyWithRetry(() => import('./components/scanner/ScannerWorkspace').then((module) => ({ default: module.ScannerWorkspace })), { name: 'ScannerWorkspace' });
+const CommandPaletteModal = lazyWithRetry(() => import('./components/layout/CommandPaletteModal').then((module) => ({ default: module.CommandPaletteModal })), { name: 'CommandPaletteModal' });
+const HotkeyManagerModal = lazyWithRetry(() => import('./components/settings/HotkeyManagerModal').then((module) => ({ default: module.HotkeyManagerModal })), { name: 'HotkeyManagerModal' });
 
 interface GlobalErrorBoundaryState {
   hasError: boolean;
@@ -371,6 +364,7 @@ const AppContent: React.FC = () => {
   const isPythonStudioOpen = useAppStore((s) => s.isPythonStudioOpen);
   const isAiAssistantOpen = useAppStore((s) => s.isAiAssistantOpen);
   const isCommandPaletteOpen = useAppStore((s) => s.isCommandPaletteOpen);
+  const isHotkeyModalOpen = useAppStore((s) => s.isHotkeyModalOpen);
   const updaterState = useAppStore((s) => s.updaterState);
   const setUpdaterState = useAppStore((s) => s.setUpdaterState);
   const dismissedUpdateVersion = useAppStore((s) => s.dismissedUpdateVersion);
@@ -388,7 +382,6 @@ const AppContent: React.FC = () => {
     new URLSearchParams(window.location.search).get('popout') === '1';
   const [splashFinished, setSplashFinished] = useState(isPopoutWindow);
   const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
-  const [webAuthRequired, setWebAuthRequired] = useState<boolean>(false);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine !== false : true,
   );
@@ -410,9 +403,6 @@ const AppContent: React.FC = () => {
       setAuthInitialMode('login');
     }
   }, [authState]);
-  const [webAuthTokenInput, setWebAuthTokenInput] = useState<string>('');
-  const [webAuthError, setWebAuthError] = useState<string | null>(null);
-  const [webAuthRetryTick, setWebAuthRetryTick] = useState<number>(0);
 
   const hasAuthBridge = Boolean(window.insiderview?.auth);
 
@@ -473,6 +463,40 @@ const AppContent: React.FC = () => {
         runPrefetch();
       }
     }, 2800);
+    return () => {
+      window.clearTimeout(timer);
+      const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+      if (idleId !== null && typeof cic === 'function') {
+        cic(idleId);
+      }
+    };
+  }, [authState]);
+
+  // Idle-prefetch Insiderview AI chunk in production builds once authenticated so opening AI is instant
+  // (skipped in Vite dev mode so startup stays crisp without eager unbundled TS transform overhead)
+  useEffect(() => {
+    if (authState !== 'AUTHENTICATED') return;
+    if (import.meta.env.DEV) return;
+    if (typeof process !== 'undefined' && (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true')) {
+      return;
+    }
+    const conn = (navigator as unknown as { connection?: { saveData?: boolean; effectiveType?: string } })?.connection;
+    if (conn?.saveData || conn?.effectiveType === '2g' || conn?.effectiveType === 'slow-2g') {
+      return;
+    }
+    let idleId: number | null = null;
+    const warmAiChunk = () => {
+      void import('./components/ai/AiAssistantModal').catch(() => undefined);
+    };
+    const timer = window.setTimeout(() => {
+      const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number })
+        .requestIdleCallback;
+      if (typeof ric === 'function') {
+        idleId = ric(warmAiChunk, { timeout: 5000 });
+      } else {
+        warmAiChunk();
+      }
+    }, 3500);
     return () => {
       window.clearTimeout(timer);
       const cic = (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
@@ -589,100 +613,7 @@ const AppContent: React.FC = () => {
     let isMounted = true;
     const bridge = window.insiderview;
     if (!bridge) {
-      if (!isPlatformV2Enabled()) {
-        return;
-      }
-
-      const webEp = resolveWebBrowserV2Endpoints();
-      let webCatalogLoaded = false;
-
-      const bindWebCallbacks = () => {
-        v2Bridge.registerCallbacks({
-          onStatusBadge: (badge) => {
-            if (!isMounted) return;
-            const st = useAppStore.getState();
-            st.setV2FeedStatus(badge);
-            const mappedStream =
-              badge.status === 'LIVE REST'
-                ? 'CONNECTED'
-                : badge.status === 'DISCONNECTED'
-                  ? 'DISCONNECTED'
-                  : 'RECONNECTING';
-            st.setStreamStatus(mappedStream, st.selectedSymbol, badge.reason ?? null);
-          },
-          onRightPanelChanged: (vm) => {
-            if (!isMounted) return;
-            useAppStore.getState().setV2RightPanel(vm);
-          },
-          onCandleUpdate: (rendered) => {
-            if (!isMounted || rendered.length === 0) return;
-            const st = useAppStore.getState();
-            if (st.isReplayActive) return;
-            const latest = rendered[rendered.length - 1];
-            st.recordLiveCandleUpdate(latest);
-          },
-          onOrderUpdate: (order) => {
-            if (!isMounted) return;
-            useAppStore.getState().applyV2PaperOrder(order);
-          },
-          onPositionUpdate: (pos) => {
-            if (!isMounted) return;
-            useAppStore.getState().applyV2PaperPosition(pos);
-          },
-          onAlertTriggered: (alertEvt) => {
-            if (!isMounted) return;
-            useAppStore.getState().addUnifiedAlert(alertEvt);
-          },
-        });
-      };
-
-      const syncWebMode = async () => {
-        try {
-          const token = getStoredWebAccessToken();
-          const probe = await fetchWebV2HealthAndCatalog(webEp.apiBaseUrl, token);
-          if (!isMounted) return;
-          setBackendStatus(probe.backendStatus);
-
-          if (probe.unauthorized) {
-            setWebAuthRequired(true);
-            setWebAuthError(token ? 'Access token rejected. Please enter a valid token.' : null);
-            return;
-          }
-
-          setWebAuthRequired(false);
-          setWebAuthError(null);
-          if (!webCatalogLoaded && probe.instruments.length > 0) {
-            webCatalogLoaded = true;
-            setInstruments(probe.instruments);
-          }
-          bindWebCallbacks();
-          await v2Bridge.connect({
-            ...webEp,
-            authToken: token || null,
-            onUnauthorized: () => {
-              if (!isMounted) return;
-              setWebAuthRequired(true);
-              setWebAuthError('Session unauthorized (HTTP 401). Re-enter access token.');
-            },
-          });
-        } catch (err) {
-          if (!isMounted) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          setConnectionState('DISCONNECTED', msg);
-        }
-      };
-
-      void syncWebMode();
-      const webPollTimer = setInterval(() => {
-        if (typeof document !== 'undefined' && document.hidden) return;
-        void syncWebMode();
-      }, 15000);
-
-      return () => {
-        isMounted = false;
-        clearInterval(webPollTimer);
-        void v2Bridge.dispose();
-      };
+      return;
     }
 
     const loadLegacyOrRestoreSession = async () => {
@@ -726,51 +657,22 @@ const AppContent: React.FC = () => {
       }
     };
 
-    const maybeConnectV2 = async () => {
-      if (!isPlatformV2Enabled() || !bridge.system.getV2Endpoints) return;
-      try {
-        const ep = await bridge.system.getV2Endpoints();
-        if (!isMounted || !ep?.enabled || !ep.apiBaseUrl) return;
-        v2Bridge.registerCallbacks({
-          onStatusBadge: (badge) => {
-            if (!isMounted) return;
-            const st = useAppStore.getState();
-            st.setV2FeedStatus(badge);
-            const mappedStream =
-              badge.status === 'LIVE REST'
-                ? 'CONNECTED'
-                : badge.status === 'DISCONNECTED'
-                  ? 'DISCONNECTED'
-                  : 'RECONNECTING';
-            st.setStreamStatus(mappedStream, st.selectedSymbol, badge.reason ?? null);
-          },
-          onRightPanelChanged: (vm) => {
-            if (!isMounted) return;
-            useAppStore.getState().setV2RightPanel(vm);
-          },
-          onCandleUpdate: (rendered) => {
-            if (!isMounted || rendered.length === 0) return;
-            const st = useAppStore.getState();
-            if (st.isReplayActive) return;
-            const latest = rendered[rendered.length - 1];
-            st.recordLiveCandleUpdate(latest);
-          },
-          onOrderUpdate: (order) => {
-            if (!isMounted) return;
-            useAppStore.getState().applyV2PaperOrder(order);
-          },
-          onPositionUpdate: (pos) => {
-            if (!isMounted) return;
-            useAppStore.getState().applyV2PaperPosition(pos);
-          },
-          onAlertTriggered: (alertEvt) => {
-            if (!isMounted) return;
-            useAppStore.getState().addUnifiedAlert(alertEvt);
-          },
-        });
-        await v2Bridge.connect({ apiBaseUrl: ep.apiBaseUrl });
-      } catch {
-        // Fallback smoothly if endpoint is starting up
+    const applyBackendStatusIfChanged = (nextStatus: Parameters<typeof setBackendStatus>[0]) => {
+      const prev = useAppStore.getState().backendStatus;
+      const unchanged =
+        prev !== null &&
+        prev.state === nextStatus.state &&
+        prev.port === nextStatus.port &&
+        prev.errorMessage === nextStatus.errorMessage &&
+        prev.database?.connected === nextStatus.database?.connected &&
+        prev.database?.instrumentCount === nextStatus.database?.instrumentCount &&
+        prev.database?.totalSizeBytes === nextStatus.database?.totalSizeBytes &&
+        prev.database?.sqliteSizeBytes === nextStatus.database?.sqliteSizeBytes &&
+        prev.database?.duckdbSizeBytes === nextStatus.database?.duckdbSizeBytes &&
+        prev.database?.parquetSizeBytes === nextStatus.database?.parquetSizeBytes &&
+        prev.database?.parquetFilesCount === nextStatus.database?.parquetFilesCount;
+      if (!unchanged) {
+        setBackendStatus(nextStatus);
       }
     };
 
@@ -780,10 +682,9 @@ const AppContent: React.FC = () => {
       try {
         const status = await bridge.system.getStatus();
         if (!isMounted) return;
-        setBackendStatus(status);
+        applyBackendStatusIfChanged(status);
 
         if (status.state === 'CONNECTED') {
-          void maybeConnectV2();
           void loadLegacyOrRestoreSession();
           await refreshCatalogIfNeeded(status);
         } else {
@@ -808,9 +709,8 @@ const AppContent: React.FC = () => {
 
     const unsubscribe = bridge.system.onStatusChanged((newStatus) => {
       if (!isMounted) return;
-      setBackendStatus(newStatus);
+      applyBackendStatusIfChanged(newStatus);
       if (newStatus.state === 'CONNECTED') {
-        void maybeConnectV2();
         void loadLegacyOrRestoreSession();
         void refreshCatalogIfNeeded(newStatus);
       } else {
@@ -858,13 +758,13 @@ const AppContent: React.FC = () => {
         })
       : null;
 
-    // On Web runtime, status updates are event-driven via onStatusChanged; skip redundant 10s polling that causes store churn
+    // On Web runtime, status updates are event-driven via onStatusChanged; on Desktop use a low-frequency 60s safety poll
     const pollInterval = bridge.__isWebRuntime
       ? null
       : setInterval(() => {
           if (typeof document !== 'undefined' && document.hidden) return;
           void syncBackendAndCatalog();
-        }, 10000);
+        }, 60_000);
 
     let hiddenSinceMs = 0;
     const handleOnline = () => {
@@ -896,7 +796,6 @@ const AppContent: React.FC = () => {
       unsubscribe();
       if (unsubscribeStream) unsubscribeStream();
       if (unsubscribeLegacyLayout) unsubscribeLegacyLayout();
-      void v2Bridge.dispose();
       if (pollInterval !== null) clearInterval(pollInterval);
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
@@ -914,7 +813,6 @@ const AppContent: React.FC = () => {
     setInstruments,
     setWorkspaceLayout,
     updateChartSettings,
-    webAuthRetryTick,
   ]);
 
   // Persist whole-app user-scoped workspace state (profile, layout, chart settings, drawings)
@@ -1244,13 +1142,11 @@ const AppContent: React.FC = () => {
 
   const hotkeyGateRef = useRef({
     splashFinished,
-    webAuthRequired,
     hasAuthBridge,
     isPopoutWindow,
   });
   hotkeyGateRef.current = {
     splashFinished,
-    webAuthRequired,
     hasAuthBridge,
     isPopoutWindow,
   };
@@ -1292,10 +1188,9 @@ const AppContent: React.FC = () => {
       const gate = hotkeyGateRef.current;
       const st = useAppStore.getState();
 
-      // Block all hotkeys on StartupSplash, AuthScreen, or Web-Auth modal
+      // Block all hotkeys on StartupSplash or AuthScreen
       if (
-        gate.webAuthRequired ||
-        (gate.hasAuthBridge && !gate.isPopoutWindow && (!gate.splashFinished || st.authState !== 'AUTHENTICATED'))
+        gate.hasAuthBridge && !gate.isPopoutWindow && (!gate.splashFinished || st.authState !== 'AUTHENTICATED')
       ) {
         return;
       }
@@ -1731,7 +1626,29 @@ const AppContent: React.FC = () => {
                 panelName="Insiderview AI"
                 onDismiss={() => useAppStore.getState().setAiAssistantOpen(false)}
               >
-                <Suspense fallback={null}>
+                <Suspense
+                  fallback={(
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      style={{
+                        width: 380,
+                        maxWidth: '42vw',
+                        height: '100%',
+                        flexShrink: 0,
+                        borderLeft: '1px solid var(--border-subtle, #181D29)',
+                        backgroundColor: 'var(--bg-canvas, #090C12)',
+                        color: 'var(--text-secondary, #94A3B8)',
+                        display: 'grid',
+                        placeItems: 'center',
+                        fontSize: 12,
+                        fontWeight: 500,
+                      }}
+                    >
+                      Loading Insiderview AI…
+                    </div>
+                  )}
+                >
                   <AiAssistantModal dockSide="right" />
                 </Suspense>
               </PanelErrorBoundary>
@@ -1812,95 +1729,13 @@ const AppContent: React.FC = () => {
             <span>Exit Focus (Shift+F)</span>
           </button>
         )}
-        {webAuthRequired && (
-          <div
-            data-testid="web-auth-token-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-label="Web Access Token Required"
-            style={{
-              position: 'fixed',
-              inset: 0,
-              zIndex: 1400,
-              backgroundColor: 'rgba(2, 6, 23, 0.78)',
-              backdropFilter: 'blur(4px)',
-              display: 'grid',
-              placeItems: 'center',
-              padding: 16,
-            }}
-          >
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const clean = webAuthTokenInput.trim();
-                if (!clean) {
-                  setWebAuthError('Access token cannot be empty.');
-                  return;
-                }
-                setStoredWebAccessToken(clean);
-                setWebAuthTokenInput('');
-                setWebAuthError(null);
-                setWebAuthRequired(false);
-                setWebAuthRetryTick((n) => n + 1);
-              }}
-              style={{
-                width: 'min(420px, 94vw)',
-                backgroundColor: '#0F172A',
-                border: '1px solid #334155',
-                borderRadius: 12,
-                padding: 20,
-                color: '#F8FAFC',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 12,
-                boxShadow: '0 24px 64px rgba(0, 0, 0, 0.55)',
-              }}
-            >
-              <div style={{ fontSize: 15, fontWeight: 700 }}>Insiderview Cloud Access</div>
-              <div style={{ fontSize: 12, color: '#94A3B8', lineHeight: 1.5 }}>
-                This instance is protected by an access token. Enter your <code>INSIDERVIEW_WEB_ACCESS_TOKEN</code> to connect to the REST API.
-              </div>
-              <input
-                type="password"
-                data-testid="web-auth-token-input"
-                value={webAuthTokenInput}
-                onChange={(e) => setWebAuthTokenInput(e.target.value)}
-                placeholder="Enter access token"
-                autoFocus
-                style={{
-                  padding: '9px 12px',
-                  borderRadius: 8,
-                  border: '1px solid #475569',
-                  backgroundColor: '#020617',
-                  color: '#F8FAFC',
-                  fontSize: 13,
-                }}
-              />
-              {webAuthError && (
-                <div style={{ fontSize: 11.5, color: '#F87171' }} data-testid="web-auth-token-error">
-                  {webAuthError}
-                </div>
-              )}
-              <button
-                type="submit"
-                data-testid="web-auth-token-submit"
-                style={{
-                  padding: '9px 14px',
-                  borderRadius: 8,
-                  border: 'none',
-                  backgroundColor: '#2962FF',
-                  color: '#FFFFFF',
-                  fontWeight: 600,
-                  fontSize: 13,
-                  cursor: 'pointer',
-                }}
-              >
-                Connect Terminal
-              </button>
-            </form>
-          </div>
+        {isHotkeyModalOpen && (
+          <PanelErrorBoundary panelName="Hotkey Manager" variant="modal" onDismiss={() => useAppStore.getState().setHotkeyModalOpen(false)}>
+            <Suspense fallback={null}>
+              <HotkeyManagerModal />
+            </Suspense>
+          </PanelErrorBoundary>
         )}
-        <HotkeyManagerModal />
         {updaterState?.status === 'update-available' &&
           updaterState.candidate?.isNewerThanCurrent &&
           updaterState.candidate?.version &&
