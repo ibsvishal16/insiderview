@@ -50,7 +50,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^35.0.0",
     "electron-builder": "^26.0.0",
-    "jsdom": "^26.0.0",
+    "jsdom": "^31.3.0",
     "lucide-react": "^0.475.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
