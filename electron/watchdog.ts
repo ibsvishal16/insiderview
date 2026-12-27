@@ -87,6 +87,7 @@ export class RuntimeHealthWatchdog {
   private worker: Worker | null = null;
   private workerState: RuntimeHealthSnapshot['workerState'] = 'DISABLED';
   private workerRestarts = 0;
+  private lastWorkerSpawnAtMs = 0;
   private workerTasksCompleted = 0;
   private nextJobId = 1;
   private readonly pendingJobs = new Map<number, PendingWorkerJob>();
@@ -380,6 +381,7 @@ export class RuntimeHealthWatchdog {
       }
       this.worker = worker;
       this.workerState = 'ONLINE';
+      this.lastWorkerSpawnAtMs = Date.now();
 
       worker.on('message', (resp: ComputeWorkerResponse) => {
         const pending = this.pendingJobs.get(resp.id);
@@ -407,6 +409,10 @@ export class RuntimeHealthWatchdog {
         if (this.stopped) {
           this.workerState = 'DISABLED';
           return;
+        }
+        // Reset restart streak if worker ran healthy for >= 5 minutes before exiting
+        if (this.lastWorkerSpawnAtMs > 0 && Date.now() - this.lastWorkerSpawnAtMs >= 5 * 60_000) {
+          this.workerRestarts = 0;
         }
         this.workerRestarts += 1;
         if (this.workerRestarts <= 5) {

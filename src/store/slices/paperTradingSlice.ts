@@ -608,11 +608,21 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         lastCandle && isCandleMatchingChart(lastCandle, pos.instrumentId, pos.symbol, inst?.id)
           ? lastCandle
           : null;
+      const isPosReplay = Boolean(pos.isReplay);
+      if (isPosReplay !== prev.isReplayActive && reason === 'MANUAL') {
+        const rejectReason = isPosReplay
+          ? 'This is a Bar Replay position. Re-enter Bar Replay to close it.'
+          : 'Live paper positions cannot be closed manually while Bar Replay is active.';
+        outcome = { ok: false, reason: rejectReason };
+        return {
+          paperOrderNotice: { kind: 'error', text: rejectReason, timestampMs: Date.now() },
+        };
+      }
       const explicitCloseNow =
         typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride) && nowMsOverride > 0
           ? nowMsOverride
           : null;
-      const now = explicitCloseNow ?? (prev.isReplayActive && matchingCandle ? matchingCandle.openTimeMs : Date.now());
+      const now = explicitCloseNow ?? (isPosReplay && matchingCandle ? matchingCandle.openTimeMs : Date.now());
 
       const closeSessionStatus = getMarketSessionStatus({
         symbol: pos.symbol,
@@ -622,7 +632,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         assetCategory: inst?.assetCategory,
         nowMs: now,
       });
-      if (!prev.isReplayActive && !closeSessionStatus.isOpen && reason !== 'EXPIRED') {
+      if (!isPosReplay && !closeSessionStatus.isOpen && reason !== 'EXPIRED') {
         const rejectReason =
           closeSessionStatus.reason ||
           `Market is closed (${closeSessionStatus.sessionLabel}). Position cannot be closed at market outside trading hours.`;
@@ -646,7 +656,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
       if (exitPriceOverride && Number.isFinite(exitPriceOverride) && exitPriceOverride > 0) {
         exitPrice = exitPriceOverride;
       } else if (pos.optionDetails) {
-        const optSnap = prev.isReplayActive
+        const optSnap = isPosReplay
           ? undefined
           : resolveOptionQuoteSnapshot(prev.tickerSnapshots, pos.optionDetails);
         const liveOptFallback =
@@ -656,7 +666,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
               ? pos.currentPrice
               : pos.entryPrice;
         if (
-          !prev.isReplayActive &&
+          !isPosReplay &&
           exitSide === 'BUY' &&
           optSnap &&
           typeof (optSnap as any).askPrice === 'number' &&
@@ -664,7 +674,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         ) {
           exitPrice = (optSnap as any).askPrice;
         } else if (
-          !prev.isReplayActive &&
+          !isPosReplay &&
           exitSide === 'SELL' &&
           optSnap &&
           typeof (optSnap as any).bidPrice === 'number' &&
@@ -675,11 +685,11 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
           exitPrice = liveOptFallback;
         }
       } else {
-        const rawExit = prev.isReplayActive
+        const rawExit = isPosReplay
           ? (matchingCandle?.close ?? pos.currentPrice)
           : (snap?.lastPrice ?? matchingCandle?.close ?? pos.currentPrice);
         if (
-          !prev.isReplayActive &&
+          !isPosReplay &&
           exitSide === 'BUY' &&
           snap &&
           typeof (snap as any).askPrice === 'number' &&
@@ -687,7 +697,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         ) {
           exitPrice = (snap as any).askPrice;
         } else if (
-          !prev.isReplayActive &&
+          !isPosReplay &&
           exitSide === 'SELL' &&
           snap &&
           typeof (snap as any).bidPrice === 'number' &&
@@ -699,7 +709,7 @@ export const createPaperTradingSlice = (set: StoreSet): PaperTradingSlice => ({
         }
       }
       const underlyingSpotForFee = pos.optionDetails
-        ? (prev.isReplayActive
+        ? (isPosReplay
             ? undefined
             : resolveUnderlyingSpotFromSnapshots(
                 prev.tickerSnapshots,

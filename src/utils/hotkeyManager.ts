@@ -173,6 +173,8 @@ export function normalizeComboString(raw: string): string {
     else if (lower === 'alt' || lower === 'option') alt = true;
     else if (lower === 'shift') shift = true;
     else if (lower === 'meta' || lower === 'cmd' || lower === 'command') meta = true;
+    else if (/^f([1-9]|1[0-2])$/i.test(part)) mainKey = part.toUpperCase();
+    else if (lower === 'space' || part === ' ') mainKey = 'Space';
     else mainKey = part.length === 1 ? part.toUpperCase() : part;
   }
 
@@ -202,6 +204,8 @@ export function formatKeyboardEventCombo(e: {
     mainKey = e.code.slice(3);
   } else if (e.code && /^Digit[0-9]$/.test(e.code)) {
     mainKey = e.code.slice(5);
+  } else if (/^f([1-9]|1[0-2])$/i.test(mainKey)) {
+    mainKey = mainKey.toUpperCase();
   } else if (mainKey === ' ') {
     mainKey = 'Space';
   } else if (mainKey.length === 1) {
@@ -223,6 +227,16 @@ export function isEditableEventTarget(target: EventTarget | null): boolean {
   const tag = el.tagName.toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (el.isContentEditable) return true;
+  const attr = el.getAttribute?.('contenteditable');
+  if (attr === '' || attr === 'true') return true;
+  const role = el.getAttribute?.('role');
+  if (role === 'textbox' || role === 'combobox' || role === 'spinbutton') return true;
+  if (
+    typeof el.closest === 'function' &&
+    el.closest('[contenteditable="true"], [contenteditable=""], [role="textbox"], .monaco-editor')
+  ) {
+    return true;
+  }
   return false;
 }
 

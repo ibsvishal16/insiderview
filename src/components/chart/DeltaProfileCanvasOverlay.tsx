@@ -35,7 +35,7 @@ import {
 } from '../../utils/timeframe';
 
 export interface DeltaProfileCanvasHandle {
-  requestDraw: () => void;
+  requestDraw: (fromAfterPaint?: boolean) => void;
 }
 
 export interface DeltaProfileCanvasOverlayProps {
@@ -139,10 +139,35 @@ export const DeltaProfileCanvasOverlay = forwardRef<
   const cachedVisibleProfileRef = useRef<DeltaProfileResult | null>(null);
   const cachedGroupProfilesRef = useRef<Map<string, DeltaProfileResult>>(new Map());
   const lastHudResultRef = useRef<DeltaProfileResult | null>(null);
+  const fetchedFpOwnerKeyRef = useRef<string>('');
+  const singlePassActiveRef = useRef<boolean>(false);
+  const inRenderHookRef = useRef<boolean>(false);
 
-  // Automatically hydrate real Footprint trade clusters in the background when enabled on supported exchanges
-  // Strictly bounded by `replayCutoffMs` during Bar Replay so future volume clusters never leak!
+  const scheduleHudUpdate = useCallback((next: DeltaProfileResult | null) => {
+    if (lastHudResultRef.current === next) return;
+    lastHudResultRef.current = next;
+    if (inRenderHookRef.current) {
+      queueMicrotask(() => {
+        setHudResult(next);
+      });
+    } else {
+      setHudResult(next);
+    }
+  }, []);
+
+  // Automatically hydrate real Footprint trade clusters in the background when enabled on supported exchanges.
+  // Clears stale cross-symbol clusters immediately on instrument/timeframe/replay change, and avoids
+  // per-step replay IPC storms by fetching once per (instrument, timeframe) and slicing locally.
   useEffect(() => {
+    const ownerKey = `${instrument?.id ?? ''}::${timeframe}`;
+    if (fetchedFpOwnerKeyRef.current !== ownerKey) {
+      fetchedFpOwnerKeyRef.current = ownerKey;
+      setFetchedFpMap(new Map());
+      lastVisibleKeyRef.current = '';
+      cachedVisibleProfileRef.current = null;
+      cachedGroupProfilesRef.current.clear();
+      loadedFpKeyRef.current = '';
+    }
     if (!isEnabled || !instrument) return;
     const prov = (instrument.dataProvider || '').toUpperCase();
     const supportsOrderflow =
@@ -151,7 +176,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       return;
     }
 
-    const fetchKey = `${instrument.id}::${timeframe}::${isReplayActive ? `replay:${replayCutoffMs ?? 0}` : 'live'}`;
+    const fetchKey = `${ownerKey}::${isReplayActive ? 'replay' : 'live'}`;
     if (loadedFpKeyRef.current === fetchKey) return;
     loadedFpKeyRef.current = fetchKey;
 
@@ -162,14 +187,15 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         symbol: instrument.symbol,
         timeframe: timeframe as any,
         limit: 400,
-        ...(replayCutoffMs !== null ? { endTimeMs: replayCutoffMs } : {}),
+        ...(isReplayActive && replayCutoffMs !== null ? { endTimeMs: replayCutoffMs } : {}),
       })
       ?.then((resp) => {
-        if (cancelled || !Array.isArray(resp?.candles) || resp.candles.length === 0) return;
+        if (cancelled || fetchedFpOwnerKeyRef.current !== ownerKey) return;
         const map = new Map<number, FootprintCandle>();
-        for (const fc of resp.candles) {
-          if (replayCutoffMs !== null && fc.candleOpenMs > replayCutoffMs) continue;
-          map.set(fc.candleOpenMs, fc);
+        if (Array.isArray(resp?.candles)) {
+          for (const fc of resp.candles) {
+            map.set(fc.candleOpenMs, fc);
+          }
         }
         setFetchedFpMap(map);
         lastVisibleKeyRef.current = '';
@@ -180,7 +206,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     return () => {
       cancelled = true;
     };
-  }, [isEnabled, instrument, timeframe, isReplayActive, replayCutoffMs]);
+  }, [isEnabled, instrument, timeframe, isReplayActive]);
 
   const scopeMode = settings.scopeMode ?? 'visible';
   const periodicInterval = settings.periodicInterval ?? '4h';
@@ -232,19 +258,24 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     (sliceCandles: readonly CanonicalCandle[]): FootprintCandle[] => {
       if (sliceCandles.length === 0) return [];
       const liveMap = footprintCandlesMapRef.current;
-      if (liveMap.size === 0 && fetchedFpMap.size === 0) return [];
+      const expectedOwner = `${instrument?.id ?? ''}::${timeframe}`;
+      const canUseFetched = fetchedFpMap.size > 0 && fetchedFpOwnerKeyRef.current === expectedOwner;
+      if (liveMap.size === 0 && !canUseFetched) return [];
       const out: FootprintCandle[] = [];
       for (let i = 0; i < sliceCandles.length; i++) {
-        const ms = sliceCandles[i].openTimeMs;
+        const sc = sliceCandles[i];
+        // Never leak a completed future bar's footprint onto an actively forming Replay bar
+        if (sc.isComplete === false && isReplayActive) continue;
+        const ms = sc.openTimeMs;
         if (replayCutoffMs !== null && ms > replayCutoffMs) continue;
-        const fc = liveMap.get(ms) ?? fetchedFpMap.get(ms);
+        const fc = liveMap.get(ms) ?? (canUseFetched ? fetchedFpMap.get(ms) : undefined);
         if (fc && fc.levels && fc.levels.length > 0) {
           out.push(fc);
         }
       }
       return out;
     },
-    [footprintCandlesMapRef, fetchedFpMap, replayCutoffMs],
+    [footprintCandlesMapRef, fetchedFpMap, instrument?.id, isReplayActive, replayCutoffMs, timeframe],
   );
 
   const renderSingleProfile = useCallback(
@@ -306,10 +337,12 @@ export const DeltaProfileCanvasOverlay = forwardRef<
 
       // 3. Row Histograms (Net Delta | Bid/Ask Butterfly | Delta % | Cumulative)
       const maxAbsD = Math.max(res.maxAbsoluteDelta, 1e-9);
-      const maxSideVol = Math.max(
-        1e-9,
-        ...res.rows.map((r) => Math.max(r.askVolume, r.bidVolume)),
-      );
+      let maxSideVol = 1e-9;
+      for (let i = 0; i < res.rows.length; i++) {
+        const r = res.rows[i];
+        if (r.askVolume > maxSideVol) maxSideVol = r.askVolume;
+        if (r.bidVolume > maxSideVol) maxSideVol = r.bidVolume;
+      }
       let maxAbsCum = 1e-9;
       if (displayMode === 'cumulative') {
         for (const r of res.rows) {
@@ -604,10 +637,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         });
         cachedVisibleProfileRef.current = res;
         lastVisibleKeyRef.current = visKey;
-        if (lastHudResultRef.current !== res) {
-          lastHudResultRef.current = res;
-          setHudResult(res);
-        }
+        scheduleHudUpdate(res);
       }
 
       if (!settings.hidden && res && res.hasData) {
@@ -620,10 +650,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     const currentTfMin = getTimeframeDurationMinutes(timeframe);
     const reqMin = scopeMode === 'session' ? 1440 : getPeriodDurationMinutes(periodicInterval);
     if (currentTfMin >= reqMin) {
-      if (lastHudResultRef.current !== null) {
-        lastHudResultRef.current = null;
-        setHudResult(null);
-      }
+      scheduleHudUpdate(null);
       return;
     }
 
@@ -646,7 +673,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       if (endX < -120 || startX > w + 120) continue;
 
       const lastG = grp.candles[grp.candles.length - 1];
-      const grpKey = `${grp.id}:${grp.candles.length}:${lastG.close}:${lastG.volume}:${fpTotalCount}:${baseOpts.rowLayout}:${baseOpts.rowsCount}:${baseOpts.ticksPerRow}:${baseOpts.valueAreaPercent}:${baseOpts.imbalanceRatio}:${baseOpts.zScoreThreshold}:${baseOpts.calculationMode}`;
+      const grpKey = `${instrument?.id ?? ''}:${timeframe}:${grp.id}:${grp.candles.length}:${lastG.close}:${lastG.volume}:${fpTotalCount}:${baseOpts.rowLayout}:${baseOpts.rowsCount}:${baseOpts.ticksPerRow}:${baseOpts.valueAreaPercent}:${baseOpts.imbalanceRatio}:${baseOpts.zScoreThreshold}:${baseOpts.calculationMode}`;
       let res = cachedGroupProfilesRef.current.get(grpKey) ?? null;
       if (!res) {
         const fpSlice = collectFootprintSlice(grp.candles);
@@ -678,10 +705,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         }
       }
     }
-    if (lastHudResultRef.current !== latestVisibleRes) {
-      lastHudResultRef.current = latestVisibleRes;
-      setHudResult(latestVisibleRes);
-    }
+    scheduleHudUpdate(latestVisibleRes);
   }, [
     candles,
     collectFootprintSlice,
@@ -693,6 +717,7 @@ export const DeltaProfileCanvasOverlay = forwardRef<
     isEnabled,
     periodicInterval,
     renderSingleProfile,
+    scheduleHudUpdate,
     scopeMode,
     settings,
     timeframe,
@@ -725,8 +750,10 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       isDisposed ||
       typeof controller.registerRenderHook !== 'function'
     ) {
+      singlePassActiveRef.current = false;
       return;
     }
+    singlePassActiveRef.current = true;
     clearLocalCanvas();
     const unsub = controller.registerRenderHook({
       id: 'delta-profile-vdp',
@@ -734,15 +761,21 @@ export const DeltaProfileCanvasOverlay = forwardRef<
       beforeCandles: (rc) => {
         rc.ctx.translate(rc.plotLeft * rc.dpr, rc.plotTop * rc.dpr);
         rc.ctx.scale(rc.dpr, rc.dpr);
-        renderOverlayToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight);
+        inRenderHookRef.current = true;
+        try {
+          renderOverlayToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight);
+        } finally {
+          inRenderHookRef.current = false;
+        }
       },
     });
     return () => {
+      singlePassActiveRef.current = false;
       unsub();
     };
-  }, [clearLocalCanvas, controllerRef, isEnabled, svgTick]);
+  }, [clearLocalCanvas, controllerRef, isEnabled]);
 
-  const drawOverlay = useCallback(() => {
+  const drawOverlay = useCallback((fromAfterPaint = false) => {
     const controller = controllerRef.current;
     const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
     const hasSinglePass = Boolean(
@@ -752,6 +785,9 @@ export const DeltaProfileCanvasOverlay = forwardRef<
         typeof controller.registerRenderHook === 'function',
     );
     if (hasSinglePass) {
+      if (fromAfterPaint && singlePassActiveRef.current) {
+        return;
+      }
       clearLocalCanvas();
       if (typeof controller?.requestRepaint === 'function') {
         controller.requestRepaint(true, false);
@@ -793,8 +829,8 @@ export const DeltaProfileCanvasOverlay = forwardRef<
   useImperativeHandle(
     ref,
     () => ({
-      requestDraw: () => {
-        drawOverlay();
+      requestDraw: (fromAfterPaint = false) => {
+        drawOverlay(fromAfterPaint);
       },
     }),
     [drawOverlay],

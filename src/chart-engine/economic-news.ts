@@ -683,7 +683,7 @@ export function resolveRelevantCurrenciesForSymbol(
     return new Set(['INR', 'USD']);
   }
 
-  // Crypto (24/7 USD-driven macro catalysts)
+  // Crypto (24/7 USD-driven macro catalysts; preserve INR/EUR/GBP quote currency when traded directly)
   if (
     prov.startsWith('BINANCE') ||
     prov.startsWith('COINDCX') ||
@@ -693,7 +693,13 @@ export function resolveRelevantCurrenciesForSymbol(
     sym.startsWith('ETH') ||
     sym.startsWith('SOL')
   ) {
-    return new Set(['USD']);
+    const out = new Set<string>(['USD']);
+    const cleanCrypto = (sym.includes(':') ? sym.split(':').pop() || sym : sym).replace(/[^A-Z]/g, '');
+    if (cleanCrypto.endsWith('INR')) out.add('INR');
+    else if (cleanCrypto.endsWith('EUR')) out.add('EUR');
+    else if (cleanCrypto.endsWith('GBP')) out.add('GBP');
+    else if (cleanCrypto.endsWith('JPY')) out.add('JPY');
+    return out;
   }
 
   // Extract bare pair/index identifier (keep digits for indices like US500, US30, DE40, UK100, JP225)

@@ -229,14 +229,26 @@ export const MarketProfileCanvasOverlay = forwardRef<
       return null;
     }
 
-    // Window candles to at most latest 500 candles to guarantee instant 60fps calculation
-    const sampleCandles = candles.length > 500 ? candles.slice(-500) : candles;
+    // Respect active viewport range in 'visible_range' mode (and widen daily cap to 1500 so panning back works)
+    let sampleCandles = candles;
+    const ctrlVis =
+      settings.sessionMode === 'visible_range' &&
+      typeof controllerRef.current?.getSourceCandleVisibleRange === 'function'
+        ? controllerRef.current.getSourceCandleVisibleRange()
+        : null;
+    if (ctrlVis && Number.isFinite(ctrlVis.from) && Number.isFinite(ctrlVis.to)) {
+      const fromIdx = Math.max(0, Math.floor(ctrlVis.from) - 2);
+      const toIdx = Math.min(candles.length - 1, Math.ceil(ctrlVis.to) + 2);
+      if (toIdx >= fromIdx) {
+        sampleCandles = candles.slice(fromIdx, toIdx + 1);
+      }
+    } else if (candles.length > 1500) {
+      sampleCandles = candles.slice(-1500);
+    }
     const candleCount = sampleCandles.length;
+    const firstCandle = sampleCandles[0];
     const lastCandle = sampleCandles[candleCount - 1];
-    const lastTime = lastCandle.openTimeMs;
-    const lastClose = Math.round(lastCandle.close * 100);
-
-    const cacheKey = `${candleCount}:${lastTime}:${lastClose}:${settings.mode}:${settings.bracketPeriodMinutes}:${settings.tickSizeMultiplier}:${settings.sessionMode}:${settings.valueAreaPercent}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
+    const cacheKey = `${firstCandle.openTimeMs}:${candleCount}:${lastCandle.openTimeMs}:${lastCandle.high}:${lastCandle.low}:${lastCandle.close}:${lastCandle.volume}:${settings.mode}:${settings.bracketPeriodMinutes}:${settings.tickSizeMultiplier}:${settings.sessionMode}:${settings.valueAreaPercent}:${instrument?.id ?? instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
 
     if (cacheKey === lastCacheKeyRef.current && cachedProfileRef.current) {
       return cachedProfileRef.current;
@@ -446,20 +458,22 @@ export const MarketProfileCanvasOverlay = forwardRef<
             const chars = row.letters;
             const yPrev = priceToY(row.price - session.priceStep);
             const barH = Math.max(2, (yPrev !== null ? Math.abs(yPrev - y) : 4) - 1);
-            if (allowLetters && chars.length > 0 && barH >= 7) {
+            const rowBrackets = Array.isArray(row.brackets) && row.brackets.length > 0 ? row.brackets : null;
+            if (allowLetters && (rowBrackets ? rowBrackets.length : chars.length) > 0 && barH >= 7) {
               const fontSize = Math.min(11, Math.max(8, Math.floor(barH * 0.88)));
               ctx.font = `bold ${fontSize}px monospace`;
               ctx.textAlign = 'left';
               ctx.textBaseline = 'middle';
               const maxCharRight = sessionStartX + availableWidth;
-              for (let cIdx = 0; cIdx < chars.length; cIdx++) {
+              const count = rowBrackets ? rowBrackets.length : chars.length;
+              for (let cIdx = 0; cIdx < count; cIdx++) {
                 const charX = sessionStartX + cIdx * letterSpacing;
                 if (charX + 5 > maxCharRight || charX > width) break;
 
-                const char = chars[cIdx];
-                const letterIdx = TPO_LETTERS.indexOf(char);
-                ctx.fillStyle = getTpoBracketColor(letterIdx >= 0 ? letterIdx : cIdx, settings.colorScheme);
-                ctx.fillText(char, charX, y);
+                const token = rowBrackets ? rowBrackets[cIdx].letter : chars[cIdx];
+                const letterIdx = rowBrackets ? rowBrackets[cIdx].index : TPO_LETTERS.indexOf(token);
+                ctx.fillStyle = getTpoBracketColor(letterIdx >= 0 ? letterIdx : cIdx, settings.colorScheme, isLight);
+                ctx.fillText(token, charX, y);
               }
             } else {
               // Compact horizontal histogram bar strictly bounded inside availableWidth
@@ -565,10 +579,19 @@ export const MarketProfileCanvasOverlay = forwardRef<
         }
       }
 
-      // 6. Value Area Text Labels (priority after POC, collision-guarded)
+      // 6. Value Area Text Labels (priority after POC, collision-guarded, Light-theme contrast safe)
       if (settings.showValueArea && settings.valueAreaShading && canShowInlineLabels && vahY !== null && valY !== null) {
-        drawRightLabel(`VAH ${fmtPrice(session.vahPrice)}`, vahY, settings.vahColor || '#00E5FF');
-        drawRightLabel(`VAL ${fmtPrice(session.valPrice)}`, valY, settings.valColor || '#00E5FF');
+        const defaultVaColor = isLight ? '#0369A1' : '#00E5FF';
+        const vahCol =
+          isLight && (!settings.vahColor || settings.vahColor.toUpperCase() === '#00E5FF')
+            ? defaultVaColor
+            : (settings.vahColor || defaultVaColor);
+        const valCol =
+          isLight && (!settings.valColor || settings.valColor.toUpperCase() === '#00E5FF')
+            ? defaultVaColor
+            : (settings.valColor || defaultVaColor);
+        drawRightLabel(`VAH ${fmtPrice(session.vahPrice)}`, vahY, vahCol);
+        drawRightLabel(`VAL ${fmtPrice(session.valPrice)}`, valY, valCol);
       }
 
       // 7. Volume Point of Control (VPOC) Line & Badge
@@ -753,8 +776,16 @@ export const MarketProfileCanvasOverlay = forwardRef<
         alignItems: 'center',
         gap: '6px',
         padding: '3px 8px',
-        background: isMarketProfileSelected ? 'rgba(41, 98, 255, 0.16)' : 'rgba(19, 23, 34, 0.88)',
-        border: isMarketProfileSelected ? '1px solid #2962FF' : '1px solid rgba(255, 255, 255, 0.12)',
+        background: isMarketProfileSelected
+          ? 'rgba(41, 98, 255, 0.16)'
+          : appTheme === 'light'
+            ? 'rgba(255, 255, 255, 0.92)'
+            : 'rgba(19, 23, 34, 0.88)',
+        border: isMarketProfileSelected
+          ? '1px solid #2962FF'
+          : appTheme === 'light'
+            ? '1px solid rgba(15, 23, 42, 0.14)'
+            : '1px solid rgba(255, 255, 255, 0.12)',
         borderRadius: '6px',
         backdropFilter: 'blur(8px)',
         zIndex: 20,
@@ -768,7 +799,7 @@ export const MarketProfileCanvasOverlay = forwardRef<
         style={{
           fontSize: '11px',
           fontWeight: 600,
-          color: '#FF9800',
+          color: appTheme === 'light' ? '#C2410C' : '#FF9800',
           letterSpacing: '0.04em',
           marginRight: '2px',
         }}
@@ -795,10 +826,10 @@ export const MarketProfileCanvasOverlay = forwardRef<
             padding: '2px 6px',
             fontSize: '10px',
             fontWeight: 600,
-            background: 'rgba(255, 255, 255, 0.08)',
-            border: '1px solid rgba(255, 255, 255, 0.15)',
+            background: appTheme === 'light' ? 'rgba(15, 23, 42, 0.06)' : 'rgba(255, 255, 255, 0.08)',
+            border: appTheme === 'light' ? '1px solid rgba(15, 23, 42, 0.14)' : '1px solid rgba(255, 255, 255, 0.15)',
             borderRadius: '4px',
-            color: '#E2E8F0',
+            color: appTheme === 'light' ? '#0F172A' : '#E2E8F0',
             cursor: 'pointer',
           }}
         >

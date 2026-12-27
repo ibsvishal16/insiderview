@@ -661,6 +661,7 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
                 </span>
               )}
               {showBidAsk &&
+                !storeIsReplayActive &&
                 activeTickerSnapshot &&
                 typeof activeTickerSnapshot.bidPrice === 'number' &&
                 Number.isFinite(activeTickerSnapshot.bidPrice) &&

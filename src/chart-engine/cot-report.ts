@@ -462,12 +462,17 @@ export function computeCotSeries(
   mode: CotReportMode,
   lookbackWeeks: CotLookbackWeeks = 52,
 ): CotComputedPoint[] {
-  const n = weeks.length;
-  if (n === 0) return [];
-  const extracted = weeks.map((w) => ({
+  if (weeks.length === 0) return [];
+  const rawExtracted = weeks.map((w) => ({
     w,
     g: extractCotWeekGroups(w, mode),
   }));
+  // In Institutional mode (TFF/Disaggregated), if institutional rows exist, exclude trailing/mixed
+  // Legacy-only fallback weeks so Legacy specs never splice into a Hedge Fund series & distort WoW/Index!
+  const hasInst = mode === 'institutional' && rawExtracted.some((item) => item.g.usedInstitutional);
+  const extracted = hasInst ? rawExtracted.filter((item) => item.g.usedInstitutional) : rawExtracted;
+  const n = extracted.length;
+  if (n === 0) return [];
 
   const win = Math.max(4, lookbackWeeks);
   const out: CotComputedPoint[] = new Array(n);

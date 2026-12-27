@@ -31,8 +31,10 @@ import {
   LiveEventBatcher,
   LiveQuotesService,
   MarketFeedManager,
+  MultiVenueWideBookService,
   NseScannerService,
   OptionChainService,
+  type WideLiquidityBookSnapshotDTO,
   computeNextFyersTokenExpiryIso,
   normalizeFyersAppId,
 } from './feeds';
@@ -100,6 +102,7 @@ export class BackendSupervisor {
   private storage: StorageEngine | null = null;
   private liveBatcher: LiveEventBatcher | null = null;
   private feedManager: MarketFeedManager | null = null;
+  private readonly fallbackWideBookService = new MultiVenueWideBookService();
   private forexBootstrapSync: ForexBootstrapSyncService | null = null;
   private forexSyncStartedAfterAuth = false;
   private forexSyncDeferTimer: NodeJS.Timeout | null = null;
@@ -3226,6 +3229,7 @@ export class BackendSupervisor {
     instrumentId: string;
     startTimeMs?: number;
     endTimeMs?: number;
+    sampleIntervalMs?: number;
     limit?: number;
   }): Promise<StoredDepthSnapshot[]> {
     if (!this.storage?.isStarted()) return [];
@@ -3259,6 +3263,18 @@ export class BackendSupervisor {
       };
     }
     return this.authenticatedPost<Record<string, unknown>>('/api/v1/orderbook/resync', params);
+  }
+
+  public async getMultiVenueWideBook(params: {
+    instrumentId?: string;
+    symbol?: string;
+    dataProvider?: string;
+    forceRefresh?: boolean;
+  }): Promise<WideLiquidityBookSnapshotDTO | null> {
+    if (this.feedManager) {
+      return this.feedManager.getMultiVenueWideBook(params);
+    }
+    return this.fallbackWideBookService.getWideBook(params);
   }
 
   public async getTimeSales(params: {

@@ -24,7 +24,8 @@ import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 
 export interface VolumeProfileCanvasHandle {
-  requestDraw: () => void;
+  requestDraw: (fromAfterPaint?: boolean) => void;
+  hitTestPoint: (plotX: number, plotY: number) => boolean;
 }
 
 export interface VolumeProfileCanvasOverlayProps {
@@ -103,13 +104,16 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     const candleCount = candles.length;
     const lastCandleTime = candleCount > 0 ? candles[candleCount - 1].openTimeMs : 0;
     const lastCandleClose = candleCount > 0 ? candles[candleCount - 1].close : 0;
+    const lastCandleVolume = candleCount > 0 ? candles[candleCount - 1].volume : 0;
     const smoothingStrength = settings.smoothingStrength ?? 3;
     const institutionalMode = settings.institutionalMode !== false;
     const showHvnLvn = settings.showHvnLvn !== false;
     const hvnZThreshold = settings.hvnZThreshold ?? DEFAULT_VP_HVN_Z;
     const lvnZThreshold = settings.lvnZThreshold ?? DEFAULT_VP_LVN_Z;
     const fpSize = footprintCandlesMapRef?.current?.size ?? 0;
-    const profileKey = `${visFrom}:${visTo}:${candleCount}:${lastCandleTime}:${lastCandleClose}:${fpSize}:${settings.rowsLayout ?? 'number_of_rows'}:${settings.rowSize}:${settings.volumeMode ?? 'up_down'}:${settings.valueAreaPercent}:${smoothingStrength}:${hvnZThreshold}:${lvnZThreshold}:${instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
+    const lastFpUpdated =
+      lastCandleTime > 0 ? (footprintCandlesMapRef?.current?.get(lastCandleTime)?.updatedAtMs ?? 0) : 0;
+    const profileKey = `${visFrom}:${visTo}:${candleCount}:${lastCandleTime}:${lastCandleClose}:${lastCandleVolume}:${fpSize}:${lastFpUpdated}:${settings.rowsLayout ?? 'number_of_rows'}:${settings.rowSize}:${settings.volumeMode ?? 'up_down'}:${settings.valueAreaPercent}:${smoothingStrength}:${hvnZThreshold}:${lvnZThreshold}:${instrument?.id ?? instrument?.symbol ?? ''}:${instrument?.pipSize ?? ''}`;
 
     let res: VolumeProfileResult | null = cachedProfileRef.current;
 
@@ -142,7 +146,14 @@ export const VolumeProfileCanvasOverlay = forwardRef<
 
       cachedProfileRef.current = res;
       lastProfileKeyRef.current = profileKey;
-      setProfileResult(res);
+      const nextProfile = res;
+      if (inRenderHookRef.current) {
+        queueMicrotask(() => {
+          setProfileResult(nextProfile);
+        });
+      } else {
+        setProfileResult(nextProfile);
+      }
     }
 
     if (settings.hidden) {
@@ -386,11 +397,12 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       }
     }
 
-    // 1d. Draw Naked POC (nPOC) Untested Rays from prior completed daily sessions
+    // 1d. Draw Naked POC (nPOC) Untested Rays from prior completed daily sessions (2-Stage Cache:
+    // Stage A recomputes prior completed sessions ONLY when day boundaries/settings change, eliminating 14x per-tick recomputes)
     if (settings.showNakedPoc !== false && candles.length >= 4) {
-      const npocKey = `${candleCount}:${lastCandleTime}:${lastCandleClose}:${settings.rowSize}:${instrument?.symbol ?? ''}`;
-      let nakedPocs = cachedNakedPocsRef.current;
-      if (npocKey !== lastNakedPocKeyRef.current) {
+      const latestDayIdx = Math.floor(lastCandleTime / 86_400_000);
+      const npocStageAKey = `${candles[0]?.openTimeMs ?? 0}:${latestDayIdx}:${settings.rowSize}:${smoothingStrength}:${instrument?.id ?? instrument?.symbol ?? ''}`;
+      if (npocStageAKey !== lastNakedPocKeyRef.current) {
         const dayMap = new Map<number, CanonicalCandle[]>();
         for (let i = 0; i < candles.length; i++) {
           const c = candles[i];
@@ -404,7 +416,6 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         }
         const dayKeys = Array.from(dayMap.keys()).sort((a, b) => a - b);
         const priorSessions: Array<{ id: string; pocPrice: number; pocVolume: number; endTimeMs: number }> = [];
-        // Evaluate up to last 14 completed prior sessions (exclude current active session)
         const startDayPos = Math.max(0, dayKeys.length - 15);
         for (let d = startDayPos; d < dayKeys.length - 1; d++) {
           const sessCandles = dayMap.get(dayKeys[d]);
@@ -426,23 +437,33 @@ export const VolumeProfileCanvasOverlay = forwardRef<
             });
           }
         }
-        nakedPocs = computeNakedPocLevels(priorSessions, candles);
-        cachedNakedPocsRef.current = nakedPocs;
-        lastNakedPocKeyRef.current = npocKey;
+        cachedNakedPocsRef.current = computeNakedPocLevels(priorSessions, candles);
+        lastNakedPocKeyRef.current = npocStageAKey;
       }
 
+      const nakedPocs = cachedNakedPocsRef.current;
+      const lastBarLive = candles[candles.length - 1];
+      const lastVisibleMs = sampleCandles.length > 0 ? sampleCandles[sampleCandles.length - 1].openTimeMs : lastCandleTime;
       if (nakedPocs.length > 0) {
         const prec = instrument?.pricePrecision ?? 2;
+        const npocStroke =
+          appTheme === 'light' && (!settings.pocColor || settings.pocColor.toUpperCase() === '#FACC15')
+            ? '#B45309'
+            : (settings.pocColor || '#FACC15');
         ctx.save();
         for (const npoc of nakedPocs) {
           if (npoc.mitigated) continue;
+          if (npoc.startTimeMs > lastVisibleMs) continue;
+          if (lastBarLive && lastBarLive.low <= npoc.price && lastBarLive.high >= npoc.price) {
+            continue;
+          }
           const yNpoc = controller.priceToCoordinate(npoc.price);
           if (yNpoc === null || !Number.isFinite(yNpoc) || yNpoc < 6 || yNpoc > h - 6) continue;
           const xStartRaw = controller.timeToCoordinate(Math.floor(npoc.startTimeMs / 1000));
           const xStart = xStartRaw !== null && Number.isFinite(xStartRaw) ? Math.max(0, xStartRaw) : 0;
           if (xStart >= w) continue;
 
-          ctx.strokeStyle = settings.pocColor || '#FACC15';
+          ctx.strokeStyle = npocStroke;
           ctx.globalAlpha = 0.78;
           ctx.lineWidth = 1.25;
           if (typeof ctx.setLineDash === 'function') ctx.setLineDash([5, 4]);
@@ -453,7 +474,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
 
           if (settings.showLabels && typeof ctx.fillText === 'function') {
             ctx.globalAlpha = 0.95;
-            ctx.fillStyle = settings.pocColor || '#FACC15';
+            ctx.fillStyle = npocStroke;
             ctx.font = '600 9.5px "Inter", -apple-system, system-ui, sans-serif';
             ctx.textAlign = 'right';
             ctx.fillText(`nPOC ${npoc.price.toFixed(prec)}`, w - 6, yNpoc - 3);
@@ -571,6 +592,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
   const renderProfileToContextRef = useRef(renderProfileToContext);
   renderProfileToContextRef.current = renderProfileToContext;
   const singlePassActiveRef = useRef<boolean>(false);
+  const inRenderHookRef = useRef<boolean>(false);
 
   const clearLocalCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -607,16 +629,21 @@ export const VolumeProfileCanvasOverlay = forwardRef<
       beforeCandles: (rc) => {
         rc.ctx.translate(rc.plotLeft * rc.dpr, rc.plotTop * rc.dpr);
         rc.ctx.scale(rc.dpr, rc.dpr);
-        renderProfileToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight);
+        inRenderHookRef.current = true;
+        try {
+          renderProfileToContextRef.current(rc.ctx, rc.plotWidth, rc.plotHeight);
+        } finally {
+          inRenderHookRef.current = false;
+        }
       },
     });
     return () => {
       singlePassActiveRef.current = false;
       unsub();
     };
-  }, [clearLocalCanvas, controllerRef, isEnabled, svgTick]);
+  }, [clearLocalCanvas, controllerRef, isEnabled]);
 
-  const drawProfile = useCallback(() => {
+  const drawProfile = useCallback((fromAfterPaint = false) => {
     const controller = controllerRef.current;
     const isDisposed = typeof controller?.getIsDisposed === 'function' && controller.getIsDisposed();
     const hasSinglePass = Boolean(
@@ -626,6 +653,9 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         typeof controller.registerRenderHook === 'function',
     );
     if (hasSinglePass) {
+      if (fromAfterPaint && singlePassActiveRef.current) {
+        return;
+      }
       clearLocalCanvas();
       if (typeof controller?.requestRepaint === 'function') {
         controller.requestRepaint(true, false);
@@ -686,14 +716,27 @@ export const VolumeProfileCanvasOverlay = forwardRef<
     });
   }, [controllerRef, drawProfile, instrument?.id]);
 
+  const hitTestPoint = useCallback(
+    (plotX: number, plotY: number): boolean => {
+      if (!isEnabled || settings.hidden || !cachedProfileRef.current) return false;
+      const w = plotBounds.width;
+      const h = plotBounds.height;
+      if (w <= 0 || h <= 0 || plotY < 0 || plotY > h) return false;
+      const bandW = Math.max(40, (w * (settings.widthPercent || 30)) / 100);
+      return settings.placement === 'right' ? plotX >= w - bandW && plotX <= w : plotX >= 0 && plotX <= bandW;
+    },
+    [isEnabled, plotBounds.height, plotBounds.width, settings.hidden, settings.placement, settings.widthPercent],
+  );
+
   useImperativeHandle(
     ref,
     () => ({
-      requestDraw: () => {
-        drawProfile();
+      requestDraw: (fromAfterPaint = false) => {
+        drawProfile(fromAfterPaint);
       },
+      hitTestPoint,
     }),
-    [drawProfile],
+    [drawProfile, hitTestPoint],
   );
 
   useEffect(() => {
@@ -959,11 +1002,10 @@ export const VolumeProfileCanvasOverlay = forwardRef<
         }}
       />
 
-      {/* Interactive hit zone over the volume profile bars for click selection and double-click settings */}
+      {/* Non-blocking visual highlight over VRVP zone (pointerEvents: none keeps chart pan/wheel/touch 100% responsive!) */}
       {!isHidden && profileResult && (
         <div
           data-testid="volume-profile-hit-zone"
-          title="Click to select, Double-click to open Volume Profile Settings"
           onClick={(e) => {
             e.stopPropagation();
             setSelectedVolumeProfileId('vrvp');
@@ -980,8 +1022,7 @@ export const VolumeProfileCanvasOverlay = forwardRef<
             bottom: 0,
             [isRight ? 'right' : 'left']: 0,
             width: `${Math.max(40, (plotBounds.width * (settings.widthPercent || 30)) / 100)}px`,
-            pointerEvents: 'auto',
-            cursor: 'pointer',
+            pointerEvents: 'none',
             border: selectedVolumeProfileId === 'vrvp' ? '1px dashed #2962FF' : 'none',
           }}
         />

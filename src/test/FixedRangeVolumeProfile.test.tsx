@@ -209,9 +209,10 @@ describe('Fixed Range Volume Profile (FRVP) & Settings Modal', () => {
 
     const hitZone = screen.getByTestId('volume-profile-hit-zone');
     expect(hitZone).toBeInTheDocument();
-    expect(hitZone.style.pointerEvents).toBe('auto');
+    // Must stay non-blocking (pointerEvents: none) so chart pan, wheel zoom & touch work over the right 30% of the chart!
+    expect(hitZone.style.pointerEvents).toBe('none');
 
-    // Double click on the hit zone opens the Volume Profile settings modal
+    // Double click on the hit zone / HUD pill opens the Volume Profile settings modal
     fireEvent.doubleClick(hitZone);
     expect(useAppStore.getState().isFRVPSettingsModalOpen).toBe(true);
     expect(useAppStore.getState().frvpSettingsModalTarget).toBe('vrvp');

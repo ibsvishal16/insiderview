@@ -280,6 +280,7 @@ export function renderDrawingElement(
 
     const selectHandlers = !isDraft
       ? {
+          'data-drawing-id': drawing.id,
           onMouseEnter: () => {
             if (!isDrawingInteractive && !drawingsLocked) {
               setHoveredDrawingId(drawing.id);
@@ -346,6 +347,7 @@ export function renderDrawingElement(
     const renderHandle = (ptCoord: { x: number; y: number }, pointIdx: number) => (
       <circle
         key={`anchor-${drawing.id}-${pointIdx}`}
+        data-drawing-id={drawing.id}
         data-testid={`drawing-anchor-${drawing.id}-${pointIdx}`}
         cx={ptCoord.x}
         cy={ptCoord.y}

@@ -698,7 +698,6 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
     },
     [
       appTheme,
-      candles,
       controllerRef,
       instrument?.pricePrecision,
       isEnabled,
@@ -733,7 +732,11 @@ export const InstitutionalVolumeBubbleOverlay = forwardRef<
 
   useEffect(() => {
     drawOverlay(true);
-  }, [drawOverlay, engineResult, svgTick]);
+  }, [drawOverlay, engineResult]);
+
+  useEffect(() => {
+    drawOverlayRef.current(false);
+  }, [svgTick]);
 
   // Passive hover + touch tap-to-inspect bound to parent container (zero pointer-event blocking!)
   useEffect(() => {

@@ -178,6 +178,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     const lastCandle = candles[maxIdx];
     const visRange = controller.getSourceCandleVisibleRange?.() ?? null;
     if (visRange && (Math.floor(visRange.from) > maxIdx + 2 || Math.ceil(visRange.to) < -2)) {
+      hitBoxesRef.current = [];
       return;
     }
     const visFrom = visRange
@@ -186,7 +187,10 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     const visTo = visRange
       ? Math.max(0, Math.min(maxIdx, Math.ceil(visRange.to) + 2))
       : maxIdx;
-    if (visFrom > visTo) return;
+    if (visFrom > visTo) {
+      hitBoxesRef.current = [];
+      return;
+    }
 
     const replayFpCutoffMs = isReplayActive
       ? lastCandle.isComplete === false
@@ -221,35 +225,43 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     };
 
     const rawFpMap = footprintCandlesMapRef?.current ?? null;
-    let fpMap: ReadonlyMap<number, FootprintCandle> | null = rawFpMap;
-    if (rawFpMap && replayFpCutoffMs !== null) {
+    const fpSize = rawFpMap?.size ?? 0;
+    const lastFp = rawFpMap && lastCandle ? rawFpMap.get(lastCandle.openTimeMs) : undefined;
+    const fpVersionKey = `${fpSize}:${footprintVersion}:${lastFp?.updatedAtMs ?? 0}:${replayFpCutoffMs ?? 'live'}`;
+    let cachedFilteredFpMap: ReadonlyMap<number, FootprintCandle> | null | undefined;
+    const getReplaySafeFpMap = (): ReadonlyMap<number, FootprintCandle> | null => {
+      if (cachedFilteredFpMap !== undefined) return cachedFilteredFpMap;
+      if (!rawFpMap || replayFpCutoffMs === null) {
+        cachedFilteredFpMap = rawFpMap;
+        return cachedFilteredFpMap;
+      }
       const filtered = new Map<number, FootprintCandle>();
       rawFpMap.forEach((fp, k) => {
         if (fp && fp.candleOpenMs <= replayFpCutoffMs) filtered.set(k, fp);
       });
-      fpMap = filtered;
-    }
-    const fpSize = fpMap?.size ?? 0;
-    const lastFp = fpMap && lastCandle ? fpMap.get(lastCandle.openTimeMs) : undefined;
-    const fpVersionKey = `${fpSize}:${footprintVersion}:${lastFp?.updatedAtMs ?? 0}`;
+      cachedFilteredFpMap = filtered;
+      return cachedFilteredFpMap;
+    };
 
     // =========================================================================
     // ATAS Orderflow Trio: 1. HVN Profile · 2. Imbalance Levels · 3. Heavy Absorption
     // =========================================================================
     if (anyAtasTrioVisible && candles.length >= 5) {
-      // Anchor window around viewport with 250-bar lookback so deep historical panning still renders Trio zones!
+      // Quantize sliding window to 200-bar chunks so panning hits cache ~99% of frames without flickering
       const isNearRightEdge = visTo >= candles.length - 60;
-      const winEnd = isNearRightEdge ? candles.length : Math.min(candles.length, visTo + 25);
+      const winEnd = isNearRightEdge
+        ? candles.length
+        : Math.min(candles.length, Math.ceil((visTo + 40) / 200) * 200);
       const winStart = isNearRightEdge
         ? Math.max(0, candles.length - 600)
-        : Math.max(0, Math.min(visFrom - 250, winEnd - 600));
+        : Math.max(0, Math.floor(Math.min(visFrom - 250, winEnd - 600) / 200) * 200);
       const atasKey = `${baseDataKey}:atas:${winStart}:${winEnd}:${fpVersionKey}:${settings.hvnProfileEnabled}:${settings.hvnProfileHidden}:${settings.hvnMinRatio}:${settings.hvnExtendUntilMitigated}:${settings.hvnMaxZones}:${settings.imbalanceLevelsEnabled}:${settings.imbalanceLevelsHidden}:${settings.imbalanceMinRatio}:${settings.imbalanceMinStack}:${settings.imbalanceExtendUntilMitigated}:${settings.imbalanceMaxLevels}:${settings.heavyAbsorptionEnabled}:${settings.heavyAbsorptionHidden}:${settings.heavyAbsorptionMinRatio}`;
       let trio = atasTrioCacheRef.current.result;
       if (atasTrioCacheRef.current.key !== atasKey) {
         const windowCandles = winStart > 0 || winEnd < candles.length ? candles.slice(winStart, winEnd) : candles;
         trio = computeAtasOrderflowTrio({
           candles: windowCandles,
-          footprintMap: fpMap,
+          footprintMap: getReplaySafeFpMap(),
           maxFootprintOpenMs: replayFpCutoffMs,
           settings: {
             ...settings,
@@ -531,7 +543,7 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
         const slice = candles.slice(padFrom, padTo + 1);
         divMarkers = computeChartDeltaDivergenceMarkers({
           candles: slice,
-          footprintMap: fpMap,
+          footprintMap: getReplaySafeFpMap(),
           settings,
           maxMarkers: 60,
         });
@@ -599,17 +611,20 @@ export const OrderflowMarkersCanvasOverlay = forwardRef<
     settings,
   ]);
 
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
+
   const requestDraw = useCallback(() => {
     if (rafRef.current !== null) return;
     const chartId = instrument?.id || 'default';
     const scheduledId = rendererFrameCapController.scheduleChartOverlay(chartId, 'orderflow-markers', () => {
       rafRef.current = null;
-      draw();
+      drawRef.current();
     });
     if (scheduledId !== 0) {
       rafRef.current = scheduledId;
     }
-  }, [draw, instrument?.id]);
+  }, [instrument?.id]);
 
   const hitTestPoint = useCallback(
     (plotX: number, plotY: number): boolean => {

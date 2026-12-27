@@ -376,15 +376,16 @@ async function fetchJsonSafe(
   headers: Record<string, string>,
   timeoutMs: number,
 ): Promise<unknown | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const res = await fetchFn(url, { signal: ctrl.signal, headers });
-    clearTimeout(timer);
     if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

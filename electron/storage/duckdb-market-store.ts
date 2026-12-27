@@ -1627,11 +1627,22 @@ export class DuckDbMarketStore {
       if (effectiveEndMs !== undefined) {
         clauses.push(`timestamp_ms <= ${Math.trunc(effectiveEndMs)}`);
       }
+      const sampleMs =
+        typeof filter.sampleIntervalMs === 'number' &&
+        Number.isFinite(filter.sampleIntervalMs) &&
+        filter.sampleIntervalMs >= 1_000
+          ? Math.min(3_600_000, Math.trunc(filter.sampleIntervalMs))
+          : 0;
+      const qualifyClause =
+        sampleMs > 0
+          ? `QUALIFY ROW_NUMBER() OVER (PARTITION BY CAST(FLOOR(timestamp_ms / ${sampleMs}) AS BIGINT) ORDER BY timestamp_ms DESC, sequence_id DESC) = 1`
+          : '';
       const rows = (await conn.runAndReadAll(`
         SELECT instrument_id, symbol, provider, product_type, timestamp_ms, sequence_id,
           tick_size, best_bid, best_ask, bids_json, asks_json,
           depth_capability, window_min_bid_idx, window_max_ask_idx
         FROM order_book_snapshots WHERE ${clauses.join(' AND ')}
+        ${qualifyClause}
         ORDER BY timestamp_ms DESC, sequence_id DESC LIMIT ${limit};
       `)).getRowObjects();
       const parseLevels = (value: unknown): Array<{ price: number; quantity: number; orderCount?: number }> => {
@@ -3225,15 +3236,10 @@ export class DuckDbMarketStore {
           const duckPath = toDuckSqlPath(fp);
           const matchRow = (
             await conn.runAndReadAll(
-              `SELECT COUNT(*) AS m, COUNT(*) FILTER (WHERE instrument_id != '${instLit}') AS keep_cnt FROM read_parquet('${duckPath}') WHERE instrument_id = '${instLit}' OR 1=1`,
+              `SELECT COUNT(*) FILTER (WHERE instrument_id = '${instLit}') AS match_cnt, COUNT(*) FILTER (WHERE instrument_id != '${instLit}') AS keep_cnt FROM read_parquet('${duckPath}')`,
             )
           ).getRowObjects()[0];
-          const totalMatch = (
-            await conn.runAndReadAll(
-              `SELECT COUNT(*) AS c FROM read_parquet('${duckPath}') WHERE instrument_id = '${instLit}'`,
-            )
-          ).getRowObjects()[0];
-          if (Number(totalMatch?.c ?? 0) === 0) continue;
+          if (Number(matchRow?.match_cnt ?? 0) === 0) continue;
           const keepCount = Number(matchRow?.keep_cnt ?? 0);
           const oldSize = fs.statSync(fp).size;
           if (keepCount === 0) {

@@ -10,6 +10,7 @@ import { flushSync } from 'react-dom';
 import { useAppStore } from '../../store/useAppStore';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import type { CanonicalCandle } from '../../types/market';
+import { getTimeframeDurationMinutes } from '../../utils/periodicVolumeProfile';
 
 export interface TradingSessionsOverlayHandle {
   syncNow: (useFlushSync?: boolean) => void;
@@ -33,7 +34,8 @@ interface SessionDef {
 interface SessionBox {
   key: string;
   session: SessionDef;
-  timesSec: number[];
+  firstTimeSec: number;
+  lastTimeSec: number;
   high: number;
   low: number;
 }
@@ -52,6 +54,8 @@ export const TradingSessionsOverlay = forwardRef<
 >(function TradingSessionsOverlay({ controllerRef, plotBounds, candles, svgTick }, ref) {
   const chartSettings = useAppStore((s) => s.chartSettings);
   const activeTimeframe = useAppStore((s) => s.activeTimeframe);
+  const appTheme = useAppStore((s) => s.appTheme);
+  const isLight = appTheme === 'light';
 
   const showMaster = Boolean(chartSettings.showTradingSessions);
   const showTokyo = chartSettings.showTokyoSession ?? true;
@@ -60,7 +64,9 @@ export const TradingSessionsOverlay = forwardRef<
   const showBorders = chartSettings.showSessionBorders ?? true;
   const showHighLow = chartSettings.showSessionHighLow ?? true;
 
-  const tokyoColor = chartSettings.tokyoSessionColor || '#00E5FF';
+  const rawTokyoColor = chartSettings.tokyoSessionColor || '#00E5FF';
+  const tokyoColor =
+    isLight && rawTokyoColor.toUpperCase() === '#00E5FF' ? '#0891B2' : rawTokyoColor;
   const londonColor = chartSettings.londonSessionColor || '#2962FF';
   const newYorkColor = chartSettings.newYorkSessionColor || '#F59E0B';
 
@@ -71,8 +77,7 @@ export const TradingSessionsOverlay = forwardRef<
   const nyStart = chartSettings.newYorkStartHourUtc ?? 12;
   const nyEnd = chartSettings.newYorkEndHourUtc ?? 21;
 
-  const isIntradayTf =
-    activeTimeframe !== '1D' && activeTimeframe !== '1W' && activeTimeframe !== '1M';
+  const isIntradayTf = getTimeframeDurationMinutes(activeTimeframe) < 1440;
 
   const sessionBoxes = useMemo(() => {
     if (!showMaster || !isIntradayTf || candles.length < 2) return [];
@@ -89,19 +94,21 @@ export const TradingSessionsOverlay = forwardRef<
     }
     if (enabledSessions.length === 0) return [];
 
-    const recent = candles.slice(-600);
+    // Scan up to 3,500 candles and track ONLY firstTimeSec/lastTimeSec (O(2) coordinate projections
+    // per box during drag-pan instead of O(600) inside flushSync!)
+    const recent = candles.length > 3_500 ? candles.slice(-3_500) : candles;
     const boxMap = new Map<string, SessionBox>();
 
     for (const c of recent) {
       const timeMs = Number(c.openTimeMs);
       if (!Number.isFinite(timeMs) || timeMs <= 0) continue;
+      if (!Number.isFinite(c.high) || !Number.isFinite(c.low)) continue;
       const d = new Date(timeMs);
       const utcHour = d.getUTCHours();
       const timeSec = Math.floor(timeMs / 1000);
 
       for (const sess of enabledSessions) {
         if (isHourInSession(utcHour, sess.startHourUtc, sess.endHourUtc)) {
-          // If session wraps midnight (start > end) and hour < end, group with previous UTC day
           let dayRef = d;
           if (sess.startHourUtc > sess.endHourUtc && utcHour < sess.endHourUtc) {
             dayRef = new Date(timeMs - 86_400_000);
@@ -113,14 +120,16 @@ export const TradingSessionsOverlay = forwardRef<
             boxMap.set(key, {
               key,
               session: sess,
-              timesSec: [timeSec],
+              firstTimeSec: timeSec,
+              lastTimeSec: timeSec,
               high: c.high,
               low: c.low,
             });
           } else {
-            existing.timesSec.push(timeSec);
-            existing.high = Math.max(existing.high, c.high);
-            existing.low = Math.min(existing.low, c.low);
+            if (timeSec < existing.firstTimeSec) existing.firstTimeSec = timeSec;
+            if (timeSec > existing.lastTimeSec) existing.lastTimeSec = timeSec;
+            if (c.high > existing.high) existing.high = c.high;
+            if (c.low < existing.low) existing.low = c.low;
           }
         }
       }
@@ -197,22 +206,22 @@ export const TradingSessionsOverlay = forwardRef<
       }}
     >
       {sessionBoxes.map((box) => {
-        let minX = Infinity;
-        let maxX = -Infinity;
-        for (const t of box.timesSec) {
-          const x = controller.timeToCoordinate(t);
-          if (x !== null && Number.isFinite(x)) {
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-          }
+        const xFirst = controller.timeToCoordinate(box.firstTimeSec);
+        const xLast = controller.timeToCoordinate(box.lastTimeSec);
+        if (
+          xFirst === null ||
+          xLast === null ||
+          !Number.isFinite(xFirst) ||
+          !Number.isFinite(xLast)
+        ) {
+          return null;
         }
-
+        const minX = Math.min(xFirst, xLast);
+        const maxX = Math.max(xFirst, xLast);
         const yHigh = controller.priceToCoordinate(box.high);
         const yLow = controller.priceToCoordinate(box.low);
 
         if (
-          !Number.isFinite(minX) ||
-          !Number.isFinite(maxX) ||
           yHigh === null ||
           yLow === null ||
           !Number.isFinite(yHigh) ||
@@ -221,14 +230,20 @@ export const TradingSessionsOverlay = forwardRef<
           return null;
         }
 
-        const leftX = minX - 4;
-        const width = Math.max(8, maxX - minX + 8);
+        const halfBar = Math.max(2, (controller.getBarSpacing?.() ?? 8) * 0.5);
+        const leftX = minX - halfBar;
+        const width = Math.max(8, maxX - minX + halfBar * 2);
         const topY = Math.min(yHigh, yLow);
         const height = Math.max(4, Math.abs(yLow - yHigh));
+        const plotW = plotBounds.width || 2500;
 
-        if (leftX + width < 0 || leftX > (plotBounds.width || 2500)) {
+        if (leftX + width < 0 || leftX > plotW) {
           return null;
         }
+        const visibleLeft = Math.max(4, leftX + 5);
+        const visibleRight = Math.min(plotW, leftX + width);
+        const estLabelWidth = box.session.label.length * 6 + 6;
+        const canDrawLabel = visibleRight - visibleLeft >= estLabelWidth;
 
         return (
           <g key={box.key}>
@@ -238,15 +253,15 @@ export const TradingSessionsOverlay = forwardRef<
               width={width}
               height={height}
               fill={box.session.color}
-              fillOpacity={0.08}
+              fillOpacity={isLight ? 0.12 : 0.08}
               stroke={showBorders ? box.session.color : 'none'}
               strokeOpacity={showBorders ? (showHighLow ? 0.6 : 0.3) : 0}
               strokeWidth={showBorders ? 1.1 : 0}
               strokeDasharray={showBorders && showHighLow ? '4 3' : undefined}
             />
-            {width >= 26 && (
+            {canDrawLabel && (
               <text
-                x={Math.max(4, leftX + 5)}
+                x={visibleLeft}
                 y={Math.max(12, topY + 11)}
                 fill={box.session.color}
                 fillOpacity={0.9}

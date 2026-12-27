@@ -377,6 +377,31 @@ export function computeDeltaProfileFromFootprintCandles(
       const desiredTicks = rawSpan / (targetRowsCount * tickSize);
       ticksPerRow = snapAutoTicksPerRow(desiredTicks);
     }
+  } else {
+    // Hard safety cap for `ticks_per_row` mode: prevent unbounded 65k+ row allocations on wide ranges
+    let rawMin = Infinity;
+    let rawMax = -Infinity;
+    for (const c of effectiveFootprintCandles) {
+      if (!c.levels) continue;
+      for (const lvl of c.levels) {
+        const p = Number(lvl.priceLevel);
+        if (Number.isFinite(p) && p > 0) {
+          if (p < rawMin) rawMin = p;
+          if (p > rawMax) rawMax = p;
+        }
+      }
+    }
+    for (const rc of effectiveRangeCandles) {
+      if (Number.isFinite(rc.low) && rc.low > 0 && rc.low < rawMin) rawMin = rc.low;
+      if (Number.isFinite(rc.high) && rc.high > 0 && rc.high > rawMax) rawMax = rc.high;
+    }
+    if (Number.isFinite(rawMin) && Number.isFinite(rawMax) && rawMax > rawMin) {
+      const maxSafeBuckets = 300;
+      const estimatedBuckets = (rawMax - rawMin) / Math.max(1e-12, ticksPerRow * tickSize);
+      if (estimatedBuckets > maxSafeBuckets) {
+        ticksPerRow = snapAutoTicksPerRow((rawMax - rawMin) / (maxSafeBuckets * tickSize));
+      }
+    }
   }
 
   // 1. Bucket aggregation with deterministic integer tick indexing

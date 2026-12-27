@@ -741,7 +741,8 @@ describe('Step 2: Batched Live IPC Emitter & DuckDB Orderflow Compute Engine', (
     try {
       const orderflow = new OrderflowEngine(storage);
       const tfMs = 15 * 60_000;
-      const bar1Open = Math.floor((Date.now() - 2 * tfMs) / tfMs) * tfMs;
+      // Anchor to a deterministic Forex market-open weekday (Wed 14:00 UTC) so weekend runs never drop bars
+      const bar1Open = Date.UTC(2026, 11, 23, 14, 0, 0);
       const bar2Open = bar1Open + tfMs;
 
       // Two 15m Exness EURUSD parent candles

@@ -90,9 +90,9 @@ function normDate(raw: unknown): { date: string; timeMs: number } | null {
 }
 
 async function fetchJsonSafe(fetchFn: FetchLike, url: string, timeoutMs: number): Promise<unknown | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const res = await fetchFn(url, {
       signal: ctrl.signal,
       headers: {
@@ -100,11 +100,12 @@ async function fetchJsonSafe(fetchFn: FetchLike, url: string, timeoutMs: number)
         'User-Agent': 'InsiderviewEdge/0.2',
       },
     });
-    clearTimeout(timer);
     if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

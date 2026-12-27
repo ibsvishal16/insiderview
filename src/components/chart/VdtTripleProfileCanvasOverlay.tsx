@@ -1359,13 +1359,16 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
     timeframe,
   ]);
 
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
+
   const requestDraw = useCallback(() => {
     if (rafIdRef.current !== null) return;
     rafIdRef.current = window.requestAnimationFrame(() => {
       rafIdRef.current = null;
-      draw();
+      drawRef.current();
     });
-  }, [draw]);
+  }, []);
 
   const hitTestPoint = useCallback(
     (plotX: number, plotY: number): boolean => {
@@ -1404,8 +1407,10 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
       return;
     }
     const clearTooltip = () => setHoveredTooltip((prev) => (prev ? null : prev));
+    let hoverRaf = 0;
+    let lastMouseEvent: MouseEvent | null = null;
 
-    const handleMouseMove = (e: MouseEvent) => {
+    const processMouseMove = (e: MouseEvent) => {
       if (e.target instanceof Element && e.target.closest('[role="dialog"], .chart-context-menu')) {
         clearTooltip();
         return;
@@ -1492,10 +1497,20 @@ export const VdtTripleProfileCanvasOverlay = forwardRef<
       }
     };
 
+    const handleMouseMove = (e: MouseEvent) => {
+      lastMouseEvent = e;
+      if (hoverRaf !== 0) return;
+      hoverRaf = window.requestAnimationFrame(() => {
+        hoverRaf = 0;
+        if (lastMouseEvent) processMouseMove(lastMouseEvent);
+      });
+    };
+
     window.addEventListener('mousemove', handleMouseMove, { passive: true });
     window.addEventListener('blur', clearTooltip);
     document.addEventListener('mouseleave', clearTooltip);
     return () => {
+      if (hoverRaf !== 0) window.cancelAnimationFrame(hoverRaf);
       window.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('blur', clearTooltip);
       document.removeEventListener('mouseleave', clearTooltip);

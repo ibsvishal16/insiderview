@@ -8,7 +8,10 @@ import React, {
   useState,
 } from 'react';
 import { BarChart3, GripHorizontal, Info, RotateCcw, Settings, X, ZoomIn } from 'lucide-react';
-import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
+import {
+  resolveEffectiveThemeCandleColors,
+  type CandlestickChartController,
+} from '../../chart-engine/CandlestickChartController';
 import { WebGL2RectBatchRenderer } from '../../tv-engine';
 import {
   FootprintLabelSpriteAtlas,
@@ -70,7 +73,7 @@ export interface FootprintCanvasHandle {
   setCandles: (candles: FootprintCandle[]) => void;
   applyLiveUpdate: (event: FootprintLiveUpdateEvent) => boolean;
   clear: () => void;
-  requestDraw: () => void;
+  requestDraw: (fromAfterPaint?: boolean) => void;
   openControls: () => void;
 }
 
@@ -613,13 +616,14 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         ? sharedMapper.priceToChartY
         : (p: number) => ctrl.priceToCoordinate(p);
 
+      const themeCandles = resolveEffectiveThemeCandleColors(chartSettings, appTheme);
       const candlePalette: CandleVisualPalette = {
-        bullColor: chartSettings.bullishColor || '#089981',
-        bearColor: chartSettings.bearishColor || '#F23645',
-        bullWickColor: chartSettings.bullishWickColor || chartSettings.bullishColor || '#089981',
-        bearWickColor: chartSettings.bearishWickColor || chartSettings.bearishColor || '#F23645',
-        bullBorderColor: chartSettings.bullishBorderColor || chartSettings.bullishColor || '#089981',
-        bearBorderColor: chartSettings.bearishBorderColor || chartSettings.bearishColor || '#F23645',
+        bullColor: themeCandles.bullishColor,
+        bearColor: themeCandles.bearishColor,
+        bullWickColor: themeCandles.bullishWickColor,
+        bearWickColor: themeCandles.bearishWickColor,
+        bullBorderColor: themeCandles.bullishBorderColor,
+        bearBorderColor: themeCandles.bearishBorderColor,
         showBody: chartSettings.candleBodyVisible ?? true,
         showBorder: chartSettings.candleBorderVisible ?? true,
         showWick: chartSettings.candleWickVisible ?? true,
@@ -647,10 +651,10 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       }
 
       // Collect visible footprint candles strictly inside active horizontal viewport bounds.
-      // Fast O(visibleBars) slice when LightweightCharts visible logical range is available.
+      // Anchor samplePrice to the visible viewport first so Logarithmic historical panning never
+      // picks a 5x wrong auto tick-step from the far-off latest price.
       const visibleEntries: Array<{ fp: FootprintCandle; centerX: number }> = [];
-      let samplePrice: number | null =
-        validCandles.length > 0 ? validCandles[validCandles.length - 1].close : null;
+      let samplePrice: number | null = null;
       let sampleTickSize = instrument?.pipSize && instrument.pipSize > 0 ? instrument.pipSize : 0.01;
       const visibleTickSizes: number[] = [];
 
@@ -816,6 +820,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       if (samplePrice === null && visibleEntries[0].fp.levels.length > 0) {
         samplePrice = visibleEntries[0].fp.levels[0].priceLevel;
       }
+      if (samplePrice === null && validCandles.length > 0) {
+        samplePrice = validCandles[validCandles.length - 1].close;
+      }
 
       // Pre-compute running Cumulative Delta (CVD) and Delta Change (Δ Ch) across all loaded candles (cached by revision & cutoff)
       let sortedAllFp: FootprintCandle[];
@@ -958,7 +965,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         return computed;
       };
 
-      const needsMitigationEval = Boolean(settings.extendStackedZones);
+      const needsMitigationEval = Boolean(
+        settings.highlightStackedImbalance !== false && settings.extendStackedZones,
+      );
       const lastValidBar = validCandles.length > 0 ? validCandles[validCandles.length - 1] : null;
       const mitigationCacheKey = `${candlesRevisionRef.current}|${fpMap.size}|${validCandles.length}|${lastValidBar ? `${lastValidBar.openTimeMs}:${lastValidBar.high}:${lastValidBar.low}` : '0'}|${replayCutoffMs ?? 'n'}|${metricsKeyBase}`;
 
@@ -1445,7 +1454,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               vaBottomPrice !== null &&
               vaTopPrice !== null &&
               lv.priceLevel >= vaBottomPrice - effectiveTickStep * 0.1 &&
-              lv.priceLevel <= vaTopPrice + effectiveTickStep * 0.1;
+              lv.priceLevel <= vaTopPrice - effectiveTickStep * 0.5;
             const bidImb = settings.highlightImbalance && lv.isBidImbalance;
             const askImb = settings.highlightImbalance && lv.isAskImbalance;
             const isNoiseDimmed = minNoiseVolFilter > 0 && lv.totalVolume < minNoiseVolFilter;
@@ -1755,7 +1764,7 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
               vaBottomPrice !== null &&
               vaTopPrice !== null &&
               lv.priceLevel >= vaBottomPrice - effectiveTickStep * 0.1 &&
-              lv.priceLevel <= vaTopPrice + effectiveTickStep * 0.1;
+              lv.priceLevel <= vaTopPrice - effectiveTickStep * 0.5;
 
             const bidIntensity =
               isVolumeDeltaSplitMode || isProfileBidAskSplitMode
@@ -2936,9 +2945,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         singlePassActiveRef.current = false;
         unsub();
       };
-    }, [active, clearLocalCanvas, controllerRef, innerCandle, svgTick]);
+    }, [active, clearLocalCanvas, controllerRef, innerCandle]);
 
-    const drawCanvas = useCallback(() => {
+    const drawCanvas = useCallback((fromAfterPaint = false) => {
       rafIdRef.current = 0;
       const ctrl = controllerRef.current;
       const hasSinglePass = Boolean(
@@ -2948,6 +2957,9 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
           typeof ctrl.registerRenderHook === 'function',
       );
       if (hasSinglePass) {
+        if (fromAfterPaint && singlePassActiveRef.current) {
+          return;
+        }
         clearLocalCanvas();
         if (typeof ctrl?.requestRepaint === 'function') {
           ctrl.requestRepaint(true, false);
@@ -2988,8 +3000,11 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
       renderToContext(ctx, w, h, dpr);
     }, [active, clearLocalCanvas, controllerRef, plotBounds.height, plotBounds.width, renderToContext]);
 
-    const scheduleDraw = useCallback(() => {
+    const scheduleDraw = useCallback((fromAfterPaint = false) => {
       if (!active) return;
+      if (fromAfterPaint && singlePassActiveRef.current) {
+        return;
+      }
       const ctrl = controllerRef.current;
       if (
         singlePassActiveRef.current &&
@@ -3082,8 +3097,8 @@ export const FootprintCanvasOverlay = forwardRef<FootprintCanvasHandle, Footprin
         openControls: () => {
           setControlsOpen(true);
         },
-        requestDraw: () => {
-          drawCanvas();
+        requestDraw: (fromAfterPaint = false) => {
+          drawCanvas(fromAfterPaint);
         },
       }),
       [drawCanvas, scheduleDraw],

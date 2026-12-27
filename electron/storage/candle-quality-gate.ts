@@ -302,12 +302,38 @@ export function sanitizeSeriesBatchBeforeStorage(
       stats.droppedClosedCalendar += 1;
       continue;
     }
-    // Enforce basic OHLC envelope invariant cleanly
+    // Enforce basic OHLC envelope invariant + non-negative finite volume cleanly
     const fixedHigh = Math.max(raw.open, raw.high, raw.low, raw.close);
     const fixedLow = Math.min(raw.open, raw.high, raw.low, raw.close);
+    const safeVol = Number.isFinite(raw.volume) && raw.volume >= 0 ? raw.volume : 0;
+    const safeBuy =
+      typeof raw.buyVolume === 'number'
+        ? Number.isFinite(raw.buyVolume) && raw.buyVolume >= 0
+          ? raw.buyVolume
+          : 0
+        : undefined;
+    const safeSell =
+      typeof raw.sellVolume === 'number'
+        ? Number.isFinite(raw.sellVolume) && raw.sellVolume >= 0
+          ? raw.sellVolume
+          : 0
+        : undefined;
+    const needsFix =
+      fixedHigh !== raw.high ||
+      fixedLow !== raw.low ||
+      safeVol !== raw.volume ||
+      (safeBuy !== undefined && safeBuy !== raw.buyVolume) ||
+      (safeSell !== undefined && safeSell !== raw.sellVolume);
     valid.push(
-      fixedHigh !== raw.high || fixedLow !== raw.low
-        ? { ...raw, high: fixedHigh, low: fixedLow }
+      needsFix
+        ? {
+            ...raw,
+            high: fixedHigh,
+            low: fixedLow,
+            volume: safeVol,
+            ...(safeBuy !== undefined ? { buyVolume: safeBuy } : {}),
+            ...(safeSell !== undefined ? { sellVolume: safeSell } : {}),
+          }
         : raw,
     );
   }
@@ -316,8 +342,26 @@ export function sanitizeSeriesBatchBeforeStorage(
     return { candles: [], stats };
   }
 
-  // Sort chronologically for sequential rolling ATR + continuity analysis
+  // Sort chronologically and deduplicate identical openTimeMs (preferring completed / newer bar)
+  // so duplicate bars in one batch never inject artificial TR=0 rows or bypass spike-wick checks.
   valid.sort((a, b) => a.openTimeMs - b.openTimeMs);
+  const dedupedValid: StoredCandle[] = [];
+  for (let i = 0; i < valid.length; i += 1) {
+    const cur = valid[i];
+    const prev = dedupedValid.length > 0 ? dedupedValid[dedupedValid.length - 1] : null;
+    if (prev && prev.openTimeMs === cur.openTimeMs) {
+      const preferCur =
+        (cur.isComplete && !prev.isComplete) ||
+        (cur.isComplete === prev.isComplete && (cur.updatedAtMs ?? 0) >= (prev.updatedAtMs ?? 0));
+      if (preferCur) {
+        dedupedValid[dedupedValid.length - 1] = cur;
+      }
+    } else {
+      dedupedValid.push(cur);
+    }
+  }
+  valid.length = 0;
+  for (let i = 0; i < dedupedValid.length; i += 1) valid.push(dedupedValid[i]);
 
   // Build rolling True Range window from contextTail (exclude bars being overwritten)
   const incomingOpenSet = new Set(valid.map((c) => c.openTimeMs));

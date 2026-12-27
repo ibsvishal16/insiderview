@@ -212,12 +212,15 @@ function computePercentileSorted(sorted: readonly number[], pct: number): number
  * Eliminates per-bar array allocations & O(W log W) sorts across 10k–43k bars (~50-100x faster).
  */
 class IncrementalSortedWindow {
+  private ring: Float64Array;
+  private head = 0;
+  private count = 0;
   private readonly sorted: number[] = [];
-  private readonly queue: number[] = [];
   private readonly maxLen: number;
 
   constructor(maxLen: number) {
     this.maxLen = Math.max(1, maxLen);
+    this.ring = new Float64Array(this.maxLen);
   }
 
   public get size(): number {
@@ -225,15 +228,20 @@ class IncrementalSortedWindow {
   }
 
   public push(val: number): void {
-    if (this.queue.length >= this.maxLen) {
-      const expired = this.queue.shift()!;
+    const safeVal = Number.isFinite(val) ? val : 0;
+    if (this.count >= this.maxLen) {
+      const expired = this.ring[this.head];
       if (expired > 0) {
         this.removeValue(expired);
       }
+      this.ring[this.head] = safeVal;
+      this.head = (this.head + 1) % this.maxLen;
+    } else {
+      this.ring[(this.head + this.count) % this.maxLen] = safeVal;
+      this.count += 1;
     }
-    this.queue.push(val);
-    if (val > 0) {
-      this.insertValue(val);
+    if (safeVal > 0) {
+      this.insertValue(safeVal);
     }
   }
 
@@ -284,15 +292,20 @@ function computeWilderAtr(candles: readonly CanonicalCandle[], period = 14): Flo
   const n = candles.length;
   const atr = new Float64Array(n);
   if (n === 0) return atr;
-  let running = Math.max(1e-8, candles[0].high - candles[0].low);
+  const h0 = Number.isFinite(candles[0].high) ? candles[0].high : 0;
+  const l0 = Number.isFinite(candles[0].low) ? candles[0].low : 0;
+  let running = Math.max(1e-8, Math.abs(h0 - l0));
   atr[0] = running;
+  let prevClose = Number.isFinite(candles[0].close) ? candles[0].close : h0;
   for (let i = 1; i < n; i++) {
     const c = candles[i];
-    const prevClose = candles[i - 1].close;
+    const ch = Number.isFinite(c.high) ? c.high : prevClose;
+    const cl = Number.isFinite(c.low) ? c.low : prevClose;
+    const cc = Number.isFinite(c.close) ? c.close : prevClose;
     const tr = Math.max(
-      c.high - c.low,
-      Math.abs(c.high - prevClose),
-      Math.abs(c.low - prevClose),
+      Math.abs(ch - cl),
+      Math.abs(ch - prevClose),
+      Math.abs(cl - prevClose),
       1e-8,
     );
     if (i < period) {
@@ -300,7 +313,8 @@ function computeWilderAtr(candles: readonly CanonicalCandle[], period = 14): Flo
     } else {
       running = (running * (period - 1) + tr) / period;
     }
-    atr[i] = running;
+    atr[i] = Number.isFinite(running) && running > 0 ? running : 1e-8;
+    prevClose = cc;
   }
   return atr;
 }
@@ -370,6 +384,15 @@ export function computeInstitutionalVolumeBubbles(
 
   for (let i = 0; i < n; i++) {
     const c = candles[i];
+    if (
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close) ||
+      c.high < c.low
+    ) {
+      continue;
+    }
     const cRange = Math.max(c.high - c.low, pipSize);
     const barAtr = Math.max(atr[i], pipSize);
     const fpLevels = fpMap.get(c.openTimeMs);

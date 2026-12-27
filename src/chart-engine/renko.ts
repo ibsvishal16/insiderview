@@ -160,8 +160,15 @@ function resampleCandlesForAtr(
   }
   const bucketMs = RENKO_ATR_TF_MS[atrTimeframe];
   if (!bucketMs) return candles;
-  const inferredStepMs = candles[1].openTimeMs - candles[0].openTimeMs;
-  if (inferredStepMs >= bucketMs) {
+  // Infer base timeframe via minimum positive delta over first 20 candles so a weekend gap
+  // between candle 0 and candle 1 never tricks intraday charts into skipping HTF ATR resampling!
+  let inferredStepMs = Infinity;
+  const probeLimit = Math.min(20, candles.length - 1);
+  for (let i = 1; i <= probeLimit; i += 1) {
+    const dt = candles[i].openTimeMs - candles[i - 1].openTimeMs;
+    if (dt > 0 && dt < inferredStepMs) inferredStepMs = dt;
+  }
+  if (Number.isFinite(inferredStepMs) && inferredStepMs >= bucketMs) {
     return candles;
   }
   const buckets = new Map<number, CanonicalCandle>();
@@ -722,6 +729,16 @@ function generateAdaptiveRenkoSegment(
         }
       }
 
+      if (safetyCounter >= MAX_BRICKS_PER_LEG) {
+        const snapped = cleanRenkoPrice(Math.round(price / boxSize) * boxSize);
+        if (Number.isFinite(snapped) && snapped > 0) {
+          prevOpen = snapped;
+          prevClose = snapped;
+          pendingHigh = snapped;
+          pendingLow = snapped;
+        }
+      }
+
       if (!emitted) {
         if (price > pendingHigh) pendingHigh = price;
         if (price < pendingLow) pendingLow = price;
@@ -1121,7 +1138,7 @@ export function calculateRenkoBricks(
                   ((source === 'CLOSE' ? olderCandles[0].close : olderCandles[0].open) + EPSILON) /
                     boxSize,
                 ) * boxSize,
-              ),
+              ) || cleanRenkoPrice(olderCandles[0].open),
               Math.floor(olderCandles[0].openTimeMs / 1000),
               logicalTimeMap,
               0,

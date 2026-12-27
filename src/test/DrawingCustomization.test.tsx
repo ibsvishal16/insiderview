@@ -891,8 +891,8 @@ describe('Per-Tool Drawing Customization, Move-From-Any-Point, Floating Bar & Do
     fireEvent.click(screen.getByTestId('drawing-tool-fav-fibRetracement'));
 
     const favHraySvg = screen.getByTestId('drawing-fav-quick-hray').querySelector('svg');
-    expect(favHraySvg?.getAttribute('width')).toBe('22');
-    expect(favHraySvg?.getAttribute('stroke-width')).toBe('1.25');
+    expect(favHraySvg?.getAttribute('width')).toBe('16');
+    expect(favHraySvg?.getAttribute('stroke-width')).toBe('1.35');
     expect(screen.getByTestId('drawing-fav-quick-fibRetracement')).toBeInTheDocument();
 
     // Clicking a tool inside the chart floating bar activates it

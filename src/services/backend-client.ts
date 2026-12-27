@@ -1636,6 +1636,7 @@ export class BackendCommunicationClient {
     instrumentId: string;
     startTimeMs?: number;
     endTimeMs?: number;
+    sampleIntervalMs?: number;
     limit?: number;
   }): Promise<OrderBookHistorySnapshot[]> {
     if (!window.insiderview?.orderbook?.history) return [];

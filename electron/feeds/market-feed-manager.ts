@@ -37,6 +37,10 @@ import {
 } from './exness-rest-adapter';
 import { FyersRestAdapter, resolveFyersTarget } from './fyers-rest-adapter';
 import {
+  MultiVenueWideBookService,
+  type WideLiquidityBookSnapshotDTO,
+} from './multi-venue-wide-book';
+import {
   FyersTbtDepthAdapter,
   type FyersTbtLease,
   type FyersTbtPlanTier,
@@ -252,6 +256,7 @@ export class MarketFeedManager {
   private readonly fyersWsEngine: FyersWsStreamEngine | null;
   private readonly fyersTbtAdapter: FyersTbtDepthAdapter | null;
   private readonly footprintAssembler = new LiveFootprintAssembler();
+  private readonly wideBookService = new MultiVenueWideBookService();
   private pollTimer: NodeJS.Timeout | null = null;
   private totalPollsCompleted = 0;
   private totalGapHeals = 0;
@@ -628,6 +633,8 @@ export class MarketFeedManager {
     this.inFlightTradeBackfills.clear();
     this.backfilledRangeWatermark.clear();
     this.orderBookCache.clear();
+    this.lastDepthCaptureAtMs.clear();
+    this.wideBookService.resetCache();
     this.lastTradeWatermark.clear();
     this.lastExness1sBar.clear();
   }
@@ -777,9 +784,11 @@ export class MarketFeedManager {
   private captureDepthSnapshot(snapshot: OrderBookSnapshotDTO): void {
     if (snapshot.status !== 'SYNCHRONIZED' || (snapshot.bids.length === 0 && snapshot.asks.length === 0)) return;
     const key = snapshot.instrumentId.trim().toUpperCase();
-    const captureTimeMs = snapshot.exchangeTimestampMs ?? snapshot.updatedAtMs ?? Date.now();
+    const rawTs = snapshot.exchangeTimestampMs ?? snapshot.updatedAtMs;
+    const captureTimeMs =
+      typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0 ? rawTs : Date.now();
     const lastCapture = this.lastDepthCaptureAtMs.get(key) ?? 0;
-    if (captureTimeMs - lastCapture < 250) return;
+    if (Number.isFinite(lastCapture) && captureTimeMs - lastCapture < 250) return;
     this.lastDepthCaptureAtMs.delete(key);
     this.lastDepthCaptureAtMs.set(key, captureTimeMs);
     if (this.lastDepthCaptureAtMs.size > 256) {
@@ -3174,6 +3183,15 @@ export class MarketFeedManager {
     return this.getOrderBook({ ...params, forceRefresh: true });
   }
 
+  public async getMultiVenueWideBook(params: {
+    instrumentId?: string;
+    symbol?: string;
+    dataProvider?: string;
+    forceRefresh?: boolean;
+  }): Promise<WideLiquidityBookSnapshotDTO | null> {
+    return this.wideBookService.getWideBook(params);
+  }
+
   // ---------------------------------------------------------------------------
   // Lease-Based Active HTTP Poller (Zero WebSockets, Zero Idle Traffic)
   // ---------------------------------------------------------------------------
@@ -3435,6 +3453,7 @@ export class MarketFeedManager {
     for (const adapter of this.adapters) {
       adapter.resetCircuitBreakers?.();
     }
+    this.wideBookService.resetCooldowns();
     this.backfilledRangeWatermark.clear();
     this.wsEngine?.forceReconnectAll();
     this.coinDcxWsEngine?.forceReconnect();
@@ -4011,16 +4030,35 @@ export class MarketFeedManager {
             }
           };
 
+          const isExnessBinanceCrypto =
+            entry.instrumentId.startsWith('EXNESS:') &&
+            (entry.symbol === 'BTCUSD' || entry.symbol === 'ETHUSD');
+
           // 2. Recent Trades Poll (Fault-Isolated + Concurrent: wider catch-up after reconnect/wake)
           const tradesTask = async (): Promise<void> => {
             if (!shouldPollTrades || !isLeaseActive()) return;
             try {
               const tradeLimit = hadOutage ? 200 : 50;
-              const ticks = await adapter.fetchRecentTrades({
-                instrumentId: entry.instrumentId,
-                symbol: entry.symbol,
+              const upstreamTradeInst = isExnessBinanceCrypto
+                ? `BINANCE_SPOT:${entry.symbol}T`
+                : entry.instrumentId;
+              const upstreamTradeSym = isExnessBinanceCrypto ? `${entry.symbol}T` : entry.symbol;
+              const tradeAdapter = isExnessBinanceCrypto
+                ? this.findAdapter(upstreamTradeInst) ?? adapter
+                : adapter;
+              const rawTicks = await tradeAdapter.fetchRecentTrades({
+                instrumentId: upstreamTradeInst,
+                symbol: upstreamTradeSym,
                 limit: tradeLimit,
               });
+              const ticks = isExnessBinanceCrypto
+                ? rawTicks.map((t) => ({
+                    ...t,
+                    instrumentId: entry.instrumentId,
+                    symbol: entry.symbol,
+                    provider: 'BINANCE_SPOT',
+                  }))
+                : rawTicks;
               if (!isLeaseActive()) return;
               const freshTicks = this.filterNewTicks(entry.instrumentId, ticks);
               if (freshTicks.length > 0) {
@@ -4041,13 +4079,31 @@ export class MarketFeedManager {
           const bookTask = async (): Promise<void> => {
             if (!shouldPollBook || !isLeaseActive()) return;
             try {
-              const pollDepth = isBinanceLease ? 500 : 50;
-              const book = await adapter.fetchOrderBook({
-                instrumentId: entry.instrumentId,
-                symbol: entry.symbol,
+              const pollDepth = isBinanceLease || isExnessBinanceCrypto ? 500 : 50;
+              const upstreamBookInst = isExnessBinanceCrypto
+                ? `BINANCE_SPOT:${entry.symbol}T`
+                : entry.instrumentId;
+              const upstreamBookSym = isExnessBinanceCrypto ? `${entry.symbol}T` : entry.symbol;
+              const bookAdapter = isExnessBinanceCrypto
+                ? this.findAdapter(upstreamBookInst) ?? adapter
+                : adapter;
+              const rawBook = await bookAdapter.fetchOrderBook({
+                instrumentId: upstreamBookInst,
+                symbol: upstreamBookSym,
                 depth: pollDepth,
               });
+              const book: OrderBookSnapshotDTO = isExnessBinanceCrypto
+                ? {
+                    ...rawBook,
+                    instrumentId: entry.instrumentId,
+                    symbol: entry.symbol,
+                    provider: 'BINANCE_SPOT',
+                  }
+                : rawBook;
               if (!isLeaseActive()) return;
+              if (book.status === 'UNAVAILABLE' && book.bids.length === 0 && book.asks.length === 0) {
+                return;
+              }
               this.captureDepthSnapshot(book);
               this.putOrderBookCache(`${entry.instrumentId}::${pollDepth}::0`, {
                 snapshot: book,

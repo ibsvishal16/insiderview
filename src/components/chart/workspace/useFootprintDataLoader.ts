@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   FOOTPRINT_LOOKBACK_MS,
   computeThirtyDayBarBudget,
@@ -62,6 +62,8 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     setSvgTick,
   } = params;
 
+  const [initialFpLoadSeq, setInitialFpLoadSeq] = useState(0);
+
   // 2c. Load persisted + in-memory Footprint clusters whenever Footprint overlay or Delta Profile is active
   useEffect(() => {
     footprintCandlesMapRef.current.clear();
@@ -110,7 +112,7 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
       availability: FootprintAvailability | null,
       loading: boolean,
     ) => {
-      const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+      const mergedMap = footprintCandlesMapRef.current;
       for (const c of incoming) {
         const existing = mergedMap.get(c.candleOpenMs);
         if (!existing || (c.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
@@ -120,7 +122,6 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
       const sortedMerged = Array.from(mergedMap.values()).sort(
         (a, b) => a.candleOpenMs - b.candleOpenMs,
       );
-      footprintCandlesMapRef.current = mergedMap;
       footprintCandlesSortedRef.current = sortedMerged;
       if (isOrderflowBarFootprintActiveRef.current) {
         syncDerivedBarFootprintsRef.current();
@@ -149,7 +150,10 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
       return sortedMerged;
     };
 
-    const fpLoader = historicalDataManager.loadInitialFootprint({
+      if (useAppStore.getState().isReplayActive) {
+        return;
+      }
+      const fpLoader = historicalDataManager.loadInitialFootprint({
       instrumentId: effectiveInstrumentId,
       symbol: selectedSymbol,
       timeframe: activeTimeframe,
@@ -159,12 +163,13 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     });
     void fpLoader
       .then(async (fpWindow) => {
-        if (cancelled) return;
+        if (cancelled || useAppStore.getState().isReplayActive) return;
         const sortedMerged = applyFootprintList(
           fpWindow.candles,
           fpWindow.availability ?? null,
           false,
         );
+        setInitialFpLoadSeq((s) => (s + 1) % 1_000_000);
 
         // For dense timeframes, progressively backfill older chunks within the active hardware-profile budget.
         if (isFootprintActive && targetHistoryBars > immediateBars && fpWindow.hasMoreBefore && sortedMerged.length > 0) {
@@ -172,7 +177,7 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
           const maxBudget = targetHistoryBars;
           for (let step = 0; step < 20 && !cancelled && oldestMs > historyStartMs; step += 1) {
             await new Promise((r) => setTimeout(r, 10));
-            if (cancelled) break;
+            if (cancelled || useAppStore.getState().isReplayActive) break;
 
             const currentWin = historicalDataManager.getFootprintWindow(fpIdentity, activeTimeframe);
             if (!currentWin || !currentWin.hasMoreBefore) break;
@@ -195,7 +200,7 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
               }),
             ]);
 
-            if (cancelled) break;
+            if (cancelled || useAppStore.getState().isReplayActive) break;
             if (candlePageRes && candlePageRes.addedCount > 0) {
               setCandlesAndGaps(
                 candlePageRes.candles,
@@ -245,12 +250,13 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
 
   // 2d. Tail self-heal: if the candlestick series finishes loading newer right-edge bar(s)
   // (e.g. today's live forming 1D candle) after initial footprint load, hydrate those missing tail bar(s) cleanly.
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
   const latestChartBarOpenMs = useAppStore((s) =>
     s.candles.length > 0 ? s.candles[s.candles.length - 1]?.openTimeMs ?? 0 : 0,
   );
   const lastTailHydrateKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!isFootprintActive || connectionState !== 'CONNECTED' || latestChartBarOpenMs <= 0) return;
+    if (!isFootprintActive || isReplayActive || connectionState !== 'CONNECTED' || latestChartBarOpenMs <= 0) return;
     if (footprintCandlesMapRef.current.has(latestChartBarOpenMs)) return;
     if (footprintCandlesSortedRef.current.length === 0) return;
 
@@ -260,7 +266,13 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
 
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      if (cancelled || footprintCandlesMapRef.current.has(latestChartBarOpenMs)) return;
+      if (
+        cancelled ||
+        useAppStore.getState().isReplayActive ||
+        footprintCandlesMapRef.current.has(latestChartBarOpenMs)
+      ) {
+        return;
+      }
       void backendClient
         .fetchFootprintClusters({
           instrumentId: effectiveInstrumentId,
@@ -269,12 +281,24 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
           limit: 6,
         })
         .then((resp) => {
-          if (cancelled || !resp?.candles || resp.candles.length === 0) return;
-          const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
+          if (
+            cancelled ||
+            useAppStore.getState().isReplayActive ||
+            !resp?.candles ||
+            resp.candles.length === 0
+          ) {
+            return;
+          }
+          const mergedMap = footprintCandlesMapRef.current;
           let changed = false;
           for (const c of resp.candles) {
             const existing = mergedMap.get(c.candleOpenMs);
-            if (!existing || (c.updatedAtMs ?? 0) >= (existing.updatedAtMs ?? 0)) {
+            if (
+              !existing ||
+              (c.updatedAtMs ?? 0) > (existing.updatedAtMs ?? 0) ||
+              c.totalVolume > existing.totalVolume ||
+              c.levels.length > existing.levels.length
+            ) {
               mergedMap.set(c.candleOpenMs, c);
               changed = true;
             }
@@ -283,7 +307,6 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
           const sortedMerged = Array.from(mergedMap.values()).sort(
             (a, b) => a.candleOpenMs - b.candleOpenMs,
           );
-          footprintCandlesMapRef.current = mergedMap;
           footprintCandlesSortedRef.current = sortedMerged;
           if (isOrderflowBarFootprintActiveRef.current) {
             syncDerivedBarFootprintsRef.current();
@@ -309,6 +332,8 @@ export function useFootprintDataLoader(params: UseFootprintDataLoaderParams): vo
     };
   }, [
     isFootprintActive,
+    isReplayActive,
+    initialFpLoadSeq,
     connectionState,
     effectiveInstrumentId,
     selectedSymbol,

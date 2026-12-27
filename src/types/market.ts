@@ -902,6 +902,12 @@ export interface LiquidityRadarSettings {
   showIcebergBadges: boolean;
   /** Aggregate 5 public crypto venues (Binance 5000 + Coinbase + Kraken + OKX + Bitfinex) with zoom-adaptive wide-range clustering. */
   multiVenueWideRange?: boolean;
+  /** Draw subtle historical 2D Price×Time resting-liquidity heatmap bands behind candles (DuckDB + live trail). */
+  showHistoricalHeatmapRibbon?: boolean;
+  /** Opacity of historical 2D heatmap ribbon bands (0.15..0.85, default 0.38 keeps candles crystal clear). */
+  ribbonOpacity?: number;
+  /** Overlay real-time Crypto Futures liquidation diamonds (Shorts / Longs -$K) via public @forceOrder stream. */
+  showLiquidations?: boolean;
   sensitivity: LiquidityRadarSensitivity;
   ghostWindowSec: LiquidityRadarGhostWindowSec;
   domWidthPx: number;
@@ -935,6 +941,9 @@ export const DEFAULT_LIQUIDITY_RADAR_SETTINGS: LiquidityRadarSettings = {
   showSpoofAlerts: true,
   showIcebergBadges: true,
   multiVenueWideRange: true,
+  showHistoricalHeatmapRibbon: true,
+  ribbonOpacity: 0.38,
+  showLiquidations: true,
   sensitivity: 'balanced',
   ghostWindowSec: 90,
   domWidthPx: 76,
@@ -3318,8 +3327,15 @@ export interface InsiderviewBridge {
       instrumentId: string;
       startTimeMs?: number;
       endTimeMs?: number;
+      sampleIntervalMs?: number;
       limit?: number;
     }) => Promise<OrderBookHistorySnapshot[]>;
+    wideBook?: (params: {
+      instrumentId?: string;
+      symbol?: string;
+      dataProvider?: string;
+      forceRefresh?: boolean;
+    }) => Promise<WideLiquidityBookSnapshot | null>;
   };
   timesales?: {
     get: (params: {

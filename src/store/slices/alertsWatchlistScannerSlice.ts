@@ -704,6 +704,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
       if (targetTab.tabType === 'option-chain') {
         const und = targetTab.optionChainUnderlying || targetTab.symbol || 'BTC';
         return {
+          ...RESET_REPLAY_STATE,
           activeTabId: tabId,
           activeWorkspace: 'options',
           selectedSymbol: und,
@@ -715,6 +716,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
 
       if (targetTab.tabType === 'scanner') {
         return {
+          ...RESET_REPLAY_STATE,
           activeTabId: tabId,
           activeWorkspace: 'scanner',
         };
@@ -722,6 +724,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
 
       if (targetTab.tabType === 'journal') {
         return {
+          ...RESET_REPLAY_STATE,
           activeTabId: tabId,
           activeWorkspace: 'journal',
           isPaperBottomPanelOpen: false,
@@ -730,6 +733,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
 
       if (targetTab.tabType === 'calendar') {
         return {
+          ...RESET_REPLAY_STATE,
           activeTabId: tabId,
           activeWorkspace: 'calendar',
           isPaperBottomPanelOpen: false,
@@ -738,6 +742,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
 
       if (targetTab.tabType === 'cot') {
         return {
+          ...RESET_REPLAY_STATE,
           activeTabId: tabId,
           activeWorkspace: 'cot',
           isPaperBottomPanelOpen: false,

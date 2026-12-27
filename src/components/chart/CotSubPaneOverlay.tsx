@@ -103,13 +103,18 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
       if (!enabled) return;
       let cancelled = false;
       setLoading(true);
-      void backendClient.fetchCotReport().then((res) => {
-        if (cancelled) return;
-        if (res && Array.isArray(res.markets)) {
-          setMarkets(res.markets);
-        }
-        setLoading(false);
-      });
+      void backendClient
+        .fetchCotReport()
+        .then((res) => {
+          if (cancelled) return;
+          if (res && Array.isArray(res.markets)) {
+            setMarkets(res.markets);
+          }
+          setLoading(false);
+        })
+        .catch(() => {
+          if (!cancelled) setLoading(false);
+        });
       return () => {
         cancelled = true;
       };
@@ -256,7 +261,8 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
           if (lookupSec === null) continue;
           const rawX = ctrl.timeToCoordinate(lookupSec);
           if (rawX !== null && Number.isFinite(rawX)) {
-            visiblePts.push({ x: rawX - plotLeft, pt });
+            // `timeToCoordinate` is already plot-relative [0..plotW] (SVG is positioned at `left: plotLeft`)
+            visiblePts.push({ x: rawX, pt });
           }
         }
       }
@@ -445,7 +451,7 @@ export const CotSubPaneOverlay: React.FC<CotSubPaneOverlayProps> = React.memo(
               value={activeMarketId}
               onChange={(e) => setManualMarketId(e.target.value)}
               style={{
-                backgroundColor: isLight ? '#F1F5F9' : '#1B2232',
+                backgroundColor: isLight ? '#F1F5F9' : isNebula ? '#10162E' : '#1B2232',
                 color: textCol,
                 border: `1px solid ${borderCol}`,
                 borderRadius: 4,

@@ -62,6 +62,8 @@ export interface DepthSnapshotQueryFilter {
   endTimeMs?: number;
   /** Strict Bar Replay cursor cutoff (`timestampMs <= replayCursorMs`) — never leaks future L2 depth. */
   replayCursorMs?: number;
+  /** Optional SQL time-bucket downsampling interval in ms (e.g. 20000 for 4h heatmap ribbons). */
+  sampleIntervalMs?: number;
   limit?: number;
 }
 

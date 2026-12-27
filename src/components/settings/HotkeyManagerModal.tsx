@@ -28,6 +28,7 @@ export const HotkeyManagerModal: React.FC = () => {
   const resetHotkeyBindings = useAppStore((s) => s.resetHotkeyBindings);
   const appTheme = useAppStore((s) => s.appTheme);
   const isDark = appTheme !== 'light';
+  const isNebula = appTheme === 'nebula';
 
   const [query, setQuery] = useState('');
   const [category, setCategory] = useState<HotkeyCategory | 'all'>('all');
@@ -84,6 +85,7 @@ export const HotkeyManagerModal: React.FC = () => {
       }
       if (e.key === 'Escape' || matchHotkeyAction(e, hotkeyBindings) === 'ui.openHotkeys') {
         e.preventDefault();
+        e.stopPropagation();
         setHotkeyModalOpen(false);
       }
     };
@@ -109,6 +111,9 @@ export const HotkeyManagerModal: React.FC = () => {
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Institutional Hotkey Manager"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: 'min(640px, 94vw)',
@@ -117,8 +122,8 @@ export const HotkeyManagerModal: React.FC = () => {
           flexDirection: 'column',
           borderRadius: '10px',
           overflow: 'hidden',
-          background: isDark ? '#121723' : '#FFFFFF',
-          border: isDark ? '1px solid #263147' : '1px solid #CBD5E1',
+          background: isNebula ? '#090D1F' : isDark ? '#121723' : '#FFFFFF',
+          border: isNebula ? '1px solid #1E284D' : isDark ? '1px solid #263147' : '1px solid #CBD5E1',
           color: isDark ? '#E2E8F0' : '#0F172A',
           boxShadow: '0 20px 50px rgba(0, 0, 0, 0.5)',
         }}

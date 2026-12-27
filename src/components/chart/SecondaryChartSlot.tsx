@@ -33,6 +33,7 @@ import { useAppStore } from '../../store/useAppStore';
 import { rendererFrameCapController } from '../../utils/frameRateLimiter';
 import { mergeCandlePreservingRange } from '../../utils/candle-merge';
 import { isMarketSessionOpen } from '../../utils/marketHours';
+import { resolveCandleDurationMs } from '../../utils/tickReplayEngine';
 import {
   computeReplayCutoffTimestampMs,
   computeTimeframeBarOffset,
@@ -501,7 +502,8 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
       if (sliced.length === 0) return sliced;
 
       const lastBar = sliced[sliced.length - 1];
-      const lastBarEndMs = lastBar.openTimeMs + slotTfMs - 1;
+      const barDurationMs = resolveCandleDurationMs(lastBar, slotTfMs);
+      const lastBarEndMs = lastBar.openTimeMs + barDurationMs - 1;
       if (lastBarEndMs > cutoffMs) {
         const st = useAppStore.getState();
         const matchesActiveSymbol =
@@ -1077,7 +1079,14 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
           ...(isDerived ? { maxActiveCandles: 35_000 } : {}),
         })
         .then((res) => {
-          if (!isMounted || !res || (res.addedCount === 0 && res.evictedCount === 0)) return;
+          if (
+            !isMounted ||
+            useAppStore.getState().isReplayActive ||
+            !res ||
+            (res.addedCount === 0 && res.evictedCount === 0)
+          ) {
+            return;
+          }
           renderSlotData(res.candles, false);
         })
         .catch(() => {})

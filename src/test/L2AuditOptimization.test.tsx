@@ -1,6 +1,16 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  HeatmapRibbonRecorder,
+  LiquidationClusterBuffer,
+  buildRibbonRenderRects,
+  computeLiquidationDiamondRadiusPx,
+  deserializeRibbonColumns,
+  formatLiquidationUsd,
+  selectLabeledLiquidationClusters,
+  serializeRibbonColumns,
+} from '../chart-engine/heatmap-ribbon';
+import {
   LiquidityRadarEngine,
   clusterWideLiquidityForViewport,
   inferSafeBookTickSize,
@@ -14,6 +24,7 @@ import {
   computeProportionalRailVisual,
   computeRadarSafeVerticalBounds,
   filterAndDedupeSpoofGhosts,
+  resolveNonOverlappingPillX,
 } from '../components/chart/LiquidityRadarCanvasOverlay';
 import { OrderBookDockPanel } from '../components/layout/OrderBookDockPanel';
 import { TimeSalesDockPanel } from '../components/layout/TimeSalesDockPanel';
@@ -26,8 +37,12 @@ import {
 import { resolveWebBinanceOrderflowTarget } from '../web/installWebBridge';
 import {
   extractCryptoBaseForMultiVenue,
+  fetchMultiVenueWideBook,
   mergeDirectVenueBooks,
+  resetMultiVenueDepthCache,
 } from '../services/multiVenueDepthClient';
+import { liquidationFeedClient, parseForceOrderMessage } from '../services/liquidationFeedClient';
+import { sanitizeLiquidityRadarSettings } from '../store/sanitizers';
 import {
   extractDeepBookBaseAsset,
   fetchMultiVenueDeepOrderBook,
@@ -848,5 +863,400 @@ describe('Deep Audit & Optimization Verification — Heatmap Radar, OrderBook & 
     }
     expect(lastBeamGradientIdx).toBeGreaterThanOrEqual(0);
     expect(lastBeamGradientIdx).toBeLessThan(firstFillTextIdx);
+  });
+
+  it('routes Desktop Electron wide-range heatmap through native Main-Process orderbook.wideBook IPC (zero CSP/CORS blocks) and supports COINDCX_SPOT/FUTURES prefixes', async () => {
+    resetMultiVenueDepthCache();
+    expect(
+      extractCryptoBaseForMultiVenue({
+        instrumentId: 'COINDCX_SPOT:BTCUSDT',
+        symbol: 'BTCUSDT',
+        dataProvider: 'COINDCX',
+      }),
+    ).toBe('BTC');
+    expect(
+      extractCryptoBaseForMultiVenue({
+        instrumentId: 'COINDCX_FUTURES:B-ETH_USDT',
+        symbol: 'B-ETH_USDT',
+        dataProvider: 'COINDCX',
+      }),
+    ).toBe('ETH');
+    expect(
+      extractCryptoBaseForMultiVenue({
+        instrumentId: 'COINDCX_SPOT:BTCINR',
+        symbol: 'BTCINR',
+        dataProvider: 'COINDCX',
+      }),
+    ).toBeNull();
+
+    const prevBridge = (window as unknown as { insiderview?: unknown }).insiderview;
+    const mockWideSnap = {
+      symbol: 'BTCUSD',
+      baseAsset: 'BTC',
+      venues: ['Binance', 'Coinbase', 'Kraken', 'OKX', 'Bitfinex'],
+      venueCount: 5,
+      midpoint: 50_000,
+      minPrice: 40_000,
+      maxPrice: 60_000,
+      bids: [{ price: 49_500, quantity: 320 }],
+      asks: [{ price: 50_500, quantity: 290 }],
+      updatedAtMs: Date.now(),
+      source: 'DIRECT_MULTI_VENUE' as const,
+    };
+    const wideBookSpy = vi.fn().mockResolvedValue(mockWideSnap);
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    try {
+      (window as unknown as { insiderview?: unknown }).insiderview = {
+        orderbook: { wideBook: wideBookSpy },
+      };
+
+      const res = await fetchMultiVenueWideBook({
+        instrumentId: 'EXNESS:FOREX:BTCUSD',
+        symbol: 'BTCUSD',
+        dataProvider: 'EXNESS_API',
+        allowInTest: true,
+      });
+
+      expect(wideBookSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(res?.venueCount).toBe(5);
+      expect(res?.venues).toEqual(['Binance', 'Coinbase', 'Kraken', 'OKX', 'Bitfinex']);
+    } finally {
+      (window as unknown as { insiderview?: unknown }).insiderview = prevBridge;
+      resetMultiVenueDepthCache();
+    }
+  });
+
+  it('ignores empty UNAVAILABLE live_orderbook_update pushes when a healthy SYNCHRONIZED book is already active', async () => {
+    const prevBridge = (window as unknown as { insiderview?: unknown }).insiderview;
+    const streamListeners: Array<
+      (evt: { type: string; seq: number; timestampMs: number; payload: Record<string, unknown> }) => void
+    > = [];
+    const bookSpy = vi.spyOn(backendClient, 'fetchOrderBook').mockResolvedValue(makeBook());
+    const tradesSpy = vi.spyOn(backendClient, 'fetchTimeSales').mockResolvedValue(EMPTY_TRADES);
+
+    try {
+      (window as unknown as { insiderview?: unknown }).insiderview = {
+        stream: {
+          onEvent: (
+            cb: (evt: {
+              type: string;
+              seq: number;
+              timestampMs: number;
+              payload: Record<string, unknown>;
+            }) => void,
+          ) => {
+            streamListeners.push(cb);
+            return () => {
+              const idx = streamListeners.indexOf(cb);
+              if (idx >= 0) streamListeners.splice(idx, 1);
+            };
+          },
+        },
+      };
+
+      let latestStatus: string | undefined;
+      const unsub = l2MarketFeedHub.subscribe(
+        {
+          instrumentId: BTC_INST.id,
+          symbol: BTC_INST.symbol,
+          dataProvider: BTC_INST.dataProvider,
+          needOrderBook: true,
+          needTrades: false,
+        },
+        (evt) => {
+          latestStatus = evt.orderBook?.status;
+        },
+      );
+
+      await waitFor(() => {
+        expect(latestStatus).toBe('SYNCHRONIZED');
+      });
+
+      // Simulate degraded/unavailable push — must NOT overwrite synchronized live book!
+      for (const fn of streamListeners) {
+        fn({
+          type: 'live_orderbook_update',
+          seq: 99,
+          timestampMs: Date.now(),
+          payload: {
+            instrumentId: BTC_INST.id,
+            symbol: BTC_INST.symbol,
+            status: 'UNAVAILABLE',
+            bids: [],
+            asks: [],
+          },
+        });
+      }
+
+      expect(latestStatus).toBe('SYNCHRONIZED');
+      expect(bookSpy).toHaveBeenCalledTimes(1);
+      expect(tradesSpy).toHaveBeenCalledTimes(1);
+      unsub();
+    } finally {
+      (window as unknown as { insiderview?: unknown }).insiderview = prevBridge;
+    }
+  });
+
+  it('prevents zoom-out wall starvation via Spatial NMS, skips clipped header/footer slots, and keeps close wall pills visible via 2D lane staggering', () => {
+    // Reproduces exact zoomed-out BTCUSDT scenario: dense cluster near price ($49,550-$49,700)
+    // PLUS distant macro walls ($49,300, $49,000, $48,500, $48,000) and clipped top wall ($50,350)
+    const bids: Array<{ price: number; quantity: number }> = [];
+    const asks: Array<{ price: number; quantity: number }> = [];
+    for (let p = 47_200; p <= 49_750; p += 50) {
+      let q = 14;
+      if (p === 49_700) q = 110;
+      else if (p === 49_650) q = 115;
+      else if (p === 49_600) q = 135;
+      else if (p === 49_550) q = 105;
+      else if (p === 49_300) q = 72;
+      else if (p === 49_000) q = 68;
+      else if (p === 48_500) q = 108;
+      else if (p === 48_000) q = 64;
+      bids.push({ price: p, quantity: q });
+    }
+    for (let p = 49_800; p <= 50_400; p += 50) {
+      let q = 14;
+      if (p === 49_850) q = 105;
+      else if (p === 49_900) q = 130;
+      else if (p === 50_000) q = 75;
+      else if (p === 50_150) q = 95;
+      else if (p === 50_350) q = 220; // Clipped under top header (above safeMaxPrice)
+      asks.push({ price: p, quantity: q });
+    }
+
+    const wideBook = {
+      symbol: 'BTCUSDT',
+      baseAsset: 'BTC',
+      venues: ['Binance', 'Coinbase', 'Kraken', 'OKX'],
+      venueCount: 4,
+      midpoint: 49_775,
+      minPrice: 47_200,
+      maxPrice: 50_400,
+      bids,
+      asks,
+      updatedAtMs: 1_700_000_000_000,
+      source: 'DIRECT_MULTI_VENUE' as const,
+    };
+
+    const zoomedOut = clusterWideLiquidityForViewport({
+      wideBook,
+      visibleMinPrice: 47_200,
+      visibleMaxPrice: 50_400,
+      safeMinPrice: 47_350,
+      safeMaxPrice: 50_200, // Excludes clipped $50,350 header wall so it does NOT waste an Ask slot
+      plotHeightPx: 680,
+      sensitivity: 'balanced',
+      maxRailsPerSide: 5,
+      baseTick: 0.01,
+    });
+
+    const bidPrices = zoomedOut.whaleRails.filter((r) => r.side === 'BID').map((r) => r.price);
+    const askPrices = zoomedOut.whaleRails.filter((r) => r.side === 'ASK').map((r) => r.price);
+
+    // Dense near-price cluster ($49,650 / $49,550 only 10.6px from $49,600) must NOT starve
+    // distant macro walls ($49,300, $49,000, $48,500) on zoom-out!
+    expect(bidPrices).toEqual([49_700, 49_600, 49_300, 49_000, 48_500]);
+    expect(bidPrices).not.toContain(49_650);
+    expect(bidPrices).not.toContain(49_550);
+
+    // With 6 rails per side, $48,000 also surfaces cleanly
+    const zoomedOut6 = clusterWideLiquidityForViewport({
+      wideBook,
+      visibleMinPrice: 47_200,
+      visibleMaxPrice: 50_400,
+      safeMinPrice: 47_350,
+      safeMaxPrice: 50_200,
+      plotHeightPx: 680,
+      sensitivity: 'balanced',
+      maxRailsPerSide: 6,
+      baseTick: 0.01,
+    });
+    expect(zoomedOut6.whaleRails.filter((r) => r.side === 'BID').map((r) => r.price)).toContain(48_000);
+
+    // Clipped header wall ($50,350) must NOT consume a slot, and $50,000 + $49,900 + $50,150 must ALL appear
+    expect(askPrices).not.toContain(50_350);
+    expect(askPrices).toContain(49_900);
+    expect(askPrices).toContain(50_000);
+    expect(askPrices).toContain(50_150);
+
+    // 2D pill lane placement: walls 20px apart ($50,000 vs $49,900) BOTH fit flush-right without hiding!
+    const placed: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const x49900 = resolveNonOverlappingPillX({
+      y: 200,
+      pillW: 140,
+      railRight: 900,
+      minLeftX: 160,
+      placedBoxes: placed,
+    });
+    expect(x49900).toBe(758);
+    placed.push({ x: x49900!, y: 200, w: 140, h: 16 });
+
+    const x50000 = resolveNonOverlappingPillX({
+      y: 180, // 20px above -> previously hidden by 21px check!
+      pillW: 140,
+      railRight: 900,
+      minLeftX: 160,
+      placedBoxes: placed,
+    });
+    expect(x50000).toBe(758);
+    placed.push({ x: x50000!, y: 180, w: 140, h: 16 });
+
+    // A third pill only 10px away staggers cleanly into Lane 1 on its EXACT Y beam instead of disappearing!
+    const xClose = resolveNonOverlappingPillX({
+      y: 190,
+      pillW: 130,
+      railRight: 900,
+      minLeftX: 160,
+      placedBoxes: placed,
+    });
+    expect(xClose).toBe(758 - 130 - 6);
+  });
+
+  it('Historical Heatmap Ribbon: seeds from DuckDB orderbook:history, prefers wide 5-venue slices, deduplicates sub-pixel columns, prevents offline-gap smear, and round-trips serialization', () => {
+    const rec = new HeatmapRibbonRecorder({ minSampleIntervalMs: 10_000, maxColumns: 50 });
+
+    // Seed from Desktop DuckDB history (downsampled to 20s)
+    const t0 = 1_700_000_000_000;
+    rec.seedFromHistorySnapshots(
+      [
+        {
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE_SPOT',
+          productType: 'SPOT',
+          timestampMs: t0,
+          sequence: 1,
+          tickSize: 0.01,
+          bestBid: 49_990,
+          bestAsk: 50_010,
+          bids: [{ price: 49_600, quantity: 140 }, { price: 49_900, quantity: 5 }],
+          asks: [{ price: 50_200, quantity: 120 }],
+        },
+        {
+          instrumentId: 'BINANCE_SPOT:BTCUSDT',
+          symbol: 'BTCUSDT',
+          provider: 'BINANCE_SPOT',
+          productType: 'SPOT',
+          timestampMs: t0 + 30_000,
+          sequence: 2,
+          tickSize: 0.01,
+          bestBid: 49_990,
+          bestAsk: 50_010,
+          bids: [{ price: 49_600, quantity: 160 }],
+          asks: [{ price: 50_200, quantity: 130 }],
+        },
+      ],
+      20_000,
+    );
+    expect(rec.getColumns().length).toBe(2);
+
+    // Live 5-venue wideBook appends a wide column
+    rec.recordWideBook({
+      symbol: 'BTCUSDT',
+      baseAsset: 'BTC',
+      venues: ['Binance', 'Coinbase', 'Kraken', 'OKX', 'Bitfinex'],
+      venueCount: 5,
+      midpoint: 50_000,
+      minPrice: 45_000,
+      maxPrice: 55_000,
+      bids: [{ price: 49_600, quantity: 220 }, { price: 49_950, quantity: 8 }],
+      asks: [{ price: 50_200, quantity: 180 }],
+      updatedAtMs: t0 + 60_000,
+      source: 'DIRECT_MULTI_VENUE',
+    });
+    expect(rec.getColumns().length).toBe(3);
+    expect(rec.getColumns()[2].isWide).toBe(true);
+
+    // Compact sessionStorage serialization round-trip preserves timestamps & levels
+    const restored = deserializeRibbonColumns(serializeRibbonColumns(rec.getColumns()));
+    expect(restored.length).toBe(3);
+    expect(restored[2].levels.some((l) => l.price === 49_600 && l.qty === 220)).toBe(true);
+
+    // Render projection: culls tiny noise (<16% of scaleRef) & never overlaps X across adjacent columns
+    const rects = buildRibbonRenderRects({
+      columns: rec.getColumns(),
+      timeToX: (sec) => 100 + (sec - Math.floor(t0 / 1000)) * 2,
+      priceToY: (p) => 300 + (50_000 - p) * 0.2,
+      visibleMinPrice: 49_000,
+      visibleMaxPrice: 51_000,
+      bucketStep: 50,
+      rowHeightPx: 8,
+      scaleRefQty: 220,
+      domLeftX: 700,
+      plotHeightPx: 600,
+      minIntensityRatio: 0.16,
+    });
+    expect(rects.length).toBeGreaterThanOrEqual(6);
+    // Tiny noise (5 & 8 BTC < 16% of 220 = 35.2) is culled cleanly
+    expect(rects.every((r) => r.intensity01 > 0)).toBe(true);
+    // Final live column reaches cleanly to domLeftX (700)
+    expect(Math.max(...rects.map((r) => r.x + r.w))).toBe(700);
+  });
+
+  it('Crypto Futures Liquidations: maps Binance @forceOrder sides accurately (SELL->LONG rekt, BUY->SHORT rekt), clusters cascades, sizes diamonds, and sanitizes settings', () => {
+    liquidationFeedClient.resetForTests();
+
+    // Binance SELL forceOrder = LONG position liquidated!
+    const longLiq = parseForceOrderMessage({
+      e: 'forceOrder',
+      E: 1_700_000_000_000,
+      o: { s: 'BTCUSDT', S: 'SELL', ap: '49800', p: '49790', z: '2.5', q: '2.5', T: 1_700_000_000_000 },
+    });
+    expect(longLiq?.side).toBe('LONG');
+    expect(longLiq?.notionalUsd).toBeCloseTo(124_500, 1);
+
+    // Binance BUY forceOrder = SHORT position liquidated!
+    const shortLiq1 = parseForceOrderMessage({
+      e: 'forceOrder',
+      E: 1_700_000_005_000,
+      o: { s: 'BTCUSDT', S: 'BUY', ap: '50100', p: '50100', z: '4.0', q: '4.0', T: 1_700_000_005_000 },
+    });
+    const shortLiq2 = parseForceOrderMessage({
+      e: 'forceOrder',
+      E: 1_700_000_010_000,
+      o: { s: 'BTCUSDT', S: 'BUY', ap: '50120', p: '50120', z: '4.2', q: '4.2', T: 1_700_000_010_000 },
+    });
+    expect(shortLiq1?.side).toBe('SHORT');
+
+    const buf = new LiquidationClusterBuffer();
+    buf.ingest(longLiq!);
+    buf.ingest(shortLiq1!);
+    buf.ingest(shortLiq2!);
+
+    const clusters = buf.getClusters();
+    // Two nearby short liquidations within 5s & 0.04% merge into ONE $410.9K Shorts cascade!
+    expect(clusters.length).toBe(2);
+    const shortCluster = clusters.find((c) => c.side === 'SHORT')!;
+    expect(shortCluster.count).toBe(2);
+    expect(shortCluster.totalNotionalUsd).toBeCloseTo(410_904, 0);
+    expect(formatLiquidationUsd(shortCluster.totalNotionalUsd)).toBe('$410.9K');
+
+    // Larger cascade produces larger diamond radius (strictly monotonic)
+    const rSmall = computeLiquidationDiamondRadiusPx(10_000, 5_000);
+    const rHuge = computeLiquidationDiamondRadiusPx(410_904, 5_000);
+    expect(rHuge).toBeGreaterThan(rSmall);
+
+    // Label selector picks both top Short and top Long cascades without overlapping
+    const labeled = selectLabeledLiquidationClusters({
+      visible: [
+        { cluster: shortCluster, x: 400, y: 180, radiusPx: rHuge },
+        { cluster: clusters.find((c) => c.side === 'LONG')!, x: 520, y: 260, radiusPx: 10 },
+      ],
+      minLabelUsd: 25_000,
+    });
+    expect(labeled.length).toBe(2);
+
+    // Settings sanitizer clamps ribbonOpacity safely & preserves toggles
+    const sanitized = sanitizeLiquidityRadarSettings({
+      enabled: true,
+      showHistoricalHeatmapRibbon: false,
+      ribbonOpacity: 5.0,
+      showLiquidations: false,
+    });
+    expect(sanitized.showHistoricalHeatmapRibbon).toBe(false);
+    expect(sanitized.ribbonOpacity).toBe(0.85);
+    expect(sanitized.showLiquidations).toBe(false);
   });
 });

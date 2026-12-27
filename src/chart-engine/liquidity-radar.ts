@@ -927,31 +927,42 @@ export function resolveZoomAdaptiveBucketStep(
  * macro wings) so zooming in never shrinks `bucketStep` finer than the real data grid
  * (which previously caused sparse 2px dot gaps and needless bucket-step churn).
  */
+export function inferProportionalBaseTick(refPrice: number, fallbackTick = 0.01): number {
+  if (Number.isFinite(refPrice) && refPrice > 0) {
+    const dynamic = Math.pow(10, Math.floor(Math.log10(refPrice)) - 4);
+    if (Number.isFinite(dynamic) && dynamic > 0) {
+      return Math.min(fallbackTick > 0 ? fallbackTick : 0.01, dynamic);
+    }
+  }
+  return Number.isFinite(fallbackTick) && fallbackTick > 0 ? fallbackTick : 0.01;
+}
+
 export function inferWideBookNativeStep(
   wideBook: WideLiquidityBookSnapshot,
   visibleMinPrice: number,
   visibleMaxPrice: number,
-  baseTick = 0.01,
+  baseTick?: number,
 ): number {
-  const safeBase = Number.isFinite(baseTick) && baseTick > 0 ? baseTick : 0.01;
   const minP = Math.min(visibleMinPrice, visibleMaxPrice);
   const maxP = Math.max(visibleMinPrice, visibleMaxPrice);
   const viewMid = (minP + maxP) * 0.5;
-  const span = Math.max(safeBase, maxP - minP);
-  const pad = span * 0.15;
-  const lo = Math.max(0, minP - pad);
-  const hi = maxP + pad;
+  const mid = Number.isFinite(wideBook.midpoint) && wideBook.midpoint > 0 ? wideBook.midpoint : viewMid;
+  const safeBase =
+    typeof baseTick === 'number' && Number.isFinite(baseTick) && baseTick > 0
+      ? Math.min(baseTick, inferProportionalBaseTick(mid, baseTick))
+      : inferProportionalBaseTick(mid);
+  const lo = Math.max(0, minP);
+  const hi = maxP;
 
   // Match multi-venue aggregator's canonical 2-zone grid (0.02% inner ±2.5%, 0.2% outer wings)
-  const mid = Number.isFinite(wideBook.midpoint) && wideBook.midpoint > 0 ? wideBook.midpoint : viewMid;
   const spansInnerZone =
     mid > 0 &&
     (Math.abs(viewMid - mid) <= mid * 0.025 || (minP <= mid * 1.025 && maxP >= mid * 0.975));
   const expectedGridStep =
     mid > 0 ? snapNiceWideStep(mid * (spansInnerZone ? 0.0002 : 0.002), safeBase) : safeBase;
 
-  // Check actual minimum positive adjacent level spacing in the visible band so finer
-  // raw/un-bucketed feeds are never coarsened beyond their true resolution
+  // Check P15 adjacent spacing strictly inside [minP, maxP] so a single inner/outer boundary pair
+  // doesn't prematurely collapse outer-wing nativeStep from $100 to $10
   const visiblePrices: number[] = [];
   for (let i = 0; i < wideBook.bids.length; i++) {
     const p = wideBook.bids[i].price;
@@ -962,19 +973,22 @@ export function inferWideBookNativeStep(
     if (Number.isFinite(p) && p >= lo && p <= hi) visiblePrices.push(p);
   }
 
-  let minObservedDiff = Infinity;
+  let observedStep = Infinity;
   if (visiblePrices.length >= 2) {
     visiblePrices.sort((a, b) => a - b);
+    const diffs: number[] = [];
     for (let i = 1; i < visiblePrices.length; i++) {
       const diff = visiblePrices[i] - visiblePrices[i - 1];
-      if (diff > 1e-9 && diff < minObservedDiff) {
-        minObservedDiff = diff;
-      }
+      if (diff > 1e-12) diffs.push(diff);
+    }
+    if (diffs.length > 0) {
+      diffs.sort((a, b) => a - b);
+      observedStep = diffs[Math.floor(diffs.length * 0.15)];
     }
   }
 
-  if (Number.isFinite(minObservedDiff) && minObservedDiff > 0 && minObservedDiff < expectedGridStep * 0.85) {
-    return Math.max(safeBase, snapNiceWideStep(minObservedDiff, safeBase));
+  if (Number.isFinite(observedStep) && observedStep > 0 && observedStep < expectedGridStep * 0.85) {
+    return Math.max(safeBase, snapNiceWideStep(observedStep, safeBase));
   }
   return Math.max(safeBase, expectedGridStep);
 }
@@ -1099,6 +1113,8 @@ export function clusterWideLiquidityForViewport(params: {
   wideBook: WideLiquidityBookSnapshot;
   visibleMinPrice: number;
   visibleMaxPrice: number;
+  safeMinPrice?: number;
+  safeMaxPrice?: number;
   plotHeightPx: number;
   sensitivity: LiquidityRadarSensitivity;
   maxRailsPerSide: number;
@@ -1106,26 +1122,43 @@ export function clusterWideLiquidityForViewport(params: {
   nowMs?: number;
   ghostMemory?: Map<string, WideLiquidityGhostMemoryEntry>;
   baseTick?: number;
+  priceToY?: (price: number) => number | null;
 }): ClusteredWideLiquidityView {
   const {
     wideBook,
     visibleMinPrice,
     visibleMaxPrice,
+    safeMinPrice,
+    safeMaxPrice,
     plotHeightPx,
     sensitivity,
     maxRailsPerSide,
     ghostWindowSec = 90,
     nowMs = wideBook.updatedAtMs || Date.now(),
     ghostMemory,
-    baseTick = 0.01,
+    baseTick,
+    priceToY,
   } = params;
 
   const minP = Math.min(visibleMinPrice, visibleMaxPrice);
   const maxP = Math.max(visibleMinPrice, visibleMaxPrice);
-  const span = Math.max(1e-9, maxP - minP);
+  const railMinP =
+    safeMinPrice != null && safeMaxPrice != null
+      ? Math.max(minP, Math.min(safeMinPrice, safeMaxPrice))
+      : minP;
+  const railMaxP =
+    safeMinPrice != null && safeMaxPrice != null
+      ? Math.min(maxP, Math.max(safeMinPrice, safeMaxPrice))
+      : maxP;
+  const span = Math.max(1e-12, maxP - minP);
   const viewMid = (minP + maxP) * 0.5;
-  const nativeStep = inferWideBookNativeStep(wideBook, minP, maxP, baseTick);
-  const adaptiveStep = resolveZoomAdaptiveBucketStep(span, plotHeightPx, baseTick);
+  const refPrice = Number.isFinite(wideBook.midpoint) && wideBook.midpoint > 0 ? wideBook.midpoint : viewMid;
+  const effectiveBaseTick =
+    typeof baseTick === 'number' && Number.isFinite(baseTick) && baseTick > 0
+      ? Math.min(baseTick, inferProportionalBaseTick(refPrice, baseTick))
+      : inferProportionalBaseTick(refPrice);
+  const nativeStep = inferWideBookNativeStep(wideBook, minP, maxP, effectiveBaseTick);
+  const adaptiveStep = resolveZoomAdaptiveBucketStep(span, plotHeightPx, effectiveBaseTick);
   const bucketStep = Math.max(adaptiveStep, nativeStep);
 
   // Sync raw wide-book levels into zoom-invariant memory ONCE per snapshot timestamp
@@ -1260,18 +1293,23 @@ export function clusterWideLiquidityForViewport(params: {
   canonicalQtys.sort((a, b) => a - b);
 
   const medianQty = computeQuantile(canonicalQtys, 0.5);
-  const upperQ = canonicalQtys.length < 16 ? 0.8 : canonicalQtys.length < 35 ? 0.88 : 0.92;
+  const upperQ = canonicalQtys.length < 16 ? 0.78 : canonicalQtys.length < 35 ? 0.84 : 0.88;
   const upperTailQty = computeQuantile(canonicalQtys, upperQ);
   const { p95Scale } = getSensitivityParams(sensitivity);
-  // Coarse wide-range buckets already aggregate dozens of orders per bucket, so calibrate
-  // the median multiplier below raw-tick 3x so real institutional macro walls always stand out.
+  // Coarse wide-range buckets already aggregate dozens of orders per bucket; calibrate
+  // cleanly so outer macro walls (>2.5% from mid) don't disappear when inner buckets coarsen on zoom-out.
   const wideMedianMult =
-    sensitivity === 'conservative' ? 2.4 : sensitivity === 'aggressive' ? 1.35 : 1.75;
+    sensitivity === 'conservative' ? 2.1 : sensitivity === 'aggressive' ? 1.2 : 1.55;
   const wallThreshold = Math.max(medianQty * wideMedianMult, upperTailQty * p95Scale);
+  // Secondary macro floor allows distinct outer-wing peaks (e.g. $49,000 / $48,000) to fill
+  // unused rail slots after all primary walls are selected, never hiding visible structure on zoom-out.
+  const secondaryMacroFloor = Math.max(medianQty * 1.25, wallThreshold * 0.62);
 
   const domLevels: LiquidityRadarDomLevel[] = [];
-  const bidRails: LiquidityRadarWhaleRail[] = [];
-  const askRails: LiquidityRadarWhaleRail[] = [];
+  const bidPrimaryRails: LiquidityRadarWhaleRail[] = [];
+  const askPrimaryRails: LiquidityRadarWhaleRail[] = [];
+  const bidSecondaryRails: LiquidityRadarWhaleRail[] = [];
+  const askSecondaryRails: LiquidityRadarWhaleRail[] = [];
   let maxDomQty = 0;
 
   const processSide = (buckets: Map<number, BucketAccum>, side: LiquidityRadarSide) => {
@@ -1294,6 +1332,7 @@ export function clusterWideLiquidityForViewport(params: {
       const ageMs = Math.max(0, nowMs - firstSeenMs);
 
       const isWall = wallThreshold > 0 && qty >= wallThreshold;
+      const isSecondaryPeak = !isWall && secondaryMacroFloor > 0 && qty >= secondaryMacroFloor;
       const maxAtLv = Math.max(qty, ghostPeakQty);
       if (maxAtLv > maxDomQty) maxDomQty = maxAtLv;
 
@@ -1312,7 +1351,7 @@ export function clusterWideLiquidityForViewport(params: {
         ageMs,
       });
 
-      if (isWall && price >= minP && price <= maxP) {
+      if ((isWall || isSecondaryPeak) && price >= railMinP && price <= railMaxP) {
         const intensity01 =
           wallThreshold > 0 ? Math.min(1, Math.max(0.28, qty / (wallThreshold * 2.5))) : 0.5;
         const isStacking = recentDeltaQty >= Math.max(qty * 0.03, wallThreshold * 0.04);
@@ -1330,8 +1369,13 @@ export function clusterWideLiquidityForViewport(params: {
           intensity01,
           recentDeltaQty,
         };
-        if (side === 'BID') bidRails.push(rail);
-        else askRails.push(rail);
+        if (isWall) {
+          if (side === 'BID') bidPrimaryRails.push(rail);
+          else askPrimaryRails.push(rail);
+        } else {
+          if (side === 'BID') bidSecondaryRails.push(rail);
+          else askSecondaryRails.push(rail);
+        }
       }
     });
   };
@@ -1340,13 +1384,79 @@ export function clusterWideLiquidityForViewport(params: {
   processSide(askBuckets, 'ASK');
 
   domLevels.sort((a, b) => b.price - a.price);
-  bidRails.sort((a, b) => b.qty - a.qty);
-  askRails.sort((a, b) => b.qty - a.qty);
+  bidPrimaryRails.sort((a, b) => b.qty - a.qty);
+  askPrimaryRails.sort((a, b) => b.qty - a.qty);
+  bidSecondaryRails.sort((a, b) => b.qty - a.qty);
+  askSecondaryRails.sort((a, b) => b.qty - a.qty);
 
+  // Spatial Non-Maximum Suppression (NMS): prevents 4 adjacent near-price buckets crammed inside
+  // 20px from stealing every rail slot and starving distant macro walls (e.g. $49,000 / $48,000)
+  // during zoom-out, while keeping EVERY selected wall spaced cleanly so its pill stays visible.
   const railCap = Math.max(1, Math.min(10, Math.round(maxRailsPerSide)));
-  const whaleRails = [...askRails.slice(0, railCap), ...bidRails.slice(0, railCap)].sort(
-    (a, b) => b.price - a.price,
-  );
+  const safeHeightPx = Math.max(80, plotHeightPx);
+  const pxPerPrice = safeHeightPx / span;
+  const minPeakGapPx = Math.max(16, Math.min(20, Math.floor(safeHeightPx / Math.max(12, railCap * 3.2))));
+
+  const selectSpacedRails = (
+    primary: LiquidityRadarWhaleRail[],
+    secondary: LiquidityRadarWhaleRail[],
+  ): LiquidityRadarWhaleRail[] => {
+    const selected: LiquidityRadarWhaleRail[] = [];
+    const chosenTicks = new Set<number>();
+
+    const isSpacedFrom = (price: number, minPx: number): boolean => {
+      const yCand = priceToY ? priceToY(price) : null;
+      for (let i = 0; i < selected.length; i++) {
+        if (yCand != null && priceToY) {
+          const ySel = priceToY(selected[i].price);
+          if (ySel != null && Number.isFinite(ySel)) {
+            if (Math.abs(ySel - yCand) < minPx) return false;
+            continue;
+          }
+        }
+        if (Math.abs(selected[i].price - price) * pxPerPrice < minPx) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    // Pass 1: Spaced primary walls across ALL price zones (largest first, >= minPeakGapPx apart)
+    for (let i = 0; i < primary.length && selected.length < railCap; i++) {
+      const cand = primary[i];
+      if (isSpacedFrom(cand.price, minPeakGapPx)) {
+        selected.push(cand);
+        chosenTicks.add(cand.tickIdx);
+      }
+    }
+
+    // Pass 2: Distinct macro peaks (>= minPeakGapPx apart) fill remaining open rail slots
+    for (let i = 0; i < secondary.length && selected.length < railCap; i++) {
+      const cand = secondary[i];
+      if (isSpacedFrom(cand.price, minPeakGapPx)) {
+        selected.push(cand);
+        chosenTicks.add(cand.tickIdx);
+      }
+    }
+
+    // Pass 3: If slots are still open (e.g. tight zoom where all walls sit near price), allow
+    // closer primary walls (>= 10px) so remaining genuine walls still surface with staggered pills
+    const relaxedGapPx = Math.max(10, Math.round(minPeakGapPx * 0.55));
+    for (let i = 0; i < primary.length && selected.length < railCap; i++) {
+      const cand = primary[i];
+      if (chosenTicks.has(cand.tickIdx)) continue;
+      if (isSpacedFrom(cand.price, relaxedGapPx)) {
+        selected.push(cand);
+        chosenTicks.add(cand.tickIdx);
+      }
+    }
+
+    return selected;
+  };
+
+  const selectedAsks = selectSpacedRails(askPrimaryRails, askSecondaryRails);
+  const selectedBids = selectSpacedRails(bidPrimaryRails, bidSecondaryRails);
+  const whaleRails = [...selectedAsks, ...selectedBids].sort((a, b) => b.price - a.price);
   const scaleRefQty = Math.max(maxDomQty, canonicalMaxQty * 0.75);
 
   return {

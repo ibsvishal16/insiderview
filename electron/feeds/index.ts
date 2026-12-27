@@ -9,6 +9,7 @@ export * from './fyers-rest-adapter';
 export * from './fyers-tbt-depth-adapter';
 export * from './live-event-batcher';
 export * from './market-feed-manager';
+export * from './multi-venue-wide-book';
 export * from './option-chain-service';
 export * from './live-quotes-service';
 export * from './nse-scanner-service';

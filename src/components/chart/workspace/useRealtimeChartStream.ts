@@ -109,10 +109,12 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
 
     let isEffectDisposed = false;
     const quoteFlusher = new CoalescedQuoteFlusher(200, (batch) => {
+      if (useAppStore.getState().isReplayActive) return;
       // Price alerts are already evaluated at 0ms on each live_quote_update; skip duplicate alert pass here!
       useAppStore.getState().setBatchTickerSnapshots(batch, { skipAlertEvaluation: true });
     });
     const candleFlusher = new CoalescedCandleFlusher(60, (candle) => {
+      if (useAppStore.getState().isReplayActive) return;
       recordLiveCandleUpdate(candle);
       if (isOrderflowBarFootprintActiveRef.current) {
         const nowSync = Date.now();
@@ -192,7 +194,13 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
                 limit: Math.max(10, rawCandles.length + 2),
               })
               .then((fpResp) => {
-                if (activeSeriesKeyRef.current !== captureKey) return;
+                if (
+                  isEffectDisposed ||
+                  activeSeriesKeyRef.current !== captureKey ||
+                  useAppStore.getState().isReplayActive
+                ) {
+                  return;
+                }
                 if (!fpResp?.candles || fpResp.candles.length === 0) return;
                 const mergedMap = new Map<number, FootprintCandle>(footprintCandlesMapRef.current);
                 for (const c of fpResp.candles) {
@@ -353,7 +361,13 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
                   timeframe: reqTf,
                 })
                 .then((resp) => {
-                  if (isEffectDisposed || activeSeriesKeyRef.current !== captureSeriesKey) return;
+                  if (
+                    isEffectDisposed ||
+                    activeSeriesKeyRef.current !== captureSeriesKey ||
+                    useAppStore.getState().isReplayActive
+                  ) {
+                    return;
+                  }
                   if (!resp?.available || !resp.candle) return;
                   const fpCandle = resp.candle;
                   const firstCluster = fpCandle.levels[0] ?? {

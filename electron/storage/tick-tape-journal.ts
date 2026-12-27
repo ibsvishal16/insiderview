@@ -147,6 +147,13 @@ export class TickTapeJournal {
       this.pendingLines.push(framed);
       this.pendingBytes += Buffer.byteLength(framed, 'utf8') + 1;
     }
+    if (this.pendingLines.length > this.maxPendingLines) {
+      const drop = this.pendingLines.length - this.maxPendingLines;
+      const dropped = this.pendingLines.splice(0, drop);
+      for (const d of dropped) {
+        this.pendingBytes = Math.max(0, this.pendingBytes - (Buffer.byteLength(d, 'utf8') + 1));
+      }
+    }
     this.appendedCount += ticks.length;
 
     const now = Date.now();
@@ -604,6 +611,10 @@ export class TickTapeJournal {
       }
       this.pendingLines = kept;
       this.pendingBytes = keptBytes;
+      if (this.pendingLines.length === 0 && this.flushTimer) {
+        clearTimeout(this.flushTimer);
+        this.flushTimer = null;
+      }
     }
 
     for (const fp of this.listPendingFiles()) {

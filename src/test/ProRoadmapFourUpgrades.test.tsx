@@ -413,7 +413,7 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
 
     const fpCanvas = screen.getByTestId('mobile-footprint-canvas') as HTMLCanvasElement;
     await waitFor(() => {
-      expect(fpCanvas.dataset.footprintLod).toBe('ladder');
+      expect(fpCanvas.dataset.footprintLod).toBe('detailed');
       expect(Number(fpCanvas.dataset.footprintBars)).toBeGreaterThan(0);
     });
     // Regression check: canvas must lock 1:1 to plotAreaBounds (never stretched width:100% over right price scale)
@@ -464,7 +464,7 @@ describe('Pro Roadmap 4 Upgrades: Option Payoff, Python Pro, Mobile Orderflow & 
       />,
     );
     await waitFor(() => {
-      expect(fpCanvas.dataset.footprintLod).toBe('compact');
+      expect(fpCanvas.dataset.footprintLod).toBe('summary');
     });
 
     // Forex OTC cleanly skips Mobile Footprint

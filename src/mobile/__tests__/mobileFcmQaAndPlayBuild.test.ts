@@ -42,7 +42,9 @@ describe('B5 Background FCM Push, B6 Memory/QA Hardening & B7 Play Store Flavor 
     expect(checkBackgroundAlertHit('crossing_up', 25_500, 25_450, 25_460)).toBe(false);
     expect(checkBackgroundAlertHit('crossing_down', 94_000, 94_500, 94_800)).toBe(true);
     expect(checkBackgroundAlertHit('crossing_down', 95_000, 94_500, 94_800)).toBe(false);
-    expect(checkBackgroundAlertHit('crossing', 100.05, 100, null)).toBe(true);
+    // Newly synced crossing alerts require an observed baseline price so first tick never false-fires
+    expect(checkBackgroundAlertHit('crossing', 100.05, 100, null)).toBe(false);
+    expect(checkBackgroundAlertHit('crossing', 100.05, 100, 99.8)).toBe(true);
     expect(checkBackgroundAlertHit('crossing', 105, 100, null)).toBe(false);
 
     // 3-segment & 2-segment instrumentId resolution for killed-app Worker cron quote evaluation
@@ -93,7 +95,7 @@ describe('B5 Background FCM Push, B6 Memory/QA Hardening & B7 Play Store Flavor 
             return null as T | null;
           },
           async all<T>() {
-            if (query.includes('DISTINCT user_id')) {
+            if (query.includes('FROM push_device_tokens') && query.includes('GROUP BY user_id')) {
               return { results: [{ user_id: 'u_1' }] as T[], success: true };
             }
             if (query.includes('FROM sync_entities')) {
@@ -108,6 +110,7 @@ describe('B5 Background FCM Push, B6 Memory/QA Hardening & B7 Play Store Flavor 
                       symbol: 'BTCUSDT',
                       condition: 'crossing_up',
                       targetPrice: 95_000,
+                      lastBgEvalPrice: 94_800,
                       triggerMode: 'once',
                       status: 'ACTIVE',
                       sourceKind: 'price',
@@ -141,8 +144,12 @@ describe('B5 Background FCM Push, B6 Memory/QA Hardening & B7 Play Store Flavor 
         };
         return stmt;
       },
-      async batch() {
-        return [];
+      async batch<T = unknown>(statements: Parameters<D1DatabaseLike['batch']>[0]): Promise<T[]> {
+        const results: unknown[] = [];
+        for (const s of statements) {
+          results.push(await s.run());
+        }
+        return results as T[];
       },
     };
 

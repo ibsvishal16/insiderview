@@ -6,7 +6,8 @@ import {
 } from '../../services/cloudSyncClient';
 import { resolveExchangeIanaTimezone, toChartTimezoneId, toV2TimezoneSelection } from '../../utils/timezones';
 import { isCandleMatchingChart, resolveActiveInstrument } from '../../utils/live-price';
-import { isOptionSymbolLike } from '../../services/trading/OptionPricingEngine';
+import { evaluateAnchoredOptionPrice, isOptionSymbolLike } from '../../services/trading/OptionPricingEngine';
+import { getPaperAccountCurrency } from '../../services/trading/DualPaperAccounts';
 import type { TimezoneDisplaySelection } from '../../types/market';
 import {
   type CanonicalCandle,
@@ -81,6 +82,7 @@ import {
   DEFAULT_WATCHLIST_VIEW_PREFS,
   DEFAULT_INDICATORS,
   normalizeStoredOptionProvider,
+  resolveDesktopPaperAccountId,
 } from '../storageHelpers';
 import {
   DEFAULT_SCANNER_PREFERENCES,
@@ -111,6 +113,9 @@ import {
   collectProtectedTickerKeys,
   mergeBoundedTickerSnapshots,
   hasPaperEvaluationTargetsForTick,
+  computePositionPnLMetrics,
+  resolveEffectivePaperSpec,
+  sumPositionsUnrealizedInAccountCurrency,
 } from '../tradingHelpers';
 
 export type ChartSessionAuthSlice = Pick<
@@ -273,38 +278,98 @@ let replayEvalSeq = 0;
 function markToMarketReplayPositions(
   prev: Pick<
     AppState,
-    'paperPositions' | 'paperAccount' | 'paperAccountsById' | 'activePaperAccountId' | 'selectedInstrumentId' | 'selectedSymbol'
+    | 'paperPositions'
+    | 'paperAccount'
+    | 'paperAccountsById'
+    | 'activePaperAccountId'
+    | 'selectedInstrumentId'
+    | 'selectedSymbol'
+    | 'instruments'
+    | 'tickerSnapshots'
+    | 'paperBrokerProfile'
   >,
   price: number,
+  nowMs?: number,
 ): Partial<AppState> {
   if (!Number.isFinite(price) || price <= 0) return {};
   let changed = false;
   const targetInst = prev.selectedInstrumentId;
   const targetSym = prev.selectedSymbol.toUpperCase();
+  const evalNow = typeof nowMs === 'number' && Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
   const updatedPositions = prev.paperPositions.map((pos) => {
     if (!pos.isReplay) return pos;
     const matches =
       (targetInst && isSameInstrumentId(pos.instrumentId, targetInst)) ||
-      pos.symbol.toUpperCase() === targetSym;
+      pos.symbol.toUpperCase() === targetSym ||
+      Boolean(
+        pos.optionDetails?.underlyingSymbol &&
+          pos.optionDetails.underlyingSymbol.toUpperCase() === targetSym,
+      );
     if (!matches) return pos;
     changed = true;
-    const dir = pos.side === 'BUY' ? 1 : -1;
-    const mult =
-      typeof pos.multiplier === 'number' && Number.isFinite(pos.multiplier) && pos.multiplier > 0
-        ? pos.multiplier
-        : 1;
-    const grossPnl = (price - pos.entryPrice) * pos.qty * mult * dir;
-    const unrealized = grossPnl - (pos.feesPaid ?? 0);
-    const notional = Math.max(1e-9, pos.entryPrice * pos.qty * mult);
+    const inst = prev.instruments.find(
+      (i) => i.id === pos.instrumentId || i.symbol.toUpperCase() === pos.symbol.toUpperCase(),
+    );
+    const { spec: effectiveSpec, multiplier: mult } = resolveEffectivePaperSpec({
+      instrument: inst,
+      symbol: pos.symbol,
+      multiplierOverride: pos.multiplier,
+      exchangeHint: pos.exchange,
+      brokerProfile: pos.optionDetails ? 'AUTO' : prev.paperBrokerProfile,
+      isOption: Boolean(pos.optionDetails),
+    });
+    const isDirectOptionChart =
+      Boolean(pos.optionDetails) &&
+      ((targetInst && isSameInstrumentId(pos.instrumentId, targetInst)) ||
+        pos.symbol.toUpperCase() === targetSym);
+    const markPrice =
+      pos.optionDetails && !isDirectOptionChart
+        ? evaluateAnchoredOptionPrice(
+            pos.optionDetails,
+            price,
+            evalNow,
+            pos.optionDetails.lastExchangeQuote,
+            pos.entryTimeMs,
+          ).currentMarkPrice
+        : price;
+    const metrics = computePositionPnLMetrics(
+      effectiveSpec,
+      pos.symbol,
+      pos.side,
+      pos.qty,
+      mult,
+      pos.entryPrice,
+      markPrice,
+      pos.feesPaid ?? 0,
+      prev.tickerSnapshots,
+    );
     return {
       ...pos,
-      currentPrice: price,
-      unrealizedPnl: unrealized,
-      unrealizedPnlPercent: (unrealized / notional) * 100,
+      currentPrice: markPrice,
+      unrealizedPnl: metrics.netPnl,
+      unrealizedPnlPercent: metrics.pnlPercent,
     };
   });
   if (!changed) return {};
-  return { paperPositions: updatedPositions };
+  // Recalculate equity across all affected paper accounts so displayed equity stays in sync on rewind
+  const nextAccountsById = { ...prev.paperAccountsById };
+  for (const acctId of Object.keys(nextAccountsById) as Array<keyof typeof nextAccountsById>) {
+    const baseAcct = nextAccountsById[acctId];
+    if (!baseAcct) continue;
+    const acctCurr = baseAcct.currency || getPaperAccountCurrency(acctId);
+    const scopedPos = updatedPositions.filter((p) => resolveDesktopPaperAccountId(p) === acctId);
+    const totalUnreal = sumPositionsUnrealizedInAccountCurrency(scopedPos, acctCurr, prev.tickerSnapshots);
+    nextAccountsById[acctId] = {
+      ...baseAcct,
+      equity: baseAcct.balance + totalUnreal,
+    };
+  }
+  const nextActiveAccount = nextAccountsById[prev.activePaperAccountId] ?? prev.paperAccount;
+  return {
+    paperPositions: updatedPositions,
+    paperAccountsById: nextAccountsById,
+    paperAccount: nextActiveAccount,
+  };
 }
 
 export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): ChartSessionAuthSlice => ({
@@ -610,6 +675,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         crosshairData: null,
         latestLiveCandle: null,
         ...(tfChanged ? { activePythonOverlays: [], activePythonMarkers: [] } : {}),
+        ...(prev.isReplayActive && tfChanged ? { candles: [] } : {}),
         isReplayActive: false,
         isReplaySelecting: false,
         isReplayPlaying: false,
@@ -704,39 +770,29 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       isReplaySelecting: false,
     }),
 
-  setReplayCutIndex: (index: number) =>
+  setReplayCutIndex: (index: number) => {
+    let barsToEvaluate: CanonicalCandle[] = [];
     set((prev) => {
       const full = prev.replayFullCandles.length > 0 ? prev.replayFullCandles : prev.candles;
       if (full.length === 0) {
         return { isReplaySelecting: false };
       }
-      const seq = ++replayEvalSeq;
+      replayEvalSeq += 1;
       const clamped = Math.max(0, Math.min(full.length - 1, Math.floor(index)));
       const sliced = full.slice(0, clamped + 1);
       const currentCandle = full[clamped];
-      const expectedInstId = prev.selectedInstrumentId;
-      const expectedTf = prev.activeTimeframe;
       const isForwardJump = prev.isReplayActive && clamped > prev.replayCutIndex;
       if (
         isForwardJump &&
-        currentCandle &&
-        (prev.paperPositions.some((p) => p.isReplay) || prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN'))
+        (prev.paperPositions.some((p) => p.isReplay) ||
+          prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN'))
       ) {
-        setTimeout(() => {
-          const s = get();
-          if (
-            seq !== replayEvalSeq ||
-            !s.isReplayActive ||
-            s.selectedInstrumentId !== expectedInstId ||
-            s.activeTimeframe !== expectedTf
-          ) {
-            return;
-          }
-          s.evaluatePaperOrdersAndPositions(currentCandle, currentCandle.openTimeMs);
-        }, 0);
+        barsToEvaluate = full.slice(prev.replayCutIndex + 1, clamped + 1);
       }
       const mtmPatch =
-        !isForwardJump && currentCandle ? markToMarketReplayPositions(prev, currentCandle.close) : {};
+        !isForwardJump && currentCandle
+          ? markToMarketReplayPositions(prev, currentCandle.close, currentCandle.openTimeMs)
+          : {};
       return {
         ...mtmPatch,
         isReplayActive: true,
@@ -751,16 +807,34 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayCurrentTicks: [],
         candles: sliced,
       };
-    }),
+    });
+    // Synchronously evaluate every skipped intermediate bar on forward jumps (early-exiting if no open replay targets)
+    for (let i = 0; i < barsToEvaluate.length; i++) {
+      const s = get();
+      if (!s.isReplayActive) break;
+      if (
+        !s.paperPositions.some((p) => p.isReplay) &&
+        !s.paperOrders.some((o) => o.isReplay && o.status === 'OPEN')
+      ) {
+        break;
+      }
+      const bar = barsToEvaluate[i];
+      if (bar) {
+        s.evaluatePaperOrdersAndPositions(bar, bar.openTimeMs);
+      }
+    }
+  },
 
-  stepReplayForward: () =>
+  stepReplayForward: () => {
+    let syncEval: { bar: CanonicalCandle; tsMs: number } | null = null;
     set((prev) => {
       const full = prev.replayFullCandles;
       if (!prev.isReplayActive || full.length === 0) return {};
-      const seq = ++replayEvalSeq;
-      const expectedInstId = prev.selectedInstrumentId;
-      const expectedTf = prev.activeTimeframe;
+      replayEvalSeq += 1;
       const isIntraBarMode = prev.replayGranularity === 'tick' || prev.replayGranularity === 'subbar';
+      const hasReplayTargets =
+        prev.paperPositions.some((p) => p.isReplay) ||
+        prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN');
 
       if (isIntraBarMode) {
         // Continue within current bar's sub-bar / micro-tick sequence if steps remain
@@ -773,29 +847,17 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           } else {
             updatedCandles.push(tick.formingCandle);
           }
-          if (
-            prev.paperPositions.some((p) => p.isReplay) ||
-            prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN')
-          ) {
-            const stepEvalBar: CanonicalCandle = {
-              ...tick.formingCandle,
-              open: tick.prevPrice,
-              high: tick.stepHigh,
-              low: tick.stepLow,
-              close: tick.price,
+          if (hasReplayTargets) {
+            syncEval = {
+              bar: {
+                ...tick.formingCandle,
+                open: tick.prevPrice,
+                high: tick.stepHigh,
+                low: tick.stepLow,
+                close: tick.price,
+              },
+              tsMs: tick.timestampMs,
             };
-            setTimeout(() => {
-              const s = get();
-              if (
-                seq !== replayEvalSeq ||
-                !s.isReplayActive ||
-                s.selectedInstrumentId !== expectedInstId ||
-                s.activeTimeframe !== expectedTf
-              ) {
-                return;
-              }
-              s.evaluatePaperOrdersAndPositions(stepEvalBar, tick.timestampMs);
-            }, 0);
           }
           return {
             replayTickIndex: nextTickIdx,
@@ -845,29 +907,17 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         const firstTick = ticks[0];
         const sliced = full.slice(0, nextIdx);
         sliced.push(firstTick.formingCandle);
-        if (
-          prev.paperPositions.some((p) => p.isReplay) ||
-          prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN')
-        ) {
-          const stepEvalBar: CanonicalCandle = {
-            ...firstTick.formingCandle,
-            open: firstTick.prevPrice,
-            high: firstTick.stepHigh,
-            low: firstTick.stepLow,
-            close: firstTick.price,
+        if (hasReplayTargets) {
+          syncEval = {
+            bar: {
+              ...firstTick.formingCandle,
+              open: firstTick.prevPrice,
+              high: firstTick.stepHigh,
+              low: firstTick.stepLow,
+              close: firstTick.price,
+            },
+            tsMs: firstTick.timestampMs,
           };
-          setTimeout(() => {
-            const s = get();
-            if (
-              seq !== replayEvalSeq ||
-              !s.isReplayActive ||
-              s.selectedInstrumentId !== expectedInstId ||
-              s.activeTimeframe !== expectedTf
-            ) {
-              return;
-            }
-            s.evaluatePaperOrdersAndPositions(stepEvalBar, firstTick.timestampMs);
-          }, 0);
         }
         return {
           replayCutIndex: nextIdx,
@@ -900,23 +950,8 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         return { isReplayPlaying: false };
       }
       const nextCandle = full[nextIdx];
-      if (
-        nextCandle &&
-        (prev.paperPositions.some((p) => p.isReplay) ||
-          prev.paperOrders.some((o) => o.isReplay && o.status === 'OPEN'))
-      ) {
-        setTimeout(() => {
-          const s = get();
-          if (
-            seq !== replayEvalSeq ||
-            !s.isReplayActive ||
-            s.selectedInstrumentId !== expectedInstId ||
-            s.activeTimeframe !== expectedTf
-          ) {
-            return;
-          }
-          s.evaluatePaperOrdersAndPositions(nextCandle, nextCandle.openTimeMs);
-        }, 0);
+      if (nextCandle && hasReplayTargets) {
+        syncEval = { bar: nextCandle, tsMs: nextCandle.openTimeMs };
       }
       return {
         replayCutIndex: nextIdx,
@@ -924,7 +959,16 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         replayCurrentTicks: [],
         candles: full.slice(0, nextIdx + 1),
       };
-    }),
+    });
+    // Synchronous evaluation guarantees rapid stepping / 10x sub-bar playback NEVER drops SL/TP or Limit fills
+    if (syncEval) {
+      const target = syncEval as { bar: CanonicalCandle; tsMs: number };
+      const s = get();
+      if (s.isReplayActive) {
+        s.evaluatePaperOrdersAndPositions(target.bar, target.tsMs);
+      }
+    }
+  },
 
   stepReplayBackward: () =>
     set((prev) => {
@@ -1020,31 +1064,93 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   setReplaySpeed: (ms: number) =>
     set({ replaySpeedMs: Math.max(50, Math.min(10000, ms)) }),
 
-  setReplayGranularity: (mode: ReplayGranularity) =>
-    set((prev) => ({
-      replayGranularity: mode,
-      replayTickIndex: 0,
-      replayCurrentTicks: [],
-      replaySubBarSource:
-        mode === 'subbar'
-          ? prev.replaySubBarCandles.length > 0
-            ? 'real'
-            : 'synthetic'
-          : null,
-      ...(prev.isReplayActive && prev.replayFullCandles.length > 0
-        ? { candles: prev.replayFullCandles.slice(0, prev.replayCutIndex + 1) }
-        : {}),
-    })),
+  setReplayGranularity: (mode: ReplayGranularity) => {
+    let completedBarToEval: {
+      instrumentId: string;
+      symbol: string;
+      candle: CanonicalCandle;
+    } | null = null;
+    set((prev) => {
+      const isMidFormingBar =
+        prev.isReplayActive &&
+        prev.replayCurrentTicks.length > 0 &&
+        prev.replayTickIndex < prev.replayCurrentTicks.length - 1;
+      // Switching tick/subbar -> bar mid-bar explicitly completes the current bar (and we evaluate
+      // Replay SL/TP/orders against it synchronously below). Switching between tick <-> subbar
+      // mid-bar snaps back cleanly to the last closed bar (cutIndex - 1) so no future close leaks!
+      const rewindOnMidBar = isMidFormingBar && mode !== 'bar';
+      const safeCutIdx = rewindOnMidBar ? Math.max(0, prev.replayCutIndex - 1) : prev.replayCutIndex;
+      const safeCandle =
+        prev.isReplayActive && prev.replayFullCandles.length > 0
+          ? prev.replayFullCandles[safeCutIdx]
+          : null;
+      if (isMidFormingBar && mode === 'bar' && safeCandle) {
+        completedBarToEval = {
+          instrumentId: prev.selectedInstrumentId || prev.selectedSymbol,
+          symbol: prev.selectedSymbol,
+          candle: safeCandle,
+        };
+      }
+      const mtmPatch =
+        rewindOnMidBar && safeCandle
+          ? markToMarketReplayPositions(prev, safeCandle.close, safeCandle.openTimeMs)
+          : {};
+      return {
+        ...mtmPatch,
+        replayGranularity: mode,
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
+        replayCutIndex: safeCutIdx,
+        replaySubBarSource:
+          mode === 'subbar'
+            ? prev.replaySubBarCandles.length > 0
+              ? 'real'
+              : 'synthetic'
+            : null,
+        ...(prev.isReplayActive && prev.replayFullCandles.length > 0
+          ? { candles: prev.replayFullCandles.slice(0, safeCutIdx + 1) }
+          : {}),
+      };
+    });
+    if (completedBarToEval) {
+      const ev = completedBarToEval as {
+        instrumentId: string;
+        symbol: string;
+        candle: CanonicalCandle;
+      };
+      const s = get();
+      if (s.isReplayActive) {
+        s.evaluatePaperOrdersAndPositions(ev.candle, ev.candle.openTimeMs);
+      }
+    }
+  },
 
   setReplayTicksPerBar: (ticksPerBar: number) =>
-    set((prev) => ({
-      replayTicksPerBar: Math.max(4, Math.min(60, Math.round(ticksPerBar))),
-      replayTickIndex: 0,
-      replayCurrentTicks: [],
-      ...(prev.isReplayActive && prev.replayFullCandles.length > 0
-        ? { candles: prev.replayFullCandles.slice(0, prev.replayCutIndex + 1) }
-        : {}),
-    })),
+    set((prev) => {
+      const isMidFormingBar =
+        prev.isReplayActive &&
+        prev.replayCurrentTicks.length > 0 &&
+        prev.replayTickIndex < prev.replayCurrentTicks.length - 1;
+      const safeCutIdx = isMidFormingBar ? Math.max(0, prev.replayCutIndex - 1) : prev.replayCutIndex;
+      const safeCandle =
+        prev.isReplayActive && prev.replayFullCandles.length > 0
+          ? prev.replayFullCandles[safeCutIdx]
+          : null;
+      const mtmPatch =
+        isMidFormingBar && safeCandle
+          ? markToMarketReplayPositions(prev, safeCandle.close, safeCandle.openTimeMs)
+          : {};
+      return {
+        ...mtmPatch,
+        replayTicksPerBar: Math.max(4, Math.min(60, Math.round(ticksPerBar))),
+        replayTickIndex: 0,
+        replayCurrentTicks: [],
+        replayCutIndex: safeCutIdx,
+        ...(prev.isReplayActive && prev.replayFullCandles.length > 0
+          ? { candles: prev.replayFullCandles.slice(0, safeCutIdx + 1) }
+          : {}),
+      };
+    }),
 
   setReplaySubBarData: ({ timeframe, candles: subCandles, loading = false }) =>
     set((prev) => {
@@ -1926,7 +2032,14 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           }
           return nextOfm;
         })(),
-        ...(found.rememberTimeframe && found.timeframe ? { activeTimeframe: found.timeframe } : {}),
+        ...(found.rememberTimeframe && found.timeframe
+          ? {
+              activeTimeframe: found.timeframe,
+              ...(found.timeframe !== prev.activeTimeframe
+                ? { ...RESET_REPLAY_STATE, ...(prev.isReplayActive ? { candles: [] } : {}) }
+                : {}),
+            }
+          : {}),
         ...(found.rememberChartType && found.chartType ? { activeChartType: found.chartType } : {}),
         activeIndicatorTemplateId: found.id,
       };
@@ -2742,6 +2855,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           ? { v2TimezoneSelection: profile.v2TimezoneSelection as TimezoneDisplaySelection }
           : {}),
         ...mergeHydratedScannerAndWorkspace(prev, profile),
+        ...RESET_REPLAY_STATE,
         candles: [],
         dataGaps: [],
         candleCoverage: null,
@@ -2904,6 +3018,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           ? { v2TimezoneSelection: profile.v2TimezoneSelection as TimezoneDisplaySelection }
           : {}),
         ...mergeHydratedScannerAndWorkspace(prev, profile),
+        ...RESET_REPLAY_STATE,
         candles: [],
         dataGaps: [],
         candleCoverage: null,
@@ -2960,6 +3075,7 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     const defaultTab = createDefaultChartTab();
     persistChartTabs([defaultTab], defaultTab.id);
     set({
+      ...RESET_REPLAY_STATE,
       authState: 'UNAUTHENTICATED',
       currentUser: null,
       authRememberMe: false,

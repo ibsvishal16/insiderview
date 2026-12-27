@@ -106,8 +106,10 @@ export function loadPersistedWindowState(
           height = Math.max(MIN_HEIGHT, Math.min(height, Math.max(MIN_HEIGHT, matchedWa.height)));
           state.width = width;
           state.height = height;
-          state.x = candidate.x;
-          state.y = Math.max(matchedWa.y, candidate.y);
+          const maxSafeX = matchedWa.x + Math.max(0, matchedWa.width - width);
+          const maxSafeY = matchedWa.y + Math.max(0, matchedWa.height - 80);
+          state.x = Math.max(matchedWa.x, Math.min(maxSafeX, candidate.x));
+          state.y = Math.max(matchedWa.y, Math.min(maxSafeY, candidate.y));
         }
       }
     }
@@ -122,12 +124,23 @@ export function savePersistedWindowState(
   userDataPath: string,
   state: PersistedWindowState,
 ): void {
+  const filePath = path.join(userDataPath, WINDOW_STATE_FILENAME);
+  const tmpPath = `${filePath}.tmp`;
   try {
     fs.mkdirSync(userDataPath, { recursive: true });
-    const filePath = path.join(userDataPath, WINDOW_STATE_FILENAME);
-    const tmpPath = `${filePath}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), 'utf-8');
-    fs.renameSync(tmpPath, filePath);
+    const serialized = JSON.stringify(state, null, 2);
+    fs.writeFileSync(tmpPath, serialized, 'utf-8');
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      // Windows NTFS AV/indexer transient EPERM/EBUSY fallback
+      fs.writeFileSync(filePath, serialized, 'utf-8');
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        // Ignore temp cleanup failure
+      }
+    }
   } catch {
     // Non-fatal: window state persistence should never block or crash app lifecycle
   }
@@ -180,6 +193,9 @@ export function attachWindowStatePersistence(
         savePersistedWindowState(userDataPath, snapshot);
       }
     }, 250);
+    if (typeof (saveTimer as { unref?: () => void }).unref === 'function') {
+      (saveTimer as { unref: () => void }).unref();
+    }
   };
 
   win.on('resize', scheduleSave);

@@ -24,8 +24,9 @@ export const ChartVisualOrderOverlay: React.FC<ChartVisualOrderOverlayProps> = (
   const selectedInstrumentId = useAppStore((s) => s.selectedInstrumentId);
   const instruments = useAppStore((s) => s.instruments);
   const candles = useAppStore((s) => s.candles);
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
   const activeSnapPrice = useAppStore((s) => {
-    if (!s.isVisualOrderActive || s.draftVisualOrder) return undefined;
+    if (!s.isVisualOrderActive || s.draftVisualOrder || s.isReplayActive) return undefined;
     const key = s.selectedInstrumentId || s.selectedSymbol;
     return s.tickerSnapshots[key]?.lastPrice;
   });
@@ -329,6 +330,8 @@ export const ChartVisualOrderOverlay: React.FC<ChartVisualOrderOverlayProps> = (
   };
 
   const handleExecute = () => {
+    const replayNowMs =
+      isReplayActive && candles.length > 0 ? candles[candles.length - 1]?.openTimeMs : undefined;
     placeChartRoutedOrder({
       side,
       type: 'LIMIT',
@@ -338,6 +341,7 @@ export const ChartVisualOrderOverlay: React.FC<ChartVisualOrderOverlayProps> = (
       takeProfit,
       symbol: selectedSymbol,
       instrumentId: inst?.id || selectedInstrumentId || selectedSymbol,
+      ...(replayNowMs ? { nowMs: replayNowMs } : {}),
     });
     toggleVisualOrder();
   };

@@ -362,8 +362,15 @@ const insiderviewBridge = Object.freeze({
       instrumentId: string;
       startTimeMs?: number;
       endTimeMs?: number;
+      sampleIntervalMs?: number;
       limit?: number;
     }) => ipcRenderer.invoke('orderbook:history', params),
+    wideBook: (params: {
+      instrumentId?: string;
+      symbol?: string;
+      dataProvider?: string;
+      forceRefresh?: boolean;
+    }) => ipcRenderer.invoke('orderbook:wide-book', params),
   }),
   timesales: Object.freeze({
     get: (params: {

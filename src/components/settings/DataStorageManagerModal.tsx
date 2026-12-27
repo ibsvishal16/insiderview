@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import type { StorageInventoryReport, SymbolStorageInventoryItem } from '../../types/market';
+import { useAppStore } from '../../store/useAppStore';
 
 interface DataStorageManagerModalProps {
   open: boolean;
@@ -44,6 +45,9 @@ function formatDateRange(startMs: number | null, endMs: number | null): string {
 }
 
 export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = ({ open, onClose }) => {
+  const appTheme = useAppStore((s) => s.appTheme);
+  const isLight = appTheme === 'light';
+  const isNebula = appTheme === 'nebula';
   const [report, setReport] = useState<StorageInventoryReport | null>(null);
   const [engineUnavailable, setEngineUnavailable] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -106,6 +110,7 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
     if (!open) return;
     setBanner(null);
     setConfirmPurgeInst(null);
+    setSearchQuery('');
     void loadInventory();
   }, [open, loadInventory]);
 
@@ -231,6 +236,42 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
     return { text: 'CRC32 + SQLite OK', bg: 'rgba(16,185,129,0.16)', color: '#34D399' };
   })();
 
+  const palette = isLight
+    ? {
+        modalBg: '#FFFFFF',
+        headerBg: '#F8FAFC',
+        cardBg: '#F8FAFC',
+        inputBg: '#F1F5F9',
+        border: '#CBD5E1',
+        subBorder: '#E2E8F0',
+        text: '#0F172A',
+        textStrong: '#0F172A',
+        muted: '#475569',
+      }
+    : isNebula
+      ? {
+          modalBg: '#090D1F',
+          headerBg: '#0D132B',
+          cardBg: '#10162E',
+          inputBg: '#060917',
+          border: 'rgba(124, 92, 255, 0.28)',
+          subBorder: 'rgba(255,255,255,0.07)',
+          text: '#E2E8F0',
+          textStrong: '#F8FAFC',
+          muted: '#8D98BC',
+        }
+      : {
+          modalBg: '#0F1521',
+          headerBg: '#131B2A',
+          cardBg: '#141D2D',
+          inputBg: '#0B101A',
+          border: 'rgba(148, 163, 184, 0.22)',
+          subBorder: 'rgba(255,255,255,0.08)',
+          text: '#E2E8F0',
+          textStrong: '#F1F5F9',
+          muted: '#94A3B8',
+        };
+
   const modalContent = (
     <div
       data-testid="data-storage-manager-backdrop"
@@ -241,7 +282,7 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
         position: 'fixed',
         inset: 0,
         zIndex: 9500,
-        background: 'rgba(6, 10, 18, 0.76)',
+        background: isLight ? 'rgba(15, 23, 42, 0.45)' : 'rgba(6, 10, 18, 0.76)',
         backdropFilter: 'blur(4px)',
         display: 'flex',
         alignItems: 'center',
@@ -257,11 +298,11 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
         style={{
           width: 'min(920px, 96vw)',
           maxHeight: '86vh',
-          background: '#0F1521',
-          border: '1px solid rgba(148, 163, 184, 0.22)',
+          background: palette.modalBg,
+          border: `1px solid ${palette.border}`,
           borderRadius: 10,
-          boxShadow: '0 24px 64px rgba(0, 0, 0, 0.65)',
-          color: '#E2E8F0',
+          boxShadow: isLight ? '0 20px 50px rgba(15, 23, 42, 0.22)' : '0 24px 64px rgba(0, 0, 0, 0.65)',
+          color: palette.text,
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden',
@@ -275,8 +316,8 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 16px',
-            borderBottom: '1px solid rgba(255,255,255,0.08)',
-            background: '#131B2A',
+            borderBottom: `1px solid ${palette.subBorder}`,
+            background: palette.headerBg,
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -325,14 +366,14 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
           {/* Disk Quota Card */}
           <div
             style={{
-              background: '#141D2D',
-              border: '1px solid rgba(255,255,255,0.08)',
+              background: palette.cardBg,
+              border: `1px solid ${palette.subBorder}`,
               borderRadius: 8,
               padding: 12,
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: palette.text, display: 'flex', alignItems: 'center', gap: 6 }}>
                 <Database size={13} color="#60A5FA" />
                 Local Storage &amp; LRU Quota
               </span>
@@ -388,8 +429,8 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
           {/* Durability Shield Card */}
           <div
             style={{
-              background: '#141D2D',
-              border: '1px solid rgba(255,255,255,0.08)',
+              background: palette.cardBg,
+              border: `1px solid ${palette.subBorder}`,
               borderRadius: 8,
               padding: 12,
               display: 'flex',
@@ -398,7 +439,7 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
             }}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: '#CBD5E1', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 600, color: palette.text, display: 'flex', alignItems: 'center', gap: 6 }}>
                 <ShieldCheck size={14} color="#34D399" />
                 Crash-Proof Durability Shield
               </span>
@@ -539,9 +580,9 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
                 padding: '5px 10px 5px 28px',
                 fontSize: 11.5,
                 borderRadius: 5,
-                background: '#0B101A',
-                border: '1px solid rgba(255,255,255,0.12)',
-                color: '#E2E8F0',
+                background: palette.inputBg,
+                border: `1px solid ${palette.border}`,
+                color: palette.text,
                 outline: 'none',
               }}
             />
@@ -595,13 +636,13 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
                   style={{
                     position: 'sticky',
                     top: 0,
-                    background: '#131B2A',
-                    color: '#94A3B8',
+                    background: palette.headerBg,
+                    color: palette.muted,
                     textAlign: 'left',
                     fontSize: 10.5,
                     textTransform: 'uppercase',
                     letterSpacing: '0.04em',
-                    borderBottom: '1px solid rgba(255,255,255,0.08)',
+                    borderBottom: `1px solid ${palette.subBorder}`,
                   }}
                 >
                   <th style={{ padding: '8px 14px' }}>Symbol / Provider</th>
@@ -621,30 +662,30 @@ export const DataStorageManagerModal: React.FC<DataStorageManagerModalProps> = (
                     <tr
                       key={item.instrumentId}
                       data-testid={`storage-symbol-row-${item.instrumentId}`}
-                      style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}
+                      style={{ borderBottom: `1px solid ${palette.subBorder}` }}
                     >
                       <td style={{ padding: '8px 14px' }}>
-                        <div style={{ fontWeight: 700, color: '#F1F5F9' }}>{item.symbol}</div>
-                        <div style={{ fontSize: 10, color: '#64748B' }}>{item.provider}</div>
+                        <div style={{ fontWeight: 700, color: palette.textStrong }}>{item.symbol}</div>
+                        <div style={{ fontSize: 10, color: palette.muted }}>{item.provider}</div>
                       </td>
                       <td style={{ padding: '8px 10px' }}>
-                        <div style={{ color: '#E2E8F0' }}>
+                        <div style={{ color: palette.text }}>
                           {item.candleRows.toLocaleString()} bars
                           {item.candleTimeframes.length > 0 && (
-                            <span style={{ color: '#64748B', marginLeft: 5, fontSize: 10 }}>
+                            <span style={{ color: palette.muted, marginLeft: 5, fontSize: 10 }}>
                               ({item.candleTimeframes.slice(0, 5).join(', ')}
                               {item.candleTimeframes.length > 5 ? '…' : ''})
                             </span>
                           )}
                         </div>
-                        <div style={{ fontSize: 10, color: '#64748B' }}>
+                        <div style={{ fontSize: 10, color: palette.muted }}>
                           {formatDateRange(item.earliestCandleMs, item.latestCandleMs)}
                         </div>
                       </td>
-                      <td style={{ padding: '8px 10px', textAlign: 'right', color: '#CBD5E1' }}>
+                      <td style={{ padding: '8px 10px', textAlign: 'right', color: palette.text }}>
                         {item.tickRows.toLocaleString()}
                       </td>
-                      <td style={{ padding: '8px 10px', textAlign: 'right', color: '#CBD5E1' }}>
+                      <td style={{ padding: '8px 10px', textAlign: 'right', color: palette.text }}>
                         {item.footprintClusterRows.toLocaleString()}
                       </td>
                       <td style={{ padding: '8px 10px', textAlign: 'right', color: '#93C5FD' }}>

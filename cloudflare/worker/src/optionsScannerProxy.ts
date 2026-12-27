@@ -2419,7 +2419,9 @@ export async function fetchEdgeFiiDii(
   const useCache = !fetchFn && !params.refresh;
   const resolvedFetch: FetchLike = fetchFn ?? ((i, init) => fetch(i, init));
   const days = Math.max(5, Math.min(30, Math.round(num(params.days, 10))));
-  const maxCandidates = Math.min(28, Math.ceil(days * 1.35) + 4);
+  // Allow up to 40 candidate weekdays so 30D requests still reach 30 sessions across holidays
+  // while the loop stops as soon as `collected.length >= days` (staying under Worker subrequest cap).
+  const maxCandidates = Math.min(40, Math.ceil(days * 1.25) + 4);
   const candidates = getRecentCandidateWeekdays(maxCandidates);
 
   const sessionPromise = acquireNseSession(resolvedFetch);

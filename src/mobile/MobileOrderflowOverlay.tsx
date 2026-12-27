@@ -486,9 +486,12 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
 
             if (shouldDrawFp) {
               const visibleCount = Math.max(1, toIdx - fromIdx + 1);
-              const barSpacing = plotW / visibleCount;
-              const isDetailedLod = barSpacing >= 26;
-              fpCanvas.dataset.footprintLod = isDetailedLod ? 'detailed' : 'summary';
+              const logicalSpan =
+                range && Number.isFinite(range.from) && Number.isFinite(range.to)
+                  ? Math.max(visibleCount, range.to - range.from)
+                  : visibleCount;
+              const fallbackSpacing = plotW / Math.max(1, logicalSpan);
+              const cullPad = Math.max(40, fallbackSpacing);
 
               const visibleBars: Array<{ bar: CanonicalCandle; x: number; fp: MobileFootprintBarView }> = [];
               let maxAbsDelta = 1;
@@ -497,7 +500,7 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
               for (let i = fromIdx; i <= toIdx; i += 1) {
                 const bar = barList[i];
                 const x = ctrl.timeToCoordinate(Math.floor(bar.openTimeMs / 1000));
-                if (x === null || x < -barSpacing || x > plotW + barSpacing) continue;
+                if (x === null || x < -cullPad || x > plotW + cullPad) continue;
                 const exact = fpMap.get(bar.openTimeMs) ?? null;
                 const fpUpd = exact?.updatedAtMs ?? 0;
                 const cached = barCache.get(bar.openTimeMs);
@@ -519,6 +522,18 @@ export const MobileOrderflowOverlay: React.FC<MobileOrderflowOverlayProps> = mem
                 visibleBars.push({ bar, x, fp });
               }
 
+              // Measure real pixel pitch between adjacent visible candles so right-whitespace / short histories
+              // never inflate barSpacing and cause overlapping detailed footprint ladders on mobile screens.
+              let measuredSpacing = Number.POSITIVE_INFINITY;
+              for (let k = 1; k < visibleBars.length; k += 1) {
+                const dx = Math.abs(visibleBars[k].x - visibleBars[k - 1].x);
+                if (dx > 0.5 && dx < measuredSpacing) {
+                  measuredSpacing = dx;
+                }
+              }
+              const barSpacing = Number.isFinite(measuredSpacing) ? measuredSpacing : fallbackSpacing;
+              const isDetailedLod = barSpacing >= 26;
+              fpCanvas.dataset.footprintLod = isDetailedLod ? 'detailed' : 'summary';
               fpCanvas.dataset.footprintBars = String(visibleBars.length);
 
               ctx.save();

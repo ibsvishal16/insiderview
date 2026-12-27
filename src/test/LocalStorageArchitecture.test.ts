@@ -220,6 +220,13 @@ describe('3-Tier Local Storage Architecture (Ring-Buffer + SQLite WAL + DuckDB/P
       expect(duckCandles.source).toBe('duckdb');
       expect(duckCandles.candles).toHaveLength(5);
 
+      // Warm RAM base resample serves 1m -> 5m in <1ms straight from ring_buffer
+      const warmResampled5m = await engine.getCandles({ instrumentId: 'BINANCE:BTCUSDT', timeframe: '5m', limit: 10 });
+      expect(warmResampled5m.source).toBe('ring_buffer');
+      expect(warmResampled5m.candles).toHaveLength(1);
+
+      // Cold-cache 5m query resamples 1m -> 5m via DuckDB SQL
+      engine.resetHotCache();
       const resampled5m = await engine.getCandles({ instrumentId: 'BINANCE:BTCUSDT', timeframe: '5m', limit: 10 });
       expect(resampled5m.source).toBe('duckdb_resampled');
       expect(resampled5m.candles).toHaveLength(1);

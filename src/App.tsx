@@ -740,9 +740,11 @@ const AppContent: React.FC = () => {
             const instId = String(p.instrumentId || '').trim();
             if (instId) {
               const store = useAppStore.getState();
-              const quoteSnap = buildQuoteTickerSnapshot(p, store.tickerSnapshots[instId]);
-              if (quoteSnap) {
-                store.setTickerSnapshot(quoteSnap.instrumentId, quoteSnap);
+              if (!store.isReplayActive) {
+                const quoteSnap = buildQuoteTickerSnapshot(p, store.tickerSnapshots[instId]);
+                if (quoteSnap) {
+                  store.setTickerSnapshot(quoteSnap.instrumentId, quoteSnap);
+                }
               }
             }
           }
@@ -1287,9 +1289,29 @@ const AppContent: React.FC = () => {
       }
 
       if (st.isHotkeyModalOpen) return;
-      if (!st.hotkeysEnabled) return;
       const action = matchHotkeyAction(e, st.hotkeyBindings);
       if (!action) return;
+      // Allow opening Hotkey Manager even when hotkeys are toggled OFF so users aren't locked out
+      if (action === 'ui.openHotkeys') {
+        e.preventDefault();
+        e.stopPropagation();
+        st.setHotkeyModalOpen(true);
+        return;
+      }
+      if (!st.hotkeysEnabled) return;
+      // P0 Trading Safety: never fire live/paper execution hotkeys while ANY modal dialog is open!
+      const isModalOpen =
+        st.isCommandPaletteOpen ||
+        st.isSettingsModalOpen ||
+        st.isIndicatorsModalOpen ||
+        st.isCreateAlertModalOpen ||
+        st.isAboutModalOpen ||
+        st.isUserManualModalOpen ||
+        (typeof document !== 'undefined' &&
+          Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')));
+      if (action.startsWith('trade.') && isModalOpen) {
+        return;
+      }
 
       e.preventDefault();
       e.stopPropagation();
@@ -1305,19 +1327,15 @@ const AppContent: React.FC = () => {
           ? activeInstrument.pipSize
           : 0.01;
       const lastCandle = st.candles.length > 0 ? st.candles[st.candles.length - 1] : null;
-      const tickerSnap =
-        st.tickerSnapshots[activeInst] ?? st.tickerSnapshots[activeSym] ?? null;
-      const refPrice =
-        st.latestLiveCandle?.close ??
-        lastCandle?.close ??
-        tickerSnap?.lastPrice ??
-        0;
+      const tickerSnap = st.isReplayActive
+        ? null
+        : (st.tickerSnapshots[activeInst] ?? st.tickerSnapshots[activeSym] ?? null);
+      const refPrice = st.isReplayActive
+        ? (lastCandle?.close ?? 0)
+        : (st.latestLiveCandle?.close ?? lastCandle?.close ?? tickerSnap?.lastPrice ?? 0);
+      const replayNowMs = st.isReplayActive ? lastCandle?.openTimeMs : undefined;
       const defaultQty = Math.max(0.0001, st.paperDefaultQty || 0.1);
 
-      if (action === 'ui.openHotkeys') {
-        st.setHotkeyModalOpen(!st.isHotkeyModalOpen);
-        return;
-      }
       if (action === 'chart.toggleFootprint') {
         st.toggleFootprintMode();
         return;
@@ -1351,47 +1369,74 @@ const AppContent: React.FC = () => {
           takeProfit: bracket.takeProfit,
           symbol: activeSym,
           instrumentId: activeInst,
+          ...(replayNowMs ? { nowMs: replayNowMs } : {}),
         });
         return;
       }
       if (action === 'trade.cancelAllOrders') {
         st.paperOrders
-          .filter((o) => o.status === 'OPEN' && (!activeSym || o.symbol === activeSym))
-          .forEach((o) => st.cancelPaperOrder(o.id));
-        st.liveOrders
           .filter(
             (o) =>
               o.status === 'OPEN' &&
-              (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+              Boolean(o.isReplay) === st.isReplayActive &&
+              (!activeSym || o.symbol === activeSym),
           )
-          .forEach((o) => st.cancelLiveOrder(o.id));
+          .forEach((o) => st.cancelPaperOrder(o.id));
+        // Strict isolation: NEVER touch real live broker orders while Bar Replay is active!
+        if (!st.isReplayActive) {
+          st.liveOrders
+            .filter(
+              (o) =>
+                o.status === 'OPEN' &&
+                (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+            )
+            .forEach((o) => st.cancelLiveOrder(o.id));
+        }
         return;
       }
       if (action === 'trade.flattenAll') {
         st.paperOrders
-          .filter((o) => o.status === 'OPEN' && (!activeSym || o.symbol === activeSym))
-          .forEach((o) => st.cancelPaperOrder(o.id));
-        st.paperPositions
-          .filter((p) => !activeSym || p.symbol === activeSym)
-          .forEach((p) => st.closePaperPosition(p.id, refPrice > 0 ? refPrice : p.currentPrice));
-        st.liveOrders
           .filter(
             (o) =>
               o.status === 'OPEN' &&
-              (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+              Boolean(o.isReplay) === st.isReplayActive &&
+              (!activeSym || o.symbol === activeSym),
           )
-          .forEach((o) => st.cancelLiveOrder(o.id));
-        st.liveOrders
+          .forEach((o) => st.cancelPaperOrder(o.id));
+        st.paperPositions
           .filter(
-            (o) =>
-              o.status === 'FILLED' &&
-              (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+            (p) =>
+              Boolean(p.isReplay) === st.isReplayActive &&
+              (!activeSym || p.symbol === activeSym),
           )
-          .forEach((o) => st.closeLiveOrder(o.id, refPrice > 0 ? refPrice : undefined));
+          .forEach((p) =>
+            st.closePaperPosition(p.id, refPrice > 0 ? refPrice : p.currentPrice, 'MANUAL', replayNowMs),
+          );
+        // Strict isolation: NEVER liquidate real live broker positions while Bar Replay is active!
+        if (!st.isReplayActive) {
+          st.liveOrders
+            .filter(
+              (o) =>
+                o.status === 'OPEN' &&
+                (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+            )
+            .forEach((o) => st.cancelLiveOrder(o.id));
+          st.liveOrders
+            .filter(
+              (o) =>
+                o.status === 'FILLED' &&
+                (!activeSym || o.symbol === activeSym || o.instrumentId === activeInst),
+            )
+            .forEach((o) => st.closeLiveOrder(o.id, refPrice > 0 ? refPrice : undefined));
+        }
         return;
       }
       if (action === 'trade.breakeven') {
-        const pos = st.paperPositions.find((p) => !activeSym || p.symbol === activeSym);
+        const pos = st.paperPositions.find(
+          (p) =>
+            Boolean(p.isReplay) === st.isReplayActive &&
+            (!activeSym || p.symbol === activeSym),
+        );
         if (!pos) return;
         const curPx = refPrice > 0 ? refPrice : pos.currentPrice;
         const offsetPx = (st.smartDomAtmConfig.breakevenOffsetTicks || 0) * pipSize;
@@ -1402,14 +1447,18 @@ const AppContent: React.FC = () => {
         return;
       }
       if (action === 'trade.reversePosition') {
-        const pos = st.paperPositions.find((p) => !activeSym || p.symbol === activeSym);
+        const pos = st.paperPositions.find(
+          (p) =>
+            Boolean(p.isReplay) === st.isReplayActive &&
+            (!activeSym || p.symbol === activeSym),
+        );
         if (!pos) return;
         const exitPx = refPrice > 0 ? refPrice : pos.currentPrice;
         const revSide = pos.side === 'BUY' ? 'SELL' : 'BUY';
         const bracket = st.smartDomAtmConfig.enabled
           ? computeAtmBracketPrices(revSide, exitPx, pipSize, st.smartDomAtmConfig)
           : { stopLoss: null, takeProfit: null };
-        st.closePaperPosition(pos.id, exitPx);
+        st.closePaperPosition(pos.id, exitPx, 'MANUAL', replayNowMs);
         st.placeChartRoutedOrder({
           side: revSide,
           type: 'MARKET',
@@ -1420,6 +1469,7 @@ const AppContent: React.FC = () => {
           takeProfit: bracket.takeProfit,
           symbol: pos.symbol,
           instrumentId: pos.instrumentId,
+          ...(replayNowMs ? { nowMs: replayNowMs } : {}),
         });
       }
     };

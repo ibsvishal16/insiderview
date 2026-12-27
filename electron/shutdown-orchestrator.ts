@@ -187,16 +187,22 @@ export class ShutdownOrchestrator {
     // 3. Destroy Main Window
     this.transitionTo('WINDOW_CLOSING');
     if (this.config.onBeforeExit) {
+      let beforeExitTimer: ReturnType<typeof setTimeout> | null = null;
       try {
         await Promise.race([
           Promise.resolve(this.config.onBeforeExit()),
           new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, 600);
-            t.unref?.();
+            beforeExitTimer = setTimeout(resolve, 600);
+            beforeExitTimer.unref?.();
           }),
         ]);
       } catch {
         // Cleanup hook failures must never block exit
+      } finally {
+        if (beforeExitTimer) {
+          clearTimeout(beforeExitTimer);
+          beforeExitTimer = null;
+        }
       }
     }
     this.closeMainWindow();
@@ -237,6 +243,7 @@ export class ShutdownOrchestrator {
     }
 
     const timeoutMs = this.config.rendererFlushTimeoutMs ?? 1200;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       // Dispatch non-blocking shutdown notification event
       webContents.send('app:shutting-down', {
@@ -251,10 +258,18 @@ export class ShutdownOrchestrator {
 
       await Promise.race([
         flushPromise,
-        new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+        new Promise<void>((resolve) => {
+          flushTimer = setTimeout(resolve, timeoutMs);
+          flushTimer.unref?.();
+        }),
       ]);
     } catch {
       // Renderer crash or error must never block shutdown progression
+    } finally {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
     }
   }
 

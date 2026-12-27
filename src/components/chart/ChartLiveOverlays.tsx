@@ -698,14 +698,28 @@ export const FootprintOverlayHost: React.FC<FootprintOverlayHostProps> = React.m
     replayMaxTimestampMs,
   }) {
     const hoveredTimeMs = useAppStore((s) => (active ? (s.crosshairData?.timeMs ?? null) : null));
+    const safeLatestCandle = (() => {
+      if (!isReplayActive || replayMaxTimestampMs == null) return latestCandle;
+      if (latestCandle && latestCandle.candleOpenMs <= replayMaxTimestampMs) return latestCandle;
+      const sorted = footprintCandlesSortedRef.current;
+      for (let i = sorted.length - 1; i >= 0; i--) {
+        if (sorted[i].candleOpenMs <= replayMaxTimestampMs) return sorted[i];
+      }
+      return null;
+    })();
+    const rawHoveredCandidate =
+      hoveredTimeMs !== null ? footprintCandlesMapRef.current.get(hoveredTimeMs) : null;
     const summaryCandidate =
-      hoveredTimeMs !== null ? footprintCandlesMapRef.current.get(hoveredTimeMs) : latestCandle;
+      rawHoveredCandidate &&
+      (!isReplayActive || replayMaxTimestampMs == null || rawHoveredCandidate.candleOpenMs <= replayMaxTimestampMs)
+        ? rawHoveredCandidate
+        : safeLatestCandle;
     const summaryCandle =
       settings.dataMode === 'executed-trades-only'
         ? summaryCandidate && isExecutedTradeFootprint(summaryCandidate)
           ? summaryCandidate
           : null
-        : summaryCandidate ?? latestCandle;
+        : summaryCandidate ?? safeLatestCandle;
 
     if (!active) return null;
 

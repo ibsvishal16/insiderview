@@ -59,16 +59,30 @@ export const ChartTradingOverlay: React.FC<ChartTradingOverlayProps> = ({
   const dragTargetRef = useRef<DragTarget | null>(null);
   dragTargetRef.current = dragTarget;
 
+  const isReplayActive = useAppStore((s) => s.isReplayActive);
+  const replayLastCandleMs = useAppStore((s) =>
+    s.isReplayActive && s.candles.length > 0 ? s.candles[s.candles.length - 1]?.openTimeMs ?? null : null,
+  );
   const currentInst = selectedInstrumentId || selectedSymbol;
-  const activePositions = paperPositions.filter((p) =>
-    doesPaperTradeMatchChart(p, selectedSymbol, currentInst),
+  const activePositions = paperPositions.filter(
+    (p) => Boolean(p.isReplay) === isReplayActive && doesPaperTradeMatchChart(p, selectedSymbol, currentInst),
   );
   const activeOrders = paperOrders.filter(
-    (o) => o.status === 'OPEN' && doesPaperTradeMatchChart(o, selectedSymbol, currentInst),
+    (o) =>
+      o.status === 'OPEN' &&
+      Boolean(o.isReplay) === isReplayActive &&
+      doesPaperTradeMatchChart(o, selectedSymbol, currentInst),
   );
-  const activeHistory = paperTradeHistory.filter((t) =>
-    doesPaperTradeMatchChart(t, selectedSymbol, currentInst),
-  );
+  const activeHistory = paperTradeHistory.filter((t) => {
+    if (!doesPaperTradeMatchChart(t, selectedSymbol, currentInst)) return false;
+    if (isReplayActive) {
+      if (!t.isReplay) return false;
+      if (replayLastCandleMs != null && t.entryTimeMs > replayLastCandleMs) return false;
+    } else if (t.isReplay) {
+      return false;
+    }
+    return true;
+  });
 
   const formatPrice = (val: number | undefined | null) => {
     if (typeof val !== 'number' || !Number.isFinite(val)) return '--';

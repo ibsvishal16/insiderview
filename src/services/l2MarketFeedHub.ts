@@ -5,9 +5,17 @@ import {
   type LiquidityRadarEngineConfig,
   type LiquidityRadarFrame,
 } from '../chart-engine/liquidity-radar';
+import {
+  HeatmapRibbonRecorder,
+  deserializeRibbonColumns,
+  serializeRibbonColumns,
+  type HeatmapRibbonColumn,
+  type LiquidationCluster,
+} from '../chart-engine/heatmap-ribbon';
 import { dequantizeTickIdxToPrice } from '../chart-engine/l2-orderbook-engine';
 import { backendClient } from './backend-client';
 import { isSameInstrumentId } from './cloudSyncClient';
+import { liquidationFeedClient } from './liquidationFeedClient';
 import {
   extractCryptoBaseForMultiVenue,
   fetchMultiVenueWideBook,
@@ -33,6 +41,8 @@ export interface L2HubSnapshotEvent {
   orderBook: OrderBookSnapshotView | null;
   radarFrame: LiquidityRadarFrame | null;
   wideBook: WideLiquidityBookSnapshot | null;
+  ribbonColumns: readonly HeatmapRibbonColumn[];
+  liquidationClusters: readonly LiquidationCluster[];
   trades: TimeSalesTradeRecord[];
   tradesAvailable: boolean | null;
   tradesUnavailableReason: string | null;
@@ -48,6 +58,8 @@ export interface L2HubSubscriptionOptions {
   needOrderBook: boolean;
   needTrades: boolean;
   needWideBook?: boolean;
+  needRibbonHistory?: boolean;
+  needLiquidations?: boolean;
   radarConfig?: Partial<LiquidityRadarEngineConfig>;
 }
 
@@ -58,6 +70,8 @@ interface SubscriberEntry {
   needOrderBook: boolean;
   needTrades: boolean;
   needWideBook: boolean;
+  needRibbonHistory: boolean;
+  needLiquidations: boolean;
   listener: L2HubListener;
 }
 
@@ -69,10 +83,12 @@ interface InstrumentChannel {
   timeframe: string;
   ownerId: string;
   engine: LiquidityRadarEngine;
+  ribbonRecorder: HeatmapRibbonRecorder;
   subscribers: Map<number, SubscriberEntry>;
   latestBook: OrderBookSnapshotView | null;
   latestRadarFrame: LiquidityRadarFrame | null;
   latestWideBook: WideLiquidityBookSnapshot | null;
+  liquidationClusters: readonly LiquidationCluster[];
   wideBookSupported: boolean;
   trades: TimeSalesTradeRecord[];
   tradeKeySet: Set<string>;
@@ -81,18 +97,23 @@ interface InstrumentChannel {
   inFlightBook: boolean;
   inFlightTrades: boolean;
   inFlightWideBook: boolean;
+  inFlightRibbonSeed: boolean;
   lastPushBookMs: number;
   lastPushTradeMs: number;
   lastPollBookMs: number;
   lastPollTradeMs: number;
   lastPollWideBookMs: number;
+  lastRibbonPersistMs: number;
   hasLeasedBook: boolean;
   hasLeasedTrades: boolean;
   pollTimerId: number | null;
   unsubscribeStream: (() => void) | null;
+  unsubscribeLiquidations: (() => void) | null;
   visibilityHandler: (() => void) | null;
   updatedAtMs: number;
 }
+
+const RIBBON_STORAGE_PREFIX = 'insiderview:heatmap_ribbon:v1:';
 
 function normalizeChannelKey(instrumentId: string, symbol: string): string {
   return (instrumentId || symbol).trim().toUpperCase();
@@ -397,13 +418,30 @@ class L2MarketFeedHub {
       needOrderBook: options.needOrderBook,
       needTrades: options.needTrades,
       needWideBook: Boolean(options.needWideBook),
+      needRibbonHistory: Boolean(options.needRibbonHistory),
+      needLiquidations: Boolean(options.needLiquidations),
       listener,
     });
 
     this.syncChannelLeases(channel);
+    let emittedDuringSync = false;
+    this.syncLiquidationFeed(channel, () => {
+      emittedDuringSync = true;
+    });
+    if (options.needRibbonHistory) {
+      void this.ensureRibbonHistorySeeded(channel);
+    }
 
-    // Emit cached state immediately so newly opened panels paint in 0ms
-    if (channel.latestBook || channel.latestWideBook || channel.trades.length > 0 || channel.tradesAvailable !== null) {
+    // Emit cached state immediately so newly opened panels paint in 0ms (without duplicating sync liq replay)
+    if (
+      !emittedDuringSync &&
+      (channel.latestBook ||
+        channel.latestWideBook ||
+        channel.ribbonRecorder.getColumns().length > 0 ||
+        channel.liquidationClusters.length > 0 ||
+        channel.trades.length > 0 ||
+        channel.tradesAvailable !== null)
+    ) {
       listener(this.buildEvent(channel));
     }
 
@@ -419,6 +457,7 @@ class L2MarketFeedHub {
         this.channels.delete(key);
       } else {
         this.syncChannelLeases(ch);
+        this.syncLiquidationFeed(ch);
       }
     };
   }
@@ -478,6 +517,25 @@ class L2MarketFeedHub {
   }
 
   private createChannel(key: string, options: L2HubSubscriptionOptions): InstrumentChannel {
+    const ribbonRecorder = new HeatmapRibbonRecorder();
+    const baseForCache = extractCryptoBaseForMultiVenue({
+      instrumentId: options.instrumentId || options.symbol,
+      symbol: options.symbol || options.instrumentId,
+      dataProvider: options.dataProvider,
+    });
+    try {
+      if (typeof window !== 'undefined' && window.sessionStorage) {
+        const storageKey = `${RIBBON_STORAGE_PREFIX}${key}`;
+        const raw = window.sessionStorage.getItem(storageKey);
+        const restored = deserializeRibbonColumns(raw);
+        if (restored.length > 0) {
+          ribbonRecorder.mergeExternalColumns(restored, Date.now());
+        }
+      }
+    } catch {
+      // Ignore sessionStorage errors
+    }
+
     const channel: InstrumentChannel = {
       key,
       instrumentId: options.instrumentId || options.symbol,
@@ -486,16 +544,13 @@ class L2MarketFeedHub {
       timeframe: options.timeframe || '1m',
       ownerId: `l2-hub:${key}`,
       engine: new LiquidityRadarEngine(options.radarConfig),
+      ribbonRecorder,
       subscribers: new Map(),
       latestBook: null,
       latestRadarFrame: null,
       latestWideBook: null,
-      wideBookSupported:
-        extractCryptoBaseForMultiVenue({
-          instrumentId: options.instrumentId || options.symbol,
-          symbol: options.symbol || options.instrumentId,
-          dataProvider: options.dataProvider,
-        }) !== null,
+      liquidationClusters: [],
+      wideBookSupported: baseForCache !== null,
       trades: [],
       tradeKeySet: new Set(),
       tradesAvailable: null,
@@ -503,15 +558,18 @@ class L2MarketFeedHub {
       inFlightBook: false,
       inFlightTrades: false,
       inFlightWideBook: false,
+      inFlightRibbonSeed: false,
       lastPushBookMs: 0,
       lastPushTradeMs: 0,
       lastPollBookMs: 0,
       lastPollTradeMs: 0,
       lastPollWideBookMs: 0,
+      lastRibbonPersistMs: 0,
       hasLeasedBook: false,
       hasLeasedTrades: false,
       pollTimerId: null,
       unsubscribeStream: null,
+      unsubscribeLiquidations: null,
       visibilityHandler: null,
       updatedAtMs: 0,
     };
@@ -534,10 +592,23 @@ class L2MarketFeedHub {
         if (event.type === 'live_orderbook_update') {
           const snap = p as unknown as OrderBookSnapshotView;
           if (Array.isArray(snap.bids) || Array.isArray(snap.asks)) {
-            channel.lastPushBookMs = nowMs;
+            const isEmptyUnavailable =
+              snap.status === 'UNAVAILABLE' &&
+              (!snap.bids || snap.bids.length === 0) &&
+              (!snap.asks || snap.asks.length === 0);
+            // Never let a degraded/unavailable push overwrite a healthy live book or suppress REST fallback
+            if (isEmptyUnavailable && channel.latestBook && channel.latestBook.status === 'SYNCHRONIZED') {
+              return;
+            }
+            if (!isEmptyUnavailable) {
+              channel.lastPushBookMs = nowMs;
+            }
             channel.latestBook = snap;
             channel.engine.ingestOrderBookSnapshot(snap, nowMs);
             channel.latestRadarFrame = channel.engine.getFrame(nowMs);
+            if (!isEmptyUnavailable && channel.ribbonRecorder.recordOrderBook(snap, nowMs)) {
+              this.persistRibbonThrottled(channel);
+            }
             channel.updatedAtMs = nowMs;
             this.notifySubscribers(channel);
           }
@@ -613,18 +684,103 @@ class L2MarketFeedHub {
     needBook: boolean;
     needTrades: boolean;
     needWideBook: boolean;
+    needRibbonHistory: boolean;
+    needLiquidations: boolean;
   } {
     let needBook = false;
     let needTrades = false;
     let needWideBook = false;
+    let needRibbonHistory = false;
+    let needLiquidations = false;
     channel.subscribers.forEach((s) => {
       if (s.needOrderBook) needBook = true;
       if (s.needTrades) needTrades = true;
       if (s.needWideBook) needWideBook = true;
+      if (s.needRibbonHistory) needRibbonHistory = true;
+      if (s.needLiquidations) needLiquidations = true;
     });
     // OrderBook / Radar needs trades too for true Spoof vs Real Fill & Iceberg verification!
     if (needBook) needTrades = true;
-    return { needBook, needTrades, needWideBook };
+    return { needBook, needTrades, needWideBook, needRibbonHistory, needLiquidations };
+  }
+
+  private syncLiquidationFeed(channel: InstrumentChannel, onSyncEmit?: () => void): void {
+    const { needLiquidations } = this.getChannelNeeds(channel);
+    if (needLiquidations && channel.wideBookSupported) {
+      if (!channel.unsubscribeLiquidations) {
+        let inSyncSubscribe = true;
+        channel.unsubscribeLiquidations = liquidationFeedClient.subscribe(
+          {
+            instrumentId: channel.instrumentId,
+            symbol: channel.symbol,
+            dataProvider: channel.dataProvider,
+          },
+          (clusters) => {
+            if (!this.channels.has(channel.key)) return;
+            channel.liquidationClusters = clusters;
+            channel.updatedAtMs = Date.now();
+            if (inSyncSubscribe) onSyncEmit?.();
+            this.notifySubscribers(channel);
+          },
+        );
+        inSyncSubscribe = false;
+      }
+    } else if (channel.unsubscribeLiquidations) {
+      channel.unsubscribeLiquidations();
+      channel.unsubscribeLiquidations = null;
+      channel.liquidationClusters = [];
+    }
+  }
+
+  private async ensureRibbonHistorySeeded(channel: InstrumentChannel): Promise<void> {
+    if (channel.ribbonRecorder.hasSeededFromDb() || channel.inFlightRibbonSeed) return;
+    if (typeof window === 'undefined' || !window.insiderview?.orderbook?.history) {
+      channel.ribbonRecorder.markSeededFromDb();
+      return;
+    }
+    channel.inFlightRibbonSeed = true;
+    try {
+      const nowMs = Date.now();
+      const history = await backendClient.fetchOrderBookHistory({
+        instrumentId: channel.instrumentId,
+        startTimeMs: nowMs - 4 * 60 * 60 * 1_000,
+        endTimeMs: nowMs,
+        sampleIntervalMs: 20_000,
+        limit: 720,
+      });
+      if (!this.channels.has(channel.key)) return;
+      if (Array.isArray(history) && history.length > 0) {
+        const merged = channel.ribbonRecorder.seedFromHistorySnapshots(history, 20_000, Date.now());
+        if (merged) {
+          this.persistRibbonThrottled(channel);
+          channel.updatedAtMs = Date.now();
+          this.notifySubscribers(channel);
+        }
+      } else {
+        channel.ribbonRecorder.markSeededFromDb();
+      }
+    } catch {
+      // Allow retry on transient startup IPC/DuckDB error instead of permanently giving up
+    } finally {
+      channel.inFlightRibbonSeed = false;
+    }
+  }
+
+  private persistRibbonThrottled(channel: InstrumentChannel, force = false): void {
+    try {
+      if (typeof window === 'undefined' || !window.sessionStorage) return;
+      const now = Date.now();
+      if (!force && now - channel.lastRibbonPersistMs < 15_000) return;
+      const cols = channel.ribbonRecorder.getColumns();
+      if (cols.length === 0) return;
+      channel.lastRibbonPersistMs = now;
+      window.sessionStorage.setItem(
+        `${RIBBON_STORAGE_PREFIX}${channel.key}`,
+        serializeRibbonColumns(cols),
+      );
+    } catch {
+      // Ignore quota errors
+    }
   }
 
   private syncChannelLeases(channel: InstrumentChannel): void {
@@ -646,6 +802,11 @@ class L2MarketFeedHub {
         .catch(() => {
           // Non-fatal fallback to polling
         });
+    } else if (!needBook && channel.hasLeasedBook) {
+      channel.hasLeasedBook = false;
+      if (stream.releaseOwner) {
+        void stream.releaseOwner({ ownerId: `${channel.ownerId}:depth` }).catch(() => {});
+      }
     }
     if (needTrades && !channel.hasLeasedTrades) {
       channel.hasLeasedTrades = true;
@@ -661,6 +822,11 @@ class L2MarketFeedHub {
         .catch(() => {
           // Non-fatal fallback to polling
         });
+    } else if (!needTrades && channel.hasLeasedTrades) {
+      channel.hasLeasedTrades = false;
+      if (stream.releaseOwner) {
+        void stream.releaseOwner({ ownerId: `${channel.ownerId}:trades` }).catch(() => {});
+      }
     }
   }
 
@@ -673,6 +839,11 @@ class L2MarketFeedHub {
       channel.unsubscribeStream();
       channel.unsubscribeStream = null;
     }
+    if (channel.unsubscribeLiquidations) {
+      channel.unsubscribeLiquidations();
+      channel.unsubscribeLiquidations = null;
+    }
+    this.persistRibbonThrottled(channel, true);
     if (channel.visibilityHandler && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', channel.visibilityHandler);
       channel.visibilityHandler = null;
@@ -836,11 +1007,17 @@ class L2MarketFeedHub {
       channel.latestBook = bookResult;
       channel.engine.ingestOrderBookSnapshot(bookResult, applyMs);
       channel.latestRadarFrame = channel.engine.getFrame(applyMs);
+      if (channel.ribbonRecorder.recordOrderBook(bookResult, applyMs)) {
+        this.persistRibbonThrottled(channel);
+      }
       changed = true;
     }
 
     if (wideBookResult) {
       channel.latestWideBook = wideBookResult;
+      if (channel.ribbonRecorder.recordWideBook(wideBookResult, applyMs)) {
+        this.persistRibbonThrottled(channel);
+      }
       changed = true;
     }
 
@@ -884,6 +1061,8 @@ class L2MarketFeedHub {
       orderBook: channel.latestBook,
       radarFrame: channel.latestRadarFrame,
       wideBook: channel.latestWideBook,
+      ribbonColumns: channel.ribbonRecorder.getColumns(),
+      liquidationClusters: channel.liquidationClusters,
       trades: channel.trades,
       tradesAvailable: channel.tradesAvailable,
       tradesUnavailableReason: channel.tradesUnavailableReason,

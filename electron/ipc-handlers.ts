@@ -1079,7 +1079,16 @@ export function registerIpcHandlers(
 
   handleSecure(
     'orderbook:history',
-    async (_event, params: { instrumentId?: string; startTimeMs?: number; endTimeMs?: number; limit?: number }) => {
+    async (
+      _event,
+      params: {
+        instrumentId?: string;
+        startTimeMs?: number;
+        endTimeMs?: number;
+        sampleIntervalMs?: number;
+        limit?: number;
+      },
+    ) => {
       const safeInstrumentId = typeof params?.instrumentId === 'string'
         ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
         : '';
@@ -1093,11 +1102,50 @@ export function registerIpcHandlers(
       const safeEnd = typeof params?.endTimeMs === 'number' && Number.isFinite(params.endTimeMs)
         ? Math.max(0, Math.trunc(params.endTimeMs))
         : undefined;
+      const safeSampleIntervalMs =
+        typeof params?.sampleIntervalMs === 'number' &&
+        Number.isFinite(params.sampleIntervalMs) &&
+        params.sampleIntervalMs >= 1_000
+          ? Math.min(3_600_000, Math.trunc(params.sampleIntervalMs))
+          : undefined;
       return supervisor.getOrderBookHistory({
         instrumentId: safeInstrumentId,
         startTimeMs: safeStart,
         endTimeMs: safeEnd,
+        sampleIntervalMs: safeSampleIntervalMs,
         limit: safeLimit,
+      });
+    },
+  );
+
+  handleSecure(
+    'orderbook:wide-book',
+    async (
+      _event,
+      params: {
+        instrumentId?: string;
+        symbol?: string;
+        dataProvider?: string;
+        forceRefresh?: boolean;
+      },
+    ) => {
+      const safeInstrumentId =
+        typeof params?.instrumentId === 'string'
+          ? params.instrumentId.replace(/[^A-Za-z0-9:_.&-]/g, '').toUpperCase().slice(0, 64)
+          : undefined;
+      const safeSymbol =
+        typeof params?.symbol === 'string'
+          ? params.symbol.replace(/[^A-Za-z0-9:_.&\s-]/g, '').toUpperCase().slice(0, 64)
+          : undefined;
+      const safeProvider =
+        typeof params?.dataProvider === 'string'
+          ? params.dataProvider.replace(/[^A-Za-z0-9_-]/g, '').toUpperCase().slice(0, 32)
+          : undefined;
+      return await supervisor.getMultiVenueWideBook({
+        instrumentId: safeInstrumentId,
+        symbol: safeSymbol,
+        dataProvider: safeProvider,
+        forceRefresh: Boolean(params?.forceRefresh),
       });
     },
   );

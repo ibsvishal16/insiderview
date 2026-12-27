@@ -505,6 +505,7 @@ export const OrderflowMarkersSettingsModal: React.FC = () => {
                   min={2}
                   max={15}
                   fallback={5}
+                  testId="ofm-div-lookback"
                   value={settings.divergenceLookback}
                   onCommit={(v) => updateSettings({ divergenceLookback: Math.round(v) })}
                   style={selectStyle}
@@ -526,6 +527,7 @@ export const OrderflowMarkersSettingsModal: React.FC = () => {
         >
           <button
             type="button"
+            data-testid="ofm-settings-done-btn"
             onClick={() => setOpen(false)}
             style={{
               background: '#2563EB',

@@ -57,6 +57,7 @@ export const CommandPaletteModal: React.FC = () => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -65,8 +66,27 @@ export const CommandPaletteModal: React.FC = () => {
     const id = window.setTimeout(() => {
       inputRef.current?.focus();
     }, 10);
-    return () => window.clearTimeout(id);
-  }, [isOpen]);
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => {
+      window.clearTimeout(id);
+      window.removeEventListener('keydown', onGlobalKey);
+    };
+  }, [isOpen, setOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !listRef.current) return;
+    const activeEl = listRef.current.querySelector('[aria-selected="true"]');
+    if (activeEl && typeof (activeEl as HTMLElement).scrollIntoView === 'function') {
+      (activeEl as HTMLElement).scrollIntoView({ block: 'nearest' });
+    }
+  }, [isOpen, selectedIndex]);
 
   const items = useMemo<CommandActionItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -238,39 +258,42 @@ export const CommandPaletteModal: React.FC = () => {
         )
       : commands;
 
-    const matchedInstruments: CommandActionItem[] = instruments
-      .filter((inst) => {
-        if (!q) return inst.id === selectedInstrumentId;
-        const sourceLabel = resolveChartDataSourceLabel({
-          provider: inst.dataProvider,
-          symbol: inst.symbol,
-        });
-        return (
-          inst.symbol.toLowerCase().includes(q) ||
-          inst.displayName.toLowerCase().includes(q) ||
-          sourceLabel.toLowerCase().includes(q) ||
-          inst.dataProvider.toLowerCase().includes(q)
-        );
-      })
-      .slice(0, q ? 10 : 1)
-      .map((inst) => {
-        const sourceLabel = resolveChartDataSourceLabel({
-          provider: inst.dataProvider,
-          symbol: inst.symbol,
-        });
-        return {
-          id: `inst-${inst.id}`,
-          group: 'Instrument',
-          label: inst.symbol,
-          hint: `${inst.displayName} · ${sourceLabel.replace('_API', '')}`,
-          keywords: `${inst.symbol} ${inst.displayName} ${sourceLabel}`,
-          icon: <Search size={14} />,
-          run: () => {
-            setActiveWorkspace('chart');
-            setSelectedInstrument(inst);
-          },
-        };
+    // Short-circuit instrument scan after maxResults so 20k+ NSE/F&O catalogs stay <1ms per keystroke!
+    const maxInstResults = q ? 10 : 1;
+    const matchedInstruments: CommandActionItem[] = [];
+    for (let i = 0; i < instruments.length && matchedInstruments.length < maxInstResults; i++) {
+      const inst = instruments[i];
+      if (!q) {
+        if (inst.id !== selectedInstrumentId) continue;
+      } else {
+        const symMatch = inst.symbol.toLowerCase().includes(q);
+        const nameMatch = !symMatch && inst.displayName.toLowerCase().includes(q);
+        const provMatch = !symMatch && !nameMatch && inst.dataProvider.toLowerCase().includes(q);
+        if (!symMatch && !nameMatch && !provMatch) {
+          const srcLbl = resolveChartDataSourceLabel({
+            provider: inst.dataProvider,
+            symbol: inst.symbol,
+          });
+          if (!srcLbl.toLowerCase().includes(q)) continue;
+        }
+      }
+      const sourceLabel = resolveChartDataSourceLabel({
+        provider: inst.dataProvider,
+        symbol: inst.symbol,
       });
+      matchedInstruments.push({
+        id: `inst-${inst.id}`,
+        group: 'Instrument',
+        label: inst.symbol,
+        hint: `${inst.displayName} · ${sourceLabel.replace('_API', '')}`,
+        keywords: `${inst.symbol} ${inst.displayName} ${sourceLabel}`,
+        icon: <Search size={14} />,
+        run: () => {
+          setActiveWorkspace('chart');
+          setSelectedInstrument(inst);
+        },
+      });
+    }
 
     if (!q) {
       return [...matchedCommands, ...timeframes.slice(0, 4), ...matchedInstruments];
@@ -366,7 +389,7 @@ export const CommandPaletteModal: React.FC = () => {
           </button>
         </div>
 
-        <div className="command-palette-list" role="listbox">
+        <div ref={listRef} className="command-palette-list" role="listbox">
           {items.length === 0 ? (
             <div className="command-palette-empty">No matching symbols or commands</div>
           ) : (

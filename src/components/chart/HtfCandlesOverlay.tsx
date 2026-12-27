@@ -4,6 +4,7 @@ import {
   buildHtfCandleGroups,
   formatPriceLevel,
   resolveEffectiveHtfTimeframes,
+  resolveEffectiveThemeCandleColors,
   type CandlestickChartController,
   type HtfCandleTimeframe,
   type HtfResampledCandle,
@@ -245,12 +246,13 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
     const effW = plotBounds.width;
     const effH = plotBounds.height;
     const isLight = appTheme === 'light';
-    const bullFill = chartSettings.bullishColor || '#089981';
-    const bearFill = chartSettings.bearishColor || '#F23645';
-    const bullBorder = chartSettings.bullishBorderColor || bullFill;
-    const bearBorder = chartSettings.bearishBorderColor || bearFill;
-    const bullWick = chartSettings.bullishWickColor || bullFill;
-    const bearWick = chartSettings.bearishWickColor || bearFill;
+    const themeCols = resolveEffectiveThemeCandleColors(chartSettings, appTheme);
+    const bullFill = themeCols.bullishColor;
+    const bearFill = themeCols.bearishColor;
+    const bullBorder = themeCols.bullishBorderColor;
+    const bearBorder = themeCols.bearishBorderColor;
+    const bullWick = themeCols.bullishWickColor;
+    const bearWick = themeCols.bearishWickColor;
 
     // Layout geometry (anchored from right edge leftward so higher TFs sit cleanly on the right)
     const liveCandleW = 13;
@@ -337,8 +339,15 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
 
         const safeTop = 34;
         const safeBot = effH - 12;
-        const clampedHigh = Math.max(safeTop, Math.min(safeBot, rawH));
-        const clampedLow = Math.max(safeTop, Math.min(safeBot, rawL));
+        // Normalize wick top/bottom so inverted price scales NEVER produce negative SVG rect heights
+        const wickTopRaw = Math.min(rawH, rawL);
+        const wickBotRaw = Math.max(rawH, rawL);
+        if (wickBotRaw < safeTop || wickTopRaw > safeBot) {
+          cX += w + candleGap;
+          continue;
+        }
+        const clampedHigh = Math.max(safeTop, Math.min(safeBot, wickTopRaw));
+        const clampedLow = Math.max(safeTop, Math.min(safeBot, wickBotRaw));
         const bodyTopRaw = Math.min(rawO, rawC);
         const bodyBotRaw = Math.max(rawO, rawC);
         const clampedTop = Math.max(safeTop, Math.min(safeBot, bodyTopRaw));
@@ -352,14 +361,14 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
           width: w,
           yOpen: rawO,
           yClose: rawC,
-          yHigh: rawH,
-          yLow: rawL,
+          yHigh: wickTopRaw,
+          yLow: wickBotRaw,
           clampedHigh,
           clampedLow,
           clampedTop,
           clampedBottom,
-          outOfViewTop: rawH < safeTop,
-          outOfViewBottom: rawL > safeBot,
+          outOfViewTop: wickTopRaw < safeTop,
+          outOfViewBottom: wickBotRaw > safeBot,
         });
         cX += w + candleGap;
       }
@@ -602,16 +611,17 @@ export const HtfCandlesOverlay: React.FC<HtfCandlesOverlayProps> = React.memo(
                         onOpenSettings?.();
                       }}
                     >
-                      {/* Invisible generous hover hit area */}
+                      {/* Invisible generous hover hit area (guaranteed positive height on normal & inverted scales) */}
                       <rect
                         x={item.cx - item.width / 2 - 3}
                         y={Math.min(item.clampedHigh, item.clampedTop) - 4}
                         width={item.width + 6}
-                        height={
+                        height={Math.max(
+                          4,
                           Math.max(item.clampedLow, item.clampedBottom) -
-                          Math.min(item.clampedHigh, item.clampedTop) +
-                          8
-                        }
+                            Math.min(item.clampedHigh, item.clampedTop) +
+                            8,
+                        )}
                         fill="transparent"
                       />
 

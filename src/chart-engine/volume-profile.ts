@@ -158,7 +158,9 @@ export function computeVolumeProfile(
   for (const c of candles) {
     if (Number.isFinite(c.low) && c.low < minPrice && c.low > 0) minPrice = c.low;
     if (Number.isFinite(c.high) && c.high > maxPrice && c.high > 0) maxPrice = c.high;
-    const fpCandle = footprintMap?.get(c.openTimeMs);
+    // Skip footprint lookup for an actively forming candle (e.g. Bar Replay sub-bar/tick step)
+    // so the completed future bar's clusters never leak into the profile before the bar closes.
+    const fpCandle = c.isComplete !== false ? footprintMap?.get(c.openTimeMs) : undefined;
     if (fpCandle?.levels?.length) {
       for (const lvl of fpCandle.levels) {
         if (!Number.isFinite(lvl.priceLevel) || lvl.priceLevel <= 0) continue;
@@ -201,7 +203,9 @@ export function computeVolumeProfile(
   // 3. Distribute volume across price rows for each candle
   for (const c of candles) {
     // 3a. Institutional Footprint-backed exact bid/ask price clusters when available
-    const fpCandle = footprintMap?.get(c.openTimeMs);
+    // Skip footprint lookup for an actively forming candle (e.g. Bar Replay sub-bar/tick step)
+    // so the completed future bar's clusters never leak into the profile before the bar closes.
+    const fpCandle = c.isComplete !== false ? footprintMap?.get(c.openTimeMs) : undefined;
     if (fpCandle && fpCandle.levels && fpCandle.levels.length > 0) {
       let fpDistributed = false;
       for (const lvl of fpCandle.levels) {

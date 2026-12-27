@@ -766,8 +766,19 @@ export function calculateRsiPoints(
 
   const out: LinePoint[] = new Array(candles.length - p);
   out[0] = { time: toUtcSec(candles[p].openTimeMs), value: toRsi(avgGain, avgLoss) };
+  let lastFiniteClose = Number.isFinite(candles[p].close) ? candles[p].close : Number.NaN;
+  if (!Number.isFinite(lastFiniteClose)) {
+    for (let k = p - 1; k >= 0; k--) {
+      if (Number.isFinite(candles[k].close)) {
+        lastFiniteClose = candles[k].close;
+        break;
+      }
+    }
+  }
   for (let i = p + 1; i < candles.length; i++) {
-    const rawDelta = candles[i].close - candles[i - 1].close;
+    const curClose = candles[i].close;
+    const rawDelta = Number.isFinite(curClose) && Number.isFinite(lastFiniteClose) ? curClose - lastFiniteClose : 0;
+    if (Number.isFinite(curClose)) lastFiniteClose = curClose;
     const delta = Number.isFinite(rawDelta) ? rawDelta : 0;
     const gain = delta > 0 ? delta : 0;
     const loss = delta < 0 ? -delta : 0;
@@ -1098,24 +1109,40 @@ export function resampleCandlesToMtf(
   const out: CanonicalCandle[] = [];
   for (let i = 0; i < candles.length; i += 1) {
     const c = candles[i];
-    if (!Number.isFinite(c.openTimeMs)) continue;
+    if (
+      !Number.isFinite(c.openTimeMs) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close)
+    ) {
+      continue;
+    }
     const bucketMs = getMtfBucketStartMs(c.openTimeMs, targetTf);
+    const hasBuySell =
+      typeof c.buyVolume === 'number' &&
+      Number.isFinite(c.buyVolume) &&
+      typeof c.sellVolume === 'number' &&
+      Number.isFinite(c.sellVolume);
+    const safeVol = Number.isFinite(c.volume) && c.volume >= 0 ? c.volume : 0;
     const last = out.length > 0 ? out[out.length - 1] : null;
     if (!last || last.openTimeMs !== bucketMs) {
       out.push({
         ...c,
         timeframe: targetTf,
         openTimeMs: bucketMs,
-        buyVolume: c.buyVolume ?? 0,
-        sellVolume: c.sellVolume ?? 0,
+        volume: safeVol,
+        ...(hasBuySell ? { buyVolume: c.buyVolume, sellVolume: c.sellVolume } : {}),
       });
     } else {
       if (c.high > last.high) last.high = c.high;
       if (c.low < last.low) last.low = c.low;
       last.close = c.close;
-      last.volume = (last.volume ?? 0) + (c.volume ?? 0);
-      last.buyVolume = (last.buyVolume ?? 0) + (c.buyVolume ?? 0);
-      last.sellVolume = (last.sellVolume ?? 0) + (c.sellVolume ?? 0);
+      last.volume = (last.volume ?? 0) + safeVol;
+      if (hasBuySell) {
+        last.buyVolume = (last.buyVolume ?? 0) + c.buyVolume!;
+        last.sellVolume = (last.sellVolume ?? 0) + c.sellVolume!;
+      }
       last.isComplete = last.isComplete !== false && c.isComplete !== false;
     }
   }
@@ -2207,7 +2234,9 @@ function buildIncrementalCheckpoint(
     const lastStVal = stThroughN2[stThroughN2.length - 1].value;
     const lastUVal = uThroughN2[uThroughN2.length - 1].value;
     const lastLVal = lThroughN2[lThroughN2.length - 1].value;
-    const trend: 1 | -1 = lastStVal === lastLVal && lastLVal !== lastUVal ? 1 : -1;
+    // Bail out of incremental checkpoint if ATR collapsed to 0 (upper === lower -> ambiguous trend)
+    if (lastLVal === lastUVal) return null;
+    const trend: 1 | -1 = lastStVal === lastLVal ? 1 : -1;
     return {
       kind: 'supertrend',
       p,
@@ -2395,27 +2424,55 @@ export function computeIndicatorSeries(
             // LRU touch
             indicatorIncrementalCache.delete(cacheKey);
             indicatorIncrementalCache.set(cacheKey, cached);
-            return updatedTail;
+            return cloneResultWithArrays(updatedTail);
           }
         } else if (
           n === cached.sourceLen + 1 &&
           matchesCandleSnap(candles[n - 2], cached.tailSnap) &&
           toUtcSec(candles[n - 1].openTimeMs) > toUtcSec(candles[n - 2].openTimeMs)
         ) {
-          // Bar rollover: commit formerly live bar `n - 2` into checkpoint in O(1), then evaluate `n - 1`
+          // Bar rollover: verify commit of `n - 2` actually appended before evaluating `n - 1`;
+          // otherwise evict poisoned checkpoint and fall through to full recompute!
+          const lenBeforeCommit =
+            cached.cp.kind === 'bb'
+              ? cached.cp.basis.length
+              : cached.cp.kind === 'macd'
+                ? cached.cp.macd.length
+                : cached.cp.kind === 'supertrend'
+                  ? cached.cp.supertrend.length
+                  : cached.cp.kind === 'vwap'
+                    ? cached.cp.vwap.length
+                    : cached.cp.kind === 'pace_of_tape'
+                      ? cached.cp.main.length
+                      : cached.cp.data.length;
           advanceCheckpointAndBuildResult(cached.cp, candles, n - 2, config, true);
-          const updatedRollover = advanceCheckpointAndBuildResult(cached.cp, candles, n - 1, config, false);
-          if (updatedRollover) {
-            const nextIndices = getPrefixSampleIndices(n - 2);
-            cached.sourceLen = n;
-            cached.sampleIndices = nextIndices;
-            cached.sampleSnaps = nextIndices.map((idx) => captureCandleSnap(candles[idx]));
-            cached.tailSnap = captureCandleSnap(candles[n - 1]);
-            cached.lastResult = updatedRollover;
-            indicatorIncrementalCache.delete(cacheKey);
-            indicatorIncrementalCache.set(cacheKey, cached);
-            return updatedRollover;
+          const lenAfterCommit =
+            cached.cp.kind === 'bb'
+              ? cached.cp.basis.length
+              : cached.cp.kind === 'macd'
+                ? cached.cp.macd.length
+                : cached.cp.kind === 'supertrend'
+                  ? cached.cp.supertrend.length
+                  : cached.cp.kind === 'vwap'
+                    ? cached.cp.vwap.length
+                    : cached.cp.kind === 'pace_of_tape'
+                      ? cached.cp.main.length
+                      : cached.cp.data.length;
+          if (lenAfterCommit === lenBeforeCommit + 1) {
+            const updatedRollover = advanceCheckpointAndBuildResult(cached.cp, candles, n - 1, config, false);
+            if (updatedRollover) {
+              const nextIndices = getPrefixSampleIndices(n - 2);
+              cached.sourceLen = n;
+              cached.sampleIndices = nextIndices;
+              cached.sampleSnaps = nextIndices.map((idx) => captureCandleSnap(candles[idx]));
+              cached.tailSnap = captureCandleSnap(candles[n - 1]);
+              cached.lastResult = updatedRollover;
+              indicatorIncrementalCache.delete(cacheKey);
+              indicatorIncrementalCache.set(cacheKey, cached);
+              return cloneResultWithArrays(updatedRollover);
+            }
           }
+          indicatorIncrementalCache.delete(cacheKey);
         }
       }
     }

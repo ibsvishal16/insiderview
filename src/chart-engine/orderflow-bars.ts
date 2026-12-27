@@ -1696,9 +1696,12 @@ export function buildDerivedBarFootprintCandles(params: {
         if (sortedSourceFps[mid].candleOpenMs < wStart) lo = mid + 1;
         else hi = mid;
       }
-      for (let j = lo; j < sortedSourceFps.length; j += 1) {
+      for (let j = Math.max(0, lo - 1); j < sortedSourceFps.length; j += 1) {
         const fp = sortedSourceFps[j];
-        if (fp.candleOpenMs < wStart) continue;
+        const fpCoversStart =
+          fp.candleOpenMs >= wStart ||
+          (typeof fp.lastTradeMs === 'number' && Number.isFinite(fp.lastTradeMs) && fp.lastTradeMs >= wStart);
+        if (!fpCoversStart) continue;
         if (fp.candleOpenMs > wEnd) break;
         if (fp.isEstimated) continue;
         for (const lv of fp.levels) {
@@ -2379,7 +2382,10 @@ export function buildTradeRangeBars(
       ? configuredRangeSize
       : autoRange;
   const eps = threshold * 1e-9;
-  const revMult = Math.max(1.0, Math.min(5.0, Number.isFinite(reversalMultiplier) ? reversalMultiplier : 2.0));
+  const revMult =
+    variant === 'range-z'
+      ? Math.max(1.2, Math.min(5.0, Number.isFinite(reversalMultiplier) ? reversalMultiplier : 2.0))
+      : 1.0;
   const revDist = threshold * revMult;
   const volGate = variant === 'range-xv' && minVolume && minVolume > 0 ? minVolume : 0;
 
@@ -2584,6 +2590,34 @@ export function buildTradeReversalBars(
       low = t.price;
       startMs = t.timestampMs;
     }
+    const prevHigh = high;
+    const prevLow = low;
+    const upReached = prevHigh - open >= minMove - eps && prevHigh - t.price >= revSize - eps;
+    const dnReached = open - prevLow >= minMove - eps && t.price - prevLow >= revSize - eps;
+
+    if (upReached || dnReached) {
+      // Snapshot reversal trigger price without polluting closed bar's opposite wick with the trigger overshoot
+      const triggerPrice = upReached ? prevHigh - revSize : prevLow + revSize;
+      close = triggerPrice;
+      high = Math.max(prevHigh, open, triggerPrice);
+      low = Math.min(prevLow, open, triggerPrice);
+      endMs = t.timestampMs;
+      emitBar();
+      open = triggerPrice;
+      high = Math.max(triggerPrice, t.price);
+      low = Math.min(triggerPrice, t.price);
+      close = t.price;
+      vol = t.quantity;
+      buy = t.aggressorSide === 'BUY' ? t.quantity : 0;
+      sell = t.aggressorSide === 'SELL' ? t.quantity : 0;
+      count = 1;
+      startMs = t.timestampMs;
+      if (bars.length > MAX_DERIVED_ORDERFLOW_BARS + 1_000) {
+        trimBarsToCap(bars, timeMap);
+      }
+      continue;
+    }
+
     if (t.price > high) high = t.price;
     if (t.price < low) low = t.price;
     close = t.price;
@@ -2592,23 +2626,6 @@ export function buildTradeReversalBars(
     count += 1;
     if (t.aggressorSide === 'BUY') buy += t.quantity;
     else if (t.aggressorSide === 'SELL') sell += t.quantity;
-
-    const upReached = high - open >= minMove - eps && high - close >= revSize - eps;
-    const dnReached = open - low >= minMove - eps && close - low >= revSize - eps;
-    if (upReached || dnReached) {
-      emitBar();
-      open = close;
-      high = open;
-      low = open;
-      vol = 0;
-      buy = 0;
-      sell = 0;
-      count = 0;
-      startMs = t.timestampMs;
-      if (bars.length > MAX_DERIVED_ORDERFLOW_BARS + 1_000) {
-        trimBarsToCap(bars, timeMap);
-      }
-    }
   }
 
   if (count > 0) emitBar();

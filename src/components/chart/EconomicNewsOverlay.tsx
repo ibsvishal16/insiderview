@@ -123,14 +123,17 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
     useEffect(() => {
       if (!enabled) return;
       let cancelled = false;
-      void backendClient.fetchEconomicNews().then((res) => {
-        if (cancelled || !res || !Array.isArray(res.items)) return;
-        const normalized = res.items.map((ev) => ({
-          ...ev,
-          shortTitle: abbreviateEconomicEventTitle(ev.title, ev.currency),
-        }));
-        setLiveFeedEvents(normalized);
-      });
+      void backendClient
+        .fetchEconomicNews()
+        .then((res) => {
+          if (cancelled || !res || !Array.isArray(res.items)) return;
+          const normalized = res.items.map((ev) => ({
+            ...ev,
+            shortTitle: abbreviateEconomicEventTitle(ev.title, ev.currency),
+          }));
+          setLiveFeedEvents(normalized);
+        })
+        .catch(() => {});
       return () => {
         cancelled = true;
       };
@@ -161,6 +164,9 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
       return mergeEconomicNewsEvents(effectiveLive, scheduled);
     }, [enabled, liveFeedEvents, rangeBounds, isReplayActive]);
 
+    const effectiveNowMs = isReplayActive ? rangeBounds.lastCandleMs : nowMs;
+    const effectiveNowMinuteBucket = Math.floor(effectiveNowMs / 60_000);
+
     const filteredEvents = useMemo(
       () =>
         enabled
@@ -171,7 +177,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
               impactFilter,
               currencyScope,
               showPast,
-              nowMs,
+              nowMs: effectiveNowMs,
             })
           : [],
       [
@@ -184,7 +190,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
         currencyScope,
         showPast,
         // Bucket nowMs to 1-minute resolution for filtering so we don't re-filter every second
-        Math.floor(nowMs / 60_000),
+        effectiveNowMinuteBucket,
       ],
     );
 
@@ -196,12 +202,13 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
       [enabled, showCountdown, isReplayActive, filteredEvents, nowMs],
     );
 
-    // Smart adaptive countdown tick: 1s ONLY when <1h away (shows seconds), 30s otherwise, paused in hidden tabs
+    // Smart adaptive countdown tick: 1s ONLY when <1h away, 30s when upcoming within 72h,
+    // and 5m heartbeat when idle so events entering the 72h lookahead appear automatically.
     const hasUpcoming = Boolean(upcoming);
     const isWithinOneHour = Boolean(upcoming && upcoming.remainMs <= 3_600_000);
     useEffect(() => {
-      if (!enabled || !showCountdown || isReplayActive || !hasUpcoming) return;
-      const tickMs = isWithinOneHour ? 1000 : 30_000;
+      if (!enabled || !showCountdown || isReplayActive) return;
+      const tickMs = hasUpcoming ? (isWithinOneHour ? 1000 : 30_000) : 300_000;
       const timer = window.setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         setNowMs(Date.now());
@@ -209,7 +216,6 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
       return () => window.clearInterval(timer);
     }, [enabled, showCountdown, isReplayActive, hasUpcoming, isWithinOneHour]);
 
-    const nowMinuteBucket = Math.floor(nowMs / 60_000);
     const viewportSyncTick = useControllerViewportSync(
       controllerRef,
       enabled && plotBounds.width > 120 && plotBounds.height > 80,
@@ -225,10 +231,10 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
         events: filteredEvents,
         plotWidth: plotBounds.width,
         timeToCoordinate: (sec) => ctrl.timeToCoordinate(sec),
-        nowMs: nowMinuteBucket * 60_000,
+        nowMs: effectiveNowMinuteBucket * 60_000,
         minClusterGapPx: 22,
       });
-    }, [enabled, plotBounds.width, plotBounds.height, controllerRef, svgTick, viewportSyncTick, filteredEvents, nowMinuteBucket]);
+    }, [enabled, plotBounds.width, plotBounds.height, controllerRef, svgTick, viewportSyncTick, filteredEvents, effectiveNowMinuteBucket]);
 
     if (!enabled || plotBounds.width <= 120 || plotBounds.height <= 80) {
       return null;
@@ -467,7 +473,7 @@ export const EconomicNewsOverlay: React.FC<EconomicNewsOverlayProps> = React.mem
           const shownEvents = hoveredCluster.events.slice(0, 5);
           const extraCount = hoveredCluster.events.length - shownEvents.length;
           const clusterAccent = impactColorOf(hoveredCluster.maxImpact);
-          const deltaMs = hoveredCluster.timeMs - nowMs;
+          const deltaMs = hoveredCluster.timeMs - effectiveNowMs;
 
           return (
             <div

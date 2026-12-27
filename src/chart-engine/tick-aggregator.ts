@@ -42,6 +42,8 @@ export interface TickSeriesMeta {
   instrumentId?: string;
 }
 
+const MAX_TRACKED_TICK_SERIES = 64;
+
 export class TickAggregatorEngine {
   private seriesMap = new Map<string, ActiveTickSeries>();
   private readonly maxHistoryBars: number;
@@ -68,6 +70,10 @@ export class TickAggregatorEngine {
     const displaySymbol = (meta?.symbol || seriesIdentity).trim().toUpperCase();
     const normalizedInstId = meta?.instrumentId?.trim().toUpperCase() || undefined;
     if (!series) {
+      if (this.seriesMap.size >= MAX_TRACKED_TICK_SERIES) {
+        const oldestKey = this.seriesMap.keys().next().value;
+        if (oldestKey !== undefined) this.seriesMap.delete(oldestKey);
+      }
       series = {
         symbol: displaySymbol,
         ...(normalizedInstId ? { instrumentId: normalizedInstId } : {}),
@@ -78,10 +84,15 @@ export class TickAggregatorEngine {
         history: [],
       };
       this.seriesMap.set(key, series);
-    } else if (normalizedInstId && !series.instrumentId) {
-      series.instrumentId = normalizedInstId;
-      if (meta?.symbol) {
-        series.symbol = displaySymbol;
+    } else {
+      // Touch LRU order
+      this.seriesMap.delete(key);
+      this.seriesMap.set(key, series);
+      if (normalizedInstId && !series.instrumentId) {
+        series.instrumentId = normalizedInstId;
+        if (meta?.symbol) {
+          series.symbol = displaySymbol;
+        }
       }
     }
     return series;
@@ -102,8 +113,14 @@ export class TickAggregatorEngine {
     const price = tick.price;
     if (!Number.isFinite(price) || price <= 0) return null;
 
-    const qty = tick.quantity && tick.quantity > 0 ? tick.quantity : 1;
-    const nowMs = tick.timestampMs && tick.timestampMs > 0 ? tick.timestampMs : Date.now();
+    const qty =
+      typeof tick.quantity === 'number' && Number.isFinite(tick.quantity) && tick.quantity > 0
+        ? tick.quantity
+        : 1;
+    const nowMs =
+      typeof tick.timestampMs === 'number' && Number.isFinite(tick.timestampMs) && tick.timestampMs > 0
+        ? tick.timestampMs
+        : Date.now();
 
     let completedCandle: CanonicalCandle | undefined = undefined;
 
@@ -238,16 +255,29 @@ export class TickAggregatorEngine {
     let currentClose = 0;
     let currentVol = 0;
     let currentOpenTimeMs = 0;
+    let lastSeededSec = 0;
     let accumulatedTicks = 0;
 
     for (let i = 0; i < sourceCandles.length; i++) {
       const src = sourceCandles[i];
+      if (
+        !src ||
+        !Number.isFinite(src.openTimeMs) ||
+        src.openTimeMs <= 0 ||
+        !Number.isFinite(src.open) ||
+        !Number.isFinite(src.high) ||
+        !Number.isFinite(src.low) ||
+        !Number.isFinite(src.close)
+      ) {
+        continue;
+      }
+      const safeVol = Number.isFinite(src.volume) && src.volume >= 0 ? src.volume : 0;
       // Ticks in this base 1m candle (either explicit tickCount or estimated from trade volume)
       const ticksInSrc = Math.max(
         15,
-        src.tickCount && src.tickCount > 0
-          ? src.tickCount
-          : Math.min(250, Math.round((src.volume || 5) * 10)),
+        src.tickCount && Number.isFinite(src.tickCount) && src.tickCount > 0
+          ? Math.round(src.tickCount)
+          : Math.min(250, Math.round((safeVol || 5) * 10)),
       );
 
       if (accumulatedTicks === 0) {
@@ -255,18 +285,20 @@ export class TickAggregatorEngine {
         currentHigh = src.high;
         currentLow = src.low;
         currentClose = src.close;
-        currentVol = src.volume;
-        currentOpenTimeMs = src.openTimeMs;
+        currentVol = safeVol;
+        const minOpenMs = lastSeededSec > 0 ? (lastSeededSec + 1) * 1000 : 0;
+        currentOpenTimeMs = Math.max(src.openTimeMs, minOpenMs);
       } else {
         if (src.high > currentHigh) currentHigh = src.high;
         if (src.low < currentLow) currentLow = src.low;
         currentClose = src.close;
-        currentVol += src.volume;
+        currentVol += safeVol;
       }
 
       accumulatedTicks += ticksInSrc;
 
       if (accumulatedTicks >= targetTicks) {
+        lastSeededSec = Math.floor(currentOpenTimeMs / 1000);
         seededHistory.push({
           ...(series.instrumentId ? { instrumentId: series.instrumentId } : {}),
           symbol: series.symbol,
@@ -280,7 +312,7 @@ export class TickAggregatorEngine {
           isComplete: true,
           source: 'TICK_AGGREGATOR_SEED',
           tickCount: accumulatedTicks,
-          ingestedAt: new Date(src.openTimeMs).toISOString(),
+          ingestedAt: new Date(currentOpenTimeMs).toISOString(),
         });
         accumulatedTicks = 0;
       }

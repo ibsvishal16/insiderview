@@ -364,7 +364,7 @@ describe('Volume Profile Canvas Overlay & TopToolbar Integration', () => {
     expect(auraPopover.parentElement).toHaveClass('app-shell');
     expect(auraPopover.closest('.right-watchlist')).toBeNull();
     expect(auraPopover.style.top).toBe('330px');
-    expect(auraPopover.style.right).toBe('50px');
+    expect(auraPopover.style.right).toBe('44px');
 
     Object.defineProperty(window, 'innerHeight', { configurable: true, value: origInnerHeight });
   });

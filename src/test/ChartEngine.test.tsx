@@ -446,18 +446,18 @@ describe('Phase 2.1 Candlestick Chart Engine & Workspace', () => {
     expect(second.count).toBe(1);
     expect(getCandlesMock).toHaveBeenCalledTimes(1);
 
-    // 3. Fill cache to max capacity (32 entries) and verify LRU eviction on 33rd entry
-    for (let i = 1; i <= 32; i++) {
+    // 3. Fill cache to max capacity (12 entries) and verify LRU eviction on 13th entry
+    for (let i = 1; i <= 12; i++) {
       await backendClient.fetchCandles({ symbol: `SYM${i}`, timeframe: '1m' });
     }
-    expect(backendClient.getCacheSize()).toBe(32);
-    // 'BTCUSDT:1h' was the oldest entry before the 32 new symbols were inserted, so it was evicted
+    expect(backendClient.getCacheSize()).toBe(12);
+    // 'BTCUSDT:1h' was the oldest entry before the 12 new symbols were inserted, so it was evicted
     expect(backendClient.getCachedKeys().includes('BTCUSDT:1h')).toBe(false);
 
-    // 4. Touch 'SYM1:1m' so it becomes most-recently-used, then insert 'SYM33:1m'
+    // 4. Touch 'SYM1:1m' so it becomes most-recently-used, then insert 'SYM13:1m'
     await backendClient.fetchCandles({ symbol: 'SYM1', timeframe: '1m' });
-    await backendClient.fetchCandles({ symbol: 'SYM33', timeframe: '1m' });
-    expect(backendClient.getCacheSize()).toBe(32);
+    await backendClient.fetchCandles({ symbol: 'SYM13', timeframe: '1m' });
+    expect(backendClient.getCacheSize()).toBe(12);
     // 'SYM1:1m' was refreshed, so 'SYM2:1m' was evicted instead
     expect(backendClient.getCachedKeys().includes('SYM1:1m')).toBe(true);
     expect(backendClient.getCachedKeys().includes('SYM2:1m')).toBe(false);

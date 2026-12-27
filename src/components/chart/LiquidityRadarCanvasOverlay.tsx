@@ -12,9 +12,20 @@ import { Eye, EyeOff, Settings } from 'lucide-react';
 import { SolidTrashIcon } from '../icons/SolidTrashIcon';
 import type { CandlestickChartController } from '../../chart-engine/CandlestickChartController';
 import {
+  buildRibbonRenderRects,
+  computeLiquidationDiamondRadiusPx,
+  formatLiquidationUsd,
+  selectLabeledLiquidationClusters,
+  type HeatmapRibbonColumn,
+  type HeatmapRibbonRect,
+  type LiquidationCluster,
+  type PositionedLiquidationCluster,
+} from '../../chart-engine/heatmap-ribbon';
+import {
   clusterWideLiquidityForViewport,
   formatRadarAge,
   formatRadarQty,
+  inferProportionalBaseTick,
   inferWideBookNativeStep,
   resolveZoomAdaptiveBucketStep,
   syncWideBookGhostMemory,
@@ -313,6 +324,73 @@ export function computeProportionalRailVisual(params: {
   return { weight01, lineWidth, glowWidth, glowAlpha, startAlpha, endAlpha, railStartX };
 }
 
+export interface PlacedRadarPillBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/**
+ * 2D non-overlapping pill placement locked to each wall's EXACT price beam Y-coordinate.
+ * - Uses crisp 17px vertical clearance (16px pill + 1px gap) so close walls (e.g. $50,000 & $49,900)
+ *   BOTH stay visible flush-right instead of being hidden.
+ * - If a higher-priority pill (Iceberg, Spoof, or adjacent mega-wall) occupies Lane 0 within 17px,
+ *   cleanly staggers the pill leftward along its OWN beam instead of deleting it!
+ */
+export function resolveNonOverlappingPillX(params: {
+  y: number;
+  pillW: number;
+  pillH?: number;
+  railRight: number;
+  minLeftX: number;
+  placedBoxes: ReadonlyArray<PlacedRadarPillBox>;
+  minVerticalGapPx?: number;
+  horizontalGapPx?: number;
+}): number | null {
+  const {
+    y,
+    pillW,
+    pillH = 16,
+    railRight,
+    minLeftX,
+    placedBoxes,
+    minVerticalGapPx = 17,
+    horizontalGapPx = 6,
+  } = params;
+
+  const maxStart = railRight - pillW - 2;
+  if (maxStart < 8) return null;
+  const minX = Math.min(Math.max(8, minLeftX), maxStart);
+  let candidateX = maxStart;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let blockingBox: PlacedRadarPillBox | null = null;
+    for (let i = 0; i < placedBoxes.length; i++) {
+      const b = placedBoxes[i];
+      if (Math.abs(b.y - y) >= minVerticalGapPx) continue;
+      const horizOverlap =
+        candidateX < b.x + b.w + horizontalGapPx && candidateX + pillW + horizontalGapPx > b.x;
+      if (horizOverlap) {
+        if (!blockingBox || b.x < blockingBox.x) {
+          blockingBox = b;
+        }
+      }
+    }
+    if (!blockingBox) {
+      return candidateX;
+    }
+    // Slide cleanly left of the colliding pill along this wall's own beam
+    const shiftedX = blockingBox.x - pillW - horizontalGapPx;
+    if (shiftedX < minX) {
+      return null;
+    }
+    candidateX = shiftedX;
+  }
+  void pillH;
+  return null;
+}
+
 function drawRoundedPill(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -356,6 +434,8 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latestFrameRef = useRef<LiquidityRadarFrame | null>(null);
   const latestWideBookRef = useRef<WideLiquidityBookSnapshot | null>(null);
+  const latestRibbonColumnsRef = useRef<readonly HeatmapRibbonColumn[]>([]);
+  const latestLiquidationsRef = useRef<readonly LiquidationCluster[]>([]);
   const wideGhostMemoryRef = useRef<Map<string, WideLiquidityGhostMemoryEntry>>(new Map());
   const wideClusterCacheRef = useRef<{
     key: string;
@@ -367,6 +447,12 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
 
   const isReplayActive = useAppStore((s) => s.isReplayActive);
   const useMultiVenueWide = settings.multiVenueWideRange !== false;
+  const showHistoricalRibbon = settings.showHistoricalHeatmapRibbon !== false;
+  const showLiquidations = settings.showLiquidations !== false;
+  const ribbonOpacity =
+    typeof settings.ribbonOpacity === 'number' && Number.isFinite(settings.ribbonOpacity)
+      ? Math.max(0.15, Math.min(0.85, settings.ribbonOpacity))
+      : 0.38;
 
   const [wideMeta, setWideMeta] = useState<{
     venueCount: number;
@@ -375,6 +461,11 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     maxPrice: number;
   } | null>(null);
   const [wideWallsCount, setWideWallsCount] = useState(0);
+  const [liqStats, setLiqStats] = useState<{ count: number; shortUsd: number; longUsd: number }>({
+    count: 0,
+    shortUsd: 0,
+    longUsd: 0,
+  });
 
   const [hudSummary, setHudSummary] = useState<LiquidityRadarSummary>({
     status: 'UNAVAILABLE',
@@ -389,6 +480,8 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
 
   const instrumentId = instrument?.id ?? '';
   const instrumentSymbol = instrument?.symbol ?? '';
+  const instrumentProvider = instrument?.dataProvider ?? '';
+  const isWideClusterActiveRef = useRef(false);
 
   // Keep shared hub engine config synced with user settings
   useEffect(() => {
@@ -436,7 +529,15 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     const controller = controllerRef.current;
     const frame = latestFrameRef.current;
     const wideBook = useMultiVenueWide ? latestWideBookRef.current : null;
-    if (!controller || ((!frame || frame.summary.status === 'UNAVAILABLE') && !wideBook)) {
+    const ribbonColumns = showHistoricalRibbon ? latestRibbonColumnsRef.current : [];
+    const liqClusters = showLiquidations ? latestLiquidationsRef.current : [];
+    if (
+      !controller ||
+      ((!frame || frame.summary.status === 'UNAVAILABLE') &&
+        !wideBook &&
+        ribbonColumns.length === 0 &&
+        liqClusters.length === 0)
+    ) {
       ctx.restore();
       return;
     }
@@ -445,6 +546,12 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       const y = controller.priceToCoordinate(p);
       if (y == null || !Number.isFinite(y)) return null;
       return y;
+    };
+    const timeToX = (timeSec: number): number | null => {
+      if (typeof controller.timeToCoordinate !== 'function') return null;
+      const x = controller.timeToCoordinate(timeSec);
+      if (x == null || !Number.isFinite(x)) return null;
+      return x;
     };
 
     // Resolve Zoom-Adaptive Wide-Range Clustered DOM & Macro Walls when Multi-Venue Wide Book is active
@@ -456,10 +563,37 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     let effectiveStep = frame?.tickSize ?? 0.01;
     let refMid = frame?.midpoint ?? wideBook?.midpoint ?? null;
     let isWideClusterActive = false;
+    let resolvedVisibleMinPrice: number | null = null;
+    let resolvedVisibleMaxPrice: number | null = null;
+
+    const { topSafeY, bottomSafeY } = computeRadarSafeVerticalBounds(height);
+
+    if (typeof controller.coordinateToPrice === 'function') {
+      const pTopAll = controller.coordinateToPrice(0);
+      const pBotAll = controller.coordinateToPrice(height);
+      if (
+        pTopAll != null &&
+        pBotAll != null &&
+        Number.isFinite(pTopAll) &&
+        Number.isFinite(pBotAll) &&
+        Math.abs(pTopAll - pBotAll) > 0
+      ) {
+        resolvedVisibleMinPrice = Math.min(pTopAll, pBotAll);
+        resolvedVisibleMaxPrice = Math.max(pTopAll, pBotAll);
+      }
+    }
+
+    const scaleMode =
+      typeof controller.getPriceScaleState === 'function'
+        ? controller.getPriceScaleState().scaleMode
+        : 'normal';
+    const isLogScale = scaleMode === 'logarithmic';
 
     if (wideBook && typeof controller.coordinateToPrice === 'function') {
       const pTop = controller.coordinateToPrice(0);
       const pBot = controller.coordinateToPrice(height);
+      const pSafeTop = controller.coordinateToPrice(topSafeY);
+      const pSafeBot = controller.coordinateToPrice(bottomSafeY);
       if (
         pTop != null &&
         pBot != null &&
@@ -469,7 +603,18 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       ) {
         const visibleMinPrice = Math.min(pTop, pBot);
         const visibleMaxPrice = Math.max(pTop, pBot);
-        const baseTick = frame?.tickSize ?? 0.01;
+        const safeMinPrice =
+          pSafeTop != null && pSafeBot != null && Number.isFinite(pSafeTop) && Number.isFinite(pSafeBot)
+            ? Math.min(pSafeTop, pSafeBot)
+            : visibleMinPrice;
+        const safeMaxPrice =
+          pSafeTop != null && pSafeBot != null && Number.isFinite(pSafeTop) && Number.isFinite(pSafeBot)
+            ? Math.max(pSafeTop, pSafeBot)
+            : visibleMaxPrice;
+        const baseTick =
+          frame?.tickSize && frame.tickSize > 0
+            ? frame.tickSize
+            : inferProportionalBaseTick(wideBook.midpoint || (visibleMinPrice + visibleMaxPrice) * 0.5);
         const nativeStep = inferWideBookNativeStep(
           wideBook,
           visibleMinPrice,
@@ -484,7 +629,9 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
         const bucketStep = Math.max(adaptiveStep, nativeStep);
         const minIdx = Math.floor(visibleMinPrice / bucketStep);
         const maxIdx = Math.ceil(visibleMaxPrice / bucketStep);
-        const cacheKey = `${wideBook.updatedAtMs}|${bucketStep}|${minIdx}|${maxIdx}|${settings.sensitivity}|${settings.maxRailsPerSide}|${settings.ghostWindowSec}`;
+        const safeMinIdx = Math.floor(safeMinPrice / bucketStep);
+        const safeMaxIdx = Math.ceil(safeMaxPrice / bucketStep);
+        const cacheKey = `${wideBook.updatedAtMs}|${scaleMode}|${bucketStep}|${minIdx}|${maxIdx}|${safeMinIdx}|${safeMaxIdx}|${height}|${settings.sensitivity}|${settings.maxRailsPerSide}|${settings.ghostWindowSec}`;
 
         let clustered: ClusteredWideLiquidityView;
         if (wideClusterCacheRef.current?.key === cacheKey) {
@@ -495,6 +642,8 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
             wideBook,
             visibleMinPrice,
             visibleMaxPrice,
+            safeMinPrice,
+            safeMaxPrice,
             plotHeightPx: height,
             sensitivity: settings.sensitivity,
             maxRailsPerSide: settings.maxRailsPerSide,
@@ -502,10 +651,9 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
             nowMs: wideBook.updatedAtMs,
             ghostMemory: wideGhostMemoryRef.current,
             baseTick,
+            priceToY: isLogScale ? priceToY : undefined,
           });
           wideClusterCacheRef.current = { key: cacheKey, view: clustered };
-          const nextWideWalls = clustered.whaleRails.length;
-          setWideWallsCount((prev) => (prev === nextWideWalls ? prev : nextWideWalls));
         }
 
         if (clustered.domLevels.length > 0 && clustered.maxDomQty > 0) {
@@ -556,6 +704,74 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     const maxBarWidth = Math.max(16, domWidth - 8);
     const effectiveDomScaleRef = Math.max(1e-9, activeDomScaleRef || activeMaxDomQty);
 
+    // PASS 0: Historical 2D Heatmap Ribbon (Price × Time resting-liquidity bands behind candles/rails)
+    // Batched by (side, tier) for 60 FPS rendering while keeping candles crystal clear via tuned opacity.
+    if (
+      showHistoricalRibbon &&
+      ribbonColumns.length > 0 &&
+      resolvedVisibleMinPrice != null &&
+      resolvedVisibleMaxPrice != null &&
+      effectiveDomScaleRef > 0
+    ) {
+      const ribbonRects = buildRibbonRenderRects({
+        columns: ribbonColumns,
+        timeToX,
+        priceToY,
+        visibleMinPrice: resolvedVisibleMinPrice,
+        visibleMaxPrice: resolvedVisibleMaxPrice,
+        bucketStep: effectiveStep,
+        rowHeightPx,
+        scaleRefQty: effectiveDomScaleRef,
+        domLeftX: domLeft,
+        plotHeightPx: height,
+        minIntensityRatio: 0.16,
+        nowMs: Date.now(),
+        isLogScale,
+      });
+
+      if (ribbonRects.length > 0) {
+        const buckets: Record<string, HeatmapRibbonRect[]> = Object.create(null);
+        for (let i = 0; i < ribbonRects.length; i++) {
+          const r = ribbonRects[i];
+          const k = `${r.side}:${r.tier}`;
+          if (!buckets[k]) buckets[k] = [];
+          buckets[k].push(r);
+        }
+
+        const isLightTheme = appTheme === 'light';
+        const alphaCurve = [0.16, 0.28, 0.42, 0.58, 0.76, 0.96];
+        const maxAlphaScale = isLightTheme ? ribbonOpacity * 0.52 : ribbonOpacity * 0.68;
+
+        for (const key of Object.keys(buckets)) {
+          const list = buckets[key];
+          if (!list || list.length === 0) continue;
+          const sample = list[0];
+          const a = Math.min(0.58, Number((alphaCurve[sample.tier] * maxAlphaScale).toFixed(3)));
+          // Clean institutional heat ramp: teal/emerald -> bright gold-cyan peak for Bids;
+          // crimson/coral -> bright amber peak for Asks (readable candles, zero rainbow clutter!)
+          if (sample.side === 'BID') {
+            ctx.fillStyle =
+              sample.tier >= 5
+                ? `rgba(52, 211, 153, ${a})`
+                : sample.tier >= 4
+                  ? `rgba(${palette.bidRailRgb}, ${a})`
+                  : `rgba(20, 184, 166, ${a})`;
+          } else {
+            ctx.fillStyle =
+              sample.tier >= 5
+                ? `rgba(251, 191, 36, ${a})`
+                : sample.tier >= 4
+                  ? `rgba(${palette.askRailRgb}, ${a})`
+                  : `rgba(244, 63, 94, ${a})`;
+          }
+          for (let j = 0; j < list.length; j++) {
+            const r = list[j];
+            ctx.fillRect(r.x, r.y, r.w, r.h);
+          }
+        }
+      }
+    }
+
     // PASS 1: Right-Edge Ghost-Shadow DOM (Perceptual outlier-resistant scaling so mid-tier walls stay crisp)
     if (settings.showGhostDom && activeDomLevels.length > 0 && activeMaxDomQty > 0) {
       ctx.strokeStyle = palette.divider;
@@ -568,10 +784,21 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       for (let i = 0; i < activeDomLevels.length; i++) {
         const lv = activeDomLevels[i];
         const y = priceToY(lv.price);
-        if (y == null || y < -rowHeightPx || y > height + rowHeightPx) continue;
+        if (y == null) continue;
 
-        const barTop = Math.round(y - rowHeightPx / 2);
-        const barH = Math.max(2, Math.round(rowHeightPx));
+        let lvBarH = rowHeightPx;
+        if (isLogScale && effectiveStep > 0) {
+          const yHi = priceToY(lv.price + effectiveStep * 0.5);
+          const yLo = priceToY(Math.max(1e-9, lv.price - effectiveStep * 0.5));
+          if (yHi != null && yLo != null) {
+            const maxBarH = isWideClusterActive ? 18 : 14;
+            lvBarH = Math.max(2, Math.min(maxBarH, Math.abs(yLo - yHi) - 0.8));
+          }
+        }
+        if (y < -lvBarH || y > height + lvBarH) continue;
+
+        const barTop = Math.round(y - lvBarH / 2);
+        const barH = Math.max(2, Math.round(lvBarH));
 
         if (lv.ghostPeakQty > lv.currentQty * 1.15) {
           const ghostW = computePerceptualDomBarWidthPx(
@@ -622,7 +849,6 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       }
     }
 
-    const { topSafeY, bottomSafeY } = computeRadarSafeVerticalBounds(height);
     const railRight = settings.showGhostDom ? domLeft - 4 : width - 8;
     const spoofSpanPx = Math.min(Math.floor(width * 0.42), 380);
     const spoofLeft = Math.max(12, railRight - spoofSpanPx);
@@ -672,6 +898,13 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
           visibleMacroRails.push({ rail, y, isIcebergRail, rgb });
         }
       }
+    }
+
+    // Keep HUD wall count strictly synchronized with actually rendered rails (including merged Icebergs)
+    isWideClusterActiveRef.current = isWideClusterActive;
+    if (isWideClusterActive) {
+      const renderedCount = visibleMacroRails.length + visibleIcebergRails.length;
+      setWideWallsCount((prev) => (prev === renderedCount ? prev : renderedCount));
     }
 
     // Anchor rail thickness scale to canonical reference so scrolling a mega-wall off-screen never snaps small rails
@@ -750,23 +983,77 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       ctx.restore();
     }
 
-    // PASS 3: ALL Label Pills ON TOP of ALL lines (Priority: Iceberg -> Spoof -> Largest Whale Walls)
-    const usedLabelYs: number[] = [];
-    const canPlaceLabelAt = (y: number): boolean => {
-      for (let i = 0; i < usedLabelYs.length; i++) {
-        if (Math.abs(usedLabelYs[i] - y) < 21) return false;
+    // PASS 2.5: Crypto Futures Liquidation Diamonds (Shapes strictly before Pass 3 text labels!)
+    const positionedLiqs: PositionedLiquidationCluster[] = [];
+    if (showLiquidations && liqClusters.length > 0 && railRight > 40) {
+      const minDisplayUsd = refMid != null && refMid >= 5_000 ? 5_000 : 1_500;
+      const isLightTheme = appTheme === 'light';
+      for (let i = 0; i < liqClusters.length; i++) {
+        const c = liqClusters[i];
+        if (c.totalNotionalUsd < minDisplayUsd) continue;
+        const x = timeToX(Math.floor(c.lastTimeMs / 1000));
+        const y = priceToY(c.price);
+        if (
+          x == null ||
+          y == null ||
+          x < 10 ||
+          x > railRight - 6 ||
+          y < topSafeY ||
+          y > bottomSafeY
+        ) {
+          continue;
+        }
+        const r = computeLiquidationDiamondRadiusPx(c.totalNotionalUsd, minDisplayUsd);
+        positionedLiqs.push({ cluster: c, x, y, radiusPx: r });
+
+        const isShort = c.side === 'SHORT';
+        const fillRgb = isShort
+          ? isLightTheme
+            ? '2, 132, 199'
+            : '34, 211, 238'
+          : isLightTheme
+            ? '219, 39, 119'
+            : '244, 63, 94';
+
+        ctx.save();
+        // Subtle outer halo on large cascades ($50K+)
+        if (c.totalNotionalUsd >= 50_000) {
+          const haloR = r + 3.5;
+          ctx.beginPath();
+          ctx.moveTo(x, y - haloR);
+          ctx.lineTo(x + haloR, y);
+          ctx.lineTo(x, y + haloR);
+          ctx.lineTo(x - haloR, y);
+          ctx.closePath();
+          ctx.fillStyle = `rgba(${fillRgb}, 0.18)`;
+          ctx.fill();
+        }
+        // Crisp glowing liquidation diamond
+        ctx.beginPath();
+        ctx.moveTo(x, y - r);
+        ctx.lineTo(x + r, y);
+        ctx.lineTo(x, y + r);
+        ctx.lineTo(x - r, y);
+        ctx.closePath();
+        ctx.fillStyle = `rgba(${fillRgb}, ${c.totalNotionalUsd >= 50_000 ? 0.34 : 0.26})`;
+        ctx.fill();
+        ctx.strokeStyle = `rgba(${fillRgb}, 0.94)`;
+        ctx.lineWidth = c.totalNotionalUsd >= 100_000 ? 1.8 : 1.3;
+        ctx.stroke();
+        ctx.restore();
       }
-      return true;
-    };
+    }
+
+    // PASS 3: ALL Label Pills ON TOP of ALL lines (Priority: Iceberg -> Spoof -> Largest Whale Walls -> Liquidation Callouts)
+    // 2D bounding-box placement keeps close walls visible (17px vertical clearance + clean left beam stagger)
+    const placedPillBoxes: PlacedRadarPillBox[] = [];
+    const minPillLeftX = Math.max(120, Math.round(width * 0.22));
 
     ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
     ctx.textBaseline = 'middle';
     const nowDrawMs = Date.now();
 
     const drawRailPill = (item: PreparedRail) => {
-      if (!canPlaceLabelAt(item.y)) return;
-      usedLabelYs.push(item.y);
-
       const { rail, isIcebergRail, rgb } = item;
       const liveAgeMs =
         typeof rail.firstSeenMs === 'number' && rail.firstSeenMs > 0
@@ -796,7 +1083,17 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       const deltaW = !isIcebergRail && deltaSuffix ? ctx.measureText(deltaSuffix).width : 0;
       const pillW = Math.ceil(baseW + deltaW) + 12;
       const pillH = 16;
-      const pillX = Math.max(8, railRight - pillW - 2);
+      const pillX = resolveNonOverlappingPillX({
+        y: item.y,
+        pillW,
+        pillH,
+        railRight,
+        minLeftX: minPillLeftX,
+        placedBoxes: placedPillBoxes,
+      });
+      if (pillX == null) return;
+      placedPillBoxes.push({ x: pillX, y: item.y, w: pillW, h: pillH });
+
       const pillY = Math.round(item.y - pillH / 2);
 
       drawRoundedPill(ctx, pillX, pillY, pillW, pillH, 4);
@@ -828,15 +1125,22 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     // 3b. Filtered Spoof Pull pills SECOND
     for (let i = 0; i < visibleSpoofs.length; i++) {
       const { ghost, y } = visibleSpoofs[i];
-      if (!canPlaceLabelAt(y)) continue;
-      usedLabelYs.push(y);
-
       const alpha = Math.max(0.32, ghost.opacity01);
       const label = `⚡ PULLED -${ghost.pulledPct}% (-${formatRadarQty(ghost.pulledQty)})`;
       const textW = ctx.measureText(label).width;
       const pillW = Math.ceil(textW) + 12;
       const pillH = 16;
-      const pillX = Math.max(8, railRight - pillW - 2);
+      const pillX = resolveNonOverlappingPillX({
+        y,
+        pillW,
+        pillH,
+        railRight,
+        minLeftX: minPillLeftX,
+        placedBoxes: placedPillBoxes,
+      });
+      if (pillX == null) continue;
+      placedPillBoxes.push({ x: pillX, y, w: pillW, h: pillH });
+
       const pillY = Math.round(y - pillH / 2);
 
       ctx.save();
@@ -858,13 +1162,79 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       drawRailPill(visibleMacroRails[i]);
     }
 
+    // 3d. Liquidation Cascade Callouts FOURTH (`Shorts -$411.8K` / `Longs -$260.5K`)
+    if (showLiquidations && positionedLiqs.length > 0) {
+      const minLabelUsd = refMid != null && refMid >= 5_000 ? 25_000 : 8_000;
+      const labeled = selectLabeledLiquidationClusters({
+        visible: positionedLiqs,
+        minLabelUsd,
+        maxLabelsPerSide: 2,
+        minLabelDistPx: 88,
+      });
+      const isLightTheme = appTheme === 'light';
+      ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+      ctx.textBaseline = 'middle';
+
+      for (let i = 0; i < labeled.length; i++) {
+        const item = labeled[i];
+        const isShort = item.cluster.side === 'SHORT';
+        const label = `${isShort ? 'Shorts' : 'Longs'} -${formatLiquidationUsd(item.cluster.totalNotionalUsd)}`;
+        const textW = ctx.measureText(label).width;
+        const pillW = Math.ceil(textW) + 10;
+        const pillH = 15;
+        const labelY = isShort
+          ? Math.max(topSafeY + 6, Math.round(item.y - item.radiusPx - 11))
+          : Math.min(bottomSafeY - 6, Math.round(item.y + item.radiusPx + 11));
+        const pillX = Math.max(
+          8,
+          Math.min(railRight - pillW - 4, Math.round(item.x - pillW / 2)),
+        );
+
+        // Skip if colliding with an already-placed high-priority wall/iceberg/spoof pill
+        const collidesExisting = placedPillBoxes.some(
+          (b) =>
+            Math.abs(b.y - labelY) < 17 &&
+            pillX < b.x + b.w + 4 &&
+            pillX + pillW + 4 > b.x,
+        );
+        if (collidesExisting) continue;
+        placedPillBoxes.push({ x: pillX, y: labelY, w: pillW, h: pillH });
+
+        const pillY = Math.round(labelY - pillH / 2);
+        drawRoundedPill(ctx, pillX, pillY, pillW, pillH, 4);
+        ctx.fillStyle = isShort
+          ? isLightTheme
+            ? 'rgba(224, 242, 254, 0.94)'
+            : 'rgba(6, 26, 40, 0.90)'
+          : isLightTheme
+            ? 'rgba(255, 228, 230, 0.94)'
+            : 'rgba(38, 10, 22, 0.90)';
+        ctx.fill();
+        ctx.strokeStyle = isShort
+          ? 'rgba(34, 211, 238, 0.72)'
+          : 'rgba(244, 63, 94, 0.72)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = isShort
+          ? isLightTheme
+            ? '#0369A1'
+            : '#67E8F9'
+          : isLightTheme
+            ? '#BE123C'
+            : '#FDA4AF';
+        ctx.fillText(label, pillX + 5, pillY + pillH / 2 + 0.5);
+      }
+    }
+
     ctx.restore();
   }, [
+    appTheme,
     controllerRef,
     isReplayActive,
     palette,
     plotBounds.height,
     plotBounds.width,
+    ribbonOpacity,
     settings.domWidthPx,
     settings.enabled,
     settings.ghostWindowSec,
@@ -875,6 +1245,8 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     settings.showIcebergBadges,
     settings.showSpoofAlerts,
     settings.showWhaleRails,
+    showHistoricalRibbon,
+    showLiquidations,
     useMultiVenueWide,
   ]);
 
@@ -886,12 +1258,15 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     });
   }, [drawCanvas]);
 
+  const scheduleDrawRef = useRef(scheduleDraw);
+  scheduleDrawRef.current = scheduleDraw;
+
   useImperativeHandle(
     ref,
     () => ({
-      requestDraw: scheduleDraw,
+      requestDraw: () => scheduleDrawRef.current(),
     }),
-    [scheduleDraw],
+    [],
   );
 
   // Re-draw on pan/zoom/resize/theme/settings/replay changes
@@ -916,23 +1291,28 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     };
   }, []);
 
-  // Subscribe to the shared coalesced L2 & Tape Feed Hub (zero duplicate polling or duplicate engine!)
+  // Subscribe to the shared coalesced L2 & Tape Feed Hub strictly keyed on lifecycle identity
+  // (NEVER tears down on resize, theme change, slider drag, or checkbox toggle!)
   useEffect(() => {
     latestFrameRef.current = null;
     latestWideBookRef.current = null;
+    latestRibbonColumnsRef.current = [];
+    latestLiquidationsRef.current = [];
     wideGhostMemoryRef.current.clear();
     wideClusterCacheRef.current = null;
+    isWideClusterActiveRef.current = false;
     setWideMeta(null);
     setWideWallsCount(0);
+    setLiqStats({ count: 0, shortUsd: 0, longUsd: 0 });
     setHudSummary({
       status: 'UNAVAILABLE',
-      statusReason: instrument ? 'Connecting to L2 order book…' : 'Select an instrument',
+      statusReason: instrumentId ? 'Connecting to L2 order book…' : 'Select an instrument',
       activeWallsCount: 0,
       recentSpoofsCount: 0,
       activeIcebergsCount: 0,
       wallThreshold: 0,
     });
-    scheduleDraw();
+    scheduleDrawRef.current();
 
     if (!settings.enabled || settings.hidden || isReplayActive || !instrumentId || !instrumentSymbol) {
       return;
@@ -942,10 +1322,12 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       {
         instrumentId,
         symbol: instrumentSymbol,
-        dataProvider: instrument?.dataProvider,
+        dataProvider: instrumentProvider || undefined,
         needOrderBook: true,
         needTrades: true,
         needWideBook: useMultiVenueWide,
+        needRibbonHistory: showHistoricalRibbon,
+        needLiquidations: showLiquidations,
         radarConfig: {
           sensitivity: settings.sensitivity,
           ghostWindowSec: settings.ghostWindowSec,
@@ -953,8 +1335,10 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
         },
       },
       (evt) => {
-        if (evt.wideBook) {
+        let shouldRepaint = false;
+        if (evt.wideBook && evt.wideBook !== latestWideBookRef.current) {
           latestWideBookRef.current = evt.wideBook;
+          shouldRepaint = true;
           const wb = evt.wideBook;
           syncWideBookGhostMemory(
             wb,
@@ -979,8 +1363,32 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
             };
           });
         }
-        if (evt.radarFrame) {
+        if (evt.ribbonColumns && evt.ribbonColumns !== latestRibbonColumnsRef.current) {
+          latestRibbonColumnsRef.current = evt.ribbonColumns;
+          if (evt.ribbonColumns.length > 0) shouldRepaint = true;
+        }
+        if (evt.liquidationClusters && evt.liquidationClusters !== latestLiquidationsRef.current) {
+          latestLiquidationsRef.current = evt.liquidationClusters;
+          shouldRepaint = true;
+          let shortUsd = 0;
+          let longUsd = 0;
+          for (let i = 0; i < evt.liquidationClusters.length; i++) {
+            const c = evt.liquidationClusters[i];
+            if (c.side === 'SHORT') shortUsd += c.totalNotionalUsd;
+            else longUsd += c.totalNotionalUsd;
+          }
+          const nextCount = evt.liquidationClusters.length;
+          setLiqStats((prev) =>
+            prev.count === nextCount &&
+            Math.round(prev.shortUsd) === Math.round(shortUsd) &&
+            Math.round(prev.longUsd) === Math.round(longUsd)
+              ? prev
+              : { count: nextCount, shortUsd, longUsd },
+          );
+        }
+        if (evt.radarFrame && evt.radarFrame !== latestFrameRef.current) {
           latestFrameRef.current = evt.radarFrame;
+          shouldRepaint = true;
           const summary = evt.radarFrame.summary;
           setHudSummary((prev) => {
             if (
@@ -995,8 +1403,8 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
             return summary;
           });
         }
-        if (evt.radarFrame || evt.wideBook) {
-          scheduleDraw();
+        if (shouldRepaint) {
+          scheduleDrawRef.current();
         }
       },
     );
@@ -1004,26 +1412,36 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     return () => {
       unsubscribe();
     };
-    // Config changes are synced via updateRadarConfig without tearing down the hub subscription
+    // Config changes are synced via updateRadarConfig; visual/layout changes redraw without tearing down subscription
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instrument, instrumentId, instrumentSymbol, isReplayActive, scheduleDraw, settings.enabled, settings.hidden, useMultiVenueWide]);
+  }, [
+    instrumentId,
+    instrumentProvider,
+    instrumentSymbol,
+    isReplayActive,
+    settings.enabled,
+    settings.hidden,
+    showHistoricalRibbon,
+    showLiquidations,
+    useMultiVenueWide,
+  ]);
 
   const hasLiveWideBook = Boolean(useMultiVenueWide && wideMeta && wideMeta.venueCount > 0);
 
   // Smooth 1s live wall-age timer tick ONLY while whale rails or wide walls are visible (zero re-clustering, pure canvas repaint)
   const hasVisibleWalls =
     settings.showWhaleRails &&
-    ((hasLiveWideBook && wideWallsCount > 0) || hudSummary.activeWallsCount > 0);
+    ((hasLiveWideBook && wideWallsCount > 0) || (!hasLiveWideBook && hudSummary.activeWallsCount > 0));
   useEffect(() => {
     if (!hasVisibleWalls || !settings.enabled || settings.hidden || isReplayActive) {
       return;
     }
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      scheduleDraw();
+      scheduleDrawRef.current();
     }, 1_000);
     return () => window.clearInterval(timer);
-  }, [hasVisibleWalls, isReplayActive, scheduleDraw, settings.enabled, settings.hidden]);
+  }, [hasVisibleWalls, isReplayActive, settings.enabled, settings.hidden]);
 
   // Run smooth decay timer ONLY while spoof ghosts are actively fading on screen (zero idle timers!)
   const hasActiveSpoofs = hudSummary.recentSpoofsCount > 0;
@@ -1036,6 +1454,20 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     }, 350);
     return () => window.clearInterval(timer);
   }, [hasActiveSpoofs, instrumentId, instrumentSymbol, isReplayActive, settings.enabled, settings.hidden]);
+
+  // Always call all hooks BEFORE any conditional early return (React Rules of Hooks!)
+  const hudTooltip = useMemo(() => {
+    const liqLine =
+      showLiquidations && liqStats.count > 0
+        ? ` · Liquidations: Shorts -${formatLiquidationUsd(liqStats.shortUsd)} / Longs -${formatLiquidationUsd(liqStats.longUsd)}`
+        : '';
+    if (useMultiVenueWide && wideMeta && wideMeta.venueCount > 0) {
+      const loStr = wideMeta.minPrice.toLocaleString('en-US', { maximumFractionDigits: 2 });
+      const hiStr = wideMeta.maxPrice.toLocaleString('en-US', { maximumFractionDigits: 2 });
+      return `Wide-Range Liquidity Radar (${wideMeta.venueCount} ${wideMeta.venueCount === 1 ? 'venue' : 'venues'}: ${wideMeta.venues.join(' · ')}) · Range ${loStr} – ${hiStr}${liqLine}`;
+    }
+    return `${hudSummary.statusReason || 'Insiderview Liquidity Radar — Spoof-Aware DOM & Whale Rails'}${liqLine}`;
+  }, [hudSummary.statusReason, liqStats.count, liqStats.longUsd, liqStats.shortUsd, showLiquidations, useMultiVenueWide, wideMeta]);
 
   if (!settings.enabled) return null;
 
@@ -1056,14 +1488,12 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
   const statusText = (() => {
     if (isReplayActive) return 'PAUSED IN REPLAY';
     if (settings.hidden) return 'HIDDEN';
-    if (hudSummary.status === 'UNAVAILABLE') {
-      return hasLiveWideBook ? 'WIDE BOOK LIVE' : 'L2 UNAVAILABLE';
+    if (hudSummary.status === 'UNAVAILABLE' && !hasLiveWideBook) {
+      return 'L2 UNAVAILABLE';
     }
-    if (hudSummary.status === 'STALE') return 'RESYNCING L2';
+    if (hudSummary.status === 'STALE' && !hasLiveWideBook) return 'RESYNCING L2';
     const parts: string[] = [];
-    const effectiveWallsCount = hasLiveWideBook && wideWallsCount > 0
-      ? wideWallsCount
-      : hudSummary.activeWallsCount;
+    const effectiveWallsCount = hasLiveWideBook ? wideWallsCount : hudSummary.activeWallsCount;
     if (effectiveWallsCount > 0) {
       parts.push(`${effectiveWallsCount} ${effectiveWallsCount === 1 ? 'WALL' : 'WALLS'}`);
     }
@@ -1073,8 +1503,15 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     if (hudSummary.activeIcebergsCount > 0 && settings.showIcebergBadges) {
       parts.push(`❄ ${hudSummary.activeIcebergsCount} ICEBERG`);
     }
+    if (showLiquidations && liqStats.count > 0) {
+      parts.push(`◆ ${liqStats.count} LIQ`);
+    }
     if (parts.length === 0) {
-      return hudSummary.status === 'SHALLOW' ? 'L2 SHALLOW' : 'SCANNING L2';
+      return hasLiveWideBook
+        ? 'WIDE BOOK LIVE'
+        : hudSummary.status === 'SHALLOW'
+          ? 'L2 SHALLOW'
+          : 'SCANNING L2';
     }
     return parts.join(' · ');
   })();
@@ -1095,15 +1532,6 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
             : isLight
               ? '#059669'
               : '#34D399';
-
-  const hudTooltip = useMemo(() => {
-    if (useMultiVenueWide && wideMeta && wideMeta.venueCount > 0) {
-      const loStr = wideMeta.minPrice.toLocaleString('en-US', { maximumFractionDigits: 2 });
-      const hiStr = wideMeta.maxPrice.toLocaleString('en-US', { maximumFractionDigits: 2 });
-      return `Wide-Range Liquidity Radar (${wideMeta.venueCount} ${wideMeta.venueCount === 1 ? 'venue' : 'venues'}: ${wideMeta.venues.join(' · ')}) · Range ${loStr} – ${hiStr}`;
-    }
-    return hudSummary.statusReason || 'Insiderview Liquidity Radar — Spoof-Aware DOM & Whale Rails';
-  }, [hudSummary.statusReason, useMultiVenueWide, wideMeta]);
 
   const hudRow = (
     <div

@@ -438,13 +438,27 @@ export function buildChartSeriesForType(params: {
         isBullish: isBull,
       });
       const safeVol = isValidVolumeValue(brick.volume) ? brick.volume : 0;
-      const buyVol = isBull ? safeVol * 0.65 : safeVol * 0.35;
-      const sellVol = Math.max(0, safeVol - buyVol);
+      const hasExactAggressor =
+        typeof brick.buyVolume === 'number' &&
+        Number.isFinite(brick.buyVolume) &&
+        typeof brick.sellVolume === 'number' &&
+        Number.isFinite(brick.sellVolume) &&
+        (brick.buyVolume > 0 || brick.sellVolume > 0 || safeVol === 0);
+      const buyVol = hasExactAggressor ? Math.max(0, brick.buyVolume!) : isBull ? safeVol * 0.65 : safeVol * 0.35;
+      const sellVol = hasExactAggressor ? Math.max(0, brick.sellVolume!) : Math.max(0, safeVol - buyVol);
+      const exactTrades =
+        typeof brick.tradeCount === 'number' && Number.isFinite(brick.tradeCount) && brick.tradeCount > 0
+          ? Math.round(brick.tradeCount)
+          : Math.max(1, Math.round(Math.sqrt(safeVol) * 4));
       const prevTimeMs = i > 0 ? renkoResult.bricks[i - 1].sourceTimeMs : brick.sourceTimeMs;
+      const startMs =
+        typeof brick.sourceStartMs === 'number' && Number.isFinite(brick.sourceStartMs)
+          ? brick.sourceStartMs
+          : Math.min(prevTimeMs, brick.sourceTimeMs);
       derivedOrderflowBars[i] = {
         logicalTimeSec: brick.logicalTimeSec,
         sourceTimeMs: brick.sourceTimeMs,
-        sourceStartMs: Math.min(prevTimeMs, brick.sourceTimeMs),
+        sourceStartMs: startMs,
         sourceEndMs: brick.sourceTimeMs,
         open: brick.open,
         high: brick.high,
@@ -454,7 +468,7 @@ export function buildChartSeriesForType(params: {
         buyVolume: buyVol,
         sellVolume: sellVol,
         delta: buyVol - sellVol,
-        tradeCount: Math.max(1, Math.round(Math.sqrt(safeVol) * 4)),
+        tradeCount: exactTrades,
         isBullish: isBull,
       };
       derivedIndicatorCandles[i] = {

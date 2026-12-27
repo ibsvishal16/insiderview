@@ -90,9 +90,20 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
     typeof settings.maxRailsPerSide === 'number' && Number.isFinite(settings.maxRailsPerSide)
       ? settings.maxRailsPerSide
       : DEFAULT_LIQUIDITY_RADAR_SETTINGS.maxRailsPerSide;
+  const safeRibbonOpacity =
+    typeof settings.ribbonOpacity === 'number' && Number.isFinite(settings.ribbonOpacity)
+      ? Math.max(0.15, Math.min(0.85, settings.ribbonOpacity))
+      : (DEFAULT_LIQUIDITY_RADAR_SETTINGS.ribbonOpacity ?? 0.38);
 
   const toggleRows: Array<{
-    key: 'showGhostDom' | 'showWhaleRails' | 'showSpoofAlerts' | 'showIcebergBadges' | 'multiVenueWideRange';
+    key:
+      | 'showGhostDom'
+      | 'showWhaleRails'
+      | 'showSpoofAlerts'
+      | 'showIcebergBadges'
+      | 'multiVenueWideRange'
+      | 'showHistoricalHeatmapRibbon'
+      | 'showLiquidations';
     label: string;
     desc: string;
     dot: string;
@@ -102,6 +113,18 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
       label: 'Multi-Venue Wide Range (5 Exchanges)',
       desc: 'Aggregates Binance (5000), Coinbase, Kraken, OKX & Bitfinex with zoom-adaptive clustering across ±25% range',
       dot: '#38BDF8',
+    },
+    {
+      key: 'showHistoricalHeatmapRibbon',
+      label: 'Historical Heatmap Ribbon (Price × Time Trail)',
+      desc: 'Draws translucent historical resting-liquidity heat bands behind candles (DuckDB + live 5-venue trail)',
+      dot: '#14B8A6',
+    },
+    {
+      key: 'showLiquidations',
+      label: 'Crypto Liquidation Diamonds (Shorts / Longs)',
+      desc: 'Live Binance Futures @forceOrder cascade diamonds with Shorts/Longs USD callouts (zero API key)',
+      dot: '#F43F5E',
     },
     {
       key: 'showGhostDom',
@@ -208,7 +231,16 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
           </button>
         </div>
 
-        <div style={{ padding: '14px 16px', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div
+          style={{
+            padding: '14px 16px',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+            maxHeight: '72vh',
+            overflowY: 'auto',
+          }}
+        >
           {/* Visual Layers */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.06em', color: subText }}>
@@ -216,8 +248,10 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
             </div>
             {toggleRows.map((row) => {
               const checked =
-                row.key === 'multiVenueWideRange'
-                  ? settings.multiVenueWideRange !== false
+                row.key === 'multiVenueWideRange' ||
+                row.key === 'showHistoricalHeatmapRibbon' ||
+                row.key === 'showLiquidations'
+                  ? settings[row.key] !== false
                   : Boolean(settings[row.key]);
               return (
                 <label
@@ -326,7 +360,7 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
             </div>
           </div>
 
-          {/* Sliders: DOM Strip Width & Max Rails per Side */}
+          {/* Sliders: DOM Strip Width, Max Rails per Side & Historical Ribbon Opacity */}
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
             <div style={{ padding: '8px 10px', borderRadius: 8, backgroundColor: panelBg, border: `1px solid ${border}` }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 5 }}>
@@ -358,6 +392,32 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
                 step={1}
                 value={safeMaxRails}
                 onChange={(e) => onUpdate({ maxRailsPerSide: Number(e.target.value) })}
+                style={{ width: '100%', accentColor: accent }}
+              />
+            </div>
+
+            <div
+              style={{
+                gridColumn: '1 / -1',
+                padding: '8px 10px',
+                borderRadius: 8,
+                backgroundColor: panelBg,
+                border: `1px solid ${border}`,
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, marginBottom: 5 }}>
+                <span style={{ color: subText }}>Historical Heatmap Ribbon Opacity</span>
+                <span style={{ fontWeight: 700 }}>{Math.round(safeRibbonOpacity * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                aria-label="Historical Heatmap Ribbon Opacity"
+                data-testid="liquidity-radar-ribbon-opacity-slider"
+                min={15}
+                max={85}
+                step={5}
+                value={Math.round(safeRibbonOpacity * 100)}
+                onChange={(e) => onUpdate({ ribbonOpacity: Number(e.target.value) / 100 })}
                 style={{ width: '100%', accentColor: accent }}
               />
             </div>

@@ -281,4 +281,98 @@ describe('Wave 1 P0 Release & Security Hardening Audit', () => {
     expect(securityYml).toContain('node --test scripts/test_verify_windows_signing.mjs');
     expect(securityYml).toContain('testDirectDebugUnitTest');
   });
+
+  it('aggregates all 5 exchanges in Electron Main-Process MultiVenueWideBookService without weakening renderer CSP', async () => {
+    const wideBookModPath = '../../electron/feeds/multi-venue-wide-book';
+    const mod = await import(/* @vite-ignore */ wideBookModPath);
+
+    // Honest symbol filtering: crypto only, never Forex/NSE/INR
+    expect(mod.extractCryptoBaseForWideBook({ instrumentId: 'EXNESS:FOREX:BTCUSD', symbol: 'BTCUSD', dataProvider: 'EXNESS_API' })).toBe('BTC');
+    expect(mod.extractCryptoBaseForWideBook({ instrumentId: 'COINDCX_SPOT:ETHUSDT', symbol: 'ETHUSDT', dataProvider: 'COINDCX' })).toBe('ETH');
+    expect(mod.extractCryptoBaseForWideBook({ instrumentId: 'EXNESS:FOREX:EURUSD', symbol: 'EURUSD', dataProvider: 'EXNESS_API' })).toBeNull();
+    expect(mod.extractCryptoBaseForWideBook({ instrumentId: 'FYERS:NSE:RELIANCE-EQ', symbol: 'RELIANCE', dataProvider: 'FYERS' })).toBeNull();
+    expect(mod.extractCryptoBaseForWideBook({ instrumentId: 'COINDCX_SPOT:BTCINR', symbol: 'BTCINR', dataProvider: 'COINDCX' })).toBeNull();
+
+    const calledUrls: string[] = [];
+    const seenUserAgents: string[] = [];
+    const mockFetch = vi.fn(async (url: string, init?: RequestInit) => {
+      calledUrls.push(url);
+      const ua = (init?.headers as Record<string, string> | undefined)?.['User-Agent'] || '';
+      seenUserAgents.push(ua);
+      const jsonResp = (data: unknown) =>
+        ({ ok: true, status: 200, json: async () => data }) as unknown as Response;
+
+      if (url.includes('binance.vision')) {
+        return jsonResp({
+          bids: [['49990', '10'], ['49000', '200']],
+          asks: [['50010', '12'], ['51000', '180']],
+        });
+      }
+      if (url.includes('coinbase.com')) {
+        return jsonResp({
+          bids: [['49995', '8'], ['48000', '150']],
+          asks: [['50005', '9'], ['52000', '140']],
+        });
+      }
+      if (url.includes('kraken.com')) {
+        return jsonResp({
+          result: {
+            XXBTZUSD: {
+              bids: [['49980', '7'], ['47000', '120']],
+              asks: [['50020', '6'], ['53000', '110']],
+            },
+          },
+        });
+      }
+      if (url.includes('okx.com')) {
+        return jsonResp({
+          data: [{
+            bids: [['49985', '5'], ['46000', '90']],
+            asks: [['50015', '5'], ['54000', '95']],
+          }],
+        });
+      }
+      if (url.includes('bitfinex.com')) {
+        return jsonResp([
+          [49900, 3, 25],
+          [45000, 4, 300],
+          [50100, 3, -22],
+          [55000, 5, -280],
+        ]);
+      }
+      return { ok: false, status: 404, json: async () => ({}) } as unknown as Response;
+    });
+
+    const svc = new mod.MultiVenueWideBookService({ fetchFn: mockFetch });
+    const snap = await svc.getWideBook({
+      instrumentId: 'EXNESS:FOREX:BTCUSD',
+      symbol: 'BTCUSD',
+      dataProvider: 'EXNESS_API',
+    });
+
+    expect(snap).not.toBeNull();
+    expect(snap!.venueCount).toBe(5);
+    expect(snap!.venues).toEqual(['Binance', 'Coinbase', 'Kraken', 'OKX', 'Bitfinex']);
+    expect(snap!.minPrice).toBeLessThanOrEqual(45_000);
+    expect(snap!.maxPrice).toBeGreaterThanOrEqual(55_000);
+    expect(snap!.bids.every((b: { price: number }) => b.price < snap!.midpoint)).toBe(true);
+    expect(snap!.asks.every((a: { price: number }) => a.price > snap!.midpoint)).toBe(true);
+    expect(seenUserAgents.every((ua) => ua.includes('Insiderview-Desktop'))).toBe(true);
+
+    // 9s TTL cache prevents redundant bursts on immediate repeat calls
+    const callCountAfterFirst = calledUrls.length;
+    const cachedSnap = await svc.getWideBook({
+      instrumentId: 'BINANCE_SPOT:BTCUSDT',
+      symbol: 'BTCUSDT',
+      dataProvider: 'BINANCE_SPOT',
+    });
+    expect(cachedSnap).toEqual(snap);
+    expect(calledUrls.length).toBe(callCountAfterFirst);
+
+    // Electron IPC handler & preload must expose orderbook:wide-book securely without expanding renderer CSP
+    const ipcSrc = fs.readFileSync(path.resolve(process.cwd(), 'electron/ipc-handlers.ts'), 'utf-8');
+    const preloadSrc = fs.readFileSync(path.resolve(process.cwd(), 'electron/preload.ts'), 'utf-8');
+    expect(ipcSrc).toContain("'orderbook:wide-book'");
+    expect(preloadSrc).toContain("ipcRenderer.invoke('orderbook:wide-book', params)");
+  });
 });

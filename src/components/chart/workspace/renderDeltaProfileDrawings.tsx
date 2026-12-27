@@ -101,13 +101,26 @@ export function renderDeltaProfileDrawing(
               (a, b) => a.candleOpenMs - b.candleOpenMs,
             );
         footprintCandlesSortedRef.current = fpCandleList;
-        const profileCandles = fpCandleList.filter((c) => Math.floor(c.candleOpenMs / 1000) >= t0);
+        const lastVisibleCandle = candleList.length > 0 ? candleList[candleList.length - 1] : null;
+        const maxAllowedFpOpenMs = lastVisibleCandle
+          ? lastVisibleCandle.isComplete === false
+            ? lastVisibleCandle.openTimeMs - 1
+            : lastVisibleCandle.openTimeMs
+          : Infinity;
+        const maxAllowed1mOpenMs = lastVisibleCandle
+          ? lastVisibleCandle.openTimeMs + Math.max(60, getNominalTimeframeDurationSec(activeTimeframe) ?? 60) * 1000 - 1
+          : Infinity;
+        const profileCandles = fpCandleList.filter(
+          (c) => Math.floor(c.candleOpenMs / 1000) >= t0 && c.candleOpenMs <= maxAllowedFpOpenMs,
+        );
 
         const isForexInst = activeInstrument?.productType === 'FOREX' || activeInstrument?.dataProvider === 'EXNESS_API';
         const prefer1m = adpCalcMode === 'intrabar_1m' || (adpCalcMode === 'auto' && isForexInst);
         const intrabarSlice =
           prefer1m && cached1m && cached1m.length > 0
-            ? cached1m.filter((c) => Math.floor(c.openTimeMs / 1000) >= t0)
+            ? cached1m.filter(
+                (c) => Math.floor(c.openTimeMs / 1000) >= t0 && c.openTimeMs <= maxAllowed1mOpenMs,
+              )
             : [];
         const relevantOhlc =
           intrabarSlice.length > 0
@@ -781,15 +794,24 @@ export function renderDeltaProfileDrawing(
               (a, b) => a.candleOpenMs - b.candleOpenMs,
             );
         footprintCandlesSortedRef.current = fpCandleList;
+        const lastVisibleCandle = candleList.length > 0 ? candleList[candleList.length - 1] : null;
+        const maxAllowedFpOpenMs = lastVisibleCandle
+          ? lastVisibleCandle.isComplete === false
+            ? lastVisibleCandle.openTimeMs - 1
+            : lastVisibleCandle.openTimeMs
+          : Infinity;
         const profileCandles = fpCandleList.filter((c) => {
           const s = Math.floor(c.candleOpenMs / 1000);
-          return s >= minT && s <= maxT;
+          return s >= minT && s <= maxT && c.candleOpenMs <= maxAllowedFpOpenMs;
         });
 
         const isForexInst = activeInstrument?.productType === 'FOREX' || activeInstrument?.dataProvider === 'EXNESS_API';
         const prefer1m = frdpCalcMode === 'intrabar_1m' || (frdpCalcMode === 'auto' && isForexInst);
         const tfSec = Math.max(60, getNominalTimeframeDurationSec(activeTimeframe) ?? 60);
-        const endExclusiveSec = maxT + tfSec;
+        const lastVisibleEndExclusiveSec = lastVisibleCandle
+          ? Math.floor(lastVisibleCandle.openTimeMs / 1000) + tfSec
+          : Infinity;
+        const endExclusiveSec = Math.min(maxT + tfSec, lastVisibleEndExclusiveSec);
         const intrabarSlice =
           prefer1m && cached1m && cached1m.length > 0
             ? cached1m.filter((c) => {

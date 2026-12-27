@@ -806,6 +806,18 @@ export function sanitizeLiquidityRadarSettings(
       typeof r.multiVenueWideRange === 'boolean'
         ? r.multiVenueWideRange
         : (fallback.multiVenueWideRange ?? true),
+    showHistoricalHeatmapRibbon:
+      typeof r.showHistoricalHeatmapRibbon === 'boolean'
+        ? r.showHistoricalHeatmapRibbon
+        : (fallback.showHistoricalHeatmapRibbon ?? true),
+    ribbonOpacity:
+      typeof r.ribbonOpacity === 'number' && Number.isFinite(r.ribbonOpacity)
+        ? Math.max(0.15, Math.min(0.85, Number(r.ribbonOpacity.toFixed(2))))
+        : (fallback.ribbonOpacity ?? 0.38),
+    showLiquidations:
+      typeof r.showLiquidations === 'boolean'
+        ? r.showLiquidations
+        : (fallback.showLiquidations ?? true),
     sensitivity,
     ghostWindowSec,
     domWidthPx: clampInt(r.domWidthPx, 52, 130, fallback.domWidthPx),

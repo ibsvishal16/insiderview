@@ -15,6 +15,7 @@ import { DEFAULT_CLOUD_SYNC_URL, sharedCloudSyncClient } from './cloudSyncClient
 import type { WideLiquidityBookLevel, WideLiquidityBookSnapshot } from '../types/market';
 
 const WIDE_BOOK_TTL_MS = 9_000;
+const MAX_WIDE_BOOK_CACHE_ENTRIES = 64;
 const WORKER_FAIL_COOLDOWN_MS = 60_000;
 const VENUE_FAIL_COOLDOWN_MS = 180_000;
 const MAX_VENUE_FAILURE_KEYS = 256;
@@ -59,11 +60,24 @@ export function resetMultiVenueDepthCache(): void {
   workerDeepBookCooldownUntilMs = 0;
 }
 
+function putWideBookCache(baseAsset: string, snapshot: WideLiquidityBookSnapshot): void {
+  if (wideBookCache.has(baseAsset)) {
+    wideBookCache.delete(baseAsset);
+  } else if (wideBookCache.size >= MAX_WIDE_BOOK_CACHE_ENTRIES) {
+    const oldest = wideBookCache.keys().next().value;
+    if (oldest) wideBookCache.delete(oldest);
+  }
+  wideBookCache.set(baseAsset, { snapshot, fetchedAtMs: Date.now() });
+}
+
 function isVenueOnCooldown(venue: string, base: string): boolean {
   const key = `${venue}:${base}`;
   const until = venueCooldownUntilMs.get(key) ?? 0;
   if (until > Date.now()) return true;
-  if (until > 0) venueCooldownUntilMs.delete(key);
+  if (until > 0) {
+    venueCooldownUntilMs.delete(key);
+    venueFailStreak.delete(key);
+  }
   return false;
 }
 
@@ -73,6 +87,10 @@ function recordVenueOutcome(venue: string, base: string, ok: boolean): void {
     venueFailStreak.delete(key);
     venueCooldownUntilMs.delete(key);
     return;
+  }
+  if (!venueFailStreak.has(key) && venueFailStreak.size >= MAX_VENUE_FAILURE_KEYS) {
+    const oldestStreak = venueFailStreak.keys().next().value;
+    if (oldestStreak) venueFailStreak.delete(oldestStreak);
   }
   const streak = (venueFailStreak.get(key) ?? 0) + 1;
   venueFailStreak.set(key, streak);
@@ -105,7 +123,10 @@ export function extractCryptoBaseForMultiVenue(params: {
   }
 
   let clean = rawSym
-    .replace(/^(?:BINANCE_SPOT:|BINANCE_FUTURES:|BINANCE:|EXNESS:FOREX:|EXNESS:|COINDCX:SPOT:|COINDCX:FUTURES:|COINDCX:)/, '')
+    .replace(
+      /^(?:BINANCE_SPOT:|BINANCE_FUTURES:|BINANCE:|EXNESS:FOREX:|EXNESS:|COINDCX_SPOT:|COINDCX_FUTURES:|COINDCX:SPOT:|COINDCX:FUTURES:|COINDCX:)/,
+      '',
+    )
     .replace(/^B-/, '')
     .replace(/[^A-Z0-9]/g, '');
 
@@ -120,11 +141,16 @@ export function extractCryptoBaseForMultiVenue(params: {
     return null;
   }
 
+  let matchedUsdQuote = false;
   for (const quote of ['USDT', 'USDC', 'FDUSD', 'BUSD', 'USD']) {
     if (clean.endsWith(quote) && clean.length > quote.length) {
       clean = clean.slice(0, -quote.length);
+      matchedUsdQuote = true;
       break;
     }
+  }
+  if (!matchedUsdQuote || /^1000[A-Z]/.test(clean)) {
+    return null;
   }
   if (!/^[A-Z0-9]{2,10}$/.test(clean) || NON_CRYPTO_BASES.has(clean)) {
     return null;
@@ -298,6 +324,7 @@ export function mergeDirectVenueBooks(
   baseAsset: string,
   symbol: string,
   results: ReadonlyArray<DirectVenueResult>,
+  options?: { binanceUpgraded5000?: boolean },
 ): WideLiquidityBookSnapshot | null {
   const valid = results.filter((v) => (v.bids.length > 0 || v.asks.length > 0) && v.mid && v.mid > 0);
   if (valid.length === 0) return null;
@@ -364,7 +391,10 @@ export function mergeDirectVenueBooks(
     bids,
     asks,
     updatedAtMs: Date.now(),
-    source: acceptedVenues.length > 1 ? 'DIRECT_MULTI_VENUE' : 'BINANCE_DEEP_5000',
+    source:
+      options?.binanceUpgraded5000 && acceptedVenues.length === 1 && acceptedVenues[0] === 'Binance'
+        ? 'BINANCE_DEEP_5000'
+        : 'DIRECT_MULTI_VENUE',
   };
 }
 
@@ -386,26 +416,75 @@ async function fetchFromWorkerDeepBook(baseAsset: string): Promise<WideLiquidity
     raw?.ok &&
     Array.isArray(raw.bids) &&
     Array.isArray(raw.asks) &&
-    (raw.bids.length > 0 || raw.asks.length > 0) &&
     typeof raw.midpoint === 'number' &&
-    Number.isFinite(raw.midpoint)
+    Number.isFinite(raw.midpoint) &&
+    raw.midpoint > 0
   ) {
-    return {
-      symbol: raw.symbol || `${baseAsset}USDT`,
-      baseAsset: raw.baseAsset || baseAsset,
-      venues: Array.isArray(raw.venues) ? raw.venues : ['Binance'],
-      venueCount: typeof raw.venueCount === 'number' ? raw.venueCount : (raw.venues?.length ?? 1),
-      midpoint: raw.midpoint,
-      minPrice: typeof raw.minPrice === 'number' ? raw.minPrice : raw.midpoint,
-      maxPrice: typeof raw.maxPrice === 'number' ? raw.maxPrice : raw.midpoint,
-      bids: raw.bids,
-      asks: raw.asks,
-      updatedAtMs: typeof raw.updatedAtMs === 'number' ? raw.updatedAtMs : Date.now(),
-      source: 'WORKER_MULTI_VENUE',
+    const sanitizeSide = (rows: unknown[]): WideLiquidityBookLevel[] => {
+      const out: WideLiquidityBookLevel[] = [];
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i] as Partial<WideLiquidityBookLevel> | null;
+        if (!r || typeof r !== 'object') continue;
+        const p = Number(r.price);
+        const q = Number(r.quantity);
+        if (Number.isFinite(p) && p > 0 && Number.isFinite(q) && q > 0) {
+          out.push({ price: p, quantity: q });
+        }
+      }
+      return out;
     };
+    const bids = sanitizeSide(raw.bids);
+    const asks = sanitizeSide(raw.asks);
+    if (bids.length > 0 || asks.length > 0) {
+      const safeVenues = Array.isArray(raw.venues)
+        ? raw.venues.filter((v): v is string => typeof v === 'string' && v.length > 0)
+        : ['Binance'];
+      return {
+        symbol: raw.symbol || `${baseAsset}USDT`,
+        baseAsset: raw.baseAsset || baseAsset,
+        venues: safeVenues.length > 0 ? safeVenues : ['Binance'],
+        venueCount:
+          typeof raw.venueCount === 'number' && Number.isFinite(raw.venueCount) && raw.venueCount > 0
+            ? Math.trunc(raw.venueCount)
+            : Math.max(1, safeVenues.length),
+        midpoint: raw.midpoint,
+        minPrice:
+          typeof raw.minPrice === 'number' && Number.isFinite(raw.minPrice) && raw.minPrice > 0
+            ? raw.minPrice
+            : bids.length > 0
+              ? bids[bids.length - 1].price
+              : raw.midpoint,
+        maxPrice:
+          typeof raw.maxPrice === 'number' && Number.isFinite(raw.maxPrice) && raw.maxPrice > 0
+            ? raw.maxPrice
+            : asks.length > 0
+              ? asks[asks.length - 1].price
+              : raw.midpoint,
+        bids,
+        asks,
+        updatedAtMs:
+          typeof raw.updatedAtMs === 'number' && Number.isFinite(raw.updatedAtMs) && raw.updatedAtMs > 0
+            ? raw.updatedAtMs
+            : Date.now(),
+        source: 'WORKER_MULTI_VENUE',
+      };
+    }
   }
   workerDeepBookCooldownUntilMs = Date.now() + WORKER_FAIL_COOLDOWN_MS;
   return null;
+}
+
+function isValidWideSnapshot(raw: unknown): raw is WideLiquidityBookSnapshot {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Partial<WideLiquidityBookSnapshot>;
+  return (
+    Array.isArray(r.bids) &&
+    Array.isArray(r.asks) &&
+    (r.bids.length > 0 || r.asks.length > 0) &&
+    typeof r.midpoint === 'number' &&
+    Number.isFinite(r.midpoint) &&
+    r.midpoint > 0
+  );
 }
 
 export async function fetchMultiVenueWideBook(params: {
@@ -413,10 +492,11 @@ export async function fetchMultiVenueWideBook(params: {
   symbol?: string;
   dataProvider?: string;
   forceRefresh?: boolean;
+  allowInTest?: boolean;
 }): Promise<WideLiquidityBookSnapshot | null> {
   const isTestEnv =
     typeof process !== 'undefined' && (process.env.NODE_ENV === 'test' || process.env.VITEST === 'true');
-  if (isTestEnv) return null;
+  if (isTestEnv && !params.allowInTest) return null;
 
   const baseAsset = extractCryptoBaseForMultiVenue(params);
   if (!baseAsset) return null;
@@ -432,14 +512,40 @@ export async function fetchMultiVenueWideBook(params: {
 
   const task = (async (): Promise<WideLiquidityBookSnapshot | null> => {
     try {
+      // 0. Desktop Electron Native Main-Process 5-Venue Fetcher (ZERO CSP/CORS blocks, full 5/5 venues!)
+      const bridge =
+        typeof window !== 'undefined'
+          ? (window.insiderview as (typeof window.insiderview & { __isWebRuntime?: boolean }) | undefined)
+          : undefined;
+      if (bridge && !bridge.__isWebRuntime && typeof bridge.orderbook?.wideBook === 'function') {
+        try {
+          const desktopSnap = await bridge.orderbook.wideBook({
+            instrumentId: params.instrumentId,
+            symbol: params.symbol,
+            dataProvider: params.dataProvider,
+            forceRefresh: params.forceRefresh,
+          });
+          if (isValidWideSnapshot(desktopSnap)) {
+            putWideBookCache(baseAsset, desktopSnap);
+            return desktopSnap;
+          }
+          // Main Process already tried all 5 venues + pinned Worker fallback; never fall through
+          // to CSP-blocked direct renderer fetches on Desktop Electron.
+          return cached?.snapshot ?? null;
+        } catch {
+          // IPC error only: return cached snapshot cleanly without CSP spam
+          return cached?.snapshot ?? null;
+        }
+      }
+
       // 1. Prefer edge-cached Cloudflare Worker 5-venue aggregator (zero CORS, shared across users)
       const workerSnap = await fetchFromWorkerDeepBook(baseAsset);
       if (workerSnap) {
-        wideBookCache.set(baseAsset, { snapshot: workerSnap, fetchedAtMs: Date.now() });
+        putWideBookCache(baseAsset, workerSnap);
         return workerSnap;
       }
 
-      // 2. Direct 5-venue public fallback (rate-limit safe: Binance 1000 + Coinbase + Kraken + OKX + Bitfinex P2)
+      // 2. Direct 5-venue public fallback (Web Browser localhost dev / Worker fallback)
       const settled = await Promise.allSettled([
         fetchDirectBinance(baseAsset, 1000),
         fetchDirectCoinbase(baseAsset),
@@ -455,14 +561,20 @@ export async function fetchMultiVenueWideBook(params: {
       }
 
       // Upgrade to Binance 5000 ONLY when 0 other venues responded (altcoin deep coverage without 429 risk on majors)
+      let binanceUpgraded5000 = false;
       if (directBooks.length === 1 && directBooks[0].venue === 'Binance') {
         const deepBin = await fetchDirectBinance(baseAsset, 5000);
-        if (deepBin) directBooks[0] = deepBin;
+        if (deepBin) {
+          directBooks[0] = deepBin;
+          binanceUpgraded5000 = true;
+        }
       }
 
-      const merged = mergeDirectVenueBooks(baseAsset, params.symbol || `${baseAsset}USDT`, directBooks);
+      const merged = mergeDirectVenueBooks(baseAsset, params.symbol || `${baseAsset}USDT`, directBooks, {
+        binanceUpgraded5000,
+      });
       if (merged) {
-        wideBookCache.set(baseAsset, { snapshot: merged, fetchedAtMs: Date.now() });
+        putWideBookCache(baseAsset, merged);
         return merged;
       }
       return cached?.snapshot ?? null;

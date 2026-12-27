@@ -86,18 +86,22 @@ function normDate(raw: unknown): { date: string; timeMs: number } | null {
 }
 
 async function fetchJsonSafe(url: string, timeoutMs: number): Promise<unknown | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  if (typeof (timer as { unref?: () => void }).unref === 'function') {
+    (timer as { unref: () => void }).unref();
+  }
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const res = await fetch(url, {
       signal: ctrl.signal,
       headers: { Accept: 'application/json', 'User-Agent': 'InsiderviewDesktop/0.2' },
     });
-    clearTimeout(timer);
     if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

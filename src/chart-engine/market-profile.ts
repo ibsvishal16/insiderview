@@ -27,12 +27,26 @@ export const TPO_RAINBOW_COLORS: string[] = [
   '#FF6D00', '#D500F9', '#2979FF', '#00B0FF', '#1DE9B6', '#AEEA00',
 ];
 
-export function getTpoBracketColor(letterIndex: number, scheme: MarketProfileSettings['colorScheme']): string {
+export function getTpoBracketColor(
+  letterIndex: number,
+  scheme: MarketProfileSettings['colorScheme'],
+  isLightTheme = false,
+): string {
   if (scheme === 'monochrome') {
-    return '#D1D4DC';
+    return isLightTheme ? '#334155' : '#D1D4DC';
   }
   if (scheme === 'atas_dark') {
-    return letterIndex < 2 ? '#4FC3F7' : (letterIndex % 2 === 0 ? '#90A4AE' : '#78909C');
+    return letterIndex < 2
+      ? isLightTheme
+        ? '#0284C7'
+        : '#4FC3F7'
+      : letterIndex % 2 === 0
+        ? isLightTheme
+          ? '#475569'
+          : '#90A4AE'
+        : isLightTheme
+          ? '#64748B'
+          : '#78909C';
   }
   if (scheme === 'gradient') {
     const ratio = Math.min(1, letterIndex / 26);
@@ -144,15 +158,10 @@ export function computeMarketProfile(
   const bracketDurationMs = Math.max(5, settings.bracketPeriodMinutes || 30) * 60 * 1000;
   const tickMultiplier = Math.max(1, settings.tickSizeMultiplier || 1);
 
-  // 1. Determine optimal price step (tick size) — never collapse to 0 on 5-8 decimal pairs
+  // 1. Anchor TPO tick step stably on instrument pipSize (never volatile sliding close-to-close diffs!)
   const minPrecisionTick = Math.pow(10, -safePrecision);
-  let minDiff = Infinity;
-  for (let i = 1; i < Math.min(validCandles.length, 100); i++) {
-    const diff = Math.abs(validCandles[i].close - validCandles[i - 1].close);
-    if (diff >= minPrecisionTick * 0.5 && diff < minDiff) minDiff = diff;
-  }
-  const fallbackTick = Number.isFinite(pipSize) && pipSize > 0 ? Math.max(pipSize, minPrecisionTick) : minPrecisionTick;
-  const baseTick = Number.isFinite(minDiff) && minDiff > 0 ? Math.max(minDiff, minPrecisionTick) : fallbackTick;
+  const baseTick =
+    Number.isFinite(pipSize) && pipSize > 0 ? Math.max(pipSize, minPrecisionTick) : minPrecisionTick;
   const priceStep = Number((baseTick * tickMultiplier).toFixed(safePrecision)) || minPrecisionTick;
   if (!Number.isFinite(priceStep) || priceStep <= 0) return null;
 
@@ -249,8 +258,6 @@ export function computeMarketProfile(
     const sessRange = Math.max(priceStep, sessHigh - sessLow);
     const adaptiveStepMultiplier = Math.max(1, Math.ceil(sessRange / (TARGET_MAX_ROWS * priceStep)));
     const effectivePriceStep = Number((priceStep * adaptiveStepMultiplier).toFixed(safePrecision)) || priceStep;
-    // Scale loop epsilon proportionally to tick step so micro-priced assets (e.g. PEPE 1e-8) never overshoot rows
-    const stepEps = Math.max(effectivePriceStep * 1e-6, 1e-12);
 
     const rowMap = new Map<number, {
       letters: string[];
@@ -263,9 +270,13 @@ export function computeMarketProfile(
     const minLevel = Math.floor(sessLow / effectivePriceStep) * effectivePriceStep;
     const maxLevel = Math.ceil(sessHigh / effectivePriceStep) * effectivePriceStep;
 
-    for (let p = minLevel, guard = 0; p <= maxLevel + stepEps && guard < 512; p += effectivePriceStep, guard += 1) {
-      const roundedP = Number(p.toFixed(safePrecision));
-      rowMap.set(roundedP, {
+    const minIdx = Math.floor(minLevel / effectivePriceStep + 1e-9);
+    const maxIdx = Math.ceil(maxLevel / effectivePriceStep - 1e-9);
+    const idxToPrice = (idx: number): number =>
+      Number((idx * effectivePriceStep).toFixed(safePrecision));
+
+    for (let idx = minIdx, guard = 0; idx <= maxIdx && guard < 512; idx += 1, guard += 1) {
+      rowMap.set(idxToPrice(idx), {
         letters: [],
         brackets: [],
         volume: 0,
@@ -274,14 +285,13 @@ export function computeMarketProfile(
       });
     }
 
-    // Assign letters from brackets into rows
+    // Assign letters from brackets into rows using deterministic integer bucket indices (zero float drift)
     for (const b of brackets) {
-      const bLow = Math.floor(b.low / effectivePriceStep) * effectivePriceStep;
-      const bHigh = Math.ceil(b.high / effectivePriceStep) * effectivePriceStep;
+      const bMinIdx = Math.floor(b.low / effectivePriceStep + 1e-9);
+      const bMaxIdx = Math.ceil(b.high / effectivePriceStep - 1e-9);
 
-      for (let p = bLow, guard = 0; p <= bHigh + stepEps && guard < 512; p += effectivePriceStep, guard += 1) {
-        const roundedP = Number(p.toFixed(safePrecision));
-        const entry = rowMap.get(roundedP);
+      for (let idx = bMinIdx, guard = 0; idx <= bMaxIdx && guard < 512; idx += 1, guard += 1) {
+        const entry = rowMap.get(idxToPrice(idx));
         if (entry) {
           if (!entry.letters.includes(b.letter)) {
             entry.letters.push(b.letter);
@@ -294,9 +304,9 @@ export function computeMarketProfile(
     // Attribute volume to price levels from original candles
     let sessTotalVol = 0;
     for (const c of sessionCandles) {
-      const cLow = Math.floor(c.low / effectivePriceStep) * effectivePriceStep;
-      const cHigh = Math.ceil(c.high / effectivePriceStep) * effectivePriceStep;
-      const spans = Math.max(1, Math.round((cHigh - cLow) / effectivePriceStep) + 1);
+      const cMinIdx = Math.floor(c.low / effectivePriceStep + 1e-9);
+      const cMaxIdx = Math.ceil(c.high / effectivePriceStep - 1e-9);
+      const spans = Math.max(1, cMaxIdx - cMinIdx + 1);
       const effCandleVol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 1;
       const volPerStep = effCandleVol / spans;
       const cBuy = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
@@ -315,9 +325,8 @@ export function computeMarketProfile(
       const buyPerStep = volPerStep * buyFrac;
       const sellPerStep = volPerStep - buyPerStep;
 
-      for (let p = cLow, guard = 0; p <= cHigh + stepEps && guard < 512; p += effectivePriceStep, guard += 1) {
-        const roundedP = Number(p.toFixed(safePrecision));
-        const entry = rowMap.get(roundedP);
+      for (let idx = cMinIdx, guard = 0; idx <= cMaxIdx && guard < 512; idx += 1, guard += 1) {
+        const entry = rowMap.get(idxToPrice(idx));
         if (entry) {
           entry.volume += volPerStep;
           entry.buyVolume += buyPerStep;
@@ -458,10 +467,10 @@ export function computeMarketProfile(
 
       if (ibRange > 0) {
         ibExtensions = {
-          ext1_5High: Number((ibHigh + ibRange * 0.5).toFixed(pricePrecision)),
-          ext2_0High: Number((ibHigh + ibRange * 1.0).toFixed(pricePrecision)),
-          ext1_5Low: Number((ibLow - ibRange * 0.5).toFixed(pricePrecision)),
-          ext2_0Low: Number((ibLow - ibRange * 1.0).toFixed(pricePrecision)),
+          ext1_5High: Number((ibHigh + ibRange * 0.5).toFixed(safePrecision)),
+          ext2_0High: Number((ibHigh + ibRange * 1.0).toFixed(safePrecision)),
+          ext1_5Low: Number((ibLow - ibRange * 0.5).toFixed(safePrecision)),
+          ext2_0Low: Number((ibLow - ibRange * 1.0).toFixed(safePrecision)),
         };
       }
     }
