@@ -21,6 +21,12 @@ import {
   X,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import {
+  buildJournalImportDedupeIndex,
+  inferJournalCurrency,
+  isLiveOrderInJournalIndex,
+  isPaperTradeInJournalIndex,
+} from '../../store/tradingHelpers';
 import { captureActiveChartDataUrl } from '../../utils/chart-screenshot';
 import type { JournalTradeEntry } from '../../types/market';
 
@@ -101,8 +107,22 @@ function getJournalPalette(appTheme: string): JournalPalette {
   };
 }
 
+function safeFinite(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function safeIsoFromSec(sec: unknown): string {
+  const n = safeFinite(sec, 0);
+  if (n <= 0) return '';
+  const d = new Date(n * 1000);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
 function formatDateTime(sec: number): string {
-  return new Date(sec * 1000).toLocaleString('en-US', {
+  if (!Number.isFinite(sec) || sec <= 0) return '—';
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('en-US', {
     month: 'short',
     day: '2-digit',
     hour: '2-digit',
@@ -112,7 +132,7 @@ function formatDateTime(sec: number): string {
 }
 
 function toDatetimeLocalValue(sec: number): string {
-  const d = new Date(sec * 1000);
+  const d = new Date((Number.isFinite(sec) ? sec : Math.floor(Date.now() / 1000)) * 1000);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
@@ -125,21 +145,7 @@ function formatPriceCompact(p: number): string {
 }
 
 function resolveEntryCurrencyCode(entry?: { currency?: string; symbol?: string } | null): 'INR' | 'USD' {
-  const c = String(entry?.currency || '').trim().toUpperCase();
-  if (c === 'INR' || c === '₹') return 'INR';
-  if (c === 'USD' || c === 'USDT' || c === '$') return 'USD';
-  const sym = String(entry?.symbol || '').trim().toUpperCase();
-  if (
-    sym.endsWith('INR') ||
-    sym.startsWith('NSE:') ||
-    sym.startsWith('BSE:') ||
-    sym.startsWith('MCX:') ||
-    sym.includes('NIFTY') ||
-    sym.includes('SENSEX')
-  ) {
-    return 'INR';
-  }
-  return 'USD';
+  return inferJournalCurrency(entry?.symbol ?? '', entry?.currency);
 }
 
 function currencySymbolOf(code: string | undefined | null): '₹' | '$' {
@@ -147,19 +153,23 @@ function currencySymbolOf(code: string | undefined | null): '₹' | '$' {
 }
 
 function formatSignedMoney(val: number, sym: '₹' | '$', digits = 2): string {
-  const safe = Number.isFinite(val) ? val : 0;
-  const sign = safe > 0 ? '+' : safe < 0 ? '-' : '+';
+  const raw = Number.isFinite(val) ? val : 0;
+  const safe = Math.abs(raw) < 1e-9 ? 0 : raw;
+  const sign = safe < 0 ? '-' : '+';
   return `${sign}${sym}${Math.abs(safe).toFixed(digits)}`;
 }
 
 function formatPlainMoney(val: number, sym: '₹' | '$', digits = 0): string {
-  const safe = Number.isFinite(val) ? val : 0;
+  const raw = Number.isFinite(val) ? val : 0;
+  const safe = Math.abs(raw) < 1e-9 ? 0 : raw;
   return safe >= 0 ? `${sym}${safe.toFixed(digits)}` : `-${sym}${Math.abs(safe).toFixed(digits)}`;
 }
 
 function formatPnlShort(val: number, sym: '₹' | '$' = '$'): string {
-  const abs = Math.abs(val);
-  const sign = val >= 0 ? '+' : '-';
+  const raw = Number.isFinite(val) ? val : 0;
+  const safe = Math.abs(raw) < 1e-9 ? 0 : raw;
+  const abs = Math.abs(safe);
+  const sign = safe < 0 ? '-' : '+';
   if (abs >= 1000) return `${sign}${sym}${(abs / 1000).toFixed(1)}K`;
   return `${sign}${sym}${abs.toFixed(0)}`;
 }
@@ -187,16 +197,20 @@ const EquityCurveGraph: React.FC<{
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
 
   const series = useMemo(() => {
-    const chrono = [...entries].sort((a, b) => a.exitTime - b.exitTime);
+    const chrono = [...entries].sort((a, b) => safeFinite(a.exitTime) - safeFinite(b.exitTime));
     let cum = 0;
     let peak = 0;
     return chrono.map((t, idx) => {
-      cum += t.netPnl;
+      cum += safeFinite(t.netPnl);
       if (cum > peak) peak = cum;
       const dd = cum - peak;
       return { idx: idx + 1, trade: t, cum, dd };
     });
   }, [entries]);
+
+  useEffect(() => {
+    setHoverIdx(null);
+  }, [series.length]);
 
   if (series.length === 0) {
     return (
@@ -227,9 +241,13 @@ const EquityCurveGraph: React.FC<{
   const innerW = W - padL - padR;
   const innerH = H - padT - padB;
 
-  const vals = [0, ...series.map((s) => s.cum)];
-  let minY = Math.min(...vals);
-  let maxY = Math.max(...vals);
+  let minY = 0;
+  let maxY = 0;
+  for (let i = 0; i < series.length; i += 1) {
+    const v = series[i].cum;
+    if (v < minY) minY = v;
+    if (v > maxY) maxY = v;
+  }
   const span = Math.max(10, maxY - minY);
   minY -= span * 0.08;
   maxY += span * 0.08;
@@ -378,16 +396,21 @@ const PeriodBarGraph: React.FC<{
         sortKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
         label = d.toLocaleDateString('en-US', { month: 'short', day: '2-digit' });
       }
+      const pnl = safeFinite(t.netPnl);
       const prev = map.get(sortKey) ?? { label, sortKey, pnl: 0, count: 0, wins: 0 };
-      prev.pnl += t.netPnl;
+      prev.pnl += pnl;
       prev.count += 1;
-      if (t.netPnl > 0) prev.wins += 1;
+      if (pnl > 0) prev.wins += 1;
       map.set(sortKey, prev);
     }
     return Array.from(map.values())
       .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
       .slice(-18);
   }, [entries, granularity]);
+
+  useEffect(() => {
+    setHoverIdx(null);
+  }, [buckets.length, granularity]);
 
   if (buckets.length === 0) {
     return (
@@ -528,12 +551,16 @@ const MonthlyCalendarView: React.FC<{
   const dailyMap = useMemo(() => {
     const map = new Map<string, { pnl: number; count: number; wins: number }>();
     for (const t of entries) {
-      const d = new Date(t.exitTime * 1000);
+      const exitSec = safeFinite(t.exitTime);
+      if (exitSec <= 0) continue;
+      const d = new Date(exitSec * 1000);
+      if (Number.isNaN(d.getTime())) continue;
       const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+      const pnl = safeFinite(t.netPnl);
       const cur = map.get(k) ?? { pnl: 0, count: 0, wins: 0 };
-      cur.pnl += t.netPnl;
+      cur.pnl += pnl;
       cur.count += 1;
-      if (t.netPnl > 0) cur.wins += 1;
+      if (pnl > 0) cur.wins += 1;
       map.set(k, cur);
     }
     return map;
@@ -855,10 +882,6 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const deleteJournalEntry = useAppStore((s) => s.deleteJournalEntry);
   const clearJournalEntries = useAppStore((s) => s.clearJournalEntries);
   const importPaperTradesToJournal = useAppStore((s) => s.importPaperTradesToJournal);
-  const latestClose = useAppStore((s) => {
-    const c = s.candles;
-    return c.length > 0 ? c[c.length - 1].close : 0;
-  });
 
   const palette = useMemo(() => getJournalPalette(appTheme), [appTheme]);
 
@@ -873,6 +896,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const [outcomeFilter, setOutcomeFilter] = useState<'ALL' | 'WIN' | 'LOSS'>('ALL');
   const [sourceFilter, setSourceFilter] = useState<'ALL' | 'paper' | 'live' | 'manual'>('ALL');
   const [dayFilter, setDayFilter] = useState<string>('');
+  const [visibleRowLimit, setVisibleRowLimit] = useState<number>(150);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
@@ -884,8 +908,8 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const [formSide, setFormSide] = useState<'LONG' | 'SHORT'>('LONG');
   const [formCurrency, setFormCurrency] = useState<'AUTO' | 'USD' | 'INR'>('AUTO');
   const [formQty, setFormQty] = useState('0.1');
-  const [formEntryPx, setFormEntryPx] = useState(() => (latestClose > 0 ? String(latestClose) : ''));
-  const [formExitPx, setFormExitPx] = useState(() => (latestClose > 0 ? String(latestClose) : ''));
+  const [formEntryPx, setFormEntryPx] = useState('');
+  const [formExitPx, setFormExitPx] = useState('');
   const [formStopLossPx, setFormStopLossPx] = useState('');
   const [formFees, setFormFees] = useState('0');
   const [formSnapshotUrl, setFormSnapshotUrl] = useState<string | null>(null);
@@ -901,28 +925,16 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const [formNotes, setFormNotes] = useState('');
 
   const unimportedCount = useMemo(() => {
-    const existingPaper = new Set(
-      journalEntries
-        .filter((j) => j.source === 'paper')
-        .map((j) => `${j.paperTradeId ?? ''}:${j.entryTime}:${j.exitTime}:${j.symbol}`),
-    );
-    const existingLive = new Set(
-      journalEntries
-        .filter((j) => j.source === 'live')
-        .map((j) => `${j.liveOrderId ?? ''}:${j.exitTime}:${j.symbol}`),
-    );
+    const dedupeIndex = buildJournalImportDedupeIndex(journalEntries);
     let count = 0;
     for (const pt of paperTradeHistory) {
-      const entrySec = Math.floor((pt.entryTimeMs || Date.now()) / 1000);
-      const exitSec = Math.floor((pt.exitTimeMs || Date.now()) / 1000);
-      if (!existingPaper.has(`${pt.id}:${entrySec}:${exitSec}:${pt.symbol.toUpperCase()}`)) {
+      if (!isPaperTradeInJournalIndex(pt, dedupeIndex)) {
         count += 1;
       }
     }
     for (const lo of liveOrders) {
       if (lo.status !== 'CLOSED' || typeof lo.exitPrice !== 'number') continue;
-      const exitSec = Math.floor((lo.closedAtMs || lo.createdAtMs) / 1000);
-      if (!existingLive.has(`${lo.id}:${exitSec}:${lo.symbol.toUpperCase()}`)) {
+      if (!isLiveOrderInJournalIndex(lo, dedupeIndex)) {
         count += 1;
       }
     }
@@ -949,35 +961,64 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     } else if (period === 'year') {
       cutoffSec = Math.floor(new Date(now.getFullYear(), 0, 1).getTime() / 1000);
     }
-    return byCurrency.filter((e) => e.exitTime >= cutoffSec);
+    return byCurrency.filter((e) => safeFinite(e.exitTime) >= cutoffSec);
   }, [journalEntries, period, currencyFilter]);
+
+  const currencyBreakdown = useMemo(() => {
+    let usdCount = 0;
+    let inrCount = 0;
+    let usdPnl = 0;
+    let inrPnl = 0;
+    for (const e of periodEntries) {
+      const code = resolveEntryCurrencyCode(e);
+      const pnl = safeFinite(e.netPnl);
+      if (code === 'INR') {
+        inrCount += 1;
+        inrPnl += pnl;
+      } else {
+        usdCount += 1;
+        usdPnl += pnl;
+      }
+    }
+    return {
+      usdCount,
+      inrCount,
+      usdPnl,
+      inrPnl,
+      isMixed: currencyFilter === 'ALL' && usdCount > 0 && inrCount > 0,
+    };
+  }, [currencyFilter, periodEntries]);
 
   const summaryCurrencySym: '₹' | '$' = useMemo(() => {
     if (currencyFilter === 'INR') return '₹';
     if (currencyFilter === 'USD') return '$';
     if (periodEntries.length === 0) return '$';
-    const allInr = periodEntries.every((e) => resolveEntryCurrencyCode(e) === 'INR');
-    return allInr ? '₹' : '$';
-  }, [currencyFilter, periodEntries]);
+    return currencyBreakdown.inrCount > 0 && currencyBreakdown.usdCount === 0 ? '₹' : '$';
+  }, [currencyFilter, periodEntries.length, currencyBreakdown.inrCount, currencyBreakdown.usdCount]);
+
+  useEffect(() => {
+    setVisibleRowLimit(150);
+  }, [period, currencyFilter, searchQuery, sideFilter, outcomeFilter, sourceFilter, dayFilter]);
 
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return periodEntries.filter((e) => {
+      const pnl = safeFinite(e.netPnl);
       if (sideFilter !== 'ALL' && e.side !== sideFilter) return false;
       if (sourceFilter !== 'ALL' && e.source !== sourceFilter) return false;
-      if (outcomeFilter === 'WIN' && e.netPnl <= 0) return false;
-      if (outcomeFilter === 'LOSS' && e.netPnl > 0) return false;
+      if (outcomeFilter === 'WIN' && pnl <= 0) return false;
+      if (outcomeFilter === 'LOSS' && pnl >= 0) return false;
       if (dayFilter) {
-        const d = new Date(e.exitTime * 1000);
+        const d = new Date(safeFinite(e.exitTime) * 1000);
         const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
         if (key !== dayFilter) return false;
       }
       if (
         q &&
-        !e.symbol.toLowerCase().includes(q) &&
-        !e.setup.toLowerCase().includes(q) &&
-        !e.emotion.toLowerCase().includes(q) &&
-        !e.notes.toLowerCase().includes(q)
+        !String(e.symbol || '').toLowerCase().includes(q) &&
+        !String(e.setup || '').toLowerCase().includes(q) &&
+        !String(e.emotion || '').toLowerCase().includes(q) &&
+        !String(e.notes || '').toLowerCase().includes(q)
       ) {
         return false;
       }
@@ -986,13 +1027,15 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   }, [periodEntries, searchQuery, sideFilter, sourceFilter, outcomeFilter, dayFilter]);
 
   const stats = useMemo(() => {
-    const chrono = [...periodEntries].sort((a, b) => a.exitTime - b.exitTime);
+    const chrono = [...periodEntries].sort((a, b) => safeFinite(a.exitTime) - safeFinite(b.exitTime));
     let totalPnl = 0;
     let grossWin = 0;
     let grossLoss = 0;
     let wins = 0;
-    let bestTrade = 0;
-    let worstTrade = 0;
+    let losses = 0;
+    let breakevens = 0;
+    let bestTrade: number | null = null;
+    let worstTrade: number | null = null;
     let cum = 0;
     let peak = 0;
     let maxDd = 0;
@@ -1003,33 +1046,37 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
     let rCount = 0;
 
     for (const e of chrono) {
-      totalPnl += e.netPnl;
-      ratingSum += e.rating;
+      const pnl = safeFinite(e.netPnl);
+      const rating = Math.min(5, Math.max(1, safeFinite(e.rating, 3)));
+      totalPnl += pnl;
+      ratingSum += rating;
       if (typeof e.rMultiple === 'number' && Number.isFinite(e.rMultiple)) {
         totalR += e.rMultiple;
         rCount += 1;
       }
-      if (e.netPnl > bestTrade) bestTrade = e.netPnl;
-      if (e.netPnl < worstTrade) worstTrade = e.netPnl;
-      if (e.netPnl > 0) {
+      if (bestTrade === null || pnl > bestTrade) bestTrade = pnl;
+      if (worstTrade === null || pnl < worstTrade) worstTrade = pnl;
+      if (pnl > 0) {
         wins++;
-        grossWin += e.netPnl;
+        grossWin += pnl;
         curWinStreak++;
         if (curWinStreak > maxWinStreak) maxWinStreak = curWinStreak;
-      } else {
-        grossLoss += Math.abs(e.netPnl);
+      } else if (pnl < 0) {
+        losses++;
+        grossLoss += Math.abs(pnl);
         curWinStreak = 0;
+      } else {
+        breakevens++;
       }
-      cum += e.netPnl;
+      cum += pnl;
       if (cum > peak) peak = cum;
       const dd = peak - cum;
       if (dd > maxDd) maxDd = dd;
     }
 
     const total = chrono.length;
-    const losses = total - wins;
     const winRate = total > 0 ? (wins / total) * 100 : 0;
-    const pf = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? 99.9 : 0;
+    const pf: number | null = grossLoss > 0 ? grossWin / grossLoss : grossWin > 0 ? Infinity : 0;
     const expectancy = total > 0 ? totalPnl / total : 0;
     const avgWin = wins > 0 ? grossWin / wins : 0;
     const avgLoss = losses > 0 ? grossLoss / losses : 0;
@@ -1042,6 +1089,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
       grossLoss,
       wins,
       losses,
+      breakevens,
       total,
       winRate,
       pf,
@@ -1063,11 +1111,12 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const setupStats = useMemo(() => {
     const map = new Map<string, { setup: string; pnl: number; count: number; wins: number }>();
     for (const e of periodEntries) {
+      const pnl = safeFinite(e.netPnl);
       const k = e.setup || 'Other';
       const cur = map.get(k) ?? { setup: k, pnl: 0, count: 0, wins: 0 };
-      cur.pnl += e.netPnl;
+      cur.pnl += pnl;
       cur.count += 1;
-      if (e.netPnl > 0) cur.wins += 1;
+      if (pnl > 0) cur.wins += 1;
       map.set(k, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.pnl - a.pnl);
@@ -1076,11 +1125,12 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const emotionStats = useMemo(() => {
     const map = new Map<string, { emotion: string; pnl: number; count: number; wins: number }>();
     for (const e of periodEntries) {
+      const pnl = safeFinite(e.netPnl);
       const k = e.emotion || 'Neutral';
       const cur = map.get(k) ?? { emotion: k, pnl: 0, count: 0, wins: 0 };
-      cur.pnl += e.netPnl;
+      cur.pnl += pnl;
       cur.count += 1;
-      if (e.netPnl > 0) cur.wins += 1;
+      if (pnl > 0) cur.wins += 1;
       map.set(k, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.pnl - a.pnl);
@@ -1089,8 +1139,12 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   const weekdayStats = useMemo(() => {
     const arr = WEEKDAYS.map((name) => ({ name, pnl: 0, count: 0 }));
     for (const e of periodEntries) {
-      const idx = (new Date(e.exitTime * 1000).getDay() + 6) % 7;
-      arr[idx].pnl += e.netPnl;
+      const exitSec = safeFinite(e.exitTime);
+      if (exitSec <= 0) continue;
+      const d = new Date(exitSec * 1000);
+      if (Number.isNaN(d.getTime())) continue;
+      const idx = (d.getDay() + 6) % 7;
+      arr[idx].pnl += safeFinite(e.netPnl);
       arr[idx].count += 1;
     }
     return arr;
@@ -1102,22 +1156,26 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
   }, [filteredEntries, selectedId]);
 
   const previewNumbers = useMemo(() => {
-    const qty = Number(formQty) || 0;
-    const en = Number(formEntryPx) || 0;
-    const ex = Number(formExitPx) || 0;
-    const sl = Number(formStopLossPx) || 0;
-    const fee = Math.max(0, Number(formFees) || 0);
-    const gross = formSide === 'LONG' ? (ex - en) * qty : (en - ex) * qty;
+    const qty = Number(formQty);
+    const en = Number(formEntryPx);
+    const ex = Number(formExitPx);
+    const sl = Number(formStopLossPx);
+    const rawFee = Number(formFees);
+    const fee = Number.isFinite(rawFee) && rawFee >= 0 ? rawFee : 0;
+    const valid =
+      Number.isFinite(qty) && qty > 0 && Number.isFinite(en) && en > 0 && Number.isFinite(ex) && ex > 0;
+    const gross = valid ? (formSide === 'LONG' ? (ex - en) * qty : (en - ex) * qty) : 0;
     const net = gross - fee;
-    const notional = en * qty;
+    const notional = valid ? en * qty : 0;
     const pct = notional > 0 ? (net / notional) * 100 : 0;
-    const plannedRisk = sl > 0 && en > 0 && Math.abs(en - sl) > 1e-9 ? Math.abs(en - sl) * qty : null;
+    const plannedRisk =
+      valid && Number.isFinite(sl) && sl > 0 && Math.abs(en - sl) > 1e-9 ? Math.abs(en - sl) * qty : null;
     const rMultiple = plannedRisk && plannedRisk > 0 ? Number((net / plannedRisk).toFixed(2)) : null;
     const resolvedCurrency: 'INR' | 'USD' =
       formCurrency === 'AUTO'
         ? resolveEntryCurrencyCode({ symbol: formSymbol || selectedSymbol || 'BTCUSDT' })
         : formCurrency;
-    return { net, pct, plannedRisk, rMultiple, resolvedCurrency, valid: qty > 0 && en > 0 && ex > 0 };
+    return { net, pct, plannedRisk, rMultiple, resolvedCurrency, valid };
   }, [formSide, formQty, formEntryPx, formExitPx, formStopLossPx, formFees, formCurrency, formSymbol, selectedSymbol]);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -1155,8 +1213,10 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
 
   const handleOpenManualForm = () => {
     setFormSymbol(selectedSymbol || 'BTCUSDT');
-    if (latestClose > 0) {
-      const pxStr = latestClose >= 100 ? latestClose.toFixed(2) : latestClose.toFixed(4);
+    const stCandles = useAppStore.getState().candles;
+    const curClose = stCandles.length > 0 ? stCandles[stCandles.length - 1].close : 0;
+    if (Number.isFinite(curClose) && curClose > 0) {
+      const pxStr = curClose >= 100 ? curClose.toFixed(2) : curClose.toFixed(4);
       setFormEntryPx(pxStr);
       setFormExitPx(pxStr);
     }
@@ -1280,31 +1340,33 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
         e.symbol,
         resolveEntryCurrencyCode(e),
         e.side,
-        e.qty,
-        e.entryPrice,
-        e.exitPrice,
-        new Date(e.entryTime * 1000).toISOString(),
-        new Date(e.exitTime * 1000).toISOString(),
-        e.fees,
-        e.netPnl.toFixed(2),
-        e.pnlPct.toFixed(2),
-        typeof e.plannedRisk === 'number' ? e.plannedRisk.toFixed(2) : '',
-        typeof e.rMultiple === 'number' ? e.rMultiple.toFixed(2) : '',
+        safeFinite(e.qty),
+        safeFinite(e.entryPrice),
+        safeFinite(e.exitPrice),
+        safeIsoFromSec(e.entryTime),
+        safeIsoFromSec(e.exitTime),
+        safeFinite(e.fees),
+        safeFinite(e.netPnl).toFixed(2),
+        safeFinite(e.pnlPct).toFixed(2),
+        typeof e.plannedRisk === 'number' && Number.isFinite(e.plannedRisk) ? e.plannedRisk.toFixed(2) : '',
+        typeof e.rMultiple === 'number' && Number.isFinite(e.rMultiple) ? e.rMultiple.toFixed(2) : '',
         e.setup,
         e.emotion,
-        e.rating,
+        safeFinite(e.rating, 3),
         e.notes,
       ]
         .map(escapeCsvCell)
         .join(','),
     );
-    const blob = new Blob([[headers.join(','), ...rows].join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const blob = new Blob([`\uFEFF${[headers.join(','), ...rows].join('\n')}`], {
+      type: 'text/csv;charset=utf-8;',
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = `insiderview-trading-journal-${new Date().toISOString().slice(0, 10)}.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const maxWeekdayAbs = Math.max(10, ...weekdayStats.map((w) => Math.abs(w.pnl)));
@@ -1814,6 +1876,63 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
 
       {/* Main Content */}
       <div style={{ flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+        {currencyBreakdown.isMixed && (
+          <div
+            data-testid="journal-mixed-currency-banner"
+            style={{
+              padding: '6px 14px',
+              backgroundColor: 'rgba(245, 158, 11, 0.12)',
+              borderBottom: '1px solid rgba(245, 158, 11, 0.35)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+              fontSize: 11,
+              color: palette.text,
+              flexShrink: 0,
+            }}
+          >
+            <span>
+              Mixed USD ({currencyBreakdown.usdCount}T: {formatSignedMoney(currencyBreakdown.usdPnl, '$', 2)}) &amp; INR (
+              {currencyBreakdown.inrCount}T: {formatSignedMoney(currencyBreakdown.inrPnl, '₹', 2)}). Select one currency for exact curve &amp; KPI math:
+            </span>
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <button
+                type="button"
+                onClick={() => setCurrencyFilter('USD')}
+                style={{
+                  padding: '2px 8px',
+                  borderRadius: 4,
+                  border: '1px solid rgba(56, 189, 248, 0.5)',
+                  backgroundColor: 'rgba(2, 132, 199, 0.18)',
+                  color: '#38BDF8',
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Isolate $ USD
+              </button>
+              <button
+                type="button"
+                onClick={() => setCurrencyFilter('INR')}
+                style={{
+                  padding: '2px 8px',
+                  borderRadius: 4,
+                  border: '1px solid rgba(52, 211, 153, 0.5)',
+                  backgroundColor: 'rgba(16, 185, 129, 0.18)',
+                  color: '#34D399',
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+              >
+                Isolate ₹ INR
+              </button>
+            </div>
+          </div>
+        )}
         {subTab === 'overview' && (
           <div style={{ flex: 1, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 14 }}>
             {/* 6 Institutional KPI Cards */}
@@ -1825,14 +1944,20 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div
                   data-testid="journal-kpi-net-pnl"
                   style={{
-                    fontSize: 20,
+                    fontSize: currencyBreakdown.isMixed ? 14 : 20,
                     fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
                     fontWeight: 700,
                     marginTop: 4,
-                    color: stats.totalPnl >= 0 ? palette.green : palette.red,
+                    color: currencyBreakdown.isMixed
+                      ? palette.text
+                      : stats.totalPnl >= 0
+                        ? palette.green
+                        : palette.red,
                   }}
                 >
-                  {formatSignedMoney(stats.totalPnl, summaryCurrencySym, 2)}
+                  {currencyBreakdown.isMixed
+                    ? `${formatSignedMoney(currencyBreakdown.usdPnl, '$', 2)} · ${formatSignedMoney(currencyBreakdown.inrPnl, '₹', 2)}`
+                    : formatSignedMoney(stats.totalPnl, summaryCurrencySym, 2)}
                 </div>
                 <div style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}>
                   W: +{summaryCurrencySym}{stats.grossWin.toFixed(0)} · L: -{summaryCurrencySym}{stats.grossLoss.toFixed(0)}
@@ -1850,7 +1975,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                   <div style={{ height: '100%', backgroundColor: palette.green, width: `${stats.winRate}%` }} />
                 </div>
                 <div style={{ fontSize: 10.5, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', color: palette.textSub, marginTop: 4 }}>
-                  {stats.wins} Wins · {stats.losses} Losses
+                  {stats.wins} Wins · {stats.losses} Losses{stats.breakevens > 0 ? ` · ${stats.breakevens} BE` : ''}
                 </div>
               </div>
 
@@ -1858,8 +1983,11 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Profit Factor &amp; R
                 </div>
-                <div style={{ fontSize: 20, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 4, color: '#38BDF8' }}>
-                  {stats.pf.toFixed(2)}
+                <div
+                  data-testid="journal-kpi-profit-factor"
+                  style={{ fontSize: 20, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 4, color: '#38BDF8' }}
+                >
+                  {stats.pf === Infinity ? '∞' : (stats.pf ?? 0).toFixed(2)}
                 </div>
                 <div
                   data-testid="journal-kpi-avg-r"
@@ -1887,11 +2015,29 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                 <div style={{ fontSize: 10.5, color: palette.textMuted, fontWeight: 600, textTransform: 'uppercase' }}>
                   Best / Worst Trade
                 </div>
-                <div style={{ fontSize: 14, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 5, color: palette.green }}>
-                  +{summaryCurrencySym}{stats.bestTrade.toFixed(2)}
+                <div
+                  data-testid="journal-kpi-best-trade"
+                  style={{
+                    fontSize: 14,
+                    fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
+                    fontWeight: 700,
+                    marginTop: 5,
+                    color: stats.bestTrade === null ? palette.textMuted : stats.bestTrade >= 0 ? palette.green : palette.red,
+                  }}
+                >
+                  {stats.bestTrade === null ? '—' : formatSignedMoney(stats.bestTrade, summaryCurrencySym, 2)}
                 </div>
-                <div style={{ fontSize: 14, fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums', fontWeight: 700, marginTop: 2, color: palette.red }}>
-                  -{summaryCurrencySym}{Math.abs(stats.worstTrade).toFixed(2)}
+                <div
+                  data-testid="journal-kpi-worst-trade"
+                  style={{
+                    fontSize: 14,
+                    fontFamily: 'var(--font-ui)', fontVariantNumeric: 'tabular-nums',
+                    fontWeight: 700,
+                    marginTop: 2,
+                    color: stats.worstTrade === null ? palette.textMuted : stats.worstTrade >= 0 ? palette.green : palette.red,
+                  }}
+                >
+                  {stats.worstTrade === null ? '—' : formatSignedMoney(stats.worstTrade, summaryCurrencySym, 2)}
                 </div>
               </div>
 
@@ -2268,9 +2414,11 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                       </tr>
                     </thead>
                     <tbody>
-                      {filteredEntries.map((entry) => {
+                      {filteredEntries.slice(0, visibleRowLimit).map((entry) => {
                         const active = selectedEntry?.id === entry.id;
-                        const win = entry.netPnl >= 0;
+                        const netPnl = safeFinite(entry.netPnl);
+                        const pnlPct = safeFinite(entry.pnlPct);
+                        const win = netPnl >= 0;
                         return (
                           <tr
                             key={entry.id}
@@ -2337,9 +2485,9 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                                 color: win ? palette.green : palette.red,
                               }}
                             >
-                              {formatSignedMoney(entry.netPnl, currencySymbolOf(resolveEntryCurrencyCode(entry)), 2)}{' '}
+                              {formatSignedMoney(netPnl, currencySymbolOf(resolveEntryCurrencyCode(entry)), 2)}{' '}
                               <span style={{ fontSize: 10, opacity: 0.8 }}>
-                                ({win ? '+' : ''}{entry.pnlPct.toFixed(1)}%)
+                                ({pnlPct >= 0 ? '+' : ''}{pnlPct.toFixed(1)}%)
                               </span>
                               {typeof entry.rMultiple === 'number' && Number.isFinite(entry.rMultiple) && (
                                 <span
@@ -2361,7 +2509,7 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                             <td style={{ padding: '8px 8px', fontFamily: 'inherit', color: palette.textSub }}>
                               {entry.emotion}
                             </td>
-                            <td style={{ padding: '8px 8px', color: palette.amber }}>{'★'.repeat(entry.rating)}</td>
+                            <td style={{ padding: '8px 8px', color: palette.amber }}>{'★'.repeat(Math.min(5, Math.max(1, Math.round(safeFinite(entry.rating, 3)))))}</td>
                             <td style={{ padding: '8px 8px', textAlign: 'center' }}>
                               <button
                                 type="button"
@@ -2384,6 +2532,28 @@ export const TradingJournalPanel: React.FC<{ embedded?: boolean }> = ({ embedded
                           </tr>
                         );
                       })}
+                      {filteredEntries.length > visibleRowLimit && (
+                        <tr>
+                          <td colSpan={11} style={{ padding: '10px 12px', textAlign: 'center' }}>
+                            <button
+                              type="button"
+                              onClick={() => setVisibleRowLimit((n) => n + 150)}
+                              style={{
+                                padding: '5px 12px',
+                                borderRadius: 6,
+                                border: `1px solid ${palette.border}`,
+                                backgroundColor: palette.panel,
+                                color: '#38BDF8',
+                                fontSize: 11,
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              Load more ({filteredEntries.length - visibleRowLimit} remaining)
+                            </button>
+                          </td>
+                        </tr>
+                      )}
                     </tbody>
                   </table>
                 )}

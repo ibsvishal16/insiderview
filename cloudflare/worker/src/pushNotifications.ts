@@ -289,18 +289,24 @@ export async function sendPushToUserDevices(
 
   const dispatchDevice = async (dev: { device_id: string; push_token: string; platform: string }) => {
     const dataMap: Record<string, string> = {
-      kind: payload.kind || 'price_alert',
+      kind: typeof payload.kind === 'string' && payload.kind ? payload.kind.slice(0, 48) : 'price_alert',
     };
-    if (payload.symbol) dataMap.symbol = payload.symbol.slice(0, 48);
-    if (payload.instrumentId) dataMap.instrumentId = payload.instrumentId.slice(0, 96);
-    if (payload.alertId) dataMap.alertId = payload.alertId.slice(0, 64);
+    if (typeof payload.symbol === 'string' && payload.symbol) {
+      dataMap.symbol = payload.symbol.slice(0, 48);
+    }
+    if (typeof payload.instrumentId === 'string' && payload.instrumentId) {
+      dataMap.instrumentId = payload.instrumentId.slice(0, 96);
+    }
+    if (typeof payload.alertId === 'string' && payload.alertId) {
+      dataMap.alertId = payload.alertId.slice(0, 64);
+    }
 
     const bodyJson = JSON.stringify({
       message: {
         token: dev.push_token,
         notification: {
-          title: payload.title.slice(0, 120),
-          body: payload.body.slice(0, 320),
+          title: String(payload.title || '').slice(0, 120),
+          body: String(payload.body || '').slice(0, 320),
         },
         data: dataMap,
         android: {
@@ -328,6 +334,7 @@ export async function sendPushToUserDevices(
     try {
       let resp = await postOnce(accessToken);
       if (resp.status === 401) {
+        await resp.body?.cancel?.().catch(() => {});
         cachedOAuthToken = null;
         try {
           accessToken = await getFcmOAuthAccessToken(sa, fetchFn, true);
@@ -337,6 +344,7 @@ export async function sendPushToUserDevices(
         }
       }
       if (resp.ok) {
+        await resp.body?.cancel?.().catch(() => {});
         sent += 1;
       } else {
         failed += 1;
@@ -363,7 +371,10 @@ export async function sendPushToUserDevices(
     }
   };
 
-  await Promise.allSettled(devices.map((dev) => dispatchDevice(dev)));
+  // Chunk device dispatches to concurrency <= 4 to respect Cloudflare Workers' 6-connection pool
+  for (let i = 0; i < devices.length; i += 4) {
+    await Promise.allSettled(devices.slice(i, i + 4).map((dev) => dispatchDevice(dev)));
+  }
 
   return { ok: sent > 0, sent, failed, pruned };
 }
@@ -445,19 +456,18 @@ export function checkBackgroundAlertHit(
     case 'greater_than':
       return price >= targetPrice;
     case 'crossing_up':
-      return lastEvalPrice !== null ? lastEvalPrice < targetPrice && price >= targetPrice : price >= targetPrice;
+      // Require an observed baseline prior price so newly synced alerts never false-fire on first tick
+      return lastEvalPrice !== null && lastEvalPrice < targetPrice && price >= targetPrice;
     case 'less_than':
       return price <= targetPrice;
     case 'crossing_down':
-      return lastEvalPrice !== null ? lastEvalPrice > targetPrice && price <= targetPrice : price <= targetPrice;
+      return lastEvalPrice !== null && lastEvalPrice > targetPrice && price <= targetPrice;
     case 'crossing':
-      if (lastEvalPrice !== null) {
-        return (
-          (lastEvalPrice < targetPrice && price >= targetPrice) ||
-          (lastEvalPrice > targetPrice && price <= targetPrice)
-        );
-      }
-      return Math.abs(price - targetPrice) / targetPrice <= 0.0015;
+      if (lastEvalPrice === null) return false;
+      return (
+        (lastEvalPrice < targetPrice && price >= targetPrice) ||
+        (lastEvalPrice > targetPrice && price <= targetPrice)
+      );
     default:
       return false;
   }
@@ -479,10 +489,11 @@ export async function evaluateBackgroundAlertsAndPush(
   let userRows: Array<{ user_id: string }> = [];
   try {
     const res = await env.DB.prepare(
-      `SELECT DISTINCT user_id
+      `SELECT user_id
          FROM push_device_tokens
-        ORDER BY updated_at_ms DESC
-        LIMIT 100`,
+        GROUP BY user_id
+        ORDER BY MAX(updated_at_ms) DESC
+        LIMIT 90`,
     ).all<{ user_id: string }>();
     userRows = res.results || [];
   } catch {
@@ -500,11 +511,14 @@ export async function evaluateBackgroundAlertsAndPush(
   const placeholders = userIds.map(() => '?').join(', ');
   let alertRows: Array<{ user_id: string; entity_key: string; payload_json: string }> = [];
   try {
+    // Filter ACTIVE price alerts in SQL so triggered/disabled/indicator alerts never starve the LIMIT 400 cap
     const res = await env.DB.prepare(
       `SELECT user_id, entity_key, payload_json
          FROM sync_entities
         WHERE entity_type = 'alert'
           AND deleted = 0
+          AND UPPER(COALESCE(json_extract(payload_json, '$.status'), 'ACTIVE')) = 'ACTIVE'
+          AND LOWER(COALESCE(json_extract(payload_json, '$.sourceKind'), 'price')) IN ('price', '')
           AND user_id IN (${placeholders})
         ORDER BY updated_at_ms DESC
         LIMIT 400`,
@@ -528,6 +542,9 @@ export async function evaluateBackgroundAlertsAndPush(
       const targetPrice = Number(p.targetPrice);
       if (!Number.isFinite(targetPrice) || targetPrice <= 0) continue;
       const instrumentId = String(p.instrumentId || '');
+      const instUpper = instrumentId.trim().toUpperCase();
+      // Skip option contract alerts — underlying spot quotes cannot evaluate option strike premiums
+      if (instUpper.startsWith('OPTION:') || instUpper.includes(':OPTIONS:')) continue;
       const fallbackSym = String(p.symbol || '');
       const { provider, symbol } = parseProviderAndSymbolForAlert(instrumentId, fallbackSym);
       if (!symbol) continue;
@@ -590,36 +607,38 @@ export async function evaluateBackgroundAlertsAndPush(
 
   let triggered = 0;
   let pushesSent = 0;
+  const pendingDbUpdates: ReturnType<WorkerEnv['DB']['prepare']>[] = [];
 
   for (const al of activeAlerts) {
     const livePx = priceByKey.get(`${al.provider}|${al.symbol}`);
     if (livePx === undefined) continue;
+    const prevSide = al.lastEvalPrice === null ? 0 : Math.sign(al.lastEvalPrice - al.targetPrice);
+    const currSide = Math.sign(livePx - al.targetPrice);
+
+    // During `every_time` cooldown, still update baseline if price flips sides so subsequent crossings aren't missed
     if (al.triggerMode === 'every_time' && nowMs - al.lastTriggeredAtMs < REPEAT_ALERT_COOLDOWN_MS) {
+      if (currSide !== 0 && currSide !== prevSide) {
+        pendingDbUpdates.push(
+          env.DB.prepare(
+            `UPDATE sync_entities
+                SET payload_json = ?
+              WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ? AND deleted = 0`,
+          ).bind(JSON.stringify({ ...al.payload, lastBgEvalPrice: livePx }), al.userId, al.entityKey),
+        );
+      }
       continue;
     }
 
     const hit = checkBackgroundAlertHit(al.condition, livePx, al.targetPrice, al.lastEvalPrice);
     if (!hit) {
-      // Persist `lastBgEvalPrice` on first observation OR when price flips to the other side of targetPrice
-      // so `crossing` & repeat `every_time` alerts accurately fire on the next crossing without burning D1 writes.
-      const prevSide = al.lastEvalPrice === null ? 0 : Math.sign(al.lastEvalPrice - al.targetPrice);
-      const currSide = Math.sign(livePx - al.targetPrice);
       if (al.lastEvalPrice === null || (currSide !== 0 && currSide !== prevSide)) {
-        const baselinePayload: Record<string, unknown> = {
-          ...al.payload,
-          lastBgEvalPrice: livePx,
-        };
-        try {
-          await env.DB.prepare(
+        pendingDbUpdates.push(
+          env.DB.prepare(
             `UPDATE sync_entities
                 SET payload_json = ?
               WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ? AND deleted = 0`,
-          )
-            .bind(JSON.stringify(baselinePayload), al.userId, al.entityKey)
-            .run();
-        } catch {
-          // Non-fatal baseline update error
-        }
+          ).bind(JSON.stringify({ ...al.payload, lastBgEvalPrice: livePx }), al.userId, al.entityKey),
+        );
       }
       continue;
     }
@@ -643,24 +662,33 @@ export async function evaluateBackgroundAlertsAndPush(
     );
     pushesSent += pushRes.sent;
 
-    const updatedPayload: Record<string, unknown> = {
-      ...al.payload,
-      status: al.triggerMode === 'once' && pushRes.sent > 0 ? 'TRIGGERED' : 'ACTIVE',
-      triggeredAtMs: pushRes.sent > 0 ? nowMs : al.payload.triggeredAtMs,
-      lastTriggeredAtMs: pushRes.sent > 0 ? nowMs : al.lastTriggeredAtMs,
-      lastBgEvalPrice: livePx,
-      updatedAtMs: nowMs,
-    };
+    // Only advance status/lastBgEvalPrice when delivery succeeded so transient FCM failures can retry next cron tick!
+    if (pushRes.sent > 0) {
+      const updatedPayload: Record<string, unknown> = {
+        ...al.payload,
+        status: al.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE',
+        triggeredAtMs: nowMs,
+        lastTriggeredAtMs: nowMs,
+        lastBgEvalPrice: livePx,
+        updatedAtMs: nowMs,
+      };
+      pendingDbUpdates.push(
+        env.DB.prepare(
+          `UPDATE sync_entities
+              SET payload_json = ?, updated_at_ms = ?
+            WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ? AND deleted = 0`,
+        ).bind(JSON.stringify(updatedPayload), nowMs, al.userId, al.entityKey),
+      );
+    }
+  }
+
+  if (pendingDbUpdates.length > 0) {
     try {
-      await env.DB.prepare(
-        `UPDATE sync_entities
-            SET payload_json = ?, updated_at_ms = ?
-          WHERE user_id = ? AND entity_type = 'alert' AND entity_key = ? AND deleted = 0`,
-      )
-        .bind(JSON.stringify(updatedPayload), nowMs, al.userId, al.entityKey)
-        .run();
+      for (let i = 0; i < pendingDbUpdates.length; i += 25) {
+        await env.DB.batch(pendingDbUpdates.slice(i, i + 25));
+      }
     } catch {
-      // Non-fatal alert state update error
+      // Non-fatal batch update error
     }
   }
 

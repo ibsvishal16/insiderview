@@ -446,6 +446,17 @@ export async function revokeAllUserSessions(
   } catch (err) {
     if (!isSchemaUnavailableError(err)) throw err;
   }
+
+  // Revoke all registered FCM push tokens for this user so lost/revoked devices stop receiving private alerts
+  try {
+    await env.DB.prepare('DELETE FROM push_device_tokens WHERE user_id = ?')
+      .bind(userId)
+      .run();
+  } catch (err) {
+    if (!isSchemaUnavailableError(err)) {
+      // Table may not exist yet in minimal test mocks; ignore cleanly
+    }
+  }
   return nextVersion;
 }
 

@@ -13,6 +13,7 @@ import {
 import { backendClient } from '../../services/backend-client';
 import {
   buildOptionChartInstrumentId,
+  parseOptionExpiryTimestampMs,
   recordOptionContractMeta,
   recordOptionStrikeMeta,
 } from '../../services/trading/OptionPricingEngine';
@@ -325,19 +326,22 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
     const targetMarket: PickerMarket = externalTarget.market || 'NSE';
     const nextUnd = normalizeSearchUnderlying(externalTarget.underlying, targetMarket);
     if (!nextUnd) return;
-    selectedExpiryRef.current = '';
-    setChain(null);
+    const marketOrUndChanged = targetMarket !== market || nextUnd !== underlying;
     setSearchInput(nextUnd);
     setIsSearchOpen(false);
+    if (marketOrUndChanged) {
+      selectedExpiryRef.current = '';
+      setChain(null);
+    }
     updateScannerPreferences({
       strikePicker: {
         market: targetMarket,
         underlying: nextUnd,
-        selectedExpiry: '',
+        ...(marketOrUndChanged ? { selectedExpiry: '' } : {}),
         ...(externalTarget.bias ? { bias: externalTarget.bias } : {}),
       },
     });
-  }, [externalTarget, updateScannerPreferences]);
+  }, [externalTarget, market, underlying, updateScannerPreferences]);
 
   const handleMarketSwitch = (nextMarket: PickerMarket) => {
     if (nextMarket === market) return;
@@ -390,10 +394,11 @@ export const SmartStrikePicker: React.FC<SmartStrikePickerProps> = ({ externalTa
     const exchange = market === 'NSE' ? 'FYERS' : 'COINDCX';
     const provider = market === 'NSE' ? 'NSE' : 'COINDCX';
     const instrumentId = buildOptionChartInstrumentId(pick.symbol, provider);
-    const expiryMs =
-      chain && Number.isFinite(chain.dte) && chain.dte > 0
-        ? Date.now() + Math.round(chain.dte * 86_400_000)
-        : null;
+    const expMeta = chain?.availableExpiriesMeta?.find((m) => m.code === chain.selectedExpiry);
+    const expiryMs = parseOptionExpiryTimestampMs(
+      expMeta?.formatted || chain?.selectedExpiry || '',
+      { isIndian: market === 'NSE', fallbackDteDays: chain?.dte },
+    );
     recordOptionContractMeta(instrumentId, {
       underlying: underlyingMeta.id,
       strike: pick.strike,

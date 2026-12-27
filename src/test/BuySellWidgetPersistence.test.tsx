@@ -71,8 +71,10 @@ describe('Chart Buy/Sell Widget Visibility Persistence', () => {
     // User clicks Hide / Minimize eye-slash button directly on chart Buy/Sell widget
     fireEvent.click(screen.getByTestId('chart-widget-minimize-btn'));
 
+    // Widget must start hidden and show Buy/Sell restore pill (no duplicate Trade label)
     expect(screen.queryByTestId('chart-buy-sell-widget')).not.toBeInTheDocument();
     expect(screen.getByTestId('paper-widget-toggle-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('paper-widget-toggle-btn')).toHaveTextContent('Buy/Sell');
     expect(storeMod1.useAppStore.getState().isPaperBuySellWidgetOpen).toBe(false);
     expect(storeMod1.useAppStore.getState().workspaceLayout.paperBuySellWidgetOpen).toBe(false);
 
@@ -88,8 +90,10 @@ describe('Chart Buy/Sell Widget Visibility Persistence', () => {
     expect(storeMod2.useAppStore.getState().workspaceLayout.paperBuySellWidgetOpen).toBe(false);
 
     render(<ChartBuySellWidget2 />);
+    // Widget must start hidden and show Buy/Sell restore pill (no duplicate Trade label)
     expect(screen.queryByTestId('chart-buy-sell-widget')).not.toBeInTheDocument();
     expect(screen.getByTestId('paper-widget-toggle-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('paper-widget-toggle-btn')).toHaveTextContent('Buy/Sell');
 
     // User clicks Trade button to show Buy/Sell buttons again -> persists across refresh
     fireEvent.click(screen.getByTestId('paper-widget-toggle-btn'));

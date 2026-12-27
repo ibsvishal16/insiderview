@@ -684,8 +684,8 @@ export function renderBasicDrawing(
     if (!p1) {
       const x1 = controller.timeToCoordinate(pt1.timeSec);
       const y1 = controller.priceToCoordinate(pt1.price);
-      if (x1 !== null && Number.isFinite(x1)) {
-        p1 = { x: x1, y: y1 ?? 0 };
+      if (x1 !== null && Number.isFinite(x1) && y1 !== null && Number.isFinite(y1)) {
+        p1 = { x: x1, y: y1 };
       }
     }
     if (!p1) return null;
@@ -702,18 +702,35 @@ export function renderBasicDrawing(
       let sy = a.y;
       let ex = b.x;
       let ey = b.y;
+      const yMinBound = -2000;
+      const yMaxBound = h + 2000;
+      const clampProjectedEnd = (
+        fromX: number,
+        fromY: number,
+        toX: number,
+        toY: number,
+      ): { x: number; y: number } => {
+        if (toY >= yMinBound && toY <= yMaxBound) return { x: toX, y: toY };
+        const clampedY = toY < yMinBound ? yMinBound : yMaxBound;
+        const spanY = toY - fromY;
+        if (Math.abs(spanY) < 1e-6) return { x: toX, y: clampedY };
+        const frac = (clampedY - fromY) / spanY;
+        return { x: fromX + (toX - fromX) * frac, y: clampedY };
+      };
       if (Math.abs(dx) > 0.5) {
         if (extL) {
           const targetX = dx > 0 ? 0 : w;
           const t = (targetX - a.x) / dx;
-          sx = targetX;
-          sy = a.y + dy * t;
+          const clamped = clampProjectedEnd(b.x, b.y, targetX, a.y + dy * t);
+          sx = clamped.x;
+          sy = clamped.y;
         }
         if (extR) {
           const targetX = dx > 0 ? w : 0;
           const t = (targetX - a.x) / dx;
-          ex = targetX;
-          ey = a.y + dy * t;
+          const clamped = clampProjectedEnd(a.x, a.y, targetX, a.y + dy * t);
+          ex = clamped.x;
+          ey = clamped.y;
         }
       }
       return { sx, sy, ex, ey };
@@ -1403,7 +1420,7 @@ export function renderBasicDrawing(
             </g>
           )}
 
-          {showEdges && (
+          {showEdges && Number.isFinite(minT) && Number.isFinite(maxT) && (
             <>
               <text x={minX + 4} y={vBotY - 4} fill={strokeColor} fontSize={10} fontFamily="var(--font-ui)">
                 {new Date(minT * 1000).toISOString().slice(5, 16).replace('T', ' ')}
@@ -1423,7 +1440,13 @@ export function renderBasicDrawing(
     if ((drawing.tool === 'longPosition' || drawing.tool === 'shortPosition') && drawing.points.length >= 3) {
       const pt0 = drawing.points[0];
       const pt2 = drawing.points[2];
-      const p2 = controller.pointToCoordinate(pt2.timeSec, pt2.price);
+      let p2 = controller.pointToCoordinate(pt2.timeSec, pt2.price);
+      if (!p2) {
+        const y2 = controller.priceToCoordinate(pt2.price);
+        if (y2 !== null && Number.isFinite(y2)) {
+          p2 = { x: p0.x, y: y2 };
+        }
+      }
       if (!p2) return null;
 
       const isLongPos = drawing.tool === 'longPosition';
@@ -1802,10 +1825,11 @@ export function renderBasicDrawing(
           const price = isRev
             ? pt0.price + (pt1.price - pt0.price) * lvl.ratio
             : pt1.price + (pt0.price - pt1.price) * lvl.ratio;
-          const coord = controller.pointToCoordinate(pt0.timeSec, price);
-          if (!coord) return null;
+          if (!Number.isFinite(price)) return null;
+          const y = controller.priceToCoordinate(price);
+          if (y === null || !Number.isFinite(y)) return null;
           const lvlColor = unicolorOn ? unicolorHex : lvl.color;
-          return { lvl, price, y: coord.y, color: lvlColor };
+          return { lvl, price, y, color: lvlColor };
         })
         .filter((x): x is NonNullable<typeof x> => x !== null);
 

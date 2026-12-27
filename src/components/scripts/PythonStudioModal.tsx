@@ -560,9 +560,14 @@ export const PythonStudioModal: React.FC<{
   const handleExportBacktestCsv = useCallback(() => {
     const trades = runResult?.backtest?.trades ?? [];
     if (trades.length === 0) return;
+    const numericRe = /^-?\d+(?:\.\d+)?$/;
+    const formulaPrefixRe = /^[\t\r\n ]*[=+\-@\t\r]/;
     const escapeCsv = (val: unknown): string => {
       const s = String(val ?? '');
-      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      const isSafeNum = typeof val === 'number' && Number.isFinite(val);
+      const isPlainNum = numericRe.test(s.trim());
+      const safe = !isSafeNum && !isPlainNum && formulaPrefixRe.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
     };
     const safeIso = (sec: number): string => {
       if (!Number.isFinite(sec)) return '';
@@ -599,7 +604,7 @@ export const PythonStudioModal: React.FC<{
         .map(escapeCsv)
         .join(','),
     );
-    const blob = new Blob([[headers.join(','), ...rows].join('\n')], {
+    const blob = new Blob([`\uFEFF${[headers.join(','), ...rows].join('\n')}`], {
       type: 'text/csv;charset=utf-8;',
     });
     const url = URL.createObjectURL(blob);

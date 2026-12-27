@@ -7,6 +7,7 @@ import {
   type StrategyTemplateId,
 } from '../scanner/payoff-engine';
 import { resolveOptionLotMeta } from '../../services/trading/ExchangeSpecEngine';
+import { parseOptionExpiryTimestampMs } from '../../services/trading/OptionPricingEngine';
 import { useAppStore } from '../../store/useAppStore';
 import type { OptionChainSnapshot } from '../../types/market';
 
@@ -51,30 +52,44 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [basketNotice, setBasketNotice] = useState<string | null>(null);
 
-  const chainSignature = `${data?.provider ?? ''}:${data?.underlying ?? underlying}:${data?.selectedExpiry ?? ''}:${data?.strikes?.length ?? 0}`;
+  const marketKey = `${data?.provider ?? ''}:${data?.underlying ?? underlying}`;
+  const expiryKey = data?.selectedExpiry ?? '';
+  const prevMarketKeyRef = React.useRef<string>(marketKey);
   useEffect(() => {
     if (!data?.strikes?.length) return;
+    const marketChanged = prevMarketKeyRef.current !== marketKey;
+    prevMarketKeyRef.current = marketKey;
+    if (marketChanged) {
+      setTemplate('IRON_CONDOR');
+      setLegs(buildStrategyTemplateLegs('IRON_CONDOR', data));
+      setDaysForward(0);
+      setIvShiftPct(0);
+      setBasketNotice(null);
+      return;
+    }
     if (template !== 'CUSTOM') {
       setLegs(buildStrategyTemplateLegs(template, data));
     }
     setDaysForward(0);
     setIvShiftPct(0);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chainSignature]);
+  }, [marketKey, expiryKey, Boolean(data?.strikes?.length)]);
 
   const isNse =
     data?.provider === 'NSE' || data?.provider === 'FYERS' || data?.quoteCurrency === 'INR' || currencySymbol === '₹';
   const lotSize = useMemo(() => {
-    if (data?.contractMultiplier && data.contractMultiplier > (isNse ? 1 : 0)) {
-      return data.contractMultiplier;
-    }
-    return isNse
-      ? resolveOptionLotMeta({ underlying: data?.underlying || underlying, provider: 'NSE' }).lotSize
-      : 1;
+    return resolveOptionLotMeta({
+      underlying: data?.underlying || underlying,
+      provider: isNse ? 'NSE' : 'COINDCX',
+      backendMultiplier:
+        isNse && data?.contractMultiplier && data.contractMultiplier > 1
+          ? data.contractMultiplier
+          : undefined,
+    }).lotSize;
   }, [data?.contractMultiplier, data?.underlying, isNse, underlying]);
 
   const dteDays = useMemo(() => {
-    if (typeof data?.dte === 'number' && Number.isFinite(data.dte) && data.dte > 0) {
+    if (typeof data?.dte === 'number' && Number.isFinite(data.dte) && data.dte >= 0) {
       return Math.max(0.25, data.dte);
     }
     return 7;
@@ -167,22 +182,27 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
     let placed = 0;
     const provider = isNse ? 'FYERS' : 'COINDCX';
     const curr = isNse ? 'INR' : 'USD';
-    const expiryMs = Date.now() + Math.round(dteDays * 86_400_000);
+    const expMeta = data?.availableExpiriesMeta?.find((m) => m.code === data.selectedExpiry);
+    const expiryMs = parseOptionExpiryTimestampMs(
+      expMeta?.formatted || data?.selectedExpiry || '',
+      { isIndian: isNse, fallbackDteDays: data?.dte },
+    );
 
     for (const leg of active) {
       const q = lookupQuote(leg.strike, leg.side);
       const contractSym =
         q?.symbol ||
         `${(data?.underlying || underlying).toUpperCase()}-${leg.strike}-${leg.side === 'CALL' ? 'CE' : 'PE'}`;
+      const cleanSym = contractSym.replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|OPTION:|NSE:|BSE:)/i, '');
       const res = placePaperOrder({
         side: leg.action,
         type: 'MARKET',
         price: leg.premium,
         qty: leg.lots,
         symbol: contractSym,
-        instrumentId: `${provider}:OPTIONS:${contractSym}`,
+        instrumentId: `${provider}:OPTIONS:${cleanSym}`,
         currency: curr,
-        exchange: isNse ? 'NSE' : 'COINDCX',
+        exchange: isNse ? 'INDIAN_MARKET' : 'COINDCX',
         multiplier: lotSize,
         optionDetails: {
           contractSymbol: contractSym,
@@ -492,7 +512,17 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
                 const rect = e.currentTarget.getBoundingClientRect();
                 const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW - padL;
                 const frac = Math.max(0, Math.min(1, relX / innerW));
-                setHoverIdx(Math.round(frac * (chartGeom.pts.length - 1)));
+                const targetSpot = chartGeom.minS + frac * (chartGeom.maxS - chartGeom.minS);
+                let bestIdx = 0;
+                let bestDist = Infinity;
+                for (let idx = 0; idx < chartGeom.pts.length; idx += 1) {
+                  const dist = Math.abs(chartGeom.pts[idx].spot - targetSpot);
+                  if (dist < bestDist) {
+                    bestDist = dist;
+                    bestIdx = idx;
+                  }
+                }
+                setHoverIdx(bestIdx);
               }}
             >
               {[0, 0.25, 0.5, 0.75, 1].map((f) => {
@@ -587,7 +617,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
                     fontSize={9.5}
                     fontFamily="monospace"
                   >
-                    {s.toFixed(0)}
+                    {s.toFixed(chartGeom.maxS < 1 ? 4 : chartGeom.maxS < 10 ? 2 : 0)}
                   </text>
                 );
               })}
@@ -609,7 +639,7 @@ export const OptionChainPayoffBuilderView: React.FC<OptionChainPayoffBuilderView
                 data-testid="opt-payoff-days-slider"
                 min={0}
                 max={Number(dteDays.toFixed(1))}
-                step={0.5}
+                step={dteDays <= 2 ? 0.1 : 0.5}
                 value={daysForward}
                 onChange={(e) => setDaysForward(Number(e.target.value))}
                 style={{ flex: 1 }}

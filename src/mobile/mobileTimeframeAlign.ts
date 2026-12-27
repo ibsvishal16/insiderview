@@ -547,8 +547,9 @@ export function getMobileCandleCloseTimeMs(
     return lastDayMid + rolloverHour * 3_600_000;
   }
   if (kind === 'FOREX_NY' && isMultiHourSubDaily) {
-    // Cap at next NY trading day rollover (handles EST<->EDT transitions AND non-24-dividing hours like 5h/7h)
-    const nextDayStart = getForexNyTradingDayStartMs(bucketOpenMs + 26 * 3_600_000);
+    // Anchor from bucket's own NY session start so late-session buckets (e.g. 11h/23h near NY 17:00) never jump past two rollovers!
+    const sessionStart = getForexNyTradingDayStartMs(bucketOpenMs);
+    const nextDayStart = getForexNyTradingDayStartMs(sessionStart + 26 * 3_600_000);
     const nominalEnd = bucketOpenMs + tfMs;
     if (nextDayStart > bucketOpenMs && nextDayStart < nominalEnd && nominalEnd - nextDayStart <= tfMs) {
       return nextDayStart;

@@ -208,7 +208,11 @@ export function renderDrawingElement(
       const x0 = controller.timeToCoordinate(drawing.points[0].timeSec);
       const y0 = controller.priceToCoordinate(drawing.points[0].price);
       if (x0 !== null && Number.isFinite(x0)) {
-        p0 = { x: x0, y: y0 ?? 0 };
+        if (y0 !== null && Number.isFinite(y0)) {
+          p0 = { x: x0, y: y0 };
+        } else if (drawing.tool === 'vline') {
+          p0 = { x: x0, y: 0 };
+        }
       }
     }
     if (!p0) return null;

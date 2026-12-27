@@ -326,9 +326,14 @@ export class MarketFeedManager {
             },
             onOrderBookUpdate: (snapshot) => {
               this.captureDepthSnapshot(snapshot);
+              const fetchedAtMs = Date.now();
               this.putOrderBookCache(`${snapshot.instrumentId}::50::0`, {
                 snapshot,
-                fetchedAtMs: Date.now(),
+                fetchedAtMs,
+              });
+              this.putOrderBookCache(`${snapshot.instrumentId}::500::0`, {
+                snapshot,
+                fetchedAtMs,
               });
               if (snapshot.bestBid !== null || snapshot.bestAsk !== null) {
                 this.upsertHotQuote({
@@ -345,7 +350,7 @@ export class MarketFeedManager {
               void this.getOrderBook({
                 instrumentId,
                 symbol,
-                depth: 50,
+                depth: 500,
                 forceRefresh: true,
               }).catch(() => {});
             },
@@ -2846,7 +2851,11 @@ export class MarketFeedManager {
     });
     const newestLocalMs = local.ticks.length > 0 ? local.ticks[0].timestampMs : 0;
     const isStale = newestLocalMs === 0 || Date.now() - newestLocalMs > 5_000;
-    const adapter = this.findAdapter(instrumentId);
+    const isExnessBinanceCrypto =
+      instrumentId.startsWith('EXNESS:') && (symbol === 'BTCUSD' || symbol === 'ETHUSD');
+    const upstreamTradeInstrumentId = isExnessBinanceCrypto ? `BINANCE_SPOT:${symbol}T` : instrumentId;
+    const upstreamTradeSymbol = isExnessBinanceCrypto ? `${symbol}T` : symbol;
+    const adapter = this.findAdapter(upstreamTradeInstrumentId);
 
     if (!hasTimeRange && params.seedRecent !== false && adapter && (local.ticks.length < Math.min(limit, 10) || isStale)) {
       const flightKey = `${instrumentId}::${limit}`;
@@ -2854,10 +2863,15 @@ export class MarketFeedManager {
       if (!inflight) {
         inflight = adapter
           .fetchRecentTrades({
-            instrumentId,
-            symbol,
+            instrumentId: upstreamTradeInstrumentId,
+            symbol: upstreamTradeSymbol,
             limit: Math.min(limit, 500),
           })
+          .then((ticks) =>
+            isExnessBinanceCrypto
+              ? ticks.map((t) => ({ ...t, instrumentId, symbol, provider: 'BINANCE_SPOT' }))
+              : ticks,
+          )
           .finally(() => {
             this.inFlightTradeBackfills.delete(flightKey);
           });
@@ -2890,14 +2904,17 @@ export class MarketFeedManager {
 
     const provider =
       local.ticks[0]?.provider ??
-      (instrumentId.startsWith('EXNESS:')
-        ? 'EXNESS_API'
-        : instrumentId.includes(':')
-          ? instrumentId.split(':')[0]
-          : 'LOCAL');
+      (isExnessBinanceCrypto
+        ? 'BINANCE_SPOT'
+        : instrumentId.startsWith('EXNESS:')
+          ? 'EXNESS_API'
+          : instrumentId.includes(':')
+            ? instrumentId.split(':')[0]
+            : 'LOCAL');
     const productType = this.inferProductType(instrumentId, provider);
     const isExnessQuoteOnly =
-      adapter?.id === 'EXNESS_API' || provider === 'EXNESS_API' || provider === 'EXNESS';
+      !isExnessBinanceCrypto &&
+      (adapter?.id === 'EXNESS_API' || provider === 'EXNESS_API' || provider === 'EXNESS');
     const isFyers = adapter?.id === 'FYERS' || provider === 'FYERS';
     const fyersAdapter = isFyers ? this.getFyersAdapter() : null;
     const fyersUnauthed = isFyers && (!fyersAdapter || !fyersAdapter.hasActiveAuth());
@@ -3051,15 +3068,27 @@ export class MarketFeedManager {
       return cached.snapshot;
     }
 
-    const adapter = this.findAdapter(instrumentId);
+    const isExnessBinanceCrypto =
+      instrumentId.startsWith('EXNESS:') && (symbol === 'BTCUSD' || symbol === 'ETHUSD');
+    const upstreamBookInstrumentId = isExnessBinanceCrypto ? `BINANCE_SPOT:${symbol}T` : instrumentId;
+    const upstreamBookSymbol = isExnessBinanceCrypto ? `${symbol}T` : symbol;
+    const adapter = this.findAdapter(upstreamBookInstrumentId);
     if (adapter) {
       try {
-        const snapshot = await adapter.fetchOrderBook({
-          instrumentId,
-          symbol,
+        const rawSnapshot = await adapter.fetchOrderBook({
+          instrumentId: upstreamBookInstrumentId,
+          symbol: upstreamBookSymbol,
           depth,
           aggregationStep,
         });
+        const snapshot: OrderBookSnapshotDTO = isExnessBinanceCrypto
+          ? {
+              ...rawSnapshot,
+              instrumentId,
+              symbol,
+              provider: 'BINANCE_SPOT',
+            }
+          : rawSnapshot;
         if (aggregationStep <= 0) {
           this.captureDepthSnapshot(snapshot);
         }
@@ -4012,7 +4041,7 @@ export class MarketFeedManager {
           const bookTask = async (): Promise<void> => {
             if (!shouldPollBook || !isLeaseActive()) return;
             try {
-              const pollDepth = 50;
+              const pollDepth = isBinanceLease ? 500 : 50;
               const book = await adapter.fetchOrderBook({
                 instrumentId: entry.instrumentId,
                 symbol: entry.symbol,

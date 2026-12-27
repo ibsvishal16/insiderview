@@ -43,13 +43,24 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
 }) => {
   const [activeTf, setActiveTf] = useState<'1m' | '5m' | '15m' | '1h'>('5m');
   const [hoveredCandle, setHoveredCandle] = useState<MiniCandle | null>(null);
-  const [realCandles, setRealCandles] = useState<MiniCandle[] | null>(null);
+  const [realCandlesEntry, setRealCandlesEntry] = useState<{
+    symbol: string;
+    tf: string;
+    candles: MiniCandle[];
+  } | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(false);
+
+  const realCandles =
+    realCandlesEntry &&
+    realCandlesEntry.symbol === contract.symbol &&
+    realCandlesEntry.tf === activeTf
+      ? realCandlesEntry.candles
+      : null;
 
   // Fetch real option candles from FYERS/CoinDCX/Deribit backend (limit: 50 hits backendClient seriesCache!)
   useEffect(() => {
     let cancelled = false;
-    setRealCandles(null);
+    setRealCandlesEntry(null);
     setHoveredCandle(null);
     setIsLoading(true);
 
@@ -79,13 +90,13 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
               volume: c.volume,
             };
           });
-          setRealCandles(mapped);
+          setRealCandlesEntry({ symbol: contract.symbol, tf: activeTf, candles: mapped });
         } else {
-          setRealCandles(null);
+          setRealCandlesEntry(null);
         }
       })
       .catch(() => {
-        if (!cancelled) setRealCandles(null);
+        if (!cancelled) setRealCandlesEntry(null);
       })
       .finally(() => {
         if (!cancelled) setIsLoading(false);
@@ -96,10 +107,13 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
     };
   }, [contract.symbol, instrumentId, provider, activeTf]);
 
+  const prevSymbolRef = React.useRef<string>(contract.symbol);
   const initialPriceRef = React.useRef<number>(contract.price);
-  React.useEffect(() => {
+  // Sync initial price anchor synchronously during render when contract switches so fallback never anchors to previous contract!
+  if (prevSymbolRef.current !== contract.symbol) {
+    prevSymbolRef.current = contract.symbol;
     initialPriceRef.current = contract.price;
-  }, [contract.symbol]);
+  }
 
   // Analytical Black-Scholes fallback ONLY computed when realCandles are unavailable (zero wasted BS calls on ticks!)
   const fallbackCandles: MiniCandle[] = useMemo(() => {
@@ -110,6 +124,8 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
       limit: 30,
       basePrice: initialPriceRef.current > 0 ? initialPriceRef.current : contract.price,
       iv: contract.iv,
+      strikeOverride: contract.strike,
+      optionTypeOverride: contract.type,
     });
     return generated.map((c) => {
       const d = new Date(c.openTimeMs);
@@ -398,7 +414,13 @@ export const OptionContractMiniChart: React.FC<OptionContractMiniChartProps> = R
 
           {/* Current LTP Horizontal Reference Line */}
           {(() => {
-            const currentY = chartHeight - ((contract.price - minPrice) / priceRange) * chartHeight;
+            const refPrice =
+              typeof contract.price === 'number' && Number.isFinite(contract.price) && contract.price > 0
+                ? contract.price
+                : candles.length > 0
+                  ? candles[candles.length - 1].close
+                  : minPrice;
+            const currentY = chartHeight - ((refPrice - minPrice) / priceRange) * chartHeight;
             return (
               <line
                 x1={0}

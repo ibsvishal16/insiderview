@@ -467,13 +467,18 @@ export const ScannerWorkspace: React.FC = () => {
       return filled;
     };
 
+    const fallbackBackoffByBanner = new Map<string, { fails: number; nextAllowedMs: number }>();
+
     const hydrateTickerFallback = async (def: BannerTickerDef, forceLive: boolean) => {
       // Never overwrite a fresh main-process live quote with stale candle bars
+      const nowStart = Date.now();
       const lastLiveMs = lastLiveQuoteAtByBanner.get(def.id) ?? 0;
-      if (Date.now() - lastLiveMs < 15_000) return;
+      if (nowStart - lastLiveMs < 15_000) return;
+      const bo = fallbackBackoffByBanner.get(def.id);
+      if (forceLive && bo && nowStart < bo.nextAllowedMs) return;
 
       const state = useAppStore.getState();
-      const matched = resolveBannerInstrument(def, state.instruments);
+      const matched = getResolvedBannerInstrument(def, state.instruments);
       const targetId = matched?.id ?? def.candidateIds[0];
       const targetSym = matched?.symbol ?? def.candidateSymbols[0];
       const isFyers =
@@ -491,6 +496,13 @@ export const ScannerWorkspace: React.FC = () => {
           ...(forceLive ? { bypassCache: true, forceRefresh: true } : {}),
         });
 
+      const markMiss = () => {
+        const prev = fallbackBackoffByBanner.get(def.id)?.fails ?? 0;
+        const fails = Math.min(4, prev + 1);
+        const delayMs = Math.min(120_000, 30_000 * Math.pow(2, fails - 1));
+        fallbackBackoffByBanner.set(def.id, { fails, nextAllowedMs: Date.now() + delayMs });
+      };
+
       try {
         let resp = await tryFetch('1D');
         if (!resp?.candles || resp.candles.length === 0) {
@@ -504,9 +516,17 @@ export const ScannerWorkspace: React.FC = () => {
             try {
               const sr = await backendClient.fetchSectorRotation({ timeframe: '1D' });
               const vix = sr?.indiaVix;
-              if (!isCancelled && vix && Number.isFinite(vix.last) && vix.last > 0) {
+              if (
+                !isCancelled &&
+                Date.now() - (lastLiveQuoteAtByBanner.get(def.id) ?? 0) >= 15_000 &&
+                vix &&
+                Number.isFinite(vix.last) &&
+                vix.last > 0
+              ) {
                 const pct = Number.isFinite(vix.pct1d) ? vix.pct1d : 0;
-                const changeAbs = pct !== 0 ? vix.last - vix.last / (1 + pct / 100) : 0;
+                const denom = 1 + pct / 100;
+                const changeAbs = pct !== 0 && denom > 0 ? vix.last - vix.last / denom : 0;
+                fallbackBackoffByBanner.delete(def.id);
                 commitBannerSnapshot(def, matched, {
                   instrumentId: targetId,
                   lastPrice: vix.last,
@@ -516,10 +536,12 @@ export const ScannerWorkspace: React.FC = () => {
                   isPartial: false,
                   updatedAtMs: sr.updatedAtMs || Date.now(),
                 });
+                return;
               }
             } catch {
               // Ignore if NSE feed temporarily unavailable
             }
+            markMiss();
             return;
           }
           if (isFyers && (def.id === 'nifty50' || def.id === 'banknifty')) {
@@ -528,9 +550,18 @@ export const ScannerWorkspace: React.FC = () => {
                 underlying: def.id === 'nifty50' ? 'NIFTY' : 'BANKNIFTY',
                 provider: 'NSE',
               });
-              if (!isCancelled && chain && Number.isFinite(chain.spotPrice) && chain.spotPrice > 0) {
+              if (
+                !isCancelled &&
+                Date.now() - (lastLiveQuoteAtByBanner.get(def.id) ?? 0) >= 15_000 &&
+                chain &&
+                Number.isFinite(chain.spotPrice) &&
+                chain.spotPrice > 0
+              ) {
                 const pct = Number.isFinite(chain.spotChange24hPct) ? chain.spotChange24hPct : 0;
-                const changeAbs = pct !== 0 ? chain.spotPrice - chain.spotPrice / (1 + pct / 100) : 0;
+                const denom = 1 + pct / 100;
+                const changeAbs =
+                  pct !== 0 && denom > 0 ? chain.spotPrice - chain.spotPrice / denom : 0;
+                fallbackBackoffByBanner.delete(def.id);
                 commitBannerSnapshot(def, matched, {
                   instrumentId: targetId,
                   lastPrice: chain.spotPrice,
@@ -540,16 +571,21 @@ export const ScannerWorkspace: React.FC = () => {
                   isPartial: false,
                   updatedAtMs: chain.updatedAtMs || Date.now(),
                 });
+                return;
               }
             } catch {
               // Ignore if NSE feed temporarily unavailable
             }
           }
+          markMiss();
           return;
         }
 
         const latest = resp.candles[resp.candles.length - 1];
-        if (!Number.isFinite(latest.close) || latest.close <= 0) return;
+        if (!Number.isFinite(latest.close) || latest.close <= 0) {
+          markMiss();
+          return;
+        }
         const prevBar = resp.candles.length >= 2 ? resp.candles[resp.candles.length - 2] : null;
         const refOpen =
           prevBar && Number.isFinite(prevBar.close) && prevBar.close > 0
@@ -560,6 +596,7 @@ export const ScannerWorkspace: React.FC = () => {
         const changeAbs = latest.close - refOpen;
         const changePercent = refOpen > 0 ? (changeAbs / refOpen) * 100 : 0;
 
+        fallbackBackoffByBanner.delete(def.id);
         commitBannerSnapshot(def, matched, {
           instrumentId: targetId,
           lastPrice: latest.close,
@@ -570,7 +607,7 @@ export const ScannerWorkspace: React.FC = () => {
           updatedAtMs: latest.openTimeMs || Date.now(),
         });
       } catch {
-        // Ignore transient offline errors
+        markMiss();
       }
     };
 
@@ -616,7 +653,7 @@ export const ScannerWorkspace: React.FC = () => {
       if (!Number.isFinite(nextPrice) || nextPrice <= 0) return;
       const state = useAppStore.getState();
       const matchedInst = getResolvedBannerInstrument(matchedDef, state.instruments);
-      const targetId = matchedInst?.id ?? instId ?? matchedDef.candidateIds[0];
+      const targetId = matchedInst?.id || instId || matchedDef.candidateIds[0];
       const prevSnap =
         state.tickerSnapshots[targetId] ??
         (instId ? state.tickerSnapshots[instId] : undefined) ??
@@ -685,8 +722,20 @@ export const ScannerWorkspace: React.FC = () => {
 
   const handleOpenTickerChart = useCallback((def: BannerTickerDef, matchedInst: Instrument | null) => {
     const store = useAppStore.getState();
-    if (!matchedInst && (def.id === 'nifty50' || def.id === 'banknifty' || def.id === 'indiavix')) {
-      openNseSpotChart(def.candidateSymbols[0], { isIndex: true, timeframe: '5m' });
+    if (!matchedInst) {
+      if (def.id === 'nifty50' || def.id === 'banknifty' || def.id === 'indiavix') {
+        openNseSpotChart(def.candidateSymbols[0], { isIndex: true, timeframe: '5m' });
+        return;
+      }
+      const fallbackSym = BANNER_LIVE_QUOTE_KEYS[def.id] ?? def.candidateSymbols[0];
+      store.addChartTab({
+        symbol: fallbackSym,
+        instrumentId: def.candidateIds[0],
+        title: `${def.label} · 5m`,
+        timeframe: '5m',
+        chartType: 'candlestick',
+      });
+      store.setActiveWorkspace('chart');
       return;
     }
     const chartTab = store.chartTabs.find(
@@ -702,17 +751,7 @@ export const ScannerWorkspace: React.FC = () => {
     } else {
       store.addChartTab({ tabType: 'chart' });
     }
-    if (matchedInst) {
-      store.setSelectedInstrument(matchedInst);
-    } else {
-      store.addChartTab({
-        symbol: def.candidateSymbols[0],
-        instrumentId: def.candidateIds[0],
-        title: `${def.label} · 5m`,
-        timeframe: '5m',
-        chartType: 'candlestick',
-      });
-    }
+    store.setSelectedInstrument(matchedInst);
     store.setActiveWorkspace('chart');
   }, []);
 

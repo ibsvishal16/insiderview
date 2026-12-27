@@ -102,6 +102,7 @@ export interface FyersCentralDepthResult {
 
 export interface FyersV3OptionChainRaw {
   fyersSymbol: string;
+  resolvedExpiryCode?: string;
   expiryData: Array<{ date?: string; expiry?: string | number; expiry_flag?: string }>;
   optionsChain: Array<{
     symbol?: string;
@@ -1918,6 +1919,7 @@ export async function fetchFyersCentralOptionChainRaw(
 
   let activeChain = first.data.optionsChain;
   const expiryData = Array.isArray(first.data.expiryData) ? first.data.expiryData : [];
+  let resolvedExpiryCode = String(expiryData[0]?.date || '').trim();
   if (requestedExpiry && expiryData.length > 0) {
     const reqUp = requestedExpiry.trim().toUpperCase();
     const monthNames = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -1940,12 +1942,14 @@ export async function fetchFyersCentralOptionChainRaw(
       }>(env, buildUrl(matched.expiry), fetchFn, 9_500);
       if (second?.data?.optionsChain?.length) {
         activeChain = second.data.optionsChain;
+        resolvedExpiryCode = String(matched.date || '').trim();
       }
     }
   }
 
   return {
     fyersSymbol,
+    resolvedExpiryCode,
     expiryData,
     optionsChain: activeChain,
   };

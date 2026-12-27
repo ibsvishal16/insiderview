@@ -8,16 +8,22 @@ import {
 import { dequantizeTickIdxToPrice } from '../chart-engine/l2-orderbook-engine';
 import { backendClient } from './backend-client';
 import { isSameInstrumentId } from './cloudSyncClient';
+import {
+  extractCryptoBaseForMultiVenue,
+  fetchMultiVenueWideBook,
+} from './multiVenueDepthClient';
 import { useAppStore } from '../store/useAppStore';
 import type {
   OrderBookLevel,
   OrderBookSnapshotView,
   TimeSalesAggressorSide,
   TimeSalesTradeRecord,
+  WideLiquidityBookSnapshot,
 } from '../types/market';
 
 const MAX_BUFFERED_TRADES = 150;
 const REST_POLL_INTERVAL_MS = 850;
+const WIDE_BOOK_POLL_INTERVAL_MS = 10_000;
 const PUSH_HEALTHY_HEARTBEAT_MS = 4_000;
 const PUSH_FRESH_WINDOW_MS = 2_500;
 
@@ -26,6 +32,7 @@ export interface L2HubSnapshotEvent {
   symbol: string;
   orderBook: OrderBookSnapshotView | null;
   radarFrame: LiquidityRadarFrame | null;
+  wideBook: WideLiquidityBookSnapshot | null;
   trades: TimeSalesTradeRecord[];
   tradesAvailable: boolean | null;
   tradesUnavailableReason: string | null;
@@ -36,9 +43,11 @@ export interface L2HubSnapshotEvent {
 export interface L2HubSubscriptionOptions {
   instrumentId: string;
   symbol: string;
+  dataProvider?: string;
   timeframe?: string;
   needOrderBook: boolean;
   needTrades: boolean;
+  needWideBook?: boolean;
   radarConfig?: Partial<LiquidityRadarEngineConfig>;
 }
 
@@ -48,6 +57,7 @@ interface SubscriberEntry {
   id: number;
   needOrderBook: boolean;
   needTrades: boolean;
+  needWideBook: boolean;
   listener: L2HubListener;
 }
 
@@ -55,22 +65,27 @@ interface InstrumentChannel {
   key: string;
   instrumentId: string;
   symbol: string;
+  dataProvider?: string;
   timeframe: string;
   ownerId: string;
   engine: LiquidityRadarEngine;
   subscribers: Map<number, SubscriberEntry>;
   latestBook: OrderBookSnapshotView | null;
   latestRadarFrame: LiquidityRadarFrame | null;
+  latestWideBook: WideLiquidityBookSnapshot | null;
+  wideBookSupported: boolean;
   trades: TimeSalesTradeRecord[];
   tradeKeySet: Set<string>;
   tradesAvailable: boolean | null;
   tradesUnavailableReason: string | null;
   inFlightBook: boolean;
   inFlightTrades: boolean;
+  inFlightWideBook: boolean;
   lastPushBookMs: number;
   lastPushTradeMs: number;
   lastPollBookMs: number;
   lastPollTradeMs: number;
+  lastPollWideBookMs: number;
   hasLeasedBook: boolean;
   hasLeasedTrades: boolean;
   pollTimerId: number | null;
@@ -368,17 +383,27 @@ class L2MarketFeedHub {
     }
 
     const subId = this.nextSubId++;
+    if (options.dataProvider && !channel.dataProvider) {
+      channel.dataProvider = options.dataProvider;
+      channel.wideBookSupported =
+        extractCryptoBaseForMultiVenue({
+          instrumentId: channel.instrumentId,
+          symbol: channel.symbol,
+          dataProvider: channel.dataProvider,
+        }) !== null;
+    }
     channel.subscribers.set(subId, {
       id: subId,
       needOrderBook: options.needOrderBook,
       needTrades: options.needTrades,
+      needWideBook: Boolean(options.needWideBook),
       listener,
     });
 
     this.syncChannelLeases(channel);
 
     // Emit cached state immediately so newly opened panels paint in 0ms
-    if (channel.latestBook || channel.trades.length > 0 || channel.tradesAvailable !== null) {
+    if (channel.latestBook || channel.latestWideBook || channel.trades.length > 0 || channel.tradesAvailable !== null) {
       listener(this.buildEvent(channel));
     }
 
@@ -428,7 +453,7 @@ class L2MarketFeedHub {
     const fresh = await backendClient.resyncOrderBook({
       instrumentId: ch.instrumentId,
       symbol: ch.symbol,
-      depth: 100,
+      depth: ch.wideBookSupported ? 100 : 500,
     });
     if (!this.channels.has(key) || !fresh) return;
     const nowMs = Date.now();
@@ -457,22 +482,32 @@ class L2MarketFeedHub {
       key,
       instrumentId: options.instrumentId || options.symbol,
       symbol: options.symbol || options.instrumentId,
+      dataProvider: options.dataProvider,
       timeframe: options.timeframe || '1m',
       ownerId: `l2-hub:${key}`,
       engine: new LiquidityRadarEngine(options.radarConfig),
       subscribers: new Map(),
       latestBook: null,
       latestRadarFrame: null,
+      latestWideBook: null,
+      wideBookSupported:
+        extractCryptoBaseForMultiVenue({
+          instrumentId: options.instrumentId || options.symbol,
+          symbol: options.symbol || options.instrumentId,
+          dataProvider: options.dataProvider,
+        }) !== null,
       trades: [],
       tradeKeySet: new Set(),
       tradesAvailable: null,
       tradesUnavailableReason: null,
       inFlightBook: false,
       inFlightTrades: false,
+      inFlightWideBook: false,
       lastPushBookMs: 0,
       lastPushTradeMs: 0,
       lastPollBookMs: 0,
       lastPollTradeMs: 0,
+      lastPollWideBookMs: 0,
       hasLeasedBook: false,
       hasLeasedTrades: false,
       pollTimerId: null,
@@ -574,16 +609,22 @@ class L2MarketFeedHub {
     return channel;
   }
 
-  private getChannelNeeds(channel: InstrumentChannel): { needBook: boolean; needTrades: boolean } {
+  private getChannelNeeds(channel: InstrumentChannel): {
+    needBook: boolean;
+    needTrades: boolean;
+    needWideBook: boolean;
+  } {
     let needBook = false;
     let needTrades = false;
+    let needWideBook = false;
     channel.subscribers.forEach((s) => {
       if (s.needOrderBook) needBook = true;
       if (s.needTrades) needTrades = true;
+      if (s.needWideBook) needWideBook = true;
     });
     // OrderBook / Radar needs trades too for true Spoof vs Real Fill & Iceberg verification!
     if (needBook) needTrades = true;
-    return { needBook, needTrades };
+    return { needBook, needTrades, needWideBook };
   }
 
   private syncChannelLeases(channel: InstrumentChannel): void {
@@ -654,7 +695,7 @@ class L2MarketFeedHub {
     if (!force && typeof document !== 'undefined' && document.hidden) return;
 
     const nowMs = Date.now();
-    const { needBook, needTrades } = this.getChannelNeeds(channel);
+    const { needBook, needTrades, needWideBook } = this.getChannelNeeds(channel);
 
     const bookPushHealthy = nowMs - channel.lastPushBookMs < PUSH_FRESH_WINDOW_MS;
     const tradePushHealthy = nowMs - channel.lastPushTradeMs < PUSH_FRESH_WINDOW_MS;
@@ -673,16 +714,43 @@ class L2MarketFeedHub {
         !bookPushHealthy ||
         nowMs - channel.lastPollBookMs >= PUSH_HEALTHY_HEARTBEAT_MS);
 
-    if (!shouldPollTrades && !shouldPollBook) return;
+    const shouldPollWideBook =
+      needWideBook &&
+      channel.wideBookSupported &&
+      !channel.inFlightWideBook &&
+      (channel.lastPollWideBookMs === 0 ||
+        nowMs - channel.lastPollWideBookMs >= WIDE_BOOK_POLL_INTERVAL_MS);
+
+    if (!shouldPollTrades && !shouldPollBook && !shouldPollWideBook) return;
 
     const tasks: Array<Promise<void>> = [];
     // Fetch trades in parallel, but ingest BEFORE book snapshot so spoof-vs-fill sees freshest executions
     let bookResult: OrderBookSnapshotView | null = null;
+    let wideBookResult: WideLiquidityBookSnapshot | null = null;
     let tradesResult: {
       available: boolean;
       reason: string | null;
       trades: TimeSalesTradeRecord[];
     } | null = null;
+
+    if (shouldPollWideBook) {
+      channel.inFlightWideBook = true;
+      channel.lastPollWideBookMs = nowMs;
+      tasks.push(
+        fetchMultiVenueWideBook({
+          instrumentId: channel.instrumentId,
+          symbol: channel.symbol,
+          dataProvider: channel.dataProvider,
+        })
+          .then((res) => {
+            if (res) wideBookResult = res;
+          })
+          .catch(() => {})
+          .finally(() => {
+            channel.inFlightWideBook = false;
+          }),
+      );
+    }
 
     if (shouldPollTrades) {
       channel.inFlightTrades = true;
@@ -714,12 +782,15 @@ class L2MarketFeedHub {
     if (shouldPollBook) {
       channel.inFlightBook = true;
       channel.lastPollBookMs = nowMs;
+      // Fetch 500 levels (weight 10 on Binance, <2% of quota) so SuperDOM $5 rungs stay 100% populated
+      // without alternating between shallow 50-level WS and deep 500-level REST snapshots.
+      const fastBookDepth = 500;
       tasks.push(
         backendClient
           .fetchOrderBook({
             instrumentId: channel.instrumentId,
             symbol: channel.symbol,
-            depth: 100,
+            depth: fastBookDepth,
           })
           .then((res) => {
             if (res) bookResult = res;
@@ -768,6 +839,11 @@ class L2MarketFeedHub {
       changed = true;
     }
 
+    if (wideBookResult) {
+      channel.latestWideBook = wideBookResult;
+      changed = true;
+    }
+
     if (changed) {
       channel.updatedAtMs = applyMs;
       this.notifySubscribers(channel);
@@ -807,6 +883,7 @@ class L2MarketFeedHub {
       symbol: channel.symbol,
       orderBook: channel.latestBook,
       radarFrame: channel.latestRadarFrame,
+      wideBook: channel.latestWideBook,
       trades: channel.trades,
       tradesAvailable: channel.tradesAvailable,
       tradesUnavailableReason: channel.tradesUnavailableReason,

@@ -165,13 +165,21 @@ export function buildMobileFootprintBar(
   const range = Math.max(candle.high - candle.low, candle.close * 1e-5);
   const rows = range > 0 ? Math.min(MOBILE_FP_MAX_LEVELS, 6) : 1;
   const step = range / rows;
-  const rawTakerBuy = (candle as { takerBuyBaseVolume?: number }).takerBuyBaseVolume;
+  const rawBuyVol =
+    typeof candle.buyVolume === 'number' && Number.isFinite(candle.buyVolume) && candle.buyVolume >= 0
+      ? candle.buyVolume
+      : typeof candle.sellVolume === 'number' &&
+          Number.isFinite(candle.sellVolume) &&
+          candle.sellVolume >= 0 &&
+          candle.sellVolume <= totalVol * 1.05
+        ? Math.max(0, totalVol - candle.sellVolume)
+        : (candle as { takerBuyBaseVolume?: number }).takerBuyBaseVolume;
   const takerBuy =
-    typeof rawTakerBuy === 'number' &&
-    Number.isFinite(rawTakerBuy) &&
-    rawTakerBuy >= 0 &&
-    rawTakerBuy <= totalVol * 1.05
-      ? Math.min(totalVol, rawTakerBuy)
+    typeof rawBuyVol === 'number' &&
+    Number.isFinite(rawBuyVol) &&
+    rawBuyVol >= 0 &&
+    rawBuyVol <= totalVol * 1.05
+      ? Math.min(totalVol, rawBuyVol)
       : null;
   const bodyTop = Math.max(candle.open, candle.close);
   const bodyBot = Math.min(candle.open, candle.close);

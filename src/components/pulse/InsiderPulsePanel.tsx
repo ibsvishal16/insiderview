@@ -53,8 +53,10 @@ const KIND_TABS: ReadonlyArray<{ id: KindFilter; label: string; shortLabel: stri
 ];
 
 function formatPulseTime(tsMs: number): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return '--:--:--';
   try {
     const d = new Date(tsMs);
+    if (Number.isNaN(d.getTime())) return '--:--:--';
     return d.toLocaleTimeString(undefined, {
       hour: '2-digit',
       minute: '2-digit',
@@ -208,8 +210,10 @@ export const InsiderPulsePanel: React.FC<InsiderPulsePanelProps> = ({ variant = 
   useEffect(() => {
     if (!soundEnabled || snapshot.events.length === 0) return;
     const newest = snapshot.events[0];
+    const isFresh = Number.isFinite(newest?.timestampMs) && Date.now() - newest.timestampMs <= 15_000;
     if (
       newest &&
+      isFresh &&
       newest.id !== lastPingEventIdRef.current &&
       (newest.notionalUsd >= 250_000 || newest.intensity >= 75)
     ) {

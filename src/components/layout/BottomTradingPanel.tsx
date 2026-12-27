@@ -1,5 +1,7 @@
 import React, { Suspense, useState, useMemo, useRef, useCallback, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
+  ArrowUpRight,
   Wallet,
   RotateCcw,
   ChevronDown,
@@ -86,6 +88,7 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
   const setPaperBrokerProfile = useAppStore((s) => s.setPaperBrokerProfile);
   const tickerSnapshots = useAppStore((s) => s.tickerSnapshots);
   const connectTradingAccount = useAppStore((s) => s.connectTradingAccount);
+  const openTradingBrokerLoginModal = useAppStore((s) => s.openTradingBrokerLoginModal);
   const bumpTradingBrokerVaultVersion = useAppStore((s) => s.bumpTradingBrokerVaultVersion);
   const openBrokerConnectPanel = useAppStore((s) => s.openBrokerConnectPanel);
   const disconnectTradingAccount = useAppStore((s) => s.disconnectTradingAccount);
@@ -567,6 +570,81 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
   const [liveBrokerSummary, setLiveBrokerSummary] = useState<TradingBrokerAccountSummary | null>(null);
   const [refreshingLiveBalance, setRefreshingLiveBalance] = useState(false);
 
+  // TradingView-style Account Switcher Dropdown anchored to Paper Trading / Live Broker header title
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [accountMenuPos, setAccountMenuPos] = useState<{ left: number; top?: number; bottom?: number }>({ left: 16, bottom: 260 });
+  const [vaultBrokerSummaries, setVaultBrokerSummaries] = useState<
+    Partial<Record<'FYERS' | 'EXNESS' | 'COINDCX', TradingBrokerAccountSummary>>
+  >({});
+  const accountTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const accountMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const toggleAccountDropdown = useCallback(() => {
+    setAccountMenuOpen((prev) => {
+      const next = !prev;
+      if (next && accountTriggerRef.current && typeof window !== 'undefined') {
+        const rect = accountTriggerRef.current.getBoundingClientRect();
+        const menuW = 264;
+        const estimatedH = 268;
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - menuW - 8));
+        const spaceBelow = window.innerHeight - rect.bottom;
+        if (spaceBelow >= estimatedH) {
+          setAccountMenuPos({ left, top: rect.bottom + 4 });
+        } else {
+          setAccountMenuPos({ left, bottom: Math.max(8, window.innerHeight - rect.top + 4) });
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!accountMenuOpen) return;
+    let active = true;
+    const bridge = window.insiderview?.tradingBroker;
+    if (bridge?.listAccounts) {
+      void bridge
+        .listAccounts()
+        .then((list) => {
+          if (active && list) {
+            setVaultBrokerSummaries(list);
+          }
+        })
+        .catch(() => {});
+    }
+    const onDocDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        target &&
+        !accountTriggerRef.current?.contains(target) &&
+        !accountMenuRef.current?.contains(target)
+      ) {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setAccountMenuOpen(false);
+      }
+    };
+    const onResize = () => setAccountMenuOpen(false);
+    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+    return () => {
+      active = false;
+      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [accountMenuOpen, tradingBrokerVaultVersion]);
+
+  useEffect(() => {
+    if (!isPaperBottomPanelOpen || (bottomTradingMode !== 'paper' && bottomTradingMode !== 'live')) {
+      setAccountMenuOpen(false);
+    }
+  }, [isPaperBottomPanelOpen, bottomTradingMode]);
+
   const handleRefreshLiveBalance = useCallback(async () => {
     if (
       connectedTradingAccount !== 'FYERS' &&
@@ -792,7 +870,43 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
                 <ChevronDown size={15} color={colors.textMuted} />
               </button>
 
-              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontWeight: 700, fontSize: '12px', color: colors.text }}>
+              <button
+                ref={accountTriggerRef}
+                type="button"
+                data-testid="trading-account-dropdown-trigger"
+                aria-haspopup="menu"
+                aria-expanded={accountMenuOpen}
+                title="Switch Trading Account or Browse All 13 Brokers"
+                onClick={toggleAccountDropdown}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '6px',
+                  height: '22px',
+                  padding: '0 8px',
+                  borderRadius: '5px',
+                  border: `1px solid ${
+                    accountMenuOpen
+                      ? bottomTradingMode === 'live'
+                        ? 'rgba(245, 158, 11, 0.65)'
+                        : 'rgba(16, 185, 129, 0.65)'
+                      : colors.borderSubtle
+                  }`,
+                  background: accountMenuOpen
+                    ? bottomTradingMode === 'live'
+                      ? 'rgba(245, 158, 11, 0.14)'
+                      : 'rgba(16, 185, 129, 0.14)'
+                    : appTheme === 'light'
+                      ? 'rgba(15, 23, 42, 0.04)'
+                      : 'rgba(255, 255, 255, 0.04)',
+                  fontWeight: 700,
+                  fontSize: '12px',
+                  color: colors.text,
+                  cursor: 'pointer',
+                  flexShrink: 0,
+                  transition: 'background-color 0.14s ease, border-color 0.14s ease',
+                }}
+              >
                 {bottomTradingMode === 'live' ? (
                   <>
                     <Radio size={13} color="#F59E0B" />
@@ -812,7 +926,237 @@ const BottomTradingPanelInner: React.FC<BottomTradingPanelProps> = ({
                     <span>Paper Trading</span>
                   </>
                 )}
-              </span>
+                <ChevronDown
+                  size={12}
+                  color={colors.textMuted}
+                  style={{
+                    transform: accountMenuOpen ? 'rotate(180deg)' : 'rotate(0deg)',
+                    transition: 'transform 0.14s ease',
+                  }}
+                />
+              </button>
+
+              {accountMenuOpen &&
+                typeof document !== 'undefined' &&
+                document.body &&
+                createPortal(
+                  <div
+                    ref={accountMenuRef}
+                    role="menu"
+                    data-testid="trading-account-dropdown-menu"
+                    style={{
+                      position: 'fixed',
+                      left: `${accountMenuPos.left}px`,
+                      ...(accountMenuPos.top !== undefined ? { top: `${accountMenuPos.top}px` } : {}),
+                      ...(accountMenuPos.bottom !== undefined ? { bottom: `${accountMenuPos.bottom}px` } : {}),
+                      width: '264px',
+                      zIndex: 9999,
+                      background: appTheme === 'light' ? '#FFFFFF' : '#111622',
+                      border: `1px solid ${appTheme === 'light' ? '#CBD5E1' : 'rgba(148, 163, 184, 0.22)'}`,
+                      borderRadius: '9px',
+                      boxShadow:
+                        appTheme === 'light'
+                          ? '0 12px 32px rgba(15, 23, 42, 0.16)'
+                          : '0 16px 40px rgba(0, 0, 0, 0.55)',
+                      padding: '6px',
+                      fontFamily: 'var(--font-ui)',
+                      color: colors.text,
+                      userSelect: 'none',
+                    }}
+                  >
+                    <div
+                      style={{
+                        padding: '4px 8px 6px',
+                        fontSize: '10px',
+                        fontWeight: 700,
+                        letterSpacing: '0.06em',
+                        textTransform: 'uppercase',
+                        color: colors.textMuted,
+                      }}
+                    >
+                      Active &amp; Quick Switch
+                    </div>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="account-menu-paper-btn"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        connectTradingAccount('PAPER');
+                      }}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '7px 8px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        background:
+                          connectedTradingAccount === 'PAPER'
+                            ? appTheme === 'light'
+                              ? 'rgba(16, 185, 129, 0.12)'
+                              : 'rgba(16, 185, 129, 0.16)'
+                            : 'transparent',
+                        color: colors.text,
+                        fontSize: '12px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '7px' }}>
+                        <Wallet size={13} color="#10B981" />
+                        <span>Paper Trading</span>
+                      </span>
+                      <span
+                        style={{
+                          fontSize: '10.5px',
+                          fontWeight: 700,
+                          color: connectedTradingAccount === 'PAPER' ? '#10B981' : colors.textMuted,
+                        }}
+                      >
+                        {connectedTradingAccount === 'PAPER' ? 'Active ✓' : 'Switch'}
+                      </span>
+                    </button>
+
+                    {(
+                      [
+                        { id: 'FYERS' as const, label: 'FYERS Live', sub: 'NSE · India' },
+                        { id: 'COINDCX' as const, label: 'CoinDCX Live', sub: 'Crypto' },
+                        { id: 'EXNESS' as const, label: 'Exness Live', sub: 'Forex · Metals' },
+                      ] as const
+                    ).map((item) => {
+                      const isCurrent = connectedTradingAccount === item.id;
+                      const isSaved = Boolean(vaultBrokerSummaries[item.id]?.connected);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          role="menuitem"
+                          data-testid={`account-menu-broker-${item.id.toLowerCase()}`}
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            if (isCurrent || isSaved) {
+                              connectTradingAccount(item.id);
+                            } else {
+                              openTradingBrokerLoginModal(item.id);
+                            }
+                          }}
+                          style={{
+                            width: '100%',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px',
+                            padding: '6px 8px',
+                            marginTop: '2px',
+                            borderRadius: '6px',
+                            border: 'none',
+                            background: isCurrent
+                              ? appTheme === 'light'
+                                ? 'rgba(245, 158, 11, 0.12)'
+                                : 'rgba(245, 158, 11, 0.16)'
+                              : 'transparent',
+                            color: colors.text,
+                            fontSize: '12px',
+                            fontWeight: isCurrent ? 700 : 500,
+                            cursor: 'pointer',
+                            textAlign: 'left',
+                          }}
+                        >
+                          <span style={{ display: 'inline-flex', flexDirection: 'column', gap: '1px' }}>
+                            <span>{item.label}</span>
+                            <span style={{ fontSize: '10px', color: colors.textMuted }}>{item.sub}</span>
+                          </span>
+                          <span
+                            style={{
+                              fontSize: '10.5px',
+                              fontWeight: 600,
+                              color: isCurrent ? '#F59E0B' : isSaved ? '#10B981' : colors.textMuted,
+                            }}
+                          >
+                            {isCurrent ? 'Active ✓' : isSaved ? 'Connected' : 'Connect'}
+                          </span>
+                        </button>
+                      );
+                    })}
+
+                    <div
+                      style={{
+                        height: '1px',
+                        margin: '6px 2px',
+                        background: colors.borderSubtle,
+                      }}
+                    />
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="account-menu-all-brokers-btn"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        openBrokerConnectPanel();
+                      }}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px',
+                        padding: '8px 10px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        background: '#2962FF',
+                        color: '#FFFFFF',
+                        fontSize: '12px',
+                        fontWeight: 700,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        <PlugZap size={13} />
+                        <span>All Brokers (13)</span>
+                      </span>
+                      <ArrowUpRight size={13} />
+                    </button>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      data-testid="account-menu-disconnect-btn"
+                      onClick={() => {
+                        setAccountMenuOpen(false);
+                        disconnectTradingAccount();
+                      }}
+                      style={{
+                        width: '100%',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '7px',
+                        padding: '7px 8px',
+                        marginTop: '4px',
+                        borderRadius: '6px',
+                        border: 'none',
+                        background: 'transparent',
+                        color: '#FB7185',
+                        fontSize: '11.5px',
+                        fontWeight: 600,
+                        cursor: 'pointer',
+                        textAlign: 'left',
+                      }}
+                    >
+                      <Unplug size={12} />
+                      <span>
+                        Disconnect {connectedTradingAccount === 'PAPER' ? 'Paper Trading' : 'Account'}
+                      </span>
+                    </button>
+                  </div>,
+                  document.body,
+                )}
 
               <span
                 style={{

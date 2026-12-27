@@ -52,8 +52,11 @@ export const MobileWebEntry: React.FC = () => {
     });
   }, []);
 
-  const isAuthenticated = Boolean(
+  const hasValidJwt = Boolean(
     cloudState.token && cloudState.user && !isMobileJwtExpired(cloudState.token),
+  );
+  const isAuthenticated = Boolean(
+    hasValidJwt || (cloudState.user && cloudState.refreshToken),
   );
 
   if (!isAuthenticated) {

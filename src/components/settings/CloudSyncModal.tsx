@@ -27,7 +27,11 @@ import {
   sanitizeVolumeBubbleSettings,
 } from '../../store/sanitizers';
 import { sanitizeOrderflowMarkersSettings } from '../../utils/orderflowChartMarkers';
-import { persistIndicatorTemplates } from '../../store/storageHelpers';
+import {
+  persistIndicatorTemplates,
+  persistPriceAlerts,
+  pruneAlertEvalBaselines,
+} from '../../store/storageHelpers';
 import {
   PAPER_ACCOUNT_IDS,
   PAPER_ACCOUNT_META,
@@ -472,6 +476,11 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       paperPatch.paperPositions = mappedPositions;
       paperPatch.paperTradeHistory = mappedHistory;
       paperPatch.paperAccountsUpdatedAtMs = remotePaper.updatedAtMs;
+    }
+
+    if (alertsChanged) {
+      pruneAlertEvalBaselines(nextAlerts);
+      persistPriceAlerts(nextAlerts);
     }
 
     return {

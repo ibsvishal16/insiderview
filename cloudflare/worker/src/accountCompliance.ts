@@ -80,12 +80,27 @@ export async function permanentlyDeleteUserAccount(
   await tryDelete('security_integrity_nonces', 'DELETE FROM security_integrity_nonces WHERE user_id = ?', false, cleanUserId);
   await tryDelete('oauth_pending_sessions', 'DELETE FROM oauth_pending_sessions WHERE user_id = ?', false, cleanUserId);
   await tryDelete('oauth_session_refresh_tokens', 'DELETE FROM oauth_session_refresh_tokens WHERE user_id = ?', false, cleanUserId);
+  const escapeSqlLike = (val: string): string =>
+    val.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
+  const escapedUserId = escapeSqlLike(cleanUserId);
+
   await tryDelete('broker_request_votes', 'DELETE FROM broker_request_votes WHERE voter_key = ?', false, `user:${cleanUserId}`);
-  await tryDelete('security_rate_limits', 'DELETE FROM security_rate_limits WHERE bucket_key LIKE ?', false, `%${cleanUserId}%`);
+  await tryDelete(
+    'security_rate_limits',
+    "DELETE FROM security_rate_limits WHERE bucket_key LIKE ? ESCAPE '\\'",
+    false,
+    `%:${escapedUserId}`,
+  );
   if (resolvedEmail) {
     await deleteOtpCache(resolvedEmail);
+    const escapedEmail = escapeSqlLike(resolvedEmail);
     await tryDelete('email_otps', 'DELETE FROM email_otps WHERE email = ?', false, resolvedEmail);
-    await tryDelete('security_rate_limits_email', 'DELETE FROM security_rate_limits WHERE bucket_key LIKE ?', false, `%${resolvedEmail}%`);
+    await tryDelete(
+      'security_rate_limits_email',
+      "DELETE FROM security_rate_limits WHERE bucket_key LIKE ? ESCAPE '\\'",
+      false,
+      `%:${escapedEmail}`,
+    );
   }
 
   if (criticalFailures.length > 0) {

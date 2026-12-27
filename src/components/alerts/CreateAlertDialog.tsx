@@ -541,9 +541,12 @@ export const CreateAlertDialog: React.FC = () => {
                       data-testid="alert-telegram-toggle"
                       checked={sendTelegram}
                       onChange={(e) => {
-                        const enabled = e.target.checked;
-                        setSendTelegram(enabled);
-                        updateTelegramAlertConfig({ enabled });
+                        const checked = e.target.checked;
+                        setSendTelegram(checked);
+                        // Only auto-enable global Telegram config when checking ON (never globally disable other active alerts on uncheck/cancel!)
+                        if (checked && !telegramAlertConfig.enabled) {
+                          updateTelegramAlertConfig({ enabled: true });
+                        }
                       }}
                     />
                     <div>

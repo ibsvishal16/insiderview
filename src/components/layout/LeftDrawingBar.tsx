@@ -133,6 +133,7 @@ export const LeftDrawingBar: React.FC = () => {
   const volumeBubbleSettings = useAppStore((s) => s.volumeBubbleSettings);
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
+  const liquidityRadarSettings = useAppStore((s) => s.liquidityRadarSettings);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
   const compareEnabled = useAppStore((s) => s.compareOverlayConfig.enabled);
@@ -171,6 +172,7 @@ export const LeftDrawingBar: React.FC = () => {
     volumeBubbleSettings.enabled ||
     vdpSettings.enabled ||
     vdtProfileSettings.enabled ||
+    liquidityRadarSettings.enabled ||
     isMarketProfileActive ||
     showOiLevels ||
     showGexLevels ||

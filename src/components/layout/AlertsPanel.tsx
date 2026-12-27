@@ -26,14 +26,11 @@ export const AlertsPanel: React.FC = () => {
   const openCreateAlertModal = useAppStore((s) => s.openCreateAlertModal);
   const togglePriceAlertStatus = useAppStore((s) => s.togglePriceAlertStatus);
   const deletePriceAlert = useAppStore((s) => s.deletePriceAlert);
+  const clearAllPriceAlerts = useAppStore((s) => s.clearAllPriceAlerts);
   const acknowledgeUnifiedAlert = useAppStore((s) => s.acknowledgeUnifiedAlert);
   const dismissUnifiedAlert = useAppStore((s) => s.dismissUnifiedAlert);
   const clearAllUnifiedAlerts = useAppStore((s) => s.clearAllUnifiedAlerts);
   const navigateToAlertChart = useAppStore((s) => s.navigateToAlertChart);
-
-  const clearAllPriceAlerts = () => {
-    alerts.forEach((a) => deletePriceAlert(a.id));
-  };
 
   const activePriceAlerts = alerts.filter((a) => a.status === 'ACTIVE');
   const pastPriceAlerts = alerts.filter((a) => a.status !== 'ACTIVE');

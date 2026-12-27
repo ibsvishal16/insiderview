@@ -900,10 +900,31 @@ export interface LiquidityRadarSettings {
   showWhaleRails: boolean;
   showSpoofAlerts: boolean;
   showIcebergBadges: boolean;
+  /** Aggregate 5 public crypto venues (Binance 5000 + Coinbase + Kraken + OKX + Bitfinex) with zoom-adaptive wide-range clustering. */
+  multiVenueWideRange?: boolean;
   sensitivity: LiquidityRadarSensitivity;
   ghostWindowSec: LiquidityRadarGhostWindowSec;
   domWidthPx: number;
   maxRailsPerSide: number;
+}
+
+export interface WideLiquidityBookLevel {
+  price: number;
+  quantity: number;
+}
+
+export interface WideLiquidityBookSnapshot {
+  symbol: string;
+  baseAsset: string;
+  venues: string[];
+  venueCount: number;
+  midpoint: number;
+  minPrice: number;
+  maxPrice: number;
+  bids: WideLiquidityBookLevel[];
+  asks: WideLiquidityBookLevel[];
+  updatedAtMs: number;
+  source: 'WORKER_MULTI_VENUE' | 'DIRECT_MULTI_VENUE' | 'BINANCE_DEEP_5000';
 }
 
 export const DEFAULT_LIQUIDITY_RADAR_SETTINGS: LiquidityRadarSettings = {
@@ -913,6 +934,7 @@ export const DEFAULT_LIQUIDITY_RADAR_SETTINGS: LiquidityRadarSettings = {
   showWhaleRails: true,
   showSpoofAlerts: true,
   showIcebergBadges: true,
+  multiVenueWideRange: true,
   sensitivity: 'balanced',
   ghostWindowSec: 90,
   domWidthPx: 76,

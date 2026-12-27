@@ -72,6 +72,8 @@ export {
   computeOptimalCandleBodyWidthPx,
   renderMainLayer,
   renderTopLayer,
+  resolveMajorPriceAxisStep,
+  resolvePriceAxisTickStyle,
   snapCssPixel,
   snapDeviceStrokeCenterPx,
   type CandlePixelLodColumn,

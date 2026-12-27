@@ -85,6 +85,7 @@ export type AlertsWatchlistScannerSlice = Pick<
   | 'addPriceAlert'
   | 'updatePriceAlert'
   | 'deletePriceAlert'
+  | 'clearAllPriceAlerts'
   | 'togglePriceAlertStatus'
   | 'dismissAlertToast'
   | 'evaluatePriceAlerts'
@@ -905,9 +906,11 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
   },
 
   addPriceAlert: (alertInput) => {
+    const nowMs = Date.now();
     const newAlert: PriceAlertItem = {
-      id: alertInput.id || `alert-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      createdAtMs: Date.now(),
+      id: alertInput.id || `alert-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
       ...alertInput,
       status: alertInput.status || 'ACTIVE',
       playSound: alertInput.playSound ?? true,
@@ -940,8 +943,19 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
     ) {
       alertEvalBaselineMap.delete(id);
     }
+    const nowMs = Date.now();
     set((prev) => {
-      const updated = capPriceAlerts(prev.alerts.map((a) => (a.id === id ? { ...a, ...updates } : a)));
+      const updated = capPriceAlerts(
+        prev.alerts.map((a) =>
+          a.id === id
+            ? {
+                ...a,
+                ...updates,
+                updatedAtMs: Math.max(nowMs, (a.updatedAtMs ?? a.createdAtMs ?? 0) + 1),
+              }
+            : a,
+        ),
+      );
       persistPriceAlerts(updated);
       return { alerts: updated };
     });
@@ -966,13 +980,37 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
     });
   },
 
+  clearAllPriceAlerts: () => {
+    alertAudioManager.stopAlarm();
+    alertEvalBaselineMap.clear();
+    const nowMs = Date.now();
+    set((prev) => {
+      if (prev.alerts.length === 0) return prev;
+      if (sharedCloudSyncClient.hasActiveSession()) {
+        for (let i = 0; i < prev.alerts.length; i += 1) {
+          sharedCloudSyncClient.recordLocalDeletion('alert', prev.alerts[i].id, nowMs);
+        }
+      }
+      persistPriceAlerts([]);
+      return {
+        alerts: [],
+        activeTriggeredAlertToast: null,
+      };
+    });
+  },
+
   togglePriceAlertStatus: (id) => {
     alertEvalBaselineMap.delete(id);
+    const nowMs = Date.now();
     set((prev) => {
       const updated: PriceAlertItem[] = prev.alerts.map((a) => {
         if (a.id !== id) return a;
         const nextStatus: 'ACTIVE' | 'DISABLED' = a.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE';
-        return { ...a, status: nextStatus };
+        return {
+          ...a,
+          status: nextStatus,
+          updatedAtMs: Math.max(nowMs, (a.updatedAtMs ?? a.createdAtMs ?? 0) + 1),
+        };
       });
       persistPriceAlerts(updated);
       return { alerts: updated };
@@ -1018,6 +1056,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
       if (prev.isReplayActive) return prev;
       let nextAlerts: PriceAlertItem[] | null = null;
       let toastToTrigger: PriceAlertItem | null = null;
+      const notificationsAllowed = prev.chartSettings.alertsNotificationsVisible !== false;
 
       for (let i = 0; i < prev.alerts.length; i += 1) {
         const alert = prev.alerts[i];
@@ -1027,12 +1066,17 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
 
         const baseline = alertEvalBaselineMap.get(alert.id);
         const prevPrice = baseline?.lastEvaluatedPrice ?? alert.lastEvaluatedPrice ?? currentPrice;
+        const isTrendline = alert.sourceKind === 'drawing_trendline' && Boolean(alert.trendlineAnchor);
         const target =
-          alert.sourceKind === 'drawing_trendline' && alert.trendlineAnchor
+          isTrendline && alert.trendlineAnchor
             ? interpolateTrendlinePriceAtTime(alert.trendlineAnchor, evalSec) ?? alert.targetPrice
             : alert.targetPrice;
 
-        const isTriggered = checkConditionTriggered(alert.condition, prevPrice, currentPrice, target);
+        // For sloped trendlines, compare signed spread (price - trendline(t)) across ticks against 0
+        const prevTarget = baseline?.lastEvaluatedTargetPrice ?? target;
+        const isTriggered = isTrendline
+          ? checkConditionTriggered(alert.condition, prevPrice - prevTarget, currentPrice - target, 0)
+          : checkConditionTriggered(alert.condition, prevPrice, currentPrice, target);
         const lastFiredMs = baseline?.lastTriggeredAtMs ?? alert.triggeredAtMs ?? 0;
         const inRepeatCooldown =
           alert.triggerMode === 'every_time' &&
@@ -1043,6 +1087,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           alertEvalBaselineMap.set(alert.id, {
             ...baseline,
             lastEvaluatedPrice: currentPrice,
+            lastEvaluatedTargetPrice: target,
             lastTriggeredAtMs: nowMs,
           });
           const nextStatus = alert.triggerMode === 'once' ? 'TRIGGERED' : 'ACTIVE';
@@ -1051,30 +1096,37 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
             targetPrice: target,
             status: nextStatus,
             triggeredAtMs: nowMs,
-            updatedAtMs: nowMs,
+            updatedAtMs: Math.max(nowMs, (alert.updatedAtMs ?? alert.createdAtMs ?? 0) + 1),
             lastEvaluatedPrice: currentPrice,
           };
           if (!nextAlerts) {
             nextAlerts = prev.alerts.slice();
           }
           nextAlerts[i] = triggeredAlert;
-          if (!toastToTrigger) {
+          const willRenderModal = alert.showToast !== false && notificationsAllowed;
+          if (willRenderModal && !toastToTrigger) {
             toastToTrigger = triggeredAlert;
           }
           triggeredDispatches.push({
             alert: triggeredAlert,
-            detail:
-              alert.sourceKind === 'drawing_trendline'
-                ? `Trendline @ ${target.toFixed(2)}`
-                : undefined,
+            detail: isTrendline ? `Trendline @ ${target.toFixed(2)}` : undefined,
           });
           if (alert.playSound) {
             try {
-              alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+              if (willRenderModal) {
+                alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+              } else {
+                // Never start an unstoppable 60s alarm when the toast/mute UI will not render!
+                alertAudioManager.playChime(alert.soundType || 'bell');
+              }
             } catch {}
           }
         } else {
-          alertEvalBaselineMap.set(alert.id, { ...baseline, lastEvaluatedPrice: currentPrice });
+          alertEvalBaselineMap.set(alert.id, {
+            ...baseline,
+            lastEvaluatedPrice: currentPrice,
+            lastEvaluatedTargetPrice: target,
+          });
         }
       }
 
@@ -1128,14 +1180,18 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
       if (prev.isReplayActive) return prev;
       let nextAlerts: PriceAlertItem[] | null = null;
       let toastToTrigger: PriceAlertItem | null = null;
+      const notificationsAllowed = prev.chartSettings.alertsNotificationsVisible !== false;
 
       for (let i = 0; i < prev.alerts.length; i += 1) {
         const alert = prev.alerts[i];
         if (!matchesIndicatorAlert(alert)) continue;
 
         const baseline = alertEvalBaselineMap.get(alert.id);
+        // Bar-level dedup keyed strictly on bar openTimeMs (immune to local clock skew)
+        if (baseline?.lastTriggeredBarMs === barMs) {
+          continue;
+        }
         const prevBarMs = baseline?.lastEvaluatedBarMs ?? alert.lastEvaluatedBarMs;
-        // Bar-level dedup prevents intra-bar alert spam on `every_time` mode
         if (prevBarMs === barMs && alert.triggeredAtMs && alert.triggeredAtMs >= barMs) {
           continue;
         }
@@ -1145,7 +1201,12 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           baselineVal !== alert.lastEvaluatedIndicatorValue
             ? { ...alert, lastEvaluatedIndicatorValue: baselineVal }
             : alert;
-        const evaluation = evaluateIndicatorAlertCondition(alertForEval, candles);
+        // Bound non-VWAP indicator computation window for fast live-tick evaluation
+        const evalSlice =
+          alert.sourceKind === 'indicator_vwap' || candles.length <= 320
+            ? candles
+            : candles.slice(candles.length - Math.max(320, (alert.indicatorPeriod ?? 14) * 8));
+        const evaluation = evaluateIndicatorAlertCondition(alertForEval, evalSlice);
         if (evaluation.currentValue === null) continue;
 
         alertEvalBaselineMap.set(alert.id, {
@@ -1153,6 +1214,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
           lastEvaluatedBarMs: barMs,
           lastEvaluatedIndicatorValue: evaluation.currentValue,
           lastTriggeredAtMs: evaluation.triggered ? nowMs : baseline?.lastTriggeredAtMs,
+          lastTriggeredBarMs: evaluation.triggered ? barMs : baseline?.lastTriggeredBarMs,
         });
 
         if (evaluation.triggered) {
@@ -1161,7 +1223,7 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
             ...alert,
             status: nextStatus,
             triggeredAtMs: nowMs,
-            updatedAtMs: nowMs,
+            updatedAtMs: Math.max(nowMs, (alert.updatedAtMs ?? alert.createdAtMs ?? 0) + 1),
             lastEvaluatedPrice: currentPrice,
             lastEvaluatedBarMs: barMs,
             lastEvaluatedIndicatorValue: evaluation.currentValue,
@@ -1171,13 +1233,18 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
             nextAlerts = prev.alerts.slice();
           }
           nextAlerts[i] = triggeredAlert;
-          if (!toastToTrigger) {
+          const willRenderModal = alert.showToast !== false && notificationsAllowed;
+          if (willRenderModal && !toastToTrigger) {
             toastToTrigger = triggeredAlert;
           }
           triggeredDispatches.push({ alert: triggeredAlert, detail: evaluation.detail });
           if (alert.playSound) {
             try {
-              alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+              if (willRenderModal) {
+                alertAudioManager.startContinuousAlarm(alert.soundType || 'bell', 60000);
+              } else {
+                alertAudioManager.playChime(alert.soundType || 'bell');
+              }
             } catch {}
           }
         }
@@ -1303,11 +1370,19 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         };
       }
       if (activeWorkspace === 'scanner') {
-        const scannerCount = prev.chartTabs.filter((t) => t.tabType === 'scanner').length + 1;
+        const existingScannerTab = prev.chartTabs.find((t) => t.tabType === 'scanner');
+        if (existingScannerTab) {
+          persistChartTabs(prev.chartTabs, existingScannerTab.id);
+          return {
+            activeWorkspace: 'scanner',
+            activeTabId: existingScannerTab.id,
+            isPaperBottomPanelOpen: false,
+          };
+        }
         const newId = `tab-scan-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
         const newTab: ChartTabItem = {
           id: newId,
-          title: scannerCount === 1 ? 'Scanner' : `Scanner #${scannerCount}`,
+          title: 'Scanner',
           instrumentId: 'SCANNER',
           symbol: 'SCANNER',
           timeframe: '1m',
@@ -1317,9 +1392,10 @@ export const createAlertsWatchlistScannerSlice = (set: StoreSet, get: StoreGet):
         const nextTabs = [...prev.chartTabs, newTab];
         persistChartTabs(nextTabs, newId);
         return {
-          activeWorkspace,
+          activeWorkspace: 'scanner',
           chartTabs: nextTabs,
           activeTabId: newId,
+          isPaperBottomPanelOpen: false,
         };
       }
       if (activeWorkspace === 'journal') {

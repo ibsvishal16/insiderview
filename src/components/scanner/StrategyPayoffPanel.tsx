@@ -106,14 +106,14 @@ export const StrategyPayoffPanel: React.FC = () => {
   const currency = market === 'NSE' ? '₹' : '$';
   const lotSize = useMemo(() => {
     const isNse = market === 'NSE';
-    if (chain?.contractMultiplier && chain.contractMultiplier > (isNse ? 1 : 0)) {
-      return chain.contractMultiplier;
-    }
-    return isNse
-      ? resolveOptionLotMeta({ underlying, provider: 'NSE' }).lotSize
-      : chain?.contractMultiplier && chain.contractMultiplier > 0
-        ? chain.contractMultiplier
-        : 1;
+    return resolveOptionLotMeta({
+      underlying,
+      provider: isNse ? 'NSE' : 'COINDCX',
+      backendMultiplier:
+        isNse && chain?.contractMultiplier && chain.contractMultiplier > 1
+          ? chain.contractMultiplier
+          : undefined,
+    }).lotSize;
   }, [chain?.contractMultiplier, market, underlying]);
 
   const loadReqIdRef = useRef(0);

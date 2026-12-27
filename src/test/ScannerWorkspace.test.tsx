@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act, waitFor } from '@testing-library/react';
 import { TopToolbar } from '../components/layout/TopToolbar';
+import { BottomTradingLeftTabs } from '../components/layout/BottomTradingDockControls';
 import { ScannerWorkspace } from '../components/scanner/ScannerWorkspace';
 import { backendClient } from '../services/backend-client';
 import {
@@ -59,23 +60,31 @@ describe('ISTS-6.5 — Dedicated Scanner Workspace & Top-Level Navigation', () =
     vi.clearAllMocks();
   });
 
-  it('renders top-level workspace switcher in TopToolbar with Chart and Scanner options', () => {
-    render(<TopToolbar />);
-    const chartTab = screen.getByTestId('workspace-nav-chart');
-    const scannerTab = screen.getByTestId('workspace-nav-scanner');
+  it('launches Scanner in a full upper tab from Bottom Bar and shows Back to Chart in TopToolbar', () => {
+    render(
+      <>
+        <TopToolbar />
+        <BottomTradingLeftTabs />
+      </>,
+    );
+    expect(screen.queryByTestId('workspace-nav-scanner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-nav-chart')).not.toBeInTheDocument();
 
-    expect(chartTab).toBeInTheDocument();
-    expect(scannerTab).toBeInTheDocument();
-    expect(chartTab).toHaveTextContent('Chart');
-    expect(scannerTab).toHaveTextContent('Scanner');
+    const scannerBtn = screen.getByTestId('bottom-panel-scanner-pill');
+    expect(scannerBtn).toBeInTheDocument();
+    expect(scannerBtn).toHaveTextContent('Scanner');
+    expect(scannerBtn).not.toHaveClass('active');
 
-    // Default active workspace is chart
-    expect(chartTab).toHaveClass('active');
-    expect(scannerTab).not.toHaveClass('active');
-
-    // Switch to scanner
-    fireEvent.click(scannerTab);
+    // Click Scanner in Bottom Bar -> opens Scanner upper tab (same as Option Chain)
+    fireEvent.click(scannerBtn);
     expect(useAppStore.getState().activeWorkspace).toBe('scanner');
+    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(false);
+    expect(scannerBtn).toHaveClass('active');
+    expect(screen.getByTestId('workspace-nav-chart')).toHaveTextContent('Back to Chart');
+
+    // Clicking Scanner again toggles cleanly back to Chart
+    fireEvent.click(scannerBtn);
+    expect(useAppStore.getState().activeWorkspace).toBe('chart');
   });
 
   it('renders NIFTY 50, BANK NIFTY, BTCUSD, ETHUSD, and EURUSD live banner cards at top of blank Scanner page', () => {

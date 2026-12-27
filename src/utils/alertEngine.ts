@@ -240,6 +240,40 @@ export function evaluateIndicatorAlertCondition(
   return { triggered: false, currentValue: null, referenceValue: null, detail: '' };
 }
 
+const TELEGRAM_TOKEN_RE = /^[A-Za-z0-9:_-]{4,160}$/;
+const TELEGRAM_CHAT_ID_RE = /^(?:-?\d+|@[A-Za-z0-9_]{5,})$/;
+const TELEGRAM_MIN_CHAT_GAP_MS = 1_050;
+const telegramChatQueues = new Map<string, Promise<void>>();
+const telegramLastSentByChat = new Map<string, number>();
+
+function enqueueTelegramChatSend<T>(chatKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = telegramChatQueues.get(chatKey) ?? Promise.resolve();
+  let release!: () => void;
+  const nextGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => nextGate);
+  telegramChatQueues.set(chatKey, chained);
+
+  return prev.then(async () => {
+    try {
+      const lastMs = telegramLastSentByChat.get(chatKey) ?? 0;
+      const waitMs = TELEGRAM_MIN_CHAT_GAP_MS - (Date.now() - lastMs);
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      const res = await task();
+      telegramLastSentByChat.set(chatKey, Date.now());
+      return res;
+    } finally {
+      release();
+      if (telegramChatQueues.get(chatKey) === chained) {
+        telegramChatQueues.delete(chatKey);
+      }
+    }
+  });
+}
+
 export async function sendTelegramAlertMessage(
   botToken: string,
   chatId: string,
@@ -250,32 +284,74 @@ export async function sendTelegramAlertMessage(
   if (!token || !chat) {
     return { ok: false, error: 'Missing Telegram Bot Token or Chat ID' };
   }
+  if (!TELEGRAM_TOKEN_RE.test(token)) {
+    return { ok: false, error: 'Invalid Telegram Bot Token format' };
+  }
+  if (!TELEGRAM_CHAT_ID_RE.test(chat)) {
+    return { ok: false, error: 'Invalid Telegram Chat ID format' };
+  }
   if (typeof fetch !== 'function') {
     return { ok: false, error: 'Fetch API unavailable' };
   }
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
-  try {
-    const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`;
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chat,
-        text,
-        disable_web_page_preview: true,
-      }),
-      signal: controller?.signal,
-    });
-    if (!res.ok) {
-      return { ok: false, error: `Telegram HTTP ${res.status}` };
+
+  const safeText = String(text || '').slice(0, 4096);
+  // Validated token preserves literal ':' required by Telegram Bot API (encodeURIComponent breaks @BotFather tokens!)
+  const url = `https://api.telegram.org/bot${token}/sendMessage`;
+
+  const attemptSend = async (allowRetry429: boolean): Promise<{ ok: boolean; error?: string }> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 8000) : null;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chat,
+          text: safeText,
+          disable_web_page_preview: true,
+        }),
+        signal: controller?.signal,
+      });
+
+      let parsedBody: { ok?: boolean; description?: string; parameters?: { retry_after?: number } } | null = null;
+      if (typeof res.json === 'function') {
+        try {
+          parsedBody = (await res.json()) as {
+            ok?: boolean;
+            description?: string;
+            parameters?: { retry_after?: number };
+          };
+        } catch {
+          parsedBody = null;
+        }
+      }
+
+      if (res.status === 429 && allowRetry429) {
+        const retrySec = Math.max(1, Math.min(5, Number(parsedBody?.parameters?.retry_after ?? 1)));
+        await new Promise((r) => setTimeout(r, retrySec * 1000));
+        return attemptSend(false);
+      }
+
+      if (!res.ok) {
+        return {
+          ok: false,
+          error: parsedBody?.description
+            ? `Telegram HTTP ${res.status}: ${parsedBody.description}`
+            : `Telegram HTTP ${res.status}`,
+        };
+      }
+      if (parsedBody && parsedBody.ok === false) {
+        return { ok: false, error: parsedBody.description || 'Telegram API rejected message' };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Telegram request failed' };
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Telegram request failed' };
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  };
+
+  return enqueueTelegramChatSend(chat, () => attemptSend(true));
 }
 
 export async function dispatchAlertNotifications(

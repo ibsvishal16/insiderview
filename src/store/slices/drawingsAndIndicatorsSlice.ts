@@ -1,4 +1,8 @@
-import { isSameInstrumentId, sharedCloudSyncClient } from '../../services/cloudSyncClient';
+import {
+  isSameInstrumentId,
+  matchesInstrumentDrawing,
+  sharedCloudSyncClient,
+} from '../../services/cloudSyncClient';
 import type { OrderflowMarkersSettings, CompareOverlayConfig } from '../../types/market';
 import type { ChartDrawingObject } from '../../chart-engine/drawing-tools';
 import { getIndicatorMeta } from '../../chart-engine/indicators';
@@ -40,6 +44,45 @@ export type DrawingsAndIndicatorsSlice = Pick<
   | 'updateIndicator'
 >;
 
+const matchesLegacyTwoPartId = (a: string, b: string): boolean => {
+  const pa = a.split(':');
+  const pb = b.split(':');
+  if (pa.length === 2 && pb.length === 3) return pa[0] === pb[0] && pa[1] === pb[2];
+  if (pa.length === 3 && pb.length === 2) return pa[0] === pb[0] && pa[2] === pb[1];
+  return false;
+};
+
+const matchesDrawingScope = (d: ChartDrawingObject, scopeKey: string): boolean => {
+  const dInst = d.instrumentId?.trim().toUpperCase();
+  if (!dInst) return false;
+  if (dInst === scopeKey) return true;
+  if (
+    isSameInstrumentId(dInst, scopeKey) ||
+    matchesLegacyTwoPartId(dInst, scopeKey) ||
+    matchesInstrumentDrawing(dInst, scopeKey)
+  ) {
+    return true;
+  }
+  return dInst.replace(/^SYM:/i, '') === scopeKey.replace(/^SYM:/i, '');
+};
+
+const resolveHistoryScopeKey = (
+  map: Record<string, ChartDrawingObject[][]>,
+  scopeKey: string,
+): string => {
+  if (map[scopeKey] && map[scopeKey].length > 0) return scopeKey;
+  for (const k of Object.keys(map)) {
+    if (
+      map[k] &&
+      map[k].length > 0 &&
+      (isSameInstrumentId(k, scopeKey) || matchesLegacyTwoPartId(k, scopeKey))
+    ) {
+      return k;
+    }
+  }
+  return scopeKey;
+};
+
 export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndicatorsSlice => ({
   pushDrawingsHistory: (scopeInstrumentId) =>
     set((prev) => {
@@ -50,9 +93,7 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
           drawingsFuture: [],
         };
       }
-      const scoped = prev.drawings.filter(
-        (d) => d.instrumentId?.trim().toUpperCase() === scopeKey,
-      );
+      const scoped = prev.drawings.filter((d) => matchesDrawingScope(d, scopeKey));
       const prevHist = prev.drawingsHistoryBySymbol[scopeKey] ?? [];
       return {
         drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
@@ -71,32 +112,29 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
     set((prev) => {
       const scopeKey = scopeInstrumentId?.trim().toUpperCase();
       if (scopeKey) {
-        const scopedHist = prev.drawingsHistoryBySymbol[scopeKey] ?? [];
+        const resolvedKey = resolveHistoryScopeKey(prev.drawingsHistoryBySymbol, scopeKey);
+        const scopedHist = prev.drawingsHistoryBySymbol[resolvedKey] ?? [];
         if (scopedHist.length > 0) {
           const nextScopedHist = [...scopedHist];
           const prevScopedDrawings = nextScopedHist.pop()!;
-          const curScopedDrawings = prev.drawings.filter(
-            (d) => d.instrumentId?.trim().toUpperCase() === scopeKey,
-          );
-          const otherDrawings = prev.drawings.filter(
-            (d) => d.instrumentId?.trim().toUpperCase() !== scopeKey,
-          );
+          const curScopedDrawings = prev.drawings.filter((d) => matchesDrawingScope(d, resolvedKey));
+          const otherDrawings = prev.drawings.filter((d) => !matchesDrawingScope(d, resolvedKey));
           const merged = reconcileUndoRedoDrawingsForSync(prev.drawings, [
             ...otherDrawings,
             ...prevScopedDrawings,
           ]);
-          const prevScopedFuture = prev.drawingsFutureBySymbol[scopeKey] ?? [];
+          const prevScopedFuture = prev.drawingsFutureBySymbol[resolvedKey] ?? [];
           const nextScopedFuture = [curScopedDrawings, ...prevScopedFuture].slice(0, 50);
           const selectedStillExists = merged.some((d) => d.id === prev.selectedDrawingId);
           return {
             drawings: merged,
             drawingsHistoryBySymbol: {
               ...prev.drawingsHistoryBySymbol,
-              [scopeKey]: nextScopedHist,
+              [resolvedKey]: nextScopedHist,
             },
             drawingsFutureBySymbol: {
               ...prev.drawingsFutureBySymbol,
-              [scopeKey]: nextScopedFuture,
+              [resolvedKey]: nextScopedFuture,
             },
             selectedDrawingId: selectedStillExists ? prev.selectedDrawingId : null,
             editingDrawingId: null,
@@ -121,32 +159,29 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
     set((prev) => {
       const scopeKey = scopeInstrumentId?.trim().toUpperCase();
       if (scopeKey) {
-        const scopedFuture = prev.drawingsFutureBySymbol[scopeKey] ?? [];
+        const resolvedKey = resolveHistoryScopeKey(prev.drawingsFutureBySymbol, scopeKey);
+        const scopedFuture = prev.drawingsFutureBySymbol[resolvedKey] ?? [];
         if (scopedFuture.length > 0) {
           const nextScopedFuture = [...scopedFuture];
           const restoredScoped = nextScopedFuture.shift()!;
-          const curScopedDrawings = prev.drawings.filter(
-            (d) => d.instrumentId?.trim().toUpperCase() === scopeKey,
-          );
-          const otherDrawings = prev.drawings.filter(
-            (d) => d.instrumentId?.trim().toUpperCase() !== scopeKey,
-          );
+          const curScopedDrawings = prev.drawings.filter((d) => matchesDrawingScope(d, resolvedKey));
+          const otherDrawings = prev.drawings.filter((d) => !matchesDrawingScope(d, resolvedKey));
           const merged = reconcileUndoRedoDrawingsForSync(prev.drawings, [
             ...otherDrawings,
             ...restoredScoped,
           ]);
-          const prevScopedHist = prev.drawingsHistoryBySymbol[scopeKey] ?? [];
+          const prevScopedHist = prev.drawingsHistoryBySymbol[resolvedKey] ?? [];
           const nextScopedHist = [...prevScopedHist, curScopedDrawings].slice(-50);
           const selectedStillExists = merged.some((d) => d.id === prev.selectedDrawingId);
           return {
             drawings: merged,
             drawingsHistoryBySymbol: {
               ...prev.drawingsHistoryBySymbol,
-              [scopeKey]: nextScopedHist,
+              [resolvedKey]: nextScopedHist,
             },
             drawingsFutureBySymbol: {
               ...prev.drawingsFutureBySymbol,
-              [scopeKey]: nextScopedFuture,
+              [resolvedKey]: nextScopedFuture,
             },
             selectedDrawingId: selectedStillExists ? prev.selectedDrawingId : null,
             editingDrawingId: null,
@@ -400,15 +435,18 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
       const nextHistBySym = { ...prev.drawingsHistoryBySymbol };
       const nextFutBySym = { ...prev.drawingsFutureBySymbol };
       const affectedKeys = new Set<string>();
+      if (t1) affectedKeys.add(t1);
       for (const d of prev.drawings) {
-        if (!nextDrawings.includes(d) && d.instrumentId) {
+        if (!nextSet.has(d.id) && d.instrumentId) {
           affectedKeys.add(d.instrumentId.trim().toUpperCase());
         }
       }
       for (const k of affectedKeys) {
-        const scopedPrev = prev.drawings.filter((d) => d.instrumentId?.trim().toUpperCase() === k);
-        nextHistBySym[k] = [...(nextHistBySym[k] ?? []), scopedPrev].slice(-50);
-        nextFutBySym[k] = [];
+        const scopedPrev = prev.drawings.filter((d) => matchesDrawingScope(d, k));
+        if (scopedPrev.length > 0) {
+          nextHistBySym[k] = [...(nextHistBySym[k] ?? []), scopedPrev].slice(-50);
+          nextFutBySym[k] = [];
+        }
       }
       return {
         drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
@@ -597,6 +635,9 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         isMarketProfileActive: false,
         marketProfileSettings: { ...prev.marketProfileSettings, enabled: false },
         vdtProfileSettings: { ...prev.vdtProfileSettings, enabled: false },
+        isVdtProfileSettingsOpen: false,
+        liquidityRadarSettings: { ...prev.liquidityRadarSettings, enabled: false },
+        isLiquidityRadarSettingsOpen: false,
         chartSettings: {
           ...prev.chartSettings,
           showOiLevels: false,
@@ -606,6 +647,23 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         },
         ...(drawingsChanged
           ? {
+              drawingsHistory: [...prev.drawingsHistory, prev.drawings].slice(-50),
+              drawingsFuture: [],
+              ...(activeId
+                ? {
+                    drawingsHistoryBySymbol: {
+                      ...prev.drawingsHistoryBySymbol,
+                      [activeId]: [
+                        ...(prev.drawingsHistoryBySymbol[activeId] ?? []),
+                        prev.drawings.filter((d) => matchesDrawingScope(d, activeId)),
+                      ].slice(-50),
+                    },
+                    drawingsFutureBySymbol: {
+                      ...prev.drawingsFutureBySymbol,
+                      [activeId]: [],
+                    },
+                  }
+                : {}),
               drawings: nextDrawings,
               ...(selectedDrawingRemoved ? { selectedDrawingId: null, editingDrawingId: null } : {}),
             }

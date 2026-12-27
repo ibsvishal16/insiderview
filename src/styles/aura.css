@@ -35,6 +35,20 @@ body,
 }
 
 /* 1. Flush Top TitleBar (Straight Clean Join into TopToolbar) */
+.app-shell[data-runtime='web'] {
+  --titlebar-height: 25px;
+  --top-toolbar-height: 31px;
+}
+
+.app-shell[data-runtime='web'] .top-toolbar {
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+
+.toolbar-trade-cta:hover {
+  opacity: 0.9;
+}
+
 .titlebar {
   height: var(--titlebar-height);
   background: var(--bg-panel);

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StatusBar } from '../components/layout/StatusBar';
 import { OhlcHeader } from '../components/chart/OhlcHeader';
 import {
+  formatBrowserTabTitle,
   resolveChartDataSourceLabel,
   resolveFootprintProvenanceBadge,
   resolveStatusBarFeedLabel,
@@ -931,10 +932,12 @@ describe('Deep Audit Regression Lockdowns', () => {
         pricePrecision={2}
       />,
     );
+    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('CRYPTO');
     expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('BINANCE_SPOT');
+    expect(screen.getByTestId('chart-header-subtitle').textContent).not.toMatch(/FOREX/i);
     expect(screen.getByTestId('chart-header-subtitle').textContent).not.toMatch(/EXNESS/i);
 
-    // 2. XAUUSD / EURUSD -> Swissquote · Dukascopy
+    // 2. XAUUSD -> METALS · SWISSQUOTE · DUKASCOPY (never FOREX)
     rerender(
       <OhlcHeader
         symbol="XAUUSD"
@@ -945,10 +948,12 @@ describe('Deep Audit Regression Lockdowns', () => {
         pricePrecision={2}
       />,
     );
+    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('METALS');
     expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('SWISSQUOTE · DUKASCOPY');
+    expect(screen.getByTestId('chart-header-subtitle').textContent).not.toMatch(/FOREX/i);
     expect(screen.getByTestId('chart-header-subtitle').textContent).not.toMatch(/EXNESS/i);
 
-    // 3. USOIL -> Dukascopy
+    // 3. USOIL -> COMMODITY · DUKASCOPY (never FOREX)
     rerender(
       <OhlcHeader
         symbol="USOIL"
@@ -959,7 +964,9 @@ describe('Deep Audit Regression Lockdowns', () => {
         pricePrecision={2}
       />,
     );
+    expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('COMMODITY');
     expect(screen.getByTestId('chart-header-subtitle')).toHaveTextContent('DUKASCOPY');
+    expect(screen.getByTestId('chart-header-subtitle').textContent).not.toMatch(/FOREX/i);
     expect(screen.getByTestId('chart-header-subtitle').textContent).not.toMatch(/EXNESS/i);
 
     // 4. Non-Exness providers remain untouched
@@ -973,6 +980,32 @@ describe('Deep Audit Regression Lockdowns', () => {
     expect(resolveFootprintProvenanceBadge({ provenance: 'SWISS_ECN_TICKS', symbol: 'EURUSD' })).toBe('DUKASCOPY · SWISS ECN');
     expect(resolveFootprintProvenanceBadge({ provenance: 'EXNESS_1S_INTRABAR_LIVE', symbol: 'BTCUSD' })).toBe('BINANCE SPOT · 1S LIVE');
     expect(resolveFootprintProvenanceBadge({ provenance: 'EXNESS_REAL_INTRABAR', symbol: 'XAUUSD' })).toBe('DUKASCOPY · INTRABAR');
+
+    // 6. TradingView-style live browser/window tab title formatting
+    expect(
+      formatBrowserTabTitle({
+        activeWorkspace: 'chart',
+        symbol: 'BTCUSD',
+        price: 49753.63,
+        changePercent: -0.04,
+        precision: 2,
+      }),
+    ).toBe('BTCUSD 49,753.63 ▼ -0.04% · Insiderview');
+    expect(
+      formatBrowserTabTitle({
+        activeWorkspace: 'chart',
+        symbol: 'EURUSD',
+        price: 1.08425,
+        changePercent: 0.12,
+        precision: 5,
+      }),
+    ).toBe('EURUSD 1.08425 ▲ +0.12% · Insiderview');
+    expect(formatBrowserTabTitle({ activeWorkspace: 'options', symbol: 'BTCUSD', price: 49753 })).toBe(
+      'Option Chain · Insiderview',
+    );
+    expect(formatBrowserTabTitle({ activeWorkspace: 'scanner', symbol: 'BTCUSD', price: 49753 })).toBe(
+      'Market Scanner · Insiderview',
+    );
   });
 
   it('never coalesces a 350-bar Forex chart switch onto a concurrent 2-bar watchlist poll and chunks Dukascopy history cleanly', async () => {

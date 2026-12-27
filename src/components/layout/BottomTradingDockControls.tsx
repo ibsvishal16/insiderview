@@ -7,6 +7,7 @@ import {
   NotebookPen,
   PlugZap,
   Radio,
+  Table,
   Wallet,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
@@ -89,6 +90,9 @@ export const BottomTradingLeftTabs: React.FC<BottomTradingLeftTabsProps> = ({ co
       bottomTradingMode === 'live' ||
       bottomTradingMode === 'connect');
 
+  const isScannerActive = activeWorkspace === 'scanner';
+  const isOptionsActive = activeWorkspace === 'options';
+
   const isLiveConnected =
     connectedTradingAccount === 'FYERS' ||
     connectedTradingAccount === 'EXNESS' ||
@@ -107,6 +111,8 @@ export const BottomTradingLeftTabs: React.FC<BottomTradingLeftTabsProps> = ({ co
         gap: '2px',
         height: '100%',
         minWidth: 0,
+        overflowX: 'auto',
+        scrollbarWidth: 'none',
       }}
     >
       <button
@@ -231,6 +237,88 @@ export const BottomTradingLeftTabs: React.FC<BottomTradingLeftTabsProps> = ({ co
         ) : (
           <ChevronUp size={iconSize} color="var(--text-muted)" />
         )}
+      </button>
+
+      <button
+        type="button"
+        className={`bottom-panel-toggle-pill statusbar-trading-tab ${isScannerActive ? 'active' : ''}`}
+        data-testid="bottom-panel-scanner-pill"
+        aria-label="Market Scanner"
+        title={
+          isScannerActive
+            ? 'Switch back to Chart Tab'
+            : 'Open Market Scanner in Upper Tab'
+        }
+        onClick={() => setActiveWorkspace(isScannerActive ? 'chart' : 'scanner')}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '5px',
+          height: '100%',
+          padding: `0 ${padX}`,
+          background: isScannerActive ? 'var(--bg-hover)' : 'transparent',
+          border: 'none',
+          borderTop: `2px solid ${isScannerActive ? '#38BDF8' : 'transparent'}`,
+          borderRadius: 0,
+          color: isScannerActive ? 'var(--text-bright)' : 'var(--text-primary)',
+          cursor: 'pointer',
+          fontFamily: 'var(--font-ui)',
+          fontWeight: 600,
+          fontSize,
+          transition: 'background-color 0.14s ease, color 0.14s ease',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        <Activity
+          size={iconSize}
+          color={isScannerActive ? '#38BDF8' : 'var(--text-secondary)'}
+        />
+        <span>Scanner</span>
+        <ArrowUpRight
+          size={11}
+          color={isScannerActive ? '#38BDF8' : 'var(--text-muted)'}
+        />
+      </button>
+
+      <button
+        type="button"
+        className={`bottom-panel-toggle-pill statusbar-trading-tab ${isOptionsActive ? 'active' : ''}`}
+        data-testid="bottom-panel-options-pill"
+        aria-label="Option Chain"
+        title={
+          isOptionsActive
+            ? 'Switch back to Chart Tab'
+            : 'Open Option Chain & Strategy Terminal in Upper Tab'
+        }
+        onClick={() => setActiveWorkspace(isOptionsActive ? 'chart' : 'options')}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '5px',
+          height: '100%',
+          padding: `0 ${padX}`,
+          background: isOptionsActive ? 'var(--bg-hover)' : 'transparent',
+          border: 'none',
+          borderTop: `2px solid ${isOptionsActive ? '#818CF8' : 'transparent'}`,
+          borderRadius: 0,
+          color: isOptionsActive ? 'var(--text-bright)' : 'var(--text-primary)',
+          cursor: 'pointer',
+          fontFamily: 'var(--font-ui)',
+          fontWeight: 600,
+          fontSize,
+          transition: 'background-color 0.14s ease, color 0.14s ease',
+          whiteSpace: 'nowrap',
+        }}
+      >
+        <Table
+          size={iconSize}
+          color={isOptionsActive ? '#818CF8' : 'var(--text-secondary)'}
+        />
+        <span>Option Chain</span>
+        <ArrowUpRight
+          size={11}
+          color={isOptionsActive ? '#818CF8' : 'var(--text-muted)'}
+        />
       </button>
 
       <button

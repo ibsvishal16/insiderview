@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { TopToolbar } from '../components/layout/TopToolbar';
+import { BottomTradingLeftTabs } from '../components/layout/BottomTradingDockControls';
 import { OptionChainModal } from '../components/options/OptionChainModal';
 import { useAppStore } from '../store/useAppStore';
 import { backendClient } from '../services/backend-client';
@@ -84,35 +85,35 @@ describe('Dedicated Options Terminal Workspace', () => {
     vi.clearAllMocks();
   });
 
-  it('renders top-level Chart, Options, and Scanner buttons side by side in TopToolbar without dropdown', () => {
-    render(<TopToolbar />);
+  it('launches Option Chain and Scanner from Bottom Bar while keeping TopToolbar clean on Chart', () => {
+    render(
+      <>
+        <TopToolbar />
+        <BottomTradingLeftTabs />
+      </>,
+    );
     expect(screen.queryByTestId('workspace-dropdown-btn')).not.toBeInTheDocument();
-    const chartTab = screen.getByTestId('workspace-nav-chart');
-    const optionsTab = screen.getByTestId('workspace-nav-options');
-    const scannerTab = screen.getByTestId('workspace-nav-scanner');
+    expect(screen.queryByTestId('workspace-nav-options')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-nav-scanner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-nav-chart')).not.toBeInTheDocument();
 
-    expect(chartTab).toBeInTheDocument();
-    expect(optionsTab).toBeInTheDocument();
-    expect(scannerTab).toBeInTheDocument();
-
-    expect(chartTab).toHaveTextContent('Chart');
-    expect(optionsTab).toHaveTextContent('Options');
+    const optionsTab = screen.getByTestId('bottom-panel-options-pill');
+    const scannerTab = screen.getByTestId('bottom-panel-scanner-pill');
+    expect(optionsTab).toHaveTextContent('Option Chain');
     expect(scannerTab).toHaveTextContent('Scanner');
-
-    // Default active workspace is chart
-    expect(chartTab).toHaveClass('active');
     expect(optionsTab).not.toHaveClass('active');
     expect(scannerTab).not.toHaveClass('active');
 
-    // Switch to options terminal workspace
+    // Switch to options terminal workspace (full upper tab)
     fireEvent.click(optionsTab);
     expect(useAppStore.getState().activeWorkspace).toBe('options');
     expect(optionsTab).toHaveClass('active');
 
-    // Switch to scanner workspace right next to Options — always opens a new top tab
+    // Switch to scanner workspace from Bottom Bar — opens dedicated upper tab (same as Option Chain)
     const tabsBeforeScanner = useAppStore.getState().chartTabs.length;
     fireEvent.click(scannerTab);
     expect(useAppStore.getState().activeWorkspace).toBe('scanner');
+    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(false);
     expect(scannerTab).toHaveClass('active');
     expect(useAppStore.getState().chartTabs.length).toBe(tabsBeforeScanner + 1);
     const activeScannerTab = useAppStore
@@ -121,21 +122,17 @@ describe('Dedicated Options Terminal Workspace', () => {
     expect(activeScannerTab?.tabType).toBe('scanner');
     expect(activeScannerTab?.title).toBe('Scanner');
 
-    // Clicking Scanner again always opens another new tab
-    fireEvent.click(scannerTab);
-    expect(useAppStore.getState().chartTabs.length).toBe(tabsBeforeScanner + 2);
-    const secondScannerTab = useAppStore
-      .getState()
-      .chartTabs.find((t) => t.id === useAppStore.getState().activeTabId);
-    expect(secondScannerTab?.tabType).toBe('scanner');
-    expect(secondScannerTab?.title).toBe('Scanner #2');
-
-    // Clicking Chart returns from scanner tab back to the chart tab
-    fireEvent.click(chartTab);
+    // Clicking Back to Chart in TopToolbar returns cleanly from scanner tab back to the chart tab
+    fireEvent.click(screen.getByTestId('workspace-nav-chart'));
     expect(useAppStore.getState().activeWorkspace).toBe('chart');
     expect(
       useAppStore.getState().chartTabs.find((t) => t.id === useAppStore.getState().activeTabId)?.tabType,
     ).not.toBe('scanner');
+
+    // Clicking Scanner again reuses the existing Scanner upper tab without duplicating
+    fireEvent.click(scannerTab);
+    expect(useAppStore.getState().activeWorkspace).toBe('scanner');
+    expect(useAppStore.getState().chartTabs.filter((t) => t.tabType === 'scanner')).toHaveLength(1);
   });
 
   it('renders embedded dedicated terminal layout when embedded=true and exits to chart on close', async () => {

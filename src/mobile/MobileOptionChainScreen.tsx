@@ -792,29 +792,17 @@ export const MobileOptionChainScreen: React.FC<MobileOptionChainScreenProps> = m
       }
     };
 
-    const onVisibility = () => {
-      if (disposed || typeof document === 'undefined') return;
-      if (document.visibilityState === 'visible') {
-        handleResume();
-      }
-    };
-
+    // registerMobileAppStateChange already listens to both Capacitor appStateChange and deduplicated visibilitychange
     const unsubAppState = registerMobileAppStateChange((active) => {
       appIsActive = active;
       if (active) handleResume();
     });
 
     scheduleNext();
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibility);
-    }
     return () => {
       disposed = true;
       unsubAppState();
       if (pollTimer !== null && typeof window !== 'undefined') window.clearTimeout(pollTimer);
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibility);
-      }
     };
   }, [isOnline, provider, loadChain]);
 

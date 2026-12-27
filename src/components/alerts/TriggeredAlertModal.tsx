@@ -27,11 +27,11 @@ export const TriggeredAlertModal: React.FC = () => {
 
   const handleClose = () => {
     alertAudioManager.stopAlarm();
-    if (activeTriggeredAlertToast) {
-      dismissAlertToast();
-    }
+    // Dismiss ONLY whichever alert modal is currently rendered so a queued alert underneath isn't silently lost
     if (activeUnifiedAlertToast) {
       dismissUnifiedAlert(activeUnifiedAlertToast.id);
+    } else if (activeTriggeredAlertToast) {
+      dismissAlertToast();
     }
   };
 

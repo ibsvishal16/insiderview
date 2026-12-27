@@ -4203,6 +4203,11 @@ export const MobileMenuScreen: React.FC<{
         hapticsEnabled={hapticsEnabled}
         onSelectPaperTrading={onSelectPaperTrading}
         onSelectIndianBroker={(id) => setSelectedBrokerId(id)}
+        onPrimaryBrokerChanged={(primaryId) => {
+          setBrokerConnections((prev) =>
+            prev.map((c) => ({ ...c, isPrimary: c.brokerId === primaryId })),
+          );
+        }}
         onOpenCoinDcxConnect={onOpenCoinDcxConnect}
         onClose={() => setBrokerHubOpen(false)}
       />

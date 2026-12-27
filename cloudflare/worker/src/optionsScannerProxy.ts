@@ -39,6 +39,8 @@ const NSE_LOT_SIZE_MAP: Readonly<Record<string, number>> = {
   FINNIFTY: 65,
   MIDCPNIFTY: 120,
   NIFTYNXT50: 25,
+  SENSEX: 20,
+  BANKEX: 30,
   RELIANCE: 500,
   TCS: 175,
   HDFCBANK: 550,
@@ -210,6 +212,18 @@ function computeBlackScholesGreeks(
   if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
     return { price: 0, delta: isCall ? 0.5 : -0.5, gamma: 0, theta: 0, vega: 0 };
   }
+  // Expired contract (dte <= 0): return clean intrinsic value & boundary delta instead of exploding 1-minute gamma/theta
+  if (!Number.isFinite(dte) || dte <= 0) {
+    const intrinsic = isCall ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
+    const delta = isCall ? (spot > strike ? 1 : 0) : spot < strike ? -1 : 0;
+    return {
+      price: roundNum(intrinsic, spot >= 100 ? 2 : 4),
+      delta,
+      gamma: 0,
+      theta: 0,
+      vega: 0,
+    };
+  }
   const T = Math.max(dte, 1 / 1440) / 365.0;
   const sigma = Math.max(0.01, Math.min(5.0, (Number.isFinite(ivPct) && ivPct > 0 ? ivPct : 35) / 100.0));
   const sqrtT = Math.sqrt(T);
@@ -260,7 +274,15 @@ function solveImpliedVolatilityPct(
   isCall: boolean,
   riskFreeRate: number,
 ): number {
-  if (!Number.isFinite(marketPrice) || marketPrice <= 0 || !Number.isFinite(spot) || spot <= 0 || strike <= 0) {
+  if (
+    !Number.isFinite(marketPrice) ||
+    marketPrice <= 0 ||
+    !Number.isFinite(spot) ||
+    spot <= 0 ||
+    strike <= 0 ||
+    !Number.isFinite(dte) ||
+    dte <= 0
+  ) {
     return 0;
   }
   const T = Math.max(dte, 1 / 1440) / 365.0;
@@ -398,10 +420,20 @@ function buildLegQuote(params: {
   if (iv <= 0 && ltp > 0 && params.spotPrice > 0) {
     iv = solveImpliedVolatilityPct(ltp, params.spotPrice, params.strike, params.dte, isCall, params.riskFreeRate);
   }
+  const fallbackDelta =
+    ltp > 0 && params.spotPrice > 0
+      ? isCall
+        ? params.strike < params.spotPrice
+          ? 1
+          : 0
+        : params.strike > params.spotPrice
+          ? -1
+          : 0
+      : 0;
   const greeks =
     iv > 0
       ? computeBlackScholesGreeks(params.spotPrice, params.strike, params.dte, iv, isCall, params.riskFreeRate)
-      : { price: ltp, delta: 0, gamma: 0, theta: 0, vega: 0 };
+      : { price: ltp, delta: fallbackDelta, gamma: 0, theta: 0, vega: 0 };
 
   const oi = Number.isFinite(params.oi) && params.oi > 0 ? roundNum(params.oi, 2) : 0;
   const oiChange = Number.isFinite(params.oiChange) ? roundNum(params.oiChange, 2) : 0;
@@ -869,6 +901,7 @@ async function fetchDeribitBookSummary(
       6_500,
     );
     if (!res.ok) {
+      await res.body?.cancel?.().catch(() => {});
       sharedCache?.set(key, []);
       return [];
     }
@@ -924,7 +957,10 @@ async function fetchBybitOptionChainInternal(
           { headers: { Accept: 'application/json', 'User-Agent': BROWSER_UA } },
           4_500,
         );
-        if (!res.ok) continue;
+        if (!res.ok) {
+          await res.body?.cancel?.().catch(() => {});
+          continue;
+        }
         const json = (await res.json()) as { result?: { list?: BybitOptionTickerItem[] } };
         const candidate = Array.isArray(json?.result?.list) ? json!.result!.list! : [];
         if (candidate.length > 0) {
@@ -963,7 +999,8 @@ async function fetchBybitOptionChainInternal(
             formatExpiryReadable(parseDeribitExpiryMs(e)).toUpperCase() === requestedExpiry.toUpperCase(),
         )
       : undefined;
-    const selectedExpiry = matchedExp ?? sortedExpiries[0];
+    const firstActiveExp = sortedExpiries.find((e) => parseDeribitExpiryMs(e) > nowMs);
+    const selectedExpiry = matchedExp ?? firstActiveExp ?? sortedExpiries[0];
     const selectedLegs = parsedLegs.filter((l) => l.expiryCode === selectedExpiry);
     const expMs = parseDeribitExpiryMs(selectedExpiry);
     const selectedFormatted = formatExpiryReadable(expMs);
@@ -1158,7 +1195,8 @@ async function fetchDeribitChainInternal(
           formatExpiryReadable(parseDeribitExpiryMs(e)).toUpperCase() === requestedExpiry.toUpperCase(),
       )
     : undefined;
-  const selectedExpiry = matchedExp ?? sortedExpiries[0];
+  const firstActiveExp = sortedExpiries.find((e) => parseDeribitExpiryMs(e) > nowMs);
+  const selectedExpiry = matchedExp ?? firstActiveExp ?? sortedExpiries[0];
   const selectedLegs = parsedLegs.filter((l) => l.expiryCode === selectedExpiry);
   const expMs = parseDeribitExpiryMs(selectedExpiry);
   const selectedFormatted = formatExpiryReadable(expMs);
@@ -1327,16 +1365,19 @@ async function fetchNseOptionChainInternal(
           });
         }
         expiryMetaList.sort((a, b) => a.ms - b.ms);
+        const resolvedCode = String(fyersRaw.resolvedExpiryCode || '').trim();
+        const effectiveTargetExpiry = resolvedCode || requestedExpiry;
         const matchedMeta =
-          requestedExpiry && expiryMetaList.length > 0
+          effectiveTargetExpiry && expiryMetaList.length > 0
             ? expiryMetaList.find(
                 (m) =>
-                  m.code.toUpperCase() === requestedExpiry.toUpperCase() ||
-                  m.formatted.toUpperCase() === requestedExpiry.toUpperCase(),
+                  m.code.toUpperCase() === effectiveTargetExpiry.toUpperCase() ||
+                  m.formatted.toUpperCase() === effectiveTargetExpiry.toUpperCase(),
               )
             : undefined;
-        const selectedMeta = matchedMeta ?? expiryMetaList[0] ?? null;
-        const selectedExpiry = selectedMeta?.code ?? requestedExpiry;
+        const firstActiveMeta = expiryMetaList.find((m) => m.ms > nowMs);
+        const selectedMeta = matchedMeta ?? firstActiveMeta ?? expiryMetaList[0] ?? null;
+        const selectedExpiry = selectedMeta?.code ?? effectiveTargetExpiry;
         const selectedFormatted = selectedMeta?.formatted ?? selectedExpiry;
         const dte = selectedMeta?.dte ?? 1;
 
@@ -1423,9 +1464,10 @@ async function fetchNseOptionChainInternal(
             };
           });
 
-          // FYERS options-chain-v3 reports OI in shares/quantity (already multiplied by lot size) -> multiplier = 1
-          const contractMultiplier = 1;
-          const analytics = computeChainAnalytics(rows, spotPrice, contractMultiplier);
+          // FYERS options-chain-v3 reports OI in shares (already lot-multiplied) -> pass 1 for GEX math,
+          // but return the true NSE lot size in `contractMultiplier` so order tickets & payoff builders use real lot sizes!
+          const analytics = computeChainAnalytics(rows, spotPrice, 1);
+          const contractMultiplier = NSE_LOT_SIZE_MAP[underlying] ?? 1;
           const cleanExpiryMeta = expiryMetaList.slice(0, 12).map(({ code, formatted, dte: d, label }) => ({
             code,
             formatted,
@@ -1493,7 +1535,8 @@ async function fetchNseOptionChainInternal(
               formatExpiryReadable(parseNseExpiryMs(e)).toUpperCase() === requestedExpiry.toUpperCase(),
           )
         : undefined;
-      const selectedExpiry = matchedExp ?? expiryDates[0];
+      const firstActiveExp = expiryDates.find((e) => parseNseExpiryMs(e) > nowMs);
+      const selectedExpiry = matchedExp ?? firstActiveExp ?? expiryDates[0];
       const isIndex = NSE_INDEX_SET.has(underlying);
       const v3Type = isIndex ? 'Indices' : 'Equities';
       const oc = await fetchNseApiJson<{
@@ -1673,6 +1716,14 @@ export async function fetchEdgeOptionChain(
   const underlying = normalizeOptionUnderlying(
     params.underlying || (provider === 'NSE' || provider === 'FYERS' ? 'NIFTY' : 'BTC'),
   );
+  if (!/^[A-Z0-9&._-]{1,24}$/.test(underlying)) {
+    return createUnavailableOptionChain(
+      underlying.slice(0, 24) || 'UNKNOWN',
+      provider,
+      'Invalid option underlying symbol.',
+      0,
+    );
+  }
   const expiry = String(params.expiry || '').trim();
 
   if (provider === 'NSE' || provider === 'FYERS') {
@@ -1697,6 +1748,8 @@ export async function fetchEdgeOptionChain(
       if (Number.isFinite(px) && px > 0) cdxSpot = px;
       const pc = Number(q?.pc ?? 0);
       if (Number.isFinite(pc)) cdxChangePct = pc;
+    } else {
+      await res.body?.cancel?.().catch(() => {});
     }
   } catch {
     // Non-fatal
@@ -1819,9 +1872,10 @@ export async function fetchEdgeOptionWalls(
     const matchedWalls = allWalls.filter((w) => w.distancePct <= thresholdPct);
     const focusWall =
       wallFilter !== 'ALL' ? allWalls.find((w) => w.type === wallFilter) ?? null : allWalls[0] ?? null;
+    const atLimit = Math.min(0.35, thresholdPct * 0.4);
     const proximityStatus = !focusWall
       ? 'WATCH'
-      : focusWall.distancePct <= 0.35
+      : focusWall.distancePct <= atLimit
         ? 'AT_WALL'
         : focusWall.distancePct <= thresholdPct
           ? 'NEAR_WALL'
@@ -1966,8 +2020,8 @@ export async function fetchEdgeNseMovers(
     }
   }
 
-  // Fallback: Live Yahoo Finance NSE Basket (zero auth, reliable from Cloudflare Edge!)
-  const basket = YAHOO_MOVER_BASKETS[upperUniverse] ?? YAHOO_MOVER_BASKETS.NIFTY;
+  // Fallback: Live Yahoo Finance NSE Basket (capped <= 20 symbols so worst-case retries stay strictly under 50 Worker subrequests!)
+  const basket = (YAHOO_MOVER_BASKETS[upperUniverse] ?? YAHOO_MOVER_BASKETS.NIFTY).slice(0, 20);
   const rowsRaw = await Promise.all(
     basket.map(async (sym) => {
       const raw = await fetchYahooChartRaw(`${sym}.NS`, '1d', '5d', fetchFn);
@@ -2359,13 +2413,13 @@ export function clearEdgeFiiDiiArchiveCache(): void {
 }
 
 export async function fetchEdgeFiiDii(
-  params: { days?: number },
+  params: { days?: number; refresh?: boolean },
   fetchFn?: FetchLike,
 ): Promise<Record<string, unknown>> {
-  const useCache = !fetchFn;
+  const useCache = !fetchFn && !params.refresh;
   const resolvedFetch: FetchLike = fetchFn ?? ((i, init) => fetch(i, init));
   const days = Math.max(5, Math.min(30, Math.round(num(params.days, 10))));
-  const maxCandidates = Math.min(36, Math.ceil(days * 1.35) + 4);
+  const maxCandidates = Math.min(28, Math.ceil(days * 1.35) + 4);
   const candidates = getRecentCandidateWeekdays(maxCandidates);
 
   const sessionPromise = acquireNseSession(resolvedFetch);
@@ -2392,12 +2446,16 @@ export async function fetchEdgeFiiDii(
           return participants.length > 0 ? { ...c, participants } : null;
         }),
       );
+      let batchHits = 0;
       for (const item of results) {
         if (item) {
+          batchHits += 1;
           collected.push(item);
           if (collected.length >= days) break;
         }
       }
+      // Short-circuit immediately when first 8 consecutive weekdays return 0 valid CSVs (archive blocked/down)
+      if (offset === 0 && batchHits === 0) break;
       offset += sliceCount;
     }
     return collected;
@@ -2704,22 +2762,26 @@ export async function fetchEdgeFoBuildup(
     };
   }
 
-  // Also grab latest bhavcopy for price change accuracy
-  const candidates = getRecentCandidateWeekdays(3);
-  let latestEqMap: ReturnType<typeof parseEqBhavcopyFast> | null = null;
-  let tradeDate: string = formatLocalIsoDate(Date.now());
-  for (const c of candidates) {
-    const text = await fetchNseArchiveText(
-      `https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${c.ddmmyyyy}.csv`,
-      fetchFn,
-      4_000,
-    );
-    if (text) {
-      latestEqMap = parseEqBhavcopyFast(text);
-      tradeDate = c.isoDate;
-      break;
-    }
-  }
+  // Fetch bhavcopy CSVs concurrently for price-change accuracy (and 5D baseline when horizon === '5D')
+  const todayIstIso = formatLocalIsoDate(Date.now());
+  const candidates = getRecentCandidateWeekdays(horizon === '5D' ? 8 : 3);
+  const bhavResults = await Promise.all(
+    candidates.map(async (c) => {
+      const text = await fetchNseArchiveText(
+        `https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_${c.ddmmyyyy}.csv`,
+        fetchFn,
+        4_000,
+      );
+      return text ? { isoDate: c.isoDate, map: parseEqBhavcopyFast(text) } : null;
+    }),
+  );
+  const validBhavs = bhavResults.filter(
+    (b): b is { isoDate: string; map: ReturnType<typeof parseEqBhavcopyFast> } => b !== null,
+  );
+  const latestEqMap = validBhavs[0]?.map ?? null;
+  const tradeDate: string = validBhavs[0]?.isoDate ?? todayIstIso;
+  const baseline5d = horizon === '5D' && validBhavs.length >= 2 ? validBhavs[validBhavs.length - 1] : null;
+  const baseDate: string | null = baseline5d?.isoDate ?? null;
 
   const indexPctMap = new Map<string, number>();
   const idxMap: Record<string, string> = {
@@ -2747,10 +2809,21 @@ export async function fetchEdgeFoBuildup(
     const oiChgPct = roundNum(num(r.avgInOI), 2);
     const futTurnoverCr = roundNum(num(r.futValue) / 1e7, 2);
     const eqRow = latestEqMap?.get(sym);
-    const priceChgPct =
-      eqRow && eqRow.prevClose > 0
-        ? ((eqRow.close - eqRow.prevClose) / eqRow.prevClose) * 100
-        : indexPctMap.get(sym) ?? 0;
+    const baseEqRow = baseline5d?.map.get(sym);
+    let priceChgPct = indexPctMap.get(sym) ?? 0;
+    if (horizon === '5D' && baseEqRow && baseEqRow.close > 0) {
+      const refSpot = spotPrice > 0 ? spotPrice : eqRow?.close ?? 0;
+      if (refSpot > 0) {
+        priceChgPct = ((refSpot - baseEqRow.close) / baseEqRow.close) * 100;
+      }
+    } else if (eqRow) {
+      // During live market hours before today's EOD bhavcopy publishes, compare live spot against yesterday's EOD close!
+      if (spotPrice > 0 && tradeDate !== todayIstIso && eqRow.close > 0) {
+        priceChgPct = ((spotPrice - eqRow.close) / eqRow.close) * 100;
+      } else if (eqRow.prevClose > 0) {
+        priceChgPct = ((eqRow.close - eqRow.prevClose) / eqRow.prevClose) * 100;
+      }
+    }
 
     const buildupType =
       priceChgPct >= 0 && oiChgPct >= 0
@@ -2790,7 +2863,7 @@ export async function fetchEdgeFoBuildup(
     bucketFilter,
     scope,
     tradeDate,
-    baseDate: null,
+    baseDate,
     summary: {
       totalCount: allItems.length,
       longBuildupCount: allItems.filter((i) => i.buildupType === 'LONG_BUILDUP').length,
@@ -2821,7 +2894,7 @@ export async function fetchEdgeFoBan(
     fetchNseArchiveText('https://nsearchives.nseindia.com/content/fo/fo_secban.csv', fetchFn, 4_500),
   ]);
 
-  const bannedSymbols: string[] = [];
+  const bannedSet = new Set<string>();
   let banTradeDate: string | null = formatLocalIsoDate(Date.now());
   if (banCsvText) {
     const lines = banCsvText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
@@ -2834,11 +2907,11 @@ export async function fetchEdgeFoBan(
       const cols = splitCsvLine(line);
       const sym = (cols[1] || cols[0] || '').trim().toUpperCase();
       if (sym && /^[A-Z0-9&-]{2,20}$/.test(sym) && sym !== 'SYMBOL') {
-        bannedSymbols.push(sym);
+        bannedSet.add(sym);
       }
     }
   }
-  const bannedSet = new Set(bannedSymbols);
+  const bannedSymbols = Array.from(bannedSet);
 
   const spurtsPayload = await fetchNseApiJson<{ data?: Array<Record<string, unknown>> }>(
     '/api/live-analysis-oi-spurts-underlyings',
@@ -2891,10 +2964,22 @@ export async function fetchEdgeFoBan(
 
   const baseItems = Array.from(bySym.values());
   let filtered = [...baseItems];
-  if (viewFilter === 'BANNED_ONLY') filtered = filtered.filter((it) => Boolean(it.isBanned));
-  else if (viewFilter === 'POSSIBLE_ENTRANTS') filtered = filtered.filter((it) => Boolean(it.possibleEntrant));
-  else if (viewFilter === 'NEAR_BAN_EXIT') filtered = filtered.filter((it) => Boolean(it.nearBanExit));
-  else if (viewFilter === 'OI_SPURTS') filtered = filtered.filter((it) => Math.abs(Number(it.liveOiSpurtPct) || 0) >= 3);
+  if (viewFilter === 'BANNED' || viewFilter === 'BANNED_ONLY') {
+    filtered = filtered.filter((it) => Boolean(it.isBanned));
+  } else if (viewFilter === 'POSSIBLE_ENTRANT' || viewFilter === 'POSSIBLE_ENTRANTS') {
+    filtered = filtered.filter((it) => Boolean(it.possibleEntrant) || Boolean(it.nearBanExit));
+  } else if (viewFilter === 'NEAR_BAN_EXIT') {
+    filtered = filtered.filter((it) => Boolean(it.nearBanExit));
+  } else if (viewFilter === 'OI_SPURTS') {
+    filtered = filtered.filter((it) => Math.abs(Number(it.liveOiSpurtPct) || 0) >= 3);
+  } else if (viewFilter === 'ALL_WATCHLIST') {
+    filtered = filtered.filter(
+      (it) =>
+        Boolean(it.isBanned) ||
+        Number(it.mwplPct) >= 65 ||
+        Math.abs(Number(it.liveOiSpurtPct) || 0) >= 3,
+    );
+  }
 
   if (sortBy === 'OI_SPURT') {
     filtered.sort((a, b) => Math.abs(Number(b.liveOiSpurtPct) || 0) - Math.abs(Number(a.liveOiSpurtPct) || 0));
@@ -2906,8 +2991,11 @@ export async function fetchEdgeFoBan(
     );
   }
 
-  const topSpurt = [...baseItems].sort(
-    (a, b) => Math.abs(Number(b.liveOiSpurtPct) || 0) - Math.abs(Number(a.liveOiSpurtPct) || 0),
+  const numericSpurts = baseItems.filter(
+    (it) => typeof it.liveOiSpurtPct === 'number' && Number.isFinite(it.liveOiSpurtPct),
+  );
+  const topSpurt = [...numericSpurts].sort(
+    (a, b) => Math.abs(Number(b.liveOiSpurtPct)) - Math.abs(Number(a.liveOiSpurtPct)),
   )[0];
   const hasAny = baseItems.length > 0 || banCsvText !== null;
 
@@ -2957,7 +3045,8 @@ export async function fetchEdgeEvents(
       ])
     : [null, null];
 
-  const todayMs = Math.floor(Date.now() / 86_400_000) * 86_400_000;
+  // Anchor midnight strictly to IST (+05:30) so 00:00-05:30 IST never shifts NSE events off by 1 day
+  const todayMs = Date.parse(`${formatLocalIsoDate(Date.now())}T00:00:00Z`);
   const parsed: Array<Record<string, unknown>> = [];
 
   const pushItem = (
@@ -2969,23 +3058,24 @@ export async function fetchEdgeEvents(
     title: string,
     details: string,
   ) => {
-    const dt = Date.parse(rawDateStr);
+    const parsedIso = parseNseDateToIso(rawDateStr);
+    const dt = parsedIso ? Date.parse(`${parsedIso}T00:00:00Z`) : Date.parse(rawDateStr);
     if (!Number.isFinite(dt)) return;
     const daysRemaining = Math.round((dt - todayMs) / 86_400_000);
     if (daysRemaining < 0 || daysRemaining > 60) return;
     const upper = `${title} ${details}`.toUpperCase();
-    let category = 'OTHER';
+    let category = sourceType === 'BOARD_MEETING' ? 'BOARD_MEETING' : 'OTHER';
     if (upper.includes('RESULT') || upper.includes('FINANCIAL')) category = 'RESULTS';
     else if (upper.includes('DIVIDEND')) category = 'DIVIDEND';
-    else if (upper.includes('BONUS') || upper.includes('SPLIT')) category = 'BONUS_SPLIT';
-    else if (upper.includes('FUND') || upper.includes('QIP') || upper.includes('RIGHTS')) category = 'FUND_RAISE';
+    else if (upper.includes('BONUS') || upper.includes('SPLIT') || upper.includes('RIGHTS')) category = 'BONUS_SPLIT';
+    else if (upper.includes('FUND') || upper.includes('QIP')) category = 'FUND_RAISE';
     const cleanSym = symbol.trim().toUpperCase();
     parsed.push({
       id,
       symbol: cleanSym,
       company: company.trim() || cleanSym,
       isFo: CURATED_NSE_FO_SYMBOLS.has(cleanSym),
-      eventDate: formatLocalIsoDate(dt),
+      eventDate: parsedIso ?? formatLocalIsoDate(dt),
       dateLabel: rawDateStr,
       daysRemaining,
       sourceType,
@@ -3030,6 +3120,9 @@ export async function fetchEdgeEvents(
   const filtered = parsed.filter((it) => {
     if (Number(it.daysRemaining) > windowDays) return false;
     if (universe === 'FO' && !it.isFo) return false;
+    if (categoryFilter === 'BOARD_MEETING') {
+      return it.category === 'BOARD_MEETING' || it.sourceType === 'BOARD_MEETING';
+    }
     if (categoryFilter !== 'ALL' && it.category !== categoryFilter) return false;
     return true;
   });

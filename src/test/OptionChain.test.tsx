@@ -3,6 +3,7 @@ import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
 import { OptionChainModal } from '../components/options/OptionChainModal';
 import { RightMarketDock } from '../components/layout/RightMarketDock';
 import { TopToolbar } from '../components/layout/TopToolbar';
+import { BottomTradingLeftTabs } from '../components/layout/BottomTradingDockControls';
 import { CandlestickChartWorkspace } from '../components/chart/CandlestickChartWorkspace';
 import { CandlestickChartController } from '../chart-engine/CandlestickChartController';
 import { useAppStore } from '../store/useAppStore';
@@ -209,12 +210,18 @@ describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
     });
   });
 
-  it('verifies Option Chain is removed from RightMarketDock rail and launched from TopToolbar', async () => {
+  it('verifies Option Chain is removed from RightMarketDock & TopToolbar and launched from Bottom Bar', async () => {
     render(<RightMarketDock />);
     expect(screen.queryByTestId('right-dock-tab-optionchain')).toBeNull();
 
-    render(<TopToolbar />);
-    const optionsTab = screen.getByTestId('workspace-nav-options');
+    render(
+      <>
+        <TopToolbar />
+        <BottomTradingLeftTabs />
+      </>,
+    );
+    expect(screen.queryByTestId('workspace-nav-options')).toBeNull();
+    const optionsTab = screen.getByTestId('bottom-panel-options-pill');
     expect(optionsTab).toBeInTheDocument();
     act(() => {
       fireEvent.click(optionsTab);

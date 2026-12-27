@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { TopToolbar } from '../components/layout/TopToolbar';
+import { BottomTradingLeftTabs } from '../components/layout/BottomTradingDockControls';
 import { useAppStore } from '../store/useAppStore';
 
 describe('ISTS-6.6 — Frontend Scanner Endurance & High-Volume Stability', () => {
@@ -8,6 +9,8 @@ describe('ISTS-6.6 — Frontend Scanner Endurance & High-Volume Stability', () =
     act(() => {
       useAppStore.setState({
         activeWorkspace: 'scanner',
+        isPaperBottomPanelOpen: false,
+        bottomTradingMode: 'paper',
         selectedSymbol: 'BTCUSDT',
         selectedInstrumentId: 'BINANCE:SPOT:BTCUSDT',
         scanners: [],
@@ -20,17 +23,26 @@ describe('ISTS-6.6 — Frontend Scanner Endurance & High-Volume Stability', () =
     vi.clearAllMocks();
   });
 
-  it('preserves active workspace state across rapid switcher toggles', () => {
-    const { unmount } = render(<TopToolbar />);
-    const chartTab = screen.getByTestId('workspace-nav-chart');
-    const scannerTab = screen.getByTestId('workspace-nav-scanner');
+  it('preserves active workspace state across rapid bottom-bar Scanner toggles', () => {
+    const { unmount } = render(
+      <>
+        <TopToolbar />
+        <BottomTradingLeftTabs />
+      </>,
+    );
+    const scannerBtn = screen.getByTestId('bottom-panel-scanner-pill');
 
-    // Rapid toggle 10 times
+    // Return from full-tab scanner to chart via TopToolbar Back-to-Chart
+    fireEvent.click(screen.getByTestId('workspace-nav-chart'));
+    expect(useAppStore.getState().activeWorkspace).toBe('chart');
+
+    // Rapid Scanner upper tab open/close toggle 10 times without duplicating tabs
     for (let i = 0; i < 10; i++) {
-      fireEvent.click(chartTab);
-      expect(useAppStore.getState().activeWorkspace).toBe('chart');
-      fireEvent.click(scannerTab);
+      fireEvent.click(scannerBtn);
       expect(useAppStore.getState().activeWorkspace).toBe('scanner');
+      expect(useAppStore.getState().chartTabs.filter((t) => t.tabType === 'scanner')).toHaveLength(1);
+      fireEvent.click(scannerBtn);
+      expect(useAppStore.getState().activeWorkspace).toBe('chart');
     }
 
     unmount();

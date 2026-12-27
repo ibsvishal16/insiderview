@@ -3,6 +3,7 @@ import type {
   OrderBookLevel,
   OrderBookSnapshotView,
   TimeSalesTradeRecord,
+  WideLiquidityBookSnapshot,
 } from '../types/market';
 import { dequantizeTickIdxToPrice } from './l2-orderbook-engine';
 
@@ -31,6 +32,7 @@ export interface LiquidityRadarWhaleRail {
   side: LiquidityRadarSide;
   qty: number;
   peakQty: number;
+  firstSeenMs?: number;
   ageMs: number;
   ageLabel: string;
   status: LiquidityRadarWallStatus;
@@ -626,6 +628,7 @@ export class LiquidityRadarEngine {
           side: level.side,
           qty: level.currentQty,
           peakQty: ghostPeakQty,
+          firstSeenMs: level.firstSeenMs,
           ageMs,
           ageLabel: formatRadarAge(ageMs),
           status,
@@ -859,4 +862,502 @@ export class LiquidityRadarEngine {
       this.levels.delete(entries[i][0]);
     }
   }
+}
+
+export interface WideLiquidityGhostMemoryEntry {
+  peakQty: number;
+  peakTs: number;
+  firstSeenMs: number;
+  lastQty: number;
+  lastUpdatedMs: number;
+  absentSinceMs?: number;
+  deltaSamples: Array<{ ts: number; delta: number }>;
+}
+
+export interface ClusteredWideLiquidityView {
+  bucketStep: number;
+  nativeStep: number;
+  venues: string[];
+  venueCount: number;
+  domLevels: LiquidityRadarDomLevel[];
+  whaleRails: LiquidityRadarWhaleRail[];
+  maxDomQty: number;
+  scaleRefQty: number;
+  wallThreshold: number;
+}
+
+function snapNiceWideStep(raw: number, safeBase = 0.01): number {
+  if (!Number.isFinite(raw) || raw <= safeBase) return safeBase;
+  const exp = Math.floor(Math.log10(raw));
+  const pow10 = Math.pow(10, exp);
+  const norm = raw / pow10;
+  let nice: number;
+  if (norm <= 1.15) nice = 1 * pow10;
+  else if (norm <= 2.2) nice = 2 * pow10;
+  else if (norm <= 3.2) nice = 2.5 * pow10;
+  else if (norm <= 6.2) nice = 5 * pow10;
+  else nice = 10 * pow10;
+  return Math.max(safeBase, Number(nice.toPrecision(6)));
+}
+
+/**
+ * Computes a clean institutional price bucket step (1, 2, 2.5, 5 × 10^n) so the
+ * right-edge Liquidity Radar DOM renders ~65–115 crisp bars spanning the ENTIRE
+ * visible vertical chart height — whether zoomed in ($150 span on 1m) or zoomed out
+ * ($25,000 span on 15m/4h).
+ */
+export function resolveZoomAdaptiveBucketStep(
+  visibleSpan: number,
+  plotHeightPx: number,
+  baseTick = 0.01,
+): number {
+  const safeBase = Number.isFinite(baseTick) && baseTick > 0 ? baseTick : 0.01;
+  if (!Number.isFinite(visibleSpan) || visibleSpan <= 0 || !Number.isFinite(plotHeightPx) || plotHeightPx <= 0) {
+    return safeBase;
+  }
+  // Target ~6px per visual bucket bar (clamped to 45..130 buckets across the visible height)
+  const targetBuckets = Math.max(45, Math.min(130, Math.round(plotHeightPx / 6)));
+  const rawStep = visibleSpan / targetBuckets;
+  return snapNiceWideStep(rawStep, safeBase);
+}
+
+/**
+ * Infers the native quantization resolution of a pre-bucketed multi-venue wide book
+ * around the visible price range (e.g., $10 in BTC's ±2.5% inner zone, $100 in outer
+ * macro wings) so zooming in never shrinks `bucketStep` finer than the real data grid
+ * (which previously caused sparse 2px dot gaps and needless bucket-step churn).
+ */
+export function inferWideBookNativeStep(
+  wideBook: WideLiquidityBookSnapshot,
+  visibleMinPrice: number,
+  visibleMaxPrice: number,
+  baseTick = 0.01,
+): number {
+  const safeBase = Number.isFinite(baseTick) && baseTick > 0 ? baseTick : 0.01;
+  const minP = Math.min(visibleMinPrice, visibleMaxPrice);
+  const maxP = Math.max(visibleMinPrice, visibleMaxPrice);
+  const viewMid = (minP + maxP) * 0.5;
+  const span = Math.max(safeBase, maxP - minP);
+  const pad = span * 0.15;
+  const lo = Math.max(0, minP - pad);
+  const hi = maxP + pad;
+
+  // Match multi-venue aggregator's canonical 2-zone grid (0.02% inner ±2.5%, 0.2% outer wings)
+  const mid = Number.isFinite(wideBook.midpoint) && wideBook.midpoint > 0 ? wideBook.midpoint : viewMid;
+  const spansInnerZone =
+    mid > 0 &&
+    (Math.abs(viewMid - mid) <= mid * 0.025 || (minP <= mid * 1.025 && maxP >= mid * 0.975));
+  const expectedGridStep =
+    mid > 0 ? snapNiceWideStep(mid * (spansInnerZone ? 0.0002 : 0.002), safeBase) : safeBase;
+
+  // Check actual minimum positive adjacent level spacing in the visible band so finer
+  // raw/un-bucketed feeds are never coarsened beyond their true resolution
+  const visiblePrices: number[] = [];
+  for (let i = 0; i < wideBook.bids.length; i++) {
+    const p = wideBook.bids[i].price;
+    if (Number.isFinite(p) && p >= lo && p <= hi) visiblePrices.push(p);
+  }
+  for (let i = 0; i < wideBook.asks.length; i++) {
+    const p = wideBook.asks[i].price;
+    if (Number.isFinite(p) && p >= lo && p <= hi) visiblePrices.push(p);
+  }
+
+  let minObservedDiff = Infinity;
+  if (visiblePrices.length >= 2) {
+    visiblePrices.sort((a, b) => a - b);
+    for (let i = 1; i < visiblePrices.length; i++) {
+      const diff = visiblePrices[i] - visiblePrices[i - 1];
+      if (diff > 1e-9 && diff < minObservedDiff) {
+        minObservedDiff = diff;
+      }
+    }
+  }
+
+  if (Number.isFinite(minObservedDiff) && minObservedDiff > 0 && minObservedDiff < expectedGridStep * 0.85) {
+    return Math.max(safeBase, snapNiceWideStep(minObservedDiff, safeBase));
+  }
+  return Math.max(safeBase, expectedGridStep);
+}
+
+const WIDE_BOOK_DELTA_WINDOW_MS = 35_000;
+const WIDE_BOOK_MEMORY_MAX_ENTRIES = 1_800;
+
+function makeRawWideMemKey(side: LiquidityRadarSide, price: number): string {
+  return `${side}:${Number(price.toPrecision(8))}`;
+}
+
+/**
+ * Updates zoom-invariant ghost/age/delta memory keyed by raw wide-book price levels
+ * (NOT volatile zoom `bucketStep`), so vertical zooming or panning NEVER resets wall
+ * timers or fabricates false stacking/pulling deltas.
+ */
+export function syncWideBookGhostMemory(
+  wideBook: WideLiquidityBookSnapshot,
+  ghostMemory: Map<string, WideLiquidityGhostMemoryEntry>,
+  nowMs: number,
+  ghostWindowSec = 90,
+): void {
+  const ghostWindowMs = Math.max(10, ghostWindowSec) * 1000;
+  const deltaCutoff = nowMs - WIDE_BOOK_DELTA_WINDOW_MS;
+  const seenInSnapshot = new Set<string>();
+  let observedNewSnapshot = false;
+
+  const syncSide = (
+    levels: ReadonlyArray<{ price: number; quantity: number }>,
+    side: LiquidityRadarSide,
+  ) => {
+    for (let i = 0; i < levels.length; i++) {
+      const lv = levels[i];
+      if (!Number.isFinite(lv.price) || lv.price <= 0 || !Number.isFinite(lv.quantity) || lv.quantity <= 0) {
+        continue;
+      }
+      const key = makeRawWideMemKey(side, lv.price);
+      seenInSnapshot.add(key);
+      const prev = ghostMemory.get(key);
+      if (!prev) {
+        observedNewSnapshot = true;
+        ghostMemory.set(key, {
+          peakQty: lv.quantity,
+          peakTs: nowMs,
+          firstSeenMs: nowMs,
+          lastQty: lv.quantity,
+          lastUpdatedMs: nowMs,
+          deltaSamples: [],
+        });
+        continue;
+      }
+
+      if (nowMs > prev.lastUpdatedMs) {
+        observedNewSnapshot = true;
+        // Reset wall age ONLY if the level was genuinely absent from intermediate live books for >45s
+        // (never reset merely because background-tab polling paused between two live snapshots!)
+        if (prev.absentSinceMs != null && nowMs - prev.absentSinceMs > 45_000) {
+          prev.firstSeenMs = nowMs;
+          prev.peakQty = lv.quantity;
+          prev.peakTs = nowMs;
+          prev.deltaSamples = [];
+        } else {
+          const delta = lv.quantity - prev.lastQty;
+          if (Math.abs(delta) > 1e-6) {
+            prev.deltaSamples.push({ ts: nowMs, delta });
+          }
+          if (lv.quantity >= prev.peakQty || nowMs - prev.peakTs > ghostWindowMs) {
+            prev.peakQty = lv.quantity;
+            prev.peakTs = nowMs;
+          }
+        }
+        prev.absentSinceMs = undefined;
+        prev.lastQty = lv.quantity;
+        prev.lastUpdatedMs = nowMs;
+      }
+
+      while (prev.deltaSamples.length > 0 && prev.deltaSamples[0].ts < deltaCutoff) {
+        prev.deltaSamples.shift();
+      }
+    }
+  };
+
+  syncSide(wideBook.bids, 'BID');
+  syncSide(wideBook.asks, 'ASK');
+
+  // Mark levels genuinely missing from this new snapshot so true disappearances (>45s) reset cleanly
+  if (observedNewSnapshot) {
+    ghostMemory.forEach((entry, k) => {
+      if (!seenInSnapshot.has(k) && entry.absentSinceMs == null && nowMs > entry.lastUpdatedMs) {
+        entry.absentSinceMs = nowMs;
+      }
+    });
+  }
+
+  // Keep memory strictly bounded by expiring untouched stale levels
+  if (ghostMemory.size > WIDE_BOOK_MEMORY_MAX_ENTRIES) {
+    const staleCutoff = nowMs - Math.max(ghostWindowMs * 2, 180_000);
+    ghostMemory.forEach((entry, k) => {
+      if (entry.lastUpdatedMs < staleCutoff) {
+        ghostMemory.delete(k);
+      }
+    });
+    if (ghostMemory.size > WIDE_BOOK_MEMORY_MAX_ENTRIES) {
+      const entries = Array.from(ghostMemory.entries()).sort(
+        (a, b) => a[1].lastUpdatedMs - b[1].lastUpdatedMs,
+      );
+      const drop = ghostMemory.size - WIDE_BOOK_MEMORY_MAX_ENTRIES;
+      for (let i = 0; i < drop; i++) {
+        ghostMemory.delete(entries[i][0]);
+      }
+    }
+  }
+}
+
+/**
+ * Clusters a deep multi-venue wide-range order book (e.g. Binance 5000 + Coinbase + Kraken + OKX + Bitfinex)
+ * into clean zoom-adaptive price buckets across the chart's visible vertical range while preserving
+ * zoom-invariant wall age, rolling Ghost-Shadow peaks, live stacking/pulling deltas, and stable
+ * canonical-band institutional wall thresholds.
+ */
+export function clusterWideLiquidityForViewport(params: {
+  wideBook: WideLiquidityBookSnapshot;
+  visibleMinPrice: number;
+  visibleMaxPrice: number;
+  plotHeightPx: number;
+  sensitivity: LiquidityRadarSensitivity;
+  maxRailsPerSide: number;
+  ghostWindowSec?: number;
+  nowMs?: number;
+  ghostMemory?: Map<string, WideLiquidityGhostMemoryEntry>;
+  baseTick?: number;
+}): ClusteredWideLiquidityView {
+  const {
+    wideBook,
+    visibleMinPrice,
+    visibleMaxPrice,
+    plotHeightPx,
+    sensitivity,
+    maxRailsPerSide,
+    ghostWindowSec = 90,
+    nowMs = wideBook.updatedAtMs || Date.now(),
+    ghostMemory,
+    baseTick = 0.01,
+  } = params;
+
+  const minP = Math.min(visibleMinPrice, visibleMaxPrice);
+  const maxP = Math.max(visibleMinPrice, visibleMaxPrice);
+  const span = Math.max(1e-9, maxP - minP);
+  const viewMid = (minP + maxP) * 0.5;
+  const nativeStep = inferWideBookNativeStep(wideBook, minP, maxP, baseTick);
+  const adaptiveStep = resolveZoomAdaptiveBucketStep(span, plotHeightPx, baseTick);
+  const bucketStep = Math.max(adaptiveStep, nativeStep);
+
+  // Sync raw wide-book levels into zoom-invariant memory ONCE per snapshot timestamp
+  if (ghostMemory) {
+    syncWideBookGhostMemory(wideBook, ghostMemory, nowMs, ghostWindowSec);
+  }
+
+  const ghostWindowMs = Math.max(10, ghostWindowSec) * 1000;
+  const deltaCutoff = nowMs - WIDE_BOOK_DELTA_WINDOW_MS;
+
+  // Include a slight overscan buffer (10% above/below) for smooth edge panning, plus a wider
+  // canonical band (±1.5% of mid or 2.5x visible span) so wallThreshold & DOM scale stay rock-solid
+  // when dragging the price axis instead of popping walls in/out or snapping bar widths.
+  const pad = span * 0.1;
+  const lo = Math.max(0, minP - pad);
+  const hi = maxP + pad;
+  const canonicalHalf = Math.max(
+    span * 1.25,
+    (wideBook.midpoint > 0 ? wideBook.midpoint : viewMid) * 0.015,
+  );
+  const canonLo = Math.max(0, viewMid - canonicalHalf);
+  const canonHi = viewMid + canonicalHalf;
+
+  interface BucketAccum {
+    qty: number;
+    ghostPeakQty: number;
+    recentDeltaQty: number;
+    dominantQty: number;
+    dominantFirstSeenMs: number;
+    members: Array<{ qty: number; firstSeenMs: number }>;
+  }
+
+  const bidBuckets = new Map<number, BucketAccum>();
+  const askBuckets = new Map<number, BucketAccum>();
+  const canonicalBidQtys = new Map<number, number>();
+  const canonicalAskQtys = new Map<number, number>();
+
+  const accumulateSide = (
+    levels: ReadonlyArray<{ price: number; quantity: number }>,
+    side: LiquidityRadarSide,
+    targetBuckets: Map<number, BucketAccum>,
+    targetCanonical: Map<number, number>,
+  ) => {
+    for (let i = 0; i < levels.length; i++) {
+      const lv = levels[i];
+      if (!Number.isFinite(lv.price) || lv.price <= 0 || !Number.isFinite(lv.quantity) || lv.quantity <= 0) {
+        continue;
+      }
+      const inCanon = lv.price >= canonLo && lv.price <= canonHi;
+      const inVisible = lv.price >= lo && lv.price <= hi;
+      if (!inCanon && !inVisible) continue;
+
+      const bIdx =
+        side === 'BID'
+          ? Math.floor(lv.price / bucketStep + 1e-9)
+          : Math.ceil(lv.price / bucketStep - 1e-9);
+
+      if (inCanon) {
+        targetCanonical.set(bIdx, (targetCanonical.get(bIdx) ?? 0) + lv.quantity);
+      }
+      if (!inVisible) continue;
+
+      let levelPeakQty = lv.quantity;
+      let levelFirstSeenMs = nowMs;
+      let levelRecentDelta = 0;
+      if (ghostMemory) {
+        const mem = ghostMemory.get(makeRawWideMemKey(side, lv.price));
+        if (mem) {
+          levelPeakQty =
+            nowMs - mem.peakTs <= ghostWindowMs ? Math.max(lv.quantity, mem.peakQty) : lv.quantity;
+          levelFirstSeenMs = mem.firstSeenMs;
+          for (let k = 0; k < mem.deltaSamples.length; k++) {
+            if (mem.deltaSamples[k].ts >= deltaCutoff) {
+              levelRecentDelta += mem.deltaSamples[k].delta;
+            }
+          }
+        }
+      }
+
+      const acc = targetBuckets.get(bIdx);
+      if (!acc) {
+        targetBuckets.set(bIdx, {
+          qty: lv.quantity,
+          ghostPeakQty: levelPeakQty,
+          recentDeltaQty: levelRecentDelta,
+          dominantQty: lv.quantity,
+          dominantFirstSeenMs: levelFirstSeenMs,
+          members: [{ qty: lv.quantity, firstSeenMs: levelFirstSeenMs }],
+        });
+      } else {
+        acc.qty += lv.quantity;
+        acc.ghostPeakQty += levelPeakQty;
+        acc.recentDeltaQty += levelRecentDelta;
+        acc.members.push({ qty: lv.quantity, firstSeenMs: levelFirstSeenMs });
+        if (
+          lv.quantity > acc.dominantQty ||
+          (lv.quantity === acc.dominantQty && levelFirstSeenMs < acc.dominantFirstSeenMs)
+        ) {
+          acc.dominantQty = lv.quantity;
+          acc.dominantFirstSeenMs = levelFirstSeenMs;
+        }
+      }
+    }
+  };
+
+  accumulateSide(wideBook.bids, 'BID', bidBuckets, canonicalBidQtys);
+  accumulateSide(wideBook.asks, 'ASK', askBuckets, canonicalAskQtys);
+
+  const canonicalQtys: number[] = [];
+  let canonicalMaxQty = 0;
+  canonicalBidQtys.forEach((q) => {
+    if (q > 0) {
+      canonicalQtys.push(q);
+      if (q > canonicalMaxQty) canonicalMaxQty = q;
+    }
+  });
+  canonicalAskQtys.forEach((q) => {
+    if (q > 0) {
+      canonicalQtys.push(q);
+      if (q > canonicalMaxQty) canonicalMaxQty = q;
+    }
+  });
+
+  if (canonicalQtys.length === 0) {
+    bidBuckets.forEach((acc) => {
+      if (acc.qty > 0) canonicalQtys.push(acc.qty);
+    });
+    askBuckets.forEach((acc) => {
+      if (acc.qty > 0) canonicalQtys.push(acc.qty);
+    });
+  }
+  canonicalQtys.sort((a, b) => a - b);
+
+  const medianQty = computeQuantile(canonicalQtys, 0.5);
+  const upperQ = canonicalQtys.length < 16 ? 0.8 : canonicalQtys.length < 35 ? 0.88 : 0.92;
+  const upperTailQty = computeQuantile(canonicalQtys, upperQ);
+  const { p95Scale } = getSensitivityParams(sensitivity);
+  // Coarse wide-range buckets already aggregate dozens of orders per bucket, so calibrate
+  // the median multiplier below raw-tick 3x so real institutional macro walls always stand out.
+  const wideMedianMult =
+    sensitivity === 'conservative' ? 2.4 : sensitivity === 'aggressive' ? 1.35 : 1.75;
+  const wallThreshold = Math.max(medianQty * wideMedianMult, upperTailQty * p95Scale);
+
+  const domLevels: LiquidityRadarDomLevel[] = [];
+  const bidRails: LiquidityRadarWhaleRail[] = [];
+  const askRails: LiquidityRadarWhaleRail[] = [];
+  let maxDomQty = 0;
+
+  const processSide = (buckets: Map<number, BucketAccum>, side: LiquidityRadarSide) => {
+    buckets.forEach((acc, bIdx) => {
+      const price = dequantizeTickIdxToPrice(Math.max(1, bIdx), bucketStep);
+      const qty = acc.qty;
+      const ghostPeakQty = Math.max(qty, acc.ghostPeakQty);
+      const recentDeltaQty = acc.recentDeltaQty;
+
+      // Anchor wall age to the oldest significant contributing raw level (>=30% of bucket)
+      // or the dominant raw level, so zooming across bucketSteps preserves true continuous wall age
+      let firstSeenMs = acc.dominantFirstSeenMs;
+      const sigFloor = qty * 0.3;
+      for (let m = 0; m < acc.members.length; m++) {
+        const mem = acc.members[m];
+        if (mem.qty >= sigFloor && mem.firstSeenMs < firstSeenMs) {
+          firstSeenMs = mem.firstSeenMs;
+        }
+      }
+      const ageMs = Math.max(0, nowMs - firstSeenMs);
+
+      const isWall = wallThreshold > 0 && qty >= wallThreshold;
+      const maxAtLv = Math.max(qty, ghostPeakQty);
+      if (maxAtLv > maxDomQty) maxDomQty = maxAtLv;
+
+      domLevels.push({
+        tickIdx: bIdx,
+        price,
+        side,
+        currentQty: qty,
+        ghostPeakQty,
+        recentDeltaQty,
+        isWall,
+        isIceberg: false,
+        hasSpoofGhost: false,
+        pulledQty: 0,
+        pulledPct: 0,
+        ageMs,
+      });
+
+      if (isWall && price >= minP && price <= maxP) {
+        const intensity01 =
+          wallThreshold > 0 ? Math.min(1, Math.max(0.28, qty / (wallThreshold * 2.5))) : 0.5;
+        const isStacking = recentDeltaQty >= Math.max(qty * 0.03, wallThreshold * 0.04);
+        const rail: LiquidityRadarWhaleRail = {
+          tickIdx: bIdx,
+          price,
+          side,
+          qty,
+          peakQty: ghostPeakQty,
+          firstSeenMs,
+          ageMs,
+          ageLabel: formatRadarAge(ageMs),
+          status: isStacking ? 'STACKING' : 'STEADY',
+          absorbedQty: 0,
+          intensity01,
+          recentDeltaQty,
+        };
+        if (side === 'BID') bidRails.push(rail);
+        else askRails.push(rail);
+      }
+    });
+  };
+
+  processSide(bidBuckets, 'BID');
+  processSide(askBuckets, 'ASK');
+
+  domLevels.sort((a, b) => b.price - a.price);
+  bidRails.sort((a, b) => b.qty - a.qty);
+  askRails.sort((a, b) => b.qty - a.qty);
+
+  const railCap = Math.max(1, Math.min(10, Math.round(maxRailsPerSide)));
+  const whaleRails = [...askRails.slice(0, railCap), ...bidRails.slice(0, railCap)].sort(
+    (a, b) => b.price - a.price,
+  );
+  const scaleRefQty = Math.max(maxDomQty, canonicalMaxQty * 0.75);
+
+  return {
+    bucketStep,
+    nativeStep,
+    venues: wideBook.venues,
+    venueCount: wideBook.venueCount,
+    domLevels,
+    whaleRails,
+    maxDomQty,
+    scaleRefQty,
+    wallThreshold,
+  };
 }

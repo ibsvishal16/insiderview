@@ -1477,22 +1477,11 @@ export function subscribeMobileLiveCandle(
         const pollAc = typeof AbortController !== 'undefined' ? new AbortController() : null;
         quotePollAbort = pollAc;
         const res = await fetchWithTimeout(
-          (input, init) => {
-            if (pollAc) {
-              const onPollAbort = () => {
-                // Compose cleanup abort with fetchWithTimeout signal
-                if (init?.signal && 'abort' in init.signal) return;
-              };
-              void onPollAbort;
-            }
-            const mergedSignal =
-              pollAc && init?.signal && typeof AbortSignal !== 'undefined' && typeof (AbortSignal as unknown as { any?: (signals: AbortSignal[]) => AbortSignal }).any === 'function'
-                ? (AbortSignal as unknown as { any: (signals: AbortSignal[]) => AbortSignal }).any([pollAc.signal, init.signal])
-                : pollAc?.signal ?? init?.signal;
-            return fetch(input, { ...init, cache: 'no-store', headers: qHeaders, signal: mergedSignal });
-          },
+          (input, init) =>
+            fetch(input, { ...init, cache: 'no-store', headers: qHeaders }),
           `${cleanWorker}/api/market/quote?provider=${encodeURIComponent(entry.provider)}&symbol=${encodeURIComponent(entry.symbol)}${pairQ}&live=1`,
           4_500,
+          pollAc?.signal,
         );
         if (!res.ok || closed) return;
         const q = (await res.json()) as {
@@ -1719,9 +1708,9 @@ export function subscribeMobileLiveCandle(
     };
 
     const scheduleReconnect = (rotateCandidate: boolean) => {
+      clearTimers();
       if (closed || !appIsActive || typeof window === 'undefined') return;
       if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-      clearTimers();
       if (rotateCandidate && wsCandidates.length > 1) {
         candidateIdx = (candidateIdx + 1) % wsCandidates.length;
       }

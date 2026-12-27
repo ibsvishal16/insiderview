@@ -22,9 +22,30 @@ import {
   type AggregatedOrderBookRow,
 } from '../../services/l2MarketFeedHub';
 import { useAppStore } from '../../store/useAppStore';
-import type { AppThemeId, OrderBookSnapshotView } from '../../types/market';
+import type {
+  AppThemeId,
+  OrderBookSnapshotView,
+  TimeSalesTradeRecord,
+  WideLiquidityBookSnapshot,
+} from '../../types/market';
+import { SuperDomLadderView } from './SuperDomLadderView';
 
 type OrderBookViewMode = 'both' | 'bids' | 'asks';
+type OrderBookDisplayMode = 'book' | 'dom';
+
+const ORDERBOOK_DISPLAY_MODE_KEY = 'insiderview_orderbook_display_mode_v1';
+
+function readInitialDisplayMode(): OrderBookDisplayMode {
+  try {
+    if (typeof window !== 'undefined') {
+      const saved = window.localStorage.getItem(ORDERBOOK_DISPLAY_MODE_KEY);
+      if (saved === 'dom' || saved === 'book') return saved;
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return 'book';
+}
 
 const AGG_MULTIPLIERS = [1, 2, 5, 10, 25, 50] as const;
 
@@ -155,6 +176,7 @@ export const OrderBookDockPanel: React.FC = () => {
   const instrumentSymbol = activeInstrument?.symbol || selectedSymbol || 'BTCUSDT';
   const pricePrecision = activeInstrument?.pricePrecision ?? 2;
 
+  const [displayMode, setDisplayMode] = useState<OrderBookDisplayMode>(readInitialDisplayMode);
   const [viewMode, setViewMode] = useState<OrderBookViewMode>('both');
   const [aggMult, setAggMult] = useState<(typeof AGG_MULTIPLIERS)[number]>(1);
   const [signalsOpen, setSignalsOpen] = useState(false);
@@ -164,6 +186,19 @@ export const OrderBookDockPanel: React.FC = () => {
 
   const [snapshot, setSnapshot] = useState<OrderBookSnapshotView | null>(null);
   const [radarFrame, setRadarFrame] = useState<LiquidityRadarFrame | null>(null);
+  const [wideBook, setWideBook] = useState<WideLiquidityBookSnapshot | null>(null);
+  const [trades, setTrades] = useState<TimeSalesTradeRecord[]>([]);
+
+  const handleChangeDisplayMode = useCallback((next: OrderBookDisplayMode) => {
+    setDisplayMode(next);
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(ORDERBOOK_DISPLAY_MODE_KEY, next);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
 
   const palette = useMemo(() => getBookPalette(appTheme), [appTheme]);
 
@@ -187,6 +222,8 @@ export const OrderBookDockPanel: React.FC = () => {
   useEffect(() => {
     setSnapshot(null);
     setRadarFrame(null);
+    setWideBook(null);
+    setTrades([]);
 
     if (!instrumentId || !instrumentSymbol || isReplayActive) return;
 
@@ -194,8 +231,10 @@ export const OrderBookDockPanel: React.FC = () => {
       {
         instrumentId,
         symbol: instrumentSymbol,
+        dataProvider: activeInstrument?.dataProvider,
         needOrderBook: true,
-        needTrades: false,
+        needTrades: displayMode === 'dom',
+        needWideBook: displayMode === 'dom',
         radarConfig: {
           sensitivity: liquidityRadarSettings.sensitivity,
           ghostWindowSec: liquidityRadarSettings.ghostWindowSec,
@@ -205,11 +244,15 @@ export const OrderBookDockPanel: React.FC = () => {
       (evt) => {
         if (evt.orderBook) setSnapshot(evt.orderBook);
         if (evt.radarFrame) setRadarFrame(evt.radarFrame);
+        if (displayMode === 'dom') {
+          if (evt.wideBook) setWideBook(evt.wideBook);
+          if (evt.trades) setTrades(evt.trades);
+        }
       },
     );
     // Config updates handled smoothly by updateRadarConfig above without re-subscribing
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instrumentId, instrumentSymbol, isReplayActive]);
+  }, [activeInstrument?.dataProvider, displayMode, instrumentId, instrumentSymbol, isReplayActive]);
 
   useEffect(() => {
     return () => {
@@ -553,6 +596,51 @@ export const OrderBookDockPanel: React.FC = () => {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            {/* Book | DOM Segmented Switch */}
+            <div
+              role="tablist"
+              aria-label="Order Book Display Style"
+              style={{
+                display: 'inline-flex',
+                borderRadius: 5,
+                border: `1px solid ${palette.border}`,
+                backgroundColor: palette.surfaceBg,
+                padding: 1,
+              }}
+            >
+              {(['book', 'dom'] as const).map((dm) => {
+                const active = displayMode === dm;
+                return (
+                  <button
+                    key={dm}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    data-testid={`orderbook-display-${dm}`}
+                    title={
+                      dm === 'dom'
+                        ? 'SuperDOM Price Ladder (Fixed ticks + 1-Click Trading)'
+                        : 'Classic Split Order Book'
+                    }
+                    onClick={() => handleChangeDisplayMode(dm)}
+                    style={{
+                      padding: '1px 6px',
+                      borderRadius: 4,
+                      border: 'none',
+                      fontSize: 9.5,
+                      fontWeight: 700,
+                      textTransform: 'uppercase',
+                      cursor: 'pointer',
+                      backgroundColor: active ? palette.accentBg : 'transparent',
+                      color: active ? palette.accent : palette.subText,
+                    }}
+                  >
+                    {dm === 'dom' ? 'DOM' : 'Book'}
+                  </button>
+                );
+              })}
+            </div>
+
             <button
               type="button"
               data-testid="orderbook-toggle-chart-radar"
@@ -606,63 +694,65 @@ export const OrderBookDockPanel: React.FC = () => {
           </div>
         </div>
 
-        {/* View Mode + Instant Tick Grouping Row */}
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-          <div style={{ display: 'inline-flex', gap: 3 }}>
-            {(['both', 'bids', 'asks'] as const).map((mode) => {
-              const active = viewMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  data-testid={`orderbook-mode-${mode}`}
-                  onClick={() => setViewMode(mode)}
-                  style={{
-                    padding: '2px 7px',
-                    borderRadius: 4,
-                    fontSize: 10.5,
-                    fontWeight: 600,
-                    textTransform: 'capitalize',
-                    cursor: 'pointer',
-                    border: `1px solid ${active ? palette.accent : palette.border}`,
-                    backgroundColor: active ? palette.accentBg : 'transparent',
-                    color: active ? palette.accent : palette.subText,
-                  }}
-                >
-                  {mode}
-                </button>
-              );
-            })}
-          </div>
+        {/* View Mode + Instant Tick Grouping Row (Classic Book Mode only) */}
+        {displayMode === 'book' && (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+            <div style={{ display: 'inline-flex', gap: 3 }}>
+              {(['both', 'bids', 'asks'] as const).map((mode) => {
+                const active = viewMode === mode;
+                return (
+                  <button
+                    key={mode}
+                    type="button"
+                    data-testid={`orderbook-mode-${mode}`}
+                    onClick={() => setViewMode(mode)}
+                    style={{
+                      padding: '2px 7px',
+                      borderRadius: 4,
+                      fontSize: 10.5,
+                      fontWeight: 600,
+                      textTransform: 'capitalize',
+                      cursor: 'pointer',
+                      border: `1px solid ${active ? palette.accent : palette.border}`,
+                      backgroundColor: active ? palette.accentBg : 'transparent',
+                      color: active ? palette.accent : palette.subText,
+                    }}
+                  >
+                    {mode}
+                  </button>
+                );
+              })}
+            </div>
 
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, color: palette.subText }}>
-            <span>Step</span>
-            <select
-              aria-label="Order Book Tick Grouping"
-              data-testid="orderbook-agg-select"
-              value={aggMult}
-              onChange={(e) => setAggMult(Number(e.target.value) as (typeof AGG_MULTIPLIERS)[number])}
-              style={{
-                backgroundColor: palette.surfaceBg,
-                color: palette.text,
-                border: `1px solid ${palette.border}`,
-                borderRadius: 4,
-                fontSize: 10.5,
-                padding: '1px 4px',
-                cursor: 'pointer',
-                fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
-              }}
-            >
-              {AGG_MULTIPLIERS.map((m) => (
-                <option key={m} value={m}>
-                  {m === 1
-                    ? `${Number(baseTickSize.toPrecision(4))}`
-                    : `${Number((baseTickSize * m).toPrecision(4))} (${m}×)`}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 10.5, color: palette.subText }}>
+              <span>Step</span>
+              <select
+                aria-label="Order Book Tick Grouping"
+                data-testid="orderbook-agg-select"
+                value={aggMult}
+                onChange={(e) => setAggMult(Number(e.target.value) as (typeof AGG_MULTIPLIERS)[number])}
+                style={{
+                  backgroundColor: palette.surfaceBg,
+                  color: palette.text,
+                  border: `1px solid ${palette.border}`,
+                  borderRadius: 4,
+                  fontSize: 10.5,
+                  padding: '1px 4px',
+                  cursor: 'pointer',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                }}
+              >
+                {AGG_MULTIPLIERS.map((m) => (
+                  <option key={m} value={m}>
+                    {m === 1
+                      ? `${Number(baseTickSize.toPrecision(4))}`
+                      : `${Number((baseTickSize * m).toPrecision(4))} (${m}×)`}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
 
         {/* Bid / Ask Book Imbalance Pressure Bar */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
@@ -714,23 +804,25 @@ export const OrderBookDockPanel: React.FC = () => {
         </div>
       </div>
 
-      {/* Column Headers */}
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'minmax(74px, 1.05fr) minmax(56px, 0.85fr) minmax(56px, 0.85fr)',
-          padding: '4px 10px',
-          fontSize: 10,
-          fontWeight: 600,
-          color: palette.subText,
-          borderBottom: `1px solid ${palette.border}`,
-          flexShrink: 0,
-        }}
-      >
-        <span>Price</span>
-        <span style={{ textAlign: 'right' }}>Size</span>
-        <span style={{ textAlign: 'right' }}>Total</span>
-      </div>
+      {/* Column Headers (Classic Book Mode only — SuperDOM renders its own 5-col ladder header) */}
+      {displayMode === 'book' && (
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'minmax(74px, 1.05fr) minmax(56px, 0.85fr) minmax(56px, 0.85fr)',
+            padding: '4px 10px',
+            fontSize: 10,
+            fontWeight: 600,
+            color: palette.subText,
+            borderBottom: `1px solid ${palette.border}`,
+            flexShrink: 0,
+          }}
+        >
+          <span>Price</span>
+          <span style={{ textAlign: 'right' }}>Size</span>
+          <span style={{ textAlign: 'right' }}>Total</span>
+        </div>
+      )}
 
       {/* Body */}
       {isReplayActive ? (
@@ -776,6 +868,21 @@ export const OrderBookDockPanel: React.FC = () => {
               'This instrument feed does not publish live L2 depth. Switch to Crypto (Binance) or NSE L2 instruments.'}
           </div>
         </div>
+      ) : displayMode === 'dom' ? (
+        <SuperDomLadderView
+          instrument={activeInstrument}
+          instrumentId={instrumentId}
+          instrumentSymbol={instrumentSymbol}
+          pricePrecision={pricePrecision}
+          baseTickSize={baseTickSize}
+          snapshot={snapshot}
+          radarFrame={radarFrame}
+          wideBook={wideBook}
+          trades={trades}
+          palette={palette}
+          appTheme={appTheme}
+          onCopyPrice={handleCopyPrice}
+        />
       ) : (
         <div
           style={{

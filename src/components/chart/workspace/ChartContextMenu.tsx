@@ -54,6 +54,7 @@ export interface ChartContextMenuAndModalsProps {
   vdpSettings: DeltaProfileSettings;
   isMarketProfileActive: boolean;
   vdtProfileEnabled?: boolean;
+  liquidityRadarEnabled?: boolean;
   indicators: IndicatorConfig[];
   selectedIndicatorId: string | null;
   removeIndicator: AppState['removeIndicator'];
@@ -104,6 +105,7 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
   vdpSettings,
   isMarketProfileActive,
   vdtProfileEnabled,
+  liquidityRadarEnabled,
   indicators,
   selectedIndicatorId,
   removeIndicator,
@@ -330,6 +332,7 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
               vdpSettings.enabled ||
               isMarketProfileActive ||
               Boolean(vdtProfileEnabled) ||
+              Boolean(liquidityRadarEnabled) ||
               visibleDrawings.some(
                 (d) =>
                   d.tool === 'avwap' ||

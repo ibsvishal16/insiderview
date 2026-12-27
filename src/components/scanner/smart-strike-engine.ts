@@ -96,16 +96,14 @@ export function rankSmartStrikes(
   }
 
   const isNseChain = chain.provider === 'NSE' || chain.provider === 'FYERS';
-  const resolvedLot = resolveOptionLotMeta({
+  const lotSize = resolveOptionLotMeta({
     underlying: chain.underlying,
     provider: chain.provider,
     backendMultiplier:
-      isNseChain && chain.contractMultiplier === 1 ? undefined : chain.contractMultiplier,
+      isNseChain && chain.contractMultiplier && chain.contractMultiplier > 1
+        ? chain.contractMultiplier
+        : undefined,
   }).lotSize;
-  const lotSize =
-    chain.contractMultiplier && chain.contractMultiplier > (isNseChain ? 1 : 0)
-      ? chain.contractMultiplier
-      : resolvedLot;
   const deltaBand = getTargetDeltaBand(criteria.bias, criteria.style);
 
   const candidates: Array<{

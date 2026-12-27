@@ -844,7 +844,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
 
   // Multi-Chart 60Hz Crosshair Sync Listener (mirrors SecondaryChartSlot cursor onto primary chart)
   useEffect(() => {
-    return multiChartSyncBus.subscribe((ev) => {
+    const unsub = multiChartSyncBus.subscribe((ev) => {
       const st = useAppStore.getState();
       const mySlotId = st.activeTabId || 'primary';
       if (ev.sourceSlotId === mySlotId) return;
@@ -863,6 +863,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         isApplyingSyncedCrosshairRef.current = false;
       }
     });
+    return () => {
+      unsub();
+      multiChartSyncBus.clear(useAppStore.getState().activeTabId || 'primary');
+    };
   }, []);
 
   const activeInstrument = useMemo(() => {
@@ -5966,6 +5970,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         vdpSettings={vdpSettings}
         isMarketProfileActive={isMarketProfileActive}
         vdtProfileEnabled={vdtProfileSettings.enabled}
+        liquidityRadarEnabled={liquidityRadarSettings.enabled}
         indicators={indicators}
         selectedIndicatorId={selectedIndicatorId}
         removeIndicator={removeIndicator}

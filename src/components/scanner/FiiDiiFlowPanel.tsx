@@ -210,10 +210,10 @@ export const FiiDiiFlowPanel: React.FC = () => {
     void loadData(days, false);
   }, [days, loadData]);
 
-  // Reset hovered point when chart mode/lookback changes
+  // Reset hovered point when chart mode/lookback/data changes
   useEffect(() => {
     setHoverIdx(null);
-  }, [chartMode, days]);
+  }, [chartMode, days, data]);
 
   const activeModeMeta = useMemo(
     () => CHART_MODE_OPTIONS.find((m) => m.id === chartMode) || CHART_MODE_OPTIONS[0],
@@ -628,16 +628,23 @@ export const FiiDiiFlowPanel: React.FC = () => {
               }}
             >
               <span>
-                {summary && Number.isFinite(summary.fiiIdxFutLongPct)
+                {summary && (summary.fnoSessionCount ?? 0) > 0 && Number.isFinite(summary.fiiIdxFutLongPct)
                   ? `${summary.fiiIdxFutLongPct.toFixed(2)}%`
                   : '--'}
               </span>
-              {summary && summary.fiiIdxFutBias === 'BULLISH' && <TrendingUp size={15} />}
-              {summary && summary.fiiIdxFutBias === 'BEARISH' && <TrendingDown size={15} />}
+              {summary && (summary.fnoSessionCount ?? 0) > 0 && summary.fiiIdxFutBias === 'BULLISH' && <TrendingUp size={15} />}
+              {summary && (summary.fnoSessionCount ?? 0) > 0 && summary.fiiIdxFutBias === 'BEARISH' && <TrendingDown size={15} />}
             </div>
             <div style={{ fontSize: 10.5, color: colors.subText }}>
-              Net: {summary ? formatContracts(summary.fiiIdxFutNet) : '--'} (Δ{' '}
-              {summary ? formatContracts(summary.fiiIdxFutNetChange) : '--'})
+              Net:{' '}
+              {summary && (summary.fnoSessionCount ?? 0) > 0
+                ? formatContracts(summary.fiiIdxFutNet)
+                : '--'}{' '}
+              (Δ{' '}
+              {summary && (summary.fnoSessionCount ?? 0) > 0
+                ? formatContracts(summary.fiiIdxFutNetChange)
+                : '--'}
+              )
             </div>
           </div>
         </div>
@@ -833,7 +840,7 @@ export const FiiDiiFlowPanel: React.FC = () => {
                 })}
 
                 {/* Hover vertical crosshair */}
-                {hoverIdx !== null && (
+                {hoverIdx !== null && hoveredPoint !== null && (
                   <line
                     x1={chartGeometry.toX(hoverIdx)}
                     x2={chartGeometry.toX(hoverIdx)}

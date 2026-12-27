@@ -101,7 +101,8 @@ class MultiChartSyncBus {
       this.lastEvent &&
       this.lastEvent.sourceSlotId === event.sourceSlotId &&
       this.lastEvent.timeSec === event.timeSec &&
-      this.lastEvent.price === event.price
+      this.lastEvent.price === event.price &&
+      this.lastEvent.symbol === event.symbol
     ) {
       return;
     }

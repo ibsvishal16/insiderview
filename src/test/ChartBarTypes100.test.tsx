@@ -304,8 +304,15 @@ describe('Chart & Bar Types 100% Parity Upgrades', () => {
       expect(spikeRenko.bricks[spikeRenko.bricks.length - 1].close).toBeGreaterThanOrEqual(5010);
     });
 
-    it('toggles ETH/RTH from TopToolbar and switches Renko Variant in ChartSettingsModal', () => {
-      render(<TopToolbar />);
+    it('toggles ETH/RTH from TopToolbar on session markets, hides it on 24/7 Crypto, and switches Renko Variant in ChartSettingsModal', () => {
+      // On 24/7 Crypto, ETH/RTH button stays hidden so ETH is never mistaken for Ethereum
+      useAppStore.setState({ selectedSymbol: 'BTCUSD', selectedInstrumentId: 'EXNESS:FOREX:BTCUSD' });
+      const { rerender } = render(<TopToolbar />);
+      expect(screen.queryByTestId('toolbar-session-filter-btn')).toBeNull();
+
+      // On Equities / Indices / Commodities, ETH/RTH toggle appears with Clock icon and toggles cleanly
+      useAppStore.setState({ selectedSymbol: 'NIFTY 50', selectedInstrumentId: 'FYERS:INDEX:NIFTY50' });
+      rerender(<TopToolbar />);
       const sessionBtn = screen.getByTestId('toolbar-session-filter-btn');
       expect(sessionBtn.textContent).toBe('ETH');
       fireEvent.click(sessionBtn);

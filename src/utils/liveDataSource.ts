@@ -6,9 +6,66 @@
 
 const BINANCE_SPOT_CRYPTO_CFDS = new Set(['BTCUSD', 'ETHUSD']);
 const DUKASCOPY_ONLY_COMMODITIES = new Set(['USOIL']);
+const METALS_SYMBOLS = new Set(['XAUUSD', 'XAGUSD', 'XPTUSD', 'XPDUSD']);
+const COMMODITY_SYMBOLS = new Set(['USOIL', 'UKOIL', 'WTI', 'BRENT', 'NGAS', 'XTIUSD', 'XBRUSD']);
+const CRYPTO_USD_CFDS = new Set(['BTCUSD', 'ETHUSD', 'SOLUSD', 'XRPUSD', 'BNBUSD', 'DOGEUSD', 'ADAUSD', 'LTCUSD']);
 
 function normalizeSym(symbol?: string | null): string {
   return String(symbol ?? '').trim().toUpperCase();
+}
+
+/**
+ * Resolves the truthful market-type badge (`CRYPTO`, `METALS`, `COMMODITY`, `FOREX`,
+ * `FUT`, `PERP`, `OPT`, `INDEX`, `STOCK`) for OHLC headers so crypto CFDs like
+ * `EXNESS:FOREX:BTCUSD` (`BINANCE_SPOT`) or metals (`XAUUSD`) never mislabel as `FOREX`.
+ */
+export function resolveChartMarketTypeLabel(params: {
+  symbol?: string | null;
+  productType?: string | null;
+  assetCategory?: string | null;
+  provider?: string | null;
+}): string {
+  const prod = String(params.productType ?? '').trim().toUpperCase();
+  const cat = String(params.assetCategory ?? '').trim().toUpperCase();
+  const sym = normalizeSym(params.symbol);
+  const prov = String(params.provider ?? '').trim().toUpperCase();
+
+  if (prod === 'PERP' || prod === 'PERPETUAL') return 'PERP';
+  if (prod === 'FUT' || prod === 'FUTURES') return 'FUT';
+  if (prod === 'OPT' || prod === 'OPTIONS') return 'OPT';
+
+  // Truthful symbol/provider overrides when catalog groups crypto/metals/oil under EXNESS:FOREX:*
+  if (
+    CRYPTO_USD_CFDS.has(sym) ||
+    sym.endsWith('USDT') ||
+    sym.endsWith('USDC') ||
+    sym.endsWith('FDUSD') ||
+    prov.startsWith('BINANCE') ||
+    prov.startsWith('COINDCX') ||
+    prov.startsWith('DELTA') ||
+    prov.startsWith('DERIBIT')
+  ) {
+    return 'CRYPTO';
+  }
+  if (METALS_SYMBOLS.has(sym)) {
+    return 'METALS';
+  }
+  if (COMMODITY_SYMBOLS.has(sym)) {
+    return 'COMMODITY';
+  }
+
+  if (
+    cat === 'FOREX' ||
+    cat === 'METALS' ||
+    cat === 'CRYPTO' ||
+    cat === 'INDEX' ||
+    cat === 'EQUITY' ||
+    cat === 'STOCK'
+  ) {
+    return cat;
+  }
+  if (prod) return prod;
+  return '';
 }
 
 function isLegacyExnessProvider(provider?: string | null): boolean {
@@ -108,4 +165,51 @@ export function resolveFootprintProvenanceBadge(params: {
     return isBinanceFastPath ? 'BINANCE SPOT · 1S (30D)' : 'DUKASCOPY · 1S (30D)';
   }
   return 'FOOTPRINT LIVE';
+}
+
+/**
+ * Formats a TradingView-style live browser/window tab title:
+ * e.g. `BTCUSD 49,753.63 ▼ -0.04% · Insiderview` or `Option Chain · Insiderview`.
+ */
+export function formatBrowserTabTitle(params: {
+  activeWorkspace?: string | null;
+  symbol?: string | null;
+  price?: number | null;
+  changePercent?: number | null;
+  precision?: number | null;
+}): string {
+  const ws = String(params.activeWorkspace ?? 'chart').trim().toLowerCase();
+  if (ws === 'options') return 'Option Chain · Insiderview';
+  if (ws === 'scanner') return 'Market Scanner · Insiderview';
+  if (ws === 'journal') return 'Trading Journal · Insiderview';
+  if (ws === 'calendar') return 'Economic Calendar · Insiderview';
+  if (ws === 'cot') return 'COT Report · Insiderview';
+
+  const sym = String(params.symbol ?? '').trim().toUpperCase();
+  const price = params.price;
+  if (!sym || typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
+    return sym ? `${sym} · Insiderview` : 'Insiderview - Institutional Charting';
+  }
+
+  const decimals =
+    typeof params.precision === 'number' && Number.isFinite(params.precision)
+      ? Math.max(0, Math.min(6, Math.round(params.precision)))
+      : price >= 100
+        ? 2
+        : price >= 1
+          ? 4
+          : 5;
+
+  const formattedPrice = price.toLocaleString('en-US', {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals,
+  });
+
+  const pct = params.changePercent;
+  if (typeof pct === 'number' && Number.isFinite(pct)) {
+    const arrow = pct >= 0 ? '▲' : '▼';
+    const sign = pct > 0 ? '+' : '';
+    return `${sym} ${formattedPrice} ${arrow} ${sign}${pct.toFixed(2)}% · Insiderview`;
+  }
+  return `${sym} ${formattedPrice} · Insiderview`;
 }

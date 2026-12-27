@@ -1118,7 +1118,7 @@ export class BinanceWsStreamEngine {
       const status = book.applyDiff({ U, u, pu, b, a, E: Number(data.E ?? nowMs) });
       if (status === 'APPLIED') {
         this.depthUpdatesReceived += 1;
-        this.callbacks.onOrderBookUpdate(book.toSnapshotDTO(50, nowMs));
+        this.callbacks.onOrderBookUpdate(book.toSnapshotDTO(500, nowMs));
       } else if (status === 'SEQUENCE_GAP' || status === 'BUFFERED_AWAITING_SNAPSHOT') {
         if (status === 'SEQUENCE_GAP') {
           this.sequenceGapsDetected += 1;

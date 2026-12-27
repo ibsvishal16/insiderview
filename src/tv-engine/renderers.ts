@@ -239,7 +239,8 @@ export function computeCandleGeometryPx(
   };
 }
 
-function getContrastTextColor(hexOrRgba: string): string {
+function isLightColorHex(hexOrRgba?: string | null): boolean {
+  if (!hexOrRgba) return false;
   const clean = hexOrRgba.trim();
   const hexMatch = /^#([0-9a-f]{6})$/i.exec(clean);
   if (hexMatch) {
@@ -247,10 +248,94 @@ function getContrastTextColor(hexOrRgba: string): string {
     const r = (num >> 16) & 255;
     const g = (num >> 8) & 255;
     const b = num & 255;
-    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
-    return luma > 165 ? '#131722' : '#FFFFFF';
+    return 0.299 * r + 0.587 * g + 0.114 * b > 165;
   }
-  return '#FFFFFF';
+  const shortHex = /^#([0-9a-f]{3})$/i.exec(clean);
+  if (shortHex) {
+    const r = parseInt(shortHex[1][0] + shortHex[1][0], 16);
+    const g = parseInt(shortHex[1][1] + shortHex[1][1], 16);
+    const b = parseInt(shortHex[1][2] + shortHex[1][2], 16);
+    return 0.299 * r + 0.587 * g + 0.114 * b > 165;
+  }
+  return false;
+}
+
+function getContrastTextColor(hexOrRgba: string): string {
+  return isLightColorHex(hexOrRgba) ? '#131722' : '#FFFFFF';
+}
+
+const DEFAULT_AXIS_TEXT_HEX_SET = new Set([
+  '#868993',
+  '#787B86',
+  '#8B95A7',
+  '#94A3B8',
+  '#64748B',
+  '#475569',
+  '#5D606B',
+  '#434651',
+  '#131722',
+  '#B2B5BE',
+]);
+
+/**
+ * Computes the TradingView-style major round-number step (e.g. every 1,000 points when ticks
+ * are 200 or 500 apart, every 100 when ticks are 20/50 apart, every 0.01 on FX) so round
+ * psychological levels stand out in bold high-contrast while sub-prices stay softer.
+ */
+export function resolveMajorPriceAxisStep(
+  ticks: ReadonlyArray<{ price: number }>,
+): number {
+  if (ticks.length < 2) return 0;
+  const step = Math.abs(ticks[1].price - ticks[0].price);
+  if (!Number.isFinite(step) || step <= 0) return 0;
+
+  const exp = Math.floor(Math.log10(step));
+  const pow10 = Math.pow(10, exp);
+  const mantissa = Math.round((step / pow10) * 10) / 10;
+
+  if (mantissa <= 1.05) {
+    // e.g. step=100 -> prefer 1,000 when visible ticks hit a 1,000 multiple, else 500
+    const cand10 = 10 * pow10;
+    const hits10 = ticks.some(
+      (tk) => Math.abs(tk.price / cand10 - Math.round(tk.price / cand10)) < 1e-5,
+    );
+    return hits10 ? cand10 : 5 * pow10;
+  }
+  if (mantissa <= 5.05) {
+    // Covers 2, 2.5, and 5 steps (e.g. 200/250/500 -> major every 1,000 like TradingView!)
+    return 10 * pow10;
+  }
+  return 10 * pow10;
+}
+
+/**
+ * Resolves TradingView-style major (bold high-contrast) vs minor (softer sub-price) axis colors.
+ */
+export function resolvePriceAxisTickStyle(
+  baseTextColor: string,
+  isLightCanvas: boolean,
+): { majorColor: string; minorColor: string; minorAlpha: number } {
+  const norm = baseTextColor.trim().toUpperCase();
+  if (DEFAULT_AXIS_TEXT_HEX_SET.has(norm)) {
+    if (isLightCanvas) {
+      return {
+        majorColor: '#0F172A',
+        minorColor: '#6B7280',
+        minorAlpha: 1,
+      };
+    }
+    return {
+      majorColor: '#E6ECF5',
+      minorColor: '#7C8596',
+      minorAlpha: 1,
+    };
+  }
+  // Respect user-customized scale text color while keeping clear major vs sub-price contrast
+  return {
+    majorColor: baseTextColor,
+    minorColor: baseTextColor,
+    minorAlpha: 0.62,
+  };
 }
 
 function drawAxisPill(
@@ -667,6 +752,12 @@ export function renderMainLayer(params: {
 
     ctx.restore(); // End plot area clip
 
+    const canvasBgHex =
+      layout.background?.type === ColorType.VerticalGradient
+        ? (layout.background.topColor ?? layout.background.bottomColor ?? layout.background.color ?? '#0C0E14')
+        : (layout.background?.color ?? '#0C0E14');
+    const isLightCanvas = isLightColorHex(canvasBgHex);
+
     // 2d. Right Price Scale Axis (ticks + border on static pass; live pills on dynamic pass)
     if (rightAxisWidth > 0 && (includeStatic || axisLabelsRight.length > 0)) {
       const rx = plotLeft + plotWidth;
@@ -680,6 +771,7 @@ export function renderMainLayer(params: {
         ticks: includeStatic ? rightScale.computeTickMarks(fontSize) : [],
         pills: axisLabelsRight,
         textColor: rightScale.options().textColor ?? textColor,
+        isLightCanvas,
         font: axisFont,
         fontSize,
         dpr,
@@ -700,6 +792,7 @@ export function renderMainLayer(params: {
         ticks: includeStatic ? leftScale.computeTickMarks(fontSize) : [],
         pills: axisLabelsLeft,
         textColor: leftScale.options().textColor ?? textColor,
+        isLightCanvas,
         font: axisFont,
         fontSize,
         dpr,
@@ -764,6 +857,7 @@ function renderPriceAxisColumn(params: {
   ticks: { price: number; y: number; label: string }[];
   pills: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }>;
   textColor: string;
+  isLightCanvas: boolean;
   font: string;
   fontSize: number;
   dpr: number;
@@ -780,6 +874,7 @@ function renderPriceAxisColumn(params: {
     ticks,
     pills,
     textColor,
+    isLightCanvas,
     font,
     fontSize,
     dpr,
@@ -818,26 +913,13 @@ function renderPriceAxisColumn(params: {
       ? Math.round((x + width - edgePad) * dpr)
       : Math.round((x + edgePad) * dpr);
 
-    // TradingView-style bold emphasis on major round price levels (e.g., 3600 / 3700 / 3800)
-    let majorStep = 0;
-    if (ticks.length >= 4) {
-      const step = Math.abs(ticks[1].price - ticks[0].price);
-      if (Number.isFinite(step) && step > 0) {
-        const exp = Math.floor(Math.log10(step));
-        const pow10 = Math.pow(10, exp);
-        const mantissa = Math.round((step / pow10) * 10) / 10;
-        if (mantissa <= 1.05) {
-          majorStep = 5 * pow10;
-        } else if (mantissa <= 2.55) {
-          majorStep = 10 * pow10;
-        } else {
-          const cand50 = 50 * pow10;
-          const cand25 = 25 * pow10;
-          const hits50 = ticks.some((tk) => Math.abs(tk.price / cand50 - Math.round(tk.price / cand50)) < 1e-5);
-          majorStep = hits50 ? cand50 : cand25;
-        }
-      }
-    }
+    // TradingView-style bold high-contrast major round levels (e.g., 49000 / 50000 / 51000)
+    // paired with softer regular sub-prices (e.g., 49500 / 49800 / 50200).
+    const majorStep = resolveMajorPriceAxisStep(ticks);
+    const { majorColor, minorColor, minorAlpha } = resolvePriceAxisTickStyle(
+      textColor,
+      isLightCanvas,
+    );
     const boldAxisFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '700 ') : `700 ${font}`;
 
     for (const t of ticks) {
@@ -845,13 +927,17 @@ function renderPriceAxisColumn(params: {
       const isMajor =
         majorStep > 0 && Math.abs(t.price / majorStep - Math.round(t.price / majorStep)) < 1e-5;
       ctx.font = isMajor ? boldAxisFont : font;
+      ctx.fillStyle = isMajor ? majorColor : minorColor;
+      ctx.globalAlpha = isMajor ? 1 : minorAlpha;
       ctx.fillText(t.label, textX, ty);
     }
+    ctx.globalAlpha = 1;
     ctx.font = font;
+    ctx.fillStyle = textColor;
   }
 
-  // Render axis price pills with simple vertical collision avoidance
-  const pillH = Math.max(18, fontSize + 7);
+  // Render axis price pills with compact institutional height & vertical collision avoidance
+  const pillH = Math.max(16, fontSize + 4);
   const pillFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '600 ') : `600 ${font}`;
   const placedPills: Array<{ y: number; pill: { y: number; text: string; title?: string; bg: string; fg: string; priority: number } }> = [];
   const sortedPills = [...pills].sort((a, b) => a.priority - b.priority);
@@ -1778,7 +1864,7 @@ export function renderTopLayer(params: {
     if (chOpts.horzLine?.labelVisible !== false && crosshair.price !== null) {
       const bg = chOpts.horzLine?.labelBackgroundColor ?? '#2962FF';
       const fg = getContrastTextColor(bg);
-      const pillH = Math.max(20, fontSize + 8);
+      const pillH = Math.max(17, fontSize + 5);
       if (rightAxisWidth > 0) {
         const rScale = activePane.getOrCreatePriceScale('right');
         const pVal = rScale.coordinateToPrice(crosshair.y);

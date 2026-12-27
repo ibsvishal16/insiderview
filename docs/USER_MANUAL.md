@@ -9,7 +9,7 @@ Welcome to **Insiderview** — an institutional-grade multi-market charting, ord
 ## 1. Workspace Overview & Navigation
 
 - **Multi-Tab Workspace:** Open parallel charts via the Titlebar **`+`** button, or switch workspaces (`Chart`, `Options`, `Scanner`) from the Top Toolbar. **Trading Journal**, **Economic Calendar**, and **COT Report** open in dedicated full-width top tabs.
-- **Maximized Chart Layout:** **Paper Trading** (with **Equity** and **Switch Account** cleanly inside the panel) and **Trading Journal** are docked on the bottom bar so the chart canvas uses maximum screen area.
+- **Maximized Chart Layout & Bottom Workspace Dock:** **Paper Trading ▾** (with 1-click Broker Switcher, Equity & Switch Account), **`Scanner ↗`**, **`Option Chain ↗`**, and **`Trading Journal ↗`** are docked cleanly on the bottom bar so the chart canvas uses maximum screen area.
 - **Favorite & Custom Timeframes (Cross-System Synced):**
   - Open the Timeframe dropdown to star/unstar built-in intervals (`1m`–`1M`) or add custom intervals (`3h`, `10m`, `23h`, etc.).
   - Unstarring any built-in or custom timeframe immediately removes it from the top bar and syncs across all signed-in devices via Cloud Sync.
@@ -51,11 +51,14 @@ Available in **Chart Overlay** (Desktop & Web) and **Overlays** (Mobile).
 
 ## 4. Footprint, Periodic Volume Profile, ATAS Orderflow Trio & V·D·T Triple Profile
 
-- **Liquidity Radar — Spoof-Aware Ghost-Shadow DOM & Whale Rails (`Indicators` / `Chart Overlays` → Liquidity Radar):**
-  - Keeps **95% of your candlestick chart completely clean** while exposing institutional spoofing and hidden absorption in real time:
-  - **Ghost-Shadow DOM (Right Edge):** Live resting Bid/Ask bars overlaid on translucent fading Ghost Shadows of recent peak walls (`30s–3m` window) plus stacking (`+`) / pulling (`-`) micro-ticks.
-  - **Whale-Only Laser Rails:** Only top P95 / `3×` median institutional walls render as thin glowing horizontal rails with wall age timers (`14m`).
+- **Liquidity Radar — 5-Venue Wide-Range Ghost-Shadow DOM & Whale Rails (`Indicators` / `Chart Overlays` → Liquidity Radar):**
+  - Keeps **95% of your candlestick chart completely clean** while exposing institutional spoofing and deep multi-exchange walls across **±15% price range** (aggregating **Binance, Bybit, OKX, Coinbase & Bitget**):
+  - **Ghost-Shadow DOM (Right Edge):** Live resting Bid/Ask bars overlaid on translucent fading Ghost Shadows of recent peak walls (`30s–3m` window) plus zoom-invariant perceptual bar scaling and stacking (`+`) / pulling (`-`) ticks.
+  - **Whale-Only Laser Rails & Two-Pass Layering:** Only top canonical-band whale walls render as crisp horizontal rails with wall age timers (`14m`) and non-overlapping priority pills (`❄ ICEBERG` → `⚡ PULLED` → Whale Walls).
   - **Zero-False-Positive Spoof vs Fill Math:** Cross-checks sharp resting drops near price against real executed Time & Sales volume — walls pulled with `<20%` fill trigger fading Amber `⚡ PULLED` alerts, genuinely filled walls (`≥65%` executed) are ignored, and walls absorbing `>115%` of visible peak while reloading highlight as Cyan `❄ ICEBERG`.
+- **Right-Dock Institutional Order Book (`Book | DOM`) & Dedicated Time & Sales (`Tape`):**
+  - **Order Book (`Book` tab):** Switch seamlessly between **Book** (classic L2 depth ladder with spread, imbalance bar & cumulative depth) and **DOM** (**SuperDOM Price Ladder** with 500-level WebSocket depth + 5-venue outer wings, Bid/Ask resting columns, volume-at-price profile, Session VP, Auto-Center, and 1-click Limit/Market execution).
+  - **Time & Sales (`Tape` tab):** Dedicated right-dock live execution tape with aggressive buy/sell color coding, large-print highlighting, and instant symbol synchronization.
 - **V·D·T Triple Profile (`v0.2.0-beta.59` — `Indicators` → V·D·T Triple Profile):**
   - Synchronizes **Volume × Delta × Time** profiles across configurable periods (`15m`, `1h`, `4h`, `1D`, `1W`, `1M`, `3M`) with automatic **Triple Confluence** scoring, Low-Volume Node (`LVN`) detection, Volume POC & Time POC markers, and live Footprint delta hydration.
 - **ATAS Institutional Orderflow Trio (`v0.2.0-beta.58`):**

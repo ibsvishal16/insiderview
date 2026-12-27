@@ -346,4 +346,80 @@ describe('Allrounder-Style Separate Bottom Panel, Live Trading Desk & Trading Jo
     expect(screen.queryByTestId('bottom-trading-strip-collapsed')).not.toBeInTheDocument();
     expect(screen.queryByTestId('bottom-trading-panel')).not.toBeInTheDocument();
   });
+
+  it('opens both Scanner and Option Chain in dedicated upper tabs from the bottom bar without duplicating tabs', () => {
+    render(
+      <>
+        <TitleBar />
+        <BottomTradingPanel />
+      </>,
+    );
+
+    const scannerPill = screen.getByTestId('bottom-panel-scanner-pill');
+    const optionsPill = screen.getByTestId('bottom-panel-options-pill');
+    expect(scannerPill).toHaveTextContent('Scanner');
+    expect(optionsPill).toHaveTextContent('Option Chain');
+
+    // 1. Click Scanner -> opens dedicated upper tab (identical to Option Chain & Trading Journal)
+    fireEvent.click(scannerPill);
+    expect(useAppStore.getState().activeWorkspace).toBe('scanner');
+    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(false);
+    const scannerTab = useAppStore.getState().chartTabs.find((t) => t.tabType === 'scanner');
+    expect(scannerTab).toBeDefined();
+    expect(screen.getByTestId(`chart-tab-${scannerTab!.id}`)).toHaveTextContent('Scanner');
+
+    // Clicking Scanner again switches cleanly back to Chart
+    fireEvent.click(scannerPill);
+    expect(useAppStore.getState().activeWorkspace).toBe('chart');
+
+    // Clicking Scanner a second time reuses the existing upper tab instead of duplicating
+    fireEvent.click(scannerPill);
+    expect(useAppStore.getState().chartTabs.filter((t) => t.tabType === 'scanner')).toHaveLength(1);
+    expect(useAppStore.getState().activeWorkspace).toBe('scanner');
+
+    // 2. Click Option Chain pill -> opens dedicated upper tab cleanly (reuses on repeat, toggles back to chart)
+    fireEvent.click(optionsPill);
+    expect(useAppStore.getState().activeWorkspace).toBe('options');
+    const optTab = useAppStore.getState().chartTabs.find((t) => t.tabType === 'option-chain');
+    expect(optTab).toBeDefined();
+    expect(screen.getByTestId(`chart-tab-${optTab!.id}`)).toBeInTheDocument();
+
+    // Clicking Option Chain pill again switches back to Chart
+    fireEvent.click(optionsPill);
+    expect(useAppStore.getState().activeWorkspace).toBe('chart');
+  });
+
+  it('opens TradingView-style Paper Trading header dropdown to jump directly to All 13 Brokers or Disconnect', () => {
+    useAppStore.setState({
+      isPaperBottomPanelOpen: true,
+      bottomTradingMode: 'paper',
+      connectedTradingAccount: 'PAPER',
+    });
+
+    render(<BottomTradingPanel />);
+
+    const trigger = screen.getByTestId('trading-account-dropdown-trigger');
+    expect(trigger).toHaveTextContent('Paper Trading');
+    expect(screen.queryByTestId('trading-account-dropdown-menu')).not.toBeInTheDocument();
+
+    // Open dropdown -> shows Paper Active, quick live brokers, All Brokers (13), and Disconnect
+    fireEvent.click(trigger);
+    const menu = screen.getByTestId('trading-account-dropdown-menu');
+    expect(menu).toBeInTheDocument();
+    expect(screen.getByTestId('account-menu-paper-btn')).toHaveTextContent('Active ✓');
+    expect(screen.getByTestId('account-menu-broker-fyers')).toBeInTheDocument();
+    expect(screen.getByTestId('account-menu-all-brokers-btn')).toHaveTextContent('All Brokers (13)');
+    expect(screen.getByTestId('account-menu-disconnect-btn')).toHaveTextContent('Disconnect Paper Trading');
+
+    // Escape closes menu cleanly
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId('trading-account-dropdown-menu')).not.toBeInTheDocument();
+
+    // Reopen and click All Brokers (13) -> opens the 13-Broker Hub immediately
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByTestId('account-menu-all-brokers-btn'));
+    expect(useAppStore.getState().bottomTradingMode).toBe('connect');
+    expect(screen.getByTestId('broker-connect-panel')).toBeInTheDocument();
+    expect(screen.queryByTestId('trading-account-dropdown-menu')).not.toBeInTheDocument();
+  });
 });

@@ -275,13 +275,15 @@ export function applySecurityPolicy(
       callback({ responseHeaders: nextHeaders });
     });
 
-    // Deny all browser permission requests EXCEPT audio-only microphone on our trusted app origin
-    // (enables Insiderview AI Voice Talk while strictly blocking camera, geolocation, notifications, etc.)
+    // Deny all browser permission requests EXCEPT audio-only microphone and desktop notifications on our trusted app origin
     targetSession.setPermissionCheckHandler?.((webContents, permission, requestingOrigin, details) => {
       const originUrl =
         (typeof webContents?.getURL === 'function' ? webContents.getURL() : '') || requestingOrigin || '';
       if (!isAllowedApplicationNavigation(originUrl, isDev)) {
         return false;
+      }
+      if (permission === 'notifications') {
+        return true;
       }
       if (permission === 'media') {
         const mediaType = (details as { mediaType?: string } | undefined)?.mediaType;
@@ -293,9 +295,14 @@ export function applySecurityPolicy(
     targetSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
       const originUrl = typeof webContents?.getURL === 'function' ? webContents.getURL() : '';
       const mediaTypes = (details as { mediaTypes?: string[] } | undefined)?.mediaTypes;
+      const isTrustedOrigin = isAllowedApplicationNavigation(originUrl, isDev);
+      if (permission === 'notifications' && isTrustedOrigin) {
+        callback(true);
+        return;
+      }
       const isAudioOnlyMic =
         permission === 'media' &&
-        isAllowedApplicationNavigation(originUrl, isDev) &&
+        isTrustedOrigin &&
         Array.isArray(mediaTypes) &&
         mediaTypes.length > 0 &&
         mediaTypes.every((t) => t === 'audio');

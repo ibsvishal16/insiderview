@@ -301,6 +301,11 @@ describe('LiquidityRadar Store, Sanitizer & UI Integration', () => {
     expect(useAppStore.getState().liquidityRadarSettings.sensitivity).toBe('aggressive');
     expect(useAppStore.getState().liquidityRadarSettings.ghostWindowSec).toBe(180);
 
+    useAppStore.getState().clearAllIndicators();
+    expect(useAppStore.getState().liquidityRadarSettings.enabled).toBe(false);
+
+    useAppStore.getState().toggleLiquidityRadar();
+    expect(useAppStore.getState().liquidityRadarSettings.enabled).toBe(true);
     useAppStore.getState().clearAllIndicatorsAndOverlays();
     expect(useAppStore.getState().liquidityRadarSettings.enabled).toBe(false);
   });

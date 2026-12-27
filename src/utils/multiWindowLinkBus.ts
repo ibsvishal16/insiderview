@@ -71,6 +71,7 @@ class MultiWindowLinkBus {
   private eventSeq = 0;
   private bc: BroadcastChannel | null = null;
   private ipcUnsub: (() => void) | null = null;
+  private unloadHandler: (() => void) | null = null;
   private initialized = false;
 
   getWindowId(): string {
@@ -99,6 +100,11 @@ class MultiWindowLinkBus {
       this.ipcUnsub = winControls.onLinkEvent((payload) => {
         this.dispatchIncoming(payload as unknown as WindowLinkSymbolEvent);
       });
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this.unloadHandler = () => this.dispose();
+      window.addEventListener('beforeunload', this.unloadHandler);
     }
   }
 
@@ -171,6 +177,10 @@ class MultiWindowLinkBus {
     this.bc = null;
     this.ipcUnsub?.();
     this.ipcUnsub = null;
+    if (this.unloadHandler && typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('beforeunload', this.unloadHandler);
+      this.unloadHandler = null;
+    }
     this.listeners.clear();
     this.seenEventIds.clear();
     this.initialized = false;

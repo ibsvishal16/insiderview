@@ -862,21 +862,31 @@ export const RightMarketDock: React.FC = () => {
 
   const watchlistInstruments = useMemo(() => {
     if (!wlSortCol) return rawWatchlistInstruments;
+    const getNumericSortVal = (inst: Instrument): number | null => {
+      const q = tickerSnapshots?.[inst.id] ?? tickerSnapshots?.[inst.symbol];
+      if (!q) return null;
+      const raw =
+        wlSortCol === 'last'
+          ? q.lastPrice
+          : wlSortCol === 'change'
+            ? q.changeAbs
+            : wlSortCol === 'changePct'
+              ? q.changePercent
+              : q.volume;
+      return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+    };
     return [...rawWatchlistInstruments].sort((a, b) => {
-      const qa = tickerSnapshots?.[a.id] ?? tickerSnapshots?.[a.symbol];
-      const qb = tickerSnapshots?.[b.id] ?? tickerSnapshots?.[b.symbol];
-      let diff = 0;
       if (wlSortCol === 'symbol') {
-        diff = a.symbol.localeCompare(b.symbol);
-      } else if (wlSortCol === 'last') {
-        diff = (qa?.lastPrice ?? 0) - (qb?.lastPrice ?? 0);
-      } else if (wlSortCol === 'change') {
-        diff = (qa?.changeAbs ?? 0) - (qb?.changeAbs ?? 0);
-      } else if (wlSortCol === 'changePct') {
-        diff = (qa?.changePercent ?? 0) - (qb?.changePercent ?? 0);
-      } else if (wlSortCol === 'volume') {
-        diff = (qa?.volume ?? 0) - (qb?.volume ?? 0);
+        const diff = a.symbol.localeCompare(b.symbol);
+        return wlSortDir === 'asc' ? diff : -diff;
       }
+      const va = getNumericSortVal(a);
+      const vb = getNumericSortVal(b);
+      if (va === null && vb === null) return 0;
+      // Always sink missing / unhydrated quotes to the bottom regardless of sort direction
+      if (va === null) return 1;
+      if (vb === null) return -1;
+      const diff = va - vb;
       return wlSortDir === 'asc' ? diff : -diff;
     });
   }, [rawWatchlistInstruments, tickerSnapshots, wlSortCol, wlSortDir]);
@@ -1040,13 +1050,16 @@ export const RightMarketDock: React.FC = () => {
     setRowDragState(null);
     document.body.classList.remove('iv-reordering-watchlist');
     if (pending?.active && activeDrag) {
-      const targetIndex =
-        activeDrag.insertionSlot > activeDrag.fromIndex
-          ? activeDrag.insertionSlot - 1
-          : activeDrag.insertionSlot;
-      const clampedTarget = Math.max(0, Math.min(pending.listLength - 1, targetIndex));
-      if (clampedTarget !== activeDrag.fromIndex) {
-        reorderSymbolInWatchlist(activeDrag.watchlistId, activeDrag.fromIndex, clampedTarget);
+      const liveLen = watchlistInstrumentsRef.current.length;
+      if (liveLen > 1 && activeDrag.fromIndex < liveLen) {
+        const targetIndex =
+          activeDrag.insertionSlot > activeDrag.fromIndex
+            ? activeDrag.insertionSlot - 1
+            : activeDrag.insertionSlot;
+        const clampedTarget = Math.max(0, Math.min(liveLen - 1, targetIndex));
+        if (clampedTarget !== activeDrag.fromIndex) {
+          reorderSymbolInWatchlist(activeDrag.watchlistId, activeDrag.fromIndex, clampedTarget);
+        }
       }
       setTimeout(() => {
         suppressRowClickRef.current = false;
@@ -1065,7 +1078,8 @@ export const RightMarketDock: React.FC = () => {
         suppressRowClickRef.current = true;
         document.body.classList.add('iv-reordering-watchlist');
       }
-      const insertionSlot = computeInsertionSlot(clientY, pending.listLength);
+      const liveLen = Math.max(1, watchlistInstrumentsRef.current.length);
+      const insertionSlot = computeInsertionSlot(clientY, liveLen);
       const nextDrag: WatchlistDragState = {
         watchlistId: pending.watchlistId,
         fromIndex: pending.fromIndex,
@@ -1323,26 +1337,34 @@ export const RightMarketDock: React.FC = () => {
           symbols: targets.map((t) => t.id),
         });
         if (isCancelled || !res?.quotes) return;
+        const stNow = useAppStore.getState();
+        const batchUpdates: Record<string, import('../../types/market').InstrumentTickerSnapshot> = {};
+        let updateCount = 0;
+        const nowMs = Date.now();
         for (const inst of targets) {
           const q = res.quotes[inst.id] || res.quotes[inst.symbol];
           if (!q || !Number.isFinite(q.lastPrice) || q.lastPrice <= 0) continue;
-          const existingSnap = useAppStore.getState().tickerSnapshots[inst.id];
+          const existingSnap = stNow.tickerSnapshots[inst.id];
           if (
             existingSnap &&
             existingSnap.updatedAtMs > q.updatedAtMs &&
-            Date.now() - existingSnap.updatedAtMs < 5_000
+            nowMs - existingSnap.updatedAtMs < 5_000
           ) {
             continue;
           }
-          setTickerSnapshot(inst.id, {
+          batchUpdates[inst.id] = {
             instrumentId: inst.id,
             lastPrice: q.lastPrice,
             changeAbs: q.changeAbs,
             changePercent: q.changePercent,
             volume: q.volume,
             isPartial: false,
-            updatedAtMs: q.updatedAtMs || Date.now(),
-          });
+            updatedAtMs: q.updatedAtMs || nowMs,
+          };
+          updateCount += 1;
+        }
+        if (updateCount > 0) {
+          stNow.setBatchTickerSnapshots(batchUpdates);
         }
       } catch {
         // Silently skip if network unavailable
@@ -1540,7 +1562,7 @@ export const RightMarketDock: React.FC = () => {
   useEffect(() => {
     if (!colResizeState) return;
 
-    const handlePointerMove = (e: PointerEvent) => {
+    const handleMove = (e: PointerEvent | MouseEvent) => {
       if (!colResizeRef.current) return;
       const deltaX = colResizeRef.current.startX - e.clientX;
       const newWidth = Math.max(32, Math.min(180, colResizeRef.current.startWidth + deltaX));
@@ -1555,19 +1577,23 @@ export const RightMarketDock: React.FC = () => {
       });
     };
 
-    const handlePointerUp = () => {
+    const handleUp = () => {
       colResizeRef.current = null;
       setColResizeState(null);
     };
 
-    window.addEventListener('pointermove', handlePointerMove);
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerUp);
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+    window.addEventListener('pointercancel', handleUp);
+    window.addEventListener('mousemove', handleMove);
+    window.addEventListener('mouseup', handleUp);
 
     return () => {
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerUp);
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+      window.removeEventListener('pointercancel', handleUp);
+      window.removeEventListener('mousemove', handleMove);
+      window.removeEventListener('mouseup', handleUp);
     };
   }, [colResizeState, updateWatchlistViewPrefs]);
 

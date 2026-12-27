@@ -102,11 +102,11 @@ export const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
       },
     ],
     keyFeatures: [
-      { name: 'Maximized Chart Layout', summary: 'Paper Trading (with Equity & Switch Account inside) and Trading Journal live neatly on the bottom bar.' },
+      { name: 'Maximized Chart & Bottom Workspace Dock', summary: 'Paper Trading ▾ (quick broker switcher), Scanner ↗, Option Chain ↗, and Trading Journal ↗ sit cleanly on the bottom bar.' },
       { name: 'Searchable Timezone Picker', summary: 'Instant search across UTC, IST, Exchange, New York, London & global market timezones.' },
       { name: 'Synced Favorite Timeframes', summary: 'Starred and custom timeframes sync two-way across Desktop, Web, and Mobile with zero orphaned pills.', tag: 'NEW' },
       { name: 'Multi-Window Color Linking', summary: 'Link windows by color group so switching symbols on one chart updates all linked charts instantly.' },
-      { name: 'Dark, Light & Midnight Themes', summary: 'High-contrast dark welcome screen and workspace themes accessible from the top-right Account menu.' },
+      { name: 'Dark, Light, Midnight & Nebula Themes', summary: 'High-contrast workspace themes including the new cosmic-indigo Nebula palette from the Account menu.', tag: 'NEW' },
       { name: 'Command Palette (Ctrl+K) & Zen Mode', summary: 'Jump to any symbol, timeframe, panel, or the User Manual in milliseconds.' },
     ],
     proTip:
@@ -213,12 +213,12 @@ export const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
       },
     ],
     keyFeatures: [
+      { name: '5-Venue Wide-Range Liquidity Radar', summary: 'Aggregates Binance, Bybit, OKX, Coinbase & Bitget resting depth (±15%) with Ghost-Shadow DOM, Whale Rails, ⚡ PULLED spoof & ❄ ICEBERG alerts.', tag: 'NEW' },
+      { name: 'Institutional SuperDOM Ladder & Tape', summary: 'Right-dock Order Book with Book | DOM switch (500-level ladder + auto-center + 1-click Buy/Sell) and dedicated Time & Sales Tape tab.', tag: 'NEW' },
       { name: 'Advanced Periodic Volume Profile (PVP)', summary: '15m–3M periods, 1×–12× multiplier, Auto/UTC/NY/IST boundaries, Developing POC & customizable VA opacity.', tag: 'NEW' },
       { name: 'Fast Bid × Ask Footprint Engine', summary: 'NY/IST aligned daily clusters, instant tail self-heal on forming bars, and zero blank-ladder wipes.' },
-      { name: 'VRVP, FRVP, AVP & SVP', summary: 'Visible, Fixed Range, Anchored & Session Volume Profiles with Value Area (VAH/VAL) and POC.' },
-      { name: 'Delta Profile, CVD & Divergence', summary: 'Track net aggressive buying/selling pressure and spot price-vs-delta exhaustion reversals.' },
-      { name: 'Market Profile (TPO) & VWAP', summary: 'Time-Price Opportunity distributions plus Session and Anchored VWAP standard-deviation bands.' },
-      { name: 'Indicator Eye (Hide) Controls', summary: 'Temporarily hide any active indicator or profile via the top-left legend without losing settings.' },
+      { name: 'VRVP, FRVP, AVP, SVP & V·D·T Profile', summary: 'Visible, Fixed Range, Anchored, Session Volume Profiles & Volume-Delta-Time Triple Confluence profiles.' },
+      { name: 'Delta Profile, CVD, TPO & VWAP', summary: 'Track net aggressive buying/selling pressure, Market Profile (TPO), and Session/Anchored VWAP ±1σ/2σ/3σ bands.' },
     ],
     proTip:
       'For Forex pairs like EURUSD and XAUUSD, set Periodic Volume Profile boundary to Auto or NY Close (17:00 ET) so weekly and daily profiles align with institutional New York rollover.',
@@ -414,9 +414,9 @@ export const MANUAL_SECTIONS: ReadonlyArray<ManualSection> = [
           'Click Paper Trading on the bottom bar to expand the trading dock. Account Equity and Switch Account live cleanly inside the Paper Trading panel so the status bar stays uncluttered.',
       },
       {
-        title: '2. Connect Live Brokers (FYERS / CoinDCX / Exness)',
+        title: '2. Connect Live Brokers (Unified 13-Broker Hub)',
         detail:
-          'Open Account Menu → Broker Connections (or the Connect tab in the bottom panel) to configure FYERS API v3 (NSE Equity/F&O with automated TOTP), CoinDCX Spot/Futures, or Exness Forex feeds.',
+          'Click the Paper Trading ▾ switcher on the bottom bar (or Account Menu → Broker Connections) to connect Angel One, Dhan, Zerodha, Motilal Oswal, Groww, Sai, CoinDCX, Delta Exchange, MT5, Samco, 5paisa, Upstox, or FYERS API v3.',
       },
       {
         title: '3. Review Performance in the Full-Tab Trading Journal',

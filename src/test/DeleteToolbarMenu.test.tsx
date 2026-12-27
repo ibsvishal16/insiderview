@@ -36,6 +36,11 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
           },
         ],
         selectedIndicatorId: 'ind-rsi',
+        liquidityRadarSettings: {
+          ...useAppStore.getState().liquidityRadarSettings,
+          enabled: false,
+        },
+        isLiquidityRadarSettingsOpen: false,
       });
     });
   });
@@ -94,6 +99,33 @@ describe('Left Toolbar Delete Button 3-Option Menu', () => {
     expect(useAppStore.getState().drawings.length).toBe(1);
     expect(useAppStore.getState().drawings[0].id).toBe('d1');
     // Menu is closed
+    expect(screen.queryByTestId('drawing-delete-menu')).toBeNull();
+  });
+
+  it('enables delete button and removes Liquidity Radar when only Liquidity Radar is active', () => {
+    act(() => {
+      useAppStore.setState({
+        drawings: [],
+        indicators: [],
+        selectedIndicatorId: null,
+        liquidityRadarSettings: {
+          ...useAppStore.getState().liquidityRadarSettings,
+          enabled: true,
+        },
+        isLiquidityRadarSettingsOpen: true,
+      });
+    });
+
+    render(<LeftDrawingBar />);
+    const delBtn = screen.getByTestId('drawing-action-delete');
+    expect(delBtn).not.toBeDisabled();
+
+    fireEvent.click(delBtn);
+    expect(screen.getByTestId('drawing-delete-menu')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('drawing-delete-indicators-btn'));
+    expect(useAppStore.getState().liquidityRadarSettings.enabled).toBe(false);
+    expect(useAppStore.getState().isLiquidityRadarSettingsOpen).toBe(false);
     expect(screen.queryByTestId('drawing-delete-menu')).toBeNull();
   });
 

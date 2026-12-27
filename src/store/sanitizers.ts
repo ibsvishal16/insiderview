@@ -802,6 +802,10 @@ export function sanitizeLiquidityRadarSettings(
       typeof r.showIcebergBadges === 'boolean'
         ? r.showIcebergBadges
         : fallback.showIcebergBadges,
+    multiVenueWideRange:
+      typeof r.multiVenueWideRange === 'boolean'
+        ? r.multiVenueWideRange
+        : (fallback.multiVenueWideRange ?? true),
     sensitivity,
     ghostWindowSec,
     domWidthPx: clampInt(r.domWidthPx, 52, 130, fallback.domWidthPx),

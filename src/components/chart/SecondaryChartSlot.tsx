@@ -927,7 +927,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
           sourceSlotId: tab.id,
           timeSec: realTimeSec,
           price: typeof yPrice === 'number' && Number.isFinite(yPrice) ? yPrice : null,
-          symbol: tab.symbol,
+          symbol: tabSymbolRef.current,
         });
       } else {
         multiChartSyncBus.clear(tab.id);
@@ -950,7 +950,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
           return;
         }
         const activeS = chartTypeRef.current === 'line' ? lineSeries : series;
-        const sameSymbol = Boolean(ev.symbol && ev.symbol === tab.symbol);
+        const sameSymbol = Boolean(ev.symbol && ev.symbol === tabSymbolRef.current);
 
         // Handle logical-time-mapped chart types (Renko / Range / Volume / Delta) via O(log N) binary search
         if (usesLogicalOrderflowTimeMap(chartTypeRef.current) && renkoTimeMapRef.current.size > 0) {
@@ -2062,15 +2062,26 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
               return { ax1, ay1, ax2, ay2 };
             }
             const slope = dy / dx;
+            const yMinBound = -2000;
+            const yMaxBound = plotH + 2000;
+            const clampYEnd = (fromX: number, fromY: number, toX: number, toY: number) => {
+              if (toY >= yMinBound && toY <= yMaxBound) return { x: toX, y: toY };
+              const clampedY = toY < yMinBound ? yMinBound : yMaxBound;
+              const spanY = toY - fromY;
+              if (Math.abs(spanY) < 1e-6) return { x: toX, y: clampedY };
+              return { x: fromX + (toX - fromX) * ((clampedY - fromY) / spanY), y: clampedY };
+            };
             if (extRight) {
               const targetX = dx >= 0 ? plotW + 20 : -20;
-              ax2 = targetX;
-              ay2 = y1 + slope * (targetX - x1);
+              const c = clampYEnd(x1, y1, targetX, y1 + slope * (targetX - x1));
+              ax2 = c.x;
+              ay2 = c.y;
             }
             if (extLeft) {
               const targetX = dx >= 0 ? -20 : plotW + 20;
-              ax1 = targetX;
-              ay1 = y1 + slope * (targetX - x1);
+              const c = clampYEnd(x2, y2, targetX, y1 + slope * (targetX - x1));
+              ax1 = c.x;
+              ay1 = c.y;
             }
             return { ax1, ay1, ax2, ay2 };
           };
@@ -2101,12 +2112,14 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
                 if (d.tool === 'hline' || d.tool === 'hray') {
                   const y = activeS.priceToCoordinate(d.points[0].price);
                   if (y === null || !Number.isFinite(y)) return null;
-                  const xStart = d.tool === 'hray' ? Math.max(-20, resolveX(d.points[0].timeSec) ?? 0) : 0;
+                  const anchorX = resolveX(d.points[0].timeSec) ?? 0;
+                  const xStart = d.tool === 'hray' && !d.extendLeft ? Math.max(-20, anchorX) : 0;
+                  const xEnd = d.tool === 'hray' && d.extendRight === false && d.extendLeft ? Math.min(plotW + 20, anchorX) : plotW;
                   return (
                     <line
                       key={d.id}
                       x1={xStart}
-                      x2={plotW}
+                      x2={xEnd}
                       y1={y}
                       y2={y}
                       stroke={col}
@@ -2186,8 +2199,9 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
                   if (x1 === null || y1 === null || x2 === null || y2 === null) return null;
 
                   if (d.tool === 'rectangle' || d.tool === 'measure' || d.tool === 'dateRange') {
-                    const leftX = d.extendLeft ? 0 : Math.min(x1, x2);
-                    const rightX = d.extendRight ? plotW : Math.max(x1, x2);
+                    const extAll = Boolean(d.extendAll);
+                    const leftX = extAll || d.extendLeft ? 0 : Math.min(x1, x2);
+                    const rightX = extAll || d.extendRight ? plotW : Math.max(x1, x2);
                     const topY = d.extendTop ? 0 : Math.min(y1, y2);
                     const botY = d.extendBottom ? plotH : Math.max(y1, y2);
                     const rectW = Math.max(1, rightX - leftX);

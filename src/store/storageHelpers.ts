@@ -336,11 +336,11 @@ export function capPaperOrders(orders: PaperOrder[], maxTerminal = MAX_TERMINAL_
 }
 
 export function persistJournalEntriesSafely(entries: JournalTradeEntry[]): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || typeof window.localStorage?.setItem !== 'function') return;
   try {
     window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(entries));
   } catch {
-    // Quota fallback: retain screenshots only on the 25 newest entries and retry
+    // Quota fallback 1: retain screenshots only on the 25 newest entries and retry
     try {
       let retainedSnapshots = 0;
       const compacted = entries.map((e) => {
@@ -351,7 +351,13 @@ export function persistJournalEntriesSafely(entries: JournalTradeEntry[]): void 
       });
       window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(compacted));
     } catch {
-      // Ignore storage quota errors
+      // Quota fallback 2: strip all embedded screenshots so core trade records are never lost
+      try {
+        const stripped = entries.map((e) => (e.screenshotDataUrl ? { ...e, screenshotDataUrl: null } : e));
+        window.localStorage.setItem('insiderview_trading_journal_v1', JSON.stringify(stripped));
+      } catch (err) {
+        logStoragePersistWarning('insiderview_trading_journal_v1', err);
+      }
     }
   }
 }
@@ -432,11 +438,16 @@ export function doesAlertMatchInstrument(alert: PriceAlertItem, incomingInstrume
   if (!normIncoming) return false;
   const alertInstUpper = alert.instrumentId.trim().toUpperCase();
   const alertSymUpper = alert.symbol.trim().toUpperCase();
-  const isIncomingOption = normIncoming.startsWith('OPTION:');
-  const isAlertOption = alertInstUpper.startsWith('OPTION:');
+  const isIncomingOption = normIncoming.startsWith('OPTION:') || normIncoming.includes(':OPTIONS:');
+  const isAlertOption = alertInstUpper.startsWith('OPTION:') || alertInstUpper.includes(':OPTIONS:');
   if (isIncomingOption !== isAlertOption) return false;
   if (alertInstUpper === normIncoming || alertSymUpper === normIncoming) return true;
   if (isSameInstrumentId(alertInstUpper, normIncoming)) return true;
+  // When both IDs are provider-qualified (e.g. BINANCE:SPOT:BTCUSDT vs BINANCE:FUTURES:BTCUSDT),
+  // NEVER fall back to bare-symbol matching or diverging venue ticks corrupt crossing baselines!
+  if (alertInstUpper.includes(':') && normIncoming.includes(':')) {
+    return false;
+  }
   const incomingTrailing = normIncoming.split(':').pop() || normIncoming;
   return Boolean(alertSymUpper && incomingTrailing === alertSymUpper);
 }

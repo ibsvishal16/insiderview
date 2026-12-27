@@ -200,7 +200,7 @@ const ChartBuySellWidgetComponent: React.FC = () => {
           }}
         >
           <Eye size={11} color="var(--text-secondary)" />
-          <span>Trade</span>
+          <span>Buy/Sell</span>
         </button>,
         inlineTradeSlot,
       );
@@ -234,7 +234,7 @@ const ChartBuySellWidgetComponent: React.FC = () => {
         }}
       >
         <Eye size={12} color="var(--text-secondary)" />
-        <span>Trade</span>
+        <span>Buy/Sell</span>
       </button>
     );
   }

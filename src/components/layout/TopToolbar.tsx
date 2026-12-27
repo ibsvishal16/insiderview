@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
-  Activity,
+  ArrowLeft,
   BarChart2,
+  Camera,
   Check,
   ChevronDown,
   Clock,
@@ -22,7 +23,6 @@ import {
   SlidersHorizontal,
   Square,
   Star,
-  Table,
   Trash2,
   Undo2,
   Redo2,
@@ -49,6 +49,8 @@ import {
   formatInstrumentFeedMeta,
   getSymbolAvatar,
 } from '../../utils/instrument-discovery';
+import { triggerChartScreenshotAction } from '../../utils/chart-screenshot';
+import { resolveChartMarketTypeLabel } from '../../utils/liveDataSource';
 
 interface TimeframeGroupDef {
   group: string;
@@ -303,8 +305,11 @@ export const TopToolbar: React.FC = () => {
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const sessionFilterMode = useAppStore((s) => s.chartSettings.sessionFilterMode ?? 'ETH');
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
+  const connectedTradingAccount = useAppStore((s) => s.connectedTradingAccount);
+  const toggleTradingPanelFromDock = useAppStore((s) => s.toggleTradingPanelFromDock);
   const appTheme = useAppStore((s) => s.appTheme);
   const isLightTheme = appTheme === 'light';
+  const [snapshotFlash, setSnapshotFlash] = useState(false);
 
   const anyMenuOpen = openMenu !== null || isHeaderSearchOpen;
 
@@ -381,6 +386,16 @@ export const TopToolbar: React.FC = () => {
   );
 
   const providerInfo = formatInstrumentFeedMeta(activeInstrument);
+  const isCrypto247Instrument = useMemo(
+    () =>
+      resolveChartMarketTypeLabel({
+        symbol: activeInstrument?.symbol || selectedSymbol,
+        productType: activeInstrument?.productType,
+        assetCategory: activeInstrument?.assetCategory,
+        provider: activeInstrument?.dataProvider,
+      }) === 'CRYPTO',
+    [activeInstrument, selectedSymbol],
+  );
 
   const categoryTabs = useMemo(
     () => getCategoryTabsForExchange(selectedExchange),
@@ -597,90 +612,56 @@ export const TopToolbar: React.FC = () => {
       data-testid="top-toolbar"
       aria-label="Primary Trading Header"
     >
-      {/* Top-Level Workspace Switcher Navigation Group */}
-      <div className="workspace-nav-group" role="tablist" aria-label="Terminal Workspaces">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeWorkspace === 'chart'}
-          data-testid="workspace-nav-chart"
-          className={`workspace-nav-btn ${activeWorkspace === 'chart' ? 'active' : ''}`}
-          onClick={() => {
-            closeHeaderSearch();
-            setOpenMenu(null);
-            setActiveWorkspace('chart');
-            const state = useAppStore.getState();
-            const currentTab = state.chartTabs.find((t) => t.id === state.activeTabId);
-            if (
-              currentTab?.tabType === 'option-chain' ||
-              currentTab?.tabType === 'scanner' ||
-              currentTab?.tabType === 'journal' ||
-              currentTab?.tabType === 'calendar' ||
-              currentTab?.tabType === 'cot'
-            ) {
-              const firstChartTab = state.chartTabs.find(
-                (t) =>
-                  t.tabType !== 'option-chain' &&
-                  t.tabType !== 'scanner' &&
-                  t.tabType !== 'journal' &&
-                  t.tabType !== 'calendar' &&
-                  t.tabType !== 'cot',
-              );
-              if (firstChartTab) {
-                state.setActiveChartTab(firstChartTab.id);
-              } else {
-                state.addChartTab({ tabType: 'chart' });
+      {/* Return-to-Chart button only when viewing a dedicated full-screen workspace (Options / Scanner / Journal / Calendar / COT) */}
+      {activeWorkspace !== 'chart' && (
+        <div className="workspace-nav-group" role="tablist" aria-label="Return to Chart Workspace">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={false}
+            data-testid="workspace-nav-chart"
+            className="workspace-nav-btn"
+            onClick={() => {
+              closeHeaderSearch();
+              setOpenMenu(null);
+              setActiveWorkspace('chart');
+              const state = useAppStore.getState();
+              const currentTab = state.chartTabs.find((t) => t.id === state.activeTabId);
+              if (
+                currentTab?.tabType === 'option-chain' ||
+                currentTab?.tabType === 'scanner' ||
+                currentTab?.tabType === 'journal' ||
+                currentTab?.tabType === 'calendar' ||
+                currentTab?.tabType === 'cot'
+              ) {
+                const firstChartTab = state.chartTabs.find(
+                  (t) =>
+                    t.tabType !== 'option-chain' &&
+                    t.tabType !== 'scanner' &&
+                    t.tabType !== 'journal' &&
+                    t.tabType !== 'calendar' &&
+                    t.tabType !== 'cot',
+                );
+                if (firstChartTab) {
+                  state.setActiveChartTab(firstChartTab.id);
+                } else {
+                  state.addChartTab({ tabType: 'chart' });
+                }
               }
-            }
-          }}
-          aria-label="Chart Workspace"
-          title="Interactive Candlestick Chart Workspace"
-        >
-          <BarChart2 size={14} />
-          <span className="workspace-nav-label">Chart</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeWorkspace === 'options'}
-          data-testid="workspace-nav-options"
-          className={`workspace-nav-btn ${activeWorkspace === 'options' ? 'active' : ''}`}
-          onClick={() => {
-            closeHeaderSearch();
-            setOpenMenu(null);
-            setActiveWorkspace('options');
-          }}
-          aria-label="Options Workspace"
-          title="Dedicated Options Terminal & Strategy Workspace"
-        >
-          <Table size={14} />
-          <span className="workspace-nav-label">Options</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeWorkspace === 'scanner'}
-          data-testid="workspace-nav-scanner"
-          className={`workspace-nav-btn ${activeWorkspace === 'scanner' ? 'active' : ''}`}
-          onClick={() => {
-            closeHeaderSearch();
-            setOpenMenu(null);
-            setActiveWorkspace('scanner');
-          }}
-          aria-label="Scanner Workspace"
-          title="Live Multi-Instrument Market Scanner & Alerts Workspace"
-        >
-          <Activity size={14} />
-          <span className="workspace-nav-label">Scanner</span>
-        </button>
-      </div>
+            }}
+            aria-label="Back to Chart Workspace"
+            title="Return to Candlestick Chart Workspace"
+            style={{ padding: '0 10px', gap: 5 }}
+          >
+            <ArrowLeft size={13} />
+            <BarChart2 size={14} />
+            <span style={{ fontSize: 12, fontWeight: 600 }}>Back to Chart</span>
+          </button>
+        </div>
+      )}
 
       {activeWorkspace === 'chart' ? (
         <>
-          <div className="toolbar-divider" />
-
           {/* B. Symbol Search & Instrument Discovery */}
       <div className="header-dropdown-wrap">
         <button
@@ -1363,7 +1344,8 @@ export const TopToolbar: React.FC = () => {
 
       <div className="toolbar-separator" />
 
-      {/* 1-Click ETH / RTH Session Filter Toggle */}
+      {/* 1-Click ETH / RTH Session Filter Toggle (hidden on 24/7 Crypto so ETH is never mistaken for Ethereum) */}
+      {!isCrypto247Instrument && (
       <button
         type="button"
         className={`tf-btn ${sessionFilterMode === 'RTH' ? 'active' : ''}`}
@@ -1381,7 +1363,10 @@ export const TopToolbar: React.FC = () => {
         aria-label="Toggle RTH/ETH Session Hours"
         aria-pressed={sessionFilterMode === 'RTH'}
         style={{
-          fontSize: '13px',
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '4px',
+          fontSize: '12.5px',
           fontWeight: 600,
           letterSpacing: '0.2px',
           padding: '0 7px',
@@ -1401,8 +1386,10 @@ export const TopToolbar: React.FC = () => {
             sessionFilterMode === 'RTH' && isLightTheme ? '#F59E0B' : undefined,
         }}
       >
-        {sessionFilterMode}
+        <Clock size={12} />
+        <span>{sessionFilterMode}</span>
       </button>
+      )}
 
       {/* Compare Symbol Button */}
       <button
@@ -2002,6 +1989,85 @@ export const TopToolbar: React.FC = () => {
           </div>
         )}
       </div>
+      {/* Quick Chart Snapshot Camera Button */}
+      <button
+        type="button"
+        className="tf-btn"
+        data-testid="toolbar-screenshot-btn"
+        aria-label="Take Chart Snapshot"
+        title="Take Chart Snapshot (Click: Download PNG · Shift+Click: Copy · Ctrl+Alt+S)"
+        onClick={async (e) => {
+          setOpenMenu(null);
+          const mode = e.shiftKey ? 'copy' : 'download';
+          const res = await triggerChartScreenshotAction(mode, {
+            symbol: activeInstrument?.symbol || selectedSymbol || 'BTCUSDT',
+            timeframe: activeTimeframe || '15m',
+            provider: activeInstrument?.dataProvider || providerInfo.provider || 'EXNESS',
+          });
+          if (res) {
+            setSnapshotFlash(true);
+            window.setTimeout(() => setSnapshotFlash(false), 1500);
+          }
+        }}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '0 6px',
+          color: snapshotFlash ? '#10B981' : undefined,
+        }}
+      >
+        {snapshotFlash ? <Check size={15} /> : <Camera size={15} />}
+      </button>
+
+      {/* High-Contrast Trade CTA */}
+      <button
+        type="button"
+        className="toolbar-trade-cta"
+        data-testid="toolbar-trade-cta"
+        aria-label="Open Trading Panel"
+        title={
+          connectedTradingAccount === 'NONE'
+            ? 'Connect Broker or Paper Account & Trade'
+            : `Toggle ${connectedTradingAccount === 'PAPER' ? 'Paper' : connectedTradingAccount} Trading Panel`
+        }
+        onClick={() => {
+          closeHeaderSearch();
+          setOpenMenu(null);
+          toggleTradingPanelFromDock();
+        }}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: '5px',
+          height: '24px',
+          padding: '0 11px',
+          borderRadius: '6px',
+          border: 'none',
+          background: isLightTheme ? '#0F172A' : '#F1F5F9',
+          color: isLightTheme ? '#FFFFFF' : '#0B1220',
+          fontSize: '12px',
+          fontWeight: 700,
+          letterSpacing: '0.01em',
+          cursor: 'pointer',
+          flexShrink: 0,
+          transition: 'opacity 0.14s ease, transform 0.12s ease',
+        }}
+      >
+        {connectedTradingAccount !== 'NONE' && (
+          <span
+            aria-hidden="true"
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: '999px',
+              background: connectedTradingAccount === 'PAPER' ? '#10B981' : '#F59E0B',
+              flexShrink: 0,
+            }}
+          />
+        )}
+        <span>Trade</span>
+      </button>
         </>
       ) : (
         <div className="toolbar-spacer" aria-hidden="true" style={{ flex: '1 1 0', minWidth: 0 }} />

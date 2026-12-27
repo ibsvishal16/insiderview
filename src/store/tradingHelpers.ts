@@ -125,16 +125,85 @@ export function inferJournalCurrency(symbol: string, rawCurrency?: string | null
     ex.includes('NSE') ||
     ex.includes('BSE') ||
     ex.includes('MCX') ||
+    ex.includes('INDIAN') ||
     sym.endsWith('INR') ||
     sym.startsWith('NSE:') ||
     sym.startsWith('BSE:') ||
     sym.startsWith('MCX:') ||
     sym.includes('NIFTY') ||
-    sym.includes('SENSEX')
+    sym.includes('SENSEX') ||
+    sym.includes('BANKEX')
   ) {
     return 'INR';
   }
   return 'USD';
+}
+
+export interface JournalImportDedupeIndex {
+  paperIds: Set<string>;
+  paperFallbackKeys: Set<string>;
+  liveIds: Set<string>;
+  liveFallbackKeys: Set<string>;
+}
+
+export function buildJournalImportDedupeIndex(
+  entries: readonly JournalTradeEntry[],
+): JournalImportDedupeIndex {
+  const paperIds = new Set<string>();
+  const paperFallbackKeys = new Set<string>();
+  const liveIds = new Set<string>();
+  const liveFallbackKeys = new Set<string>();
+  for (const j of entries) {
+    const sym = String(j.symbol || '').trim().toUpperCase();
+    if (j.source === 'paper') {
+      if (j.paperTradeId) paperIds.add(j.paperTradeId);
+      paperFallbackKeys.add(`${j.entryTime}:${j.exitTime}:${sym}`);
+    } else if (j.source === 'live') {
+      if (j.liveOrderId) liveIds.add(j.liveOrderId);
+      liveFallbackKeys.add(`${j.exitTime}:${sym}`);
+    }
+  }
+  return { paperIds, paperFallbackKeys, liveIds, liveFallbackKeys };
+}
+
+export function isPaperTradeInJournalIndex(
+  pt: PaperTradeRecord,
+  index: JournalImportDedupeIndex,
+): boolean {
+  if (pt.id && index.paperIds.has(pt.id)) return true;
+  const entrySec = Math.floor((pt.entryTimeMs || 0) / 1000);
+  const exitSec = Math.max(entrySec, Math.floor((pt.exitTimeMs || pt.entryTimeMs || 0) / 1000));
+  return index.paperFallbackKeys.has(`${entrySec}:${exitSec}:${String(pt.symbol || '').trim().toUpperCase()}`);
+}
+
+export function markPaperTradeInJournalIndex(
+  pt: PaperTradeRecord,
+  index: JournalImportDedupeIndex,
+): void {
+  if (pt.id) index.paperIds.add(pt.id);
+  const entrySec = Math.floor((pt.entryTimeMs || 0) / 1000);
+  const exitSec = Math.max(entrySec, Math.floor((pt.exitTimeMs || pt.entryTimeMs || 0) / 1000));
+  index.paperFallbackKeys.add(`${entrySec}:${exitSec}:${String(pt.symbol || '').trim().toUpperCase()}`);
+}
+
+export function isLiveOrderInJournalIndex(
+  lo: LiveOrderRecord,
+  index: JournalImportDedupeIndex,
+): boolean {
+  if (lo.id && index.liveIds.has(lo.id)) return true;
+  const entrySec = Math.floor((lo.createdAtMs || 0) / 1000);
+  const exitSec = Math.max(entrySec, Math.floor((lo.closedAtMs || lo.createdAtMs || 0) / 1000));
+  return index.liveFallbackKeys.has(`${exitSec}:${String(lo.symbol || '').trim().toUpperCase()}`);
+}
+
+export function markLiveOrderInJournalIndex(
+  lo: LiveOrderRecord,
+  index: JournalImportDedupeIndex,
+): void {
+  if (lo.id) index.liveIds.add(lo.id);
+  const entrySec = Math.floor((lo.createdAtMs || 0) / 1000);
+  const exitSec = Math.max(entrySec, Math.floor((lo.closedAtMs || lo.createdAtMs || 0) / 1000));
+  index.liveFallbackKeys.add(`${exitSec}:${String(lo.symbol || '').trim().toUpperCase()}`);
 }
 
 export function computePlannedRiskAndR(
@@ -151,7 +220,8 @@ export function computePlannedRiskAndR(
     !Number.isFinite(entryPrice) ||
     entryPrice <= 0 ||
     !Number.isFinite(qty) ||
-    qty <= 0
+    qty <= 0 ||
+    !Number.isFinite(netPnl)
   ) {
     return { plannedRisk: null, rMultiple: null };
   }
@@ -159,8 +229,9 @@ export function computePlannedRiskAndR(
   if (dist <= 1e-9) return { plannedRisk: null, rMultiple: null };
   const mult = Number.isFinite(multiplier) && multiplier > 0 ? multiplier : 1;
   const plannedRisk = Number((dist * qty * mult).toFixed(2));
-  if (plannedRisk <= 0) return { plannedRisk: null, rMultiple: null };
-  const rMultiple = Number((netPnl / plannedRisk).toFixed(2));
+  if (!Number.isFinite(plannedRisk) || plannedRisk <= 0) return { plannedRisk: null, rMultiple: null };
+  const rRaw = netPnl / plannedRisk;
+  const rMultiple = Number.isFinite(rRaw) ? Number(rRaw.toFixed(2)) : null;
   return { plannedRisk, rMultiple };
 }
 

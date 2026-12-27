@@ -92,11 +92,17 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
       : DEFAULT_LIQUIDITY_RADAR_SETTINGS.maxRailsPerSide;
 
   const toggleRows: Array<{
-    key: 'showGhostDom' | 'showWhaleRails' | 'showSpoofAlerts' | 'showIcebergBadges';
+    key: 'showGhostDom' | 'showWhaleRails' | 'showSpoofAlerts' | 'showIcebergBadges' | 'multiVenueWideRange';
     label: string;
     desc: string;
     dot: string;
   }> = [
+    {
+      key: 'multiVenueWideRange',
+      label: 'Multi-Venue Wide Range (5 Exchanges)',
+      desc: 'Aggregates Binance (5000), Coinbase, Kraken, OKX & Bitfinex with zoom-adaptive clustering across ±25% range',
+      dot: '#38BDF8',
+    },
     {
       key: 'showGhostDom',
       label: 'Ghost-Shadow DOM (Right Edge)',
@@ -209,7 +215,10 @@ export const LiquidityRadarSettingsModal: React.FC<LiquidityRadarSettingsModalPr
               Radar Layers
             </div>
             {toggleRows.map((row) => {
-              const checked = Boolean(settings[row.key]);
+              const checked =
+                row.key === 'multiVenueWideRange'
+                  ? settings.multiVenueWideRange !== false
+                  : Boolean(settings[row.key]);
               return (
                 <label
                   key={row.key}

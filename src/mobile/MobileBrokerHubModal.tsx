@@ -48,7 +48,14 @@ import {
 } from '../services/deltaExchangeClient';
 import { DEFAULT_CLOUD_SYNC_URL, sharedCloudSyncClient } from '../services/cloudSyncClient';
 import type { CoinDcxLiveStatus } from '../services/coindcxLiveClient';
-import { openNativeExternalBrowser, triggerMobileHaptic } from './mobileNativeBridge';
+import {
+  authenticateNativeBiometric,
+  formatIntegrityReasonLabel,
+  getNativeBiometricStatus,
+  getNativeDeviceIntegrityStatus,
+  openNativeExternalBrowser,
+  triggerMobileHaptic,
+} from './mobileNativeBridge';
 import { useSheetSwipeDismiss } from './useSheetSwipeDismiss';
 import type { MobilePalette } from './MobileScreens';
 
@@ -65,6 +72,7 @@ export interface MobileBrokerHubModalProps {
   hapticsEnabled?: boolean;
   onSelectPaperTrading?: () => void;
   onSelectIndianBroker: (brokerId: IndianBrokerId) => void;
+  onPrimaryBrokerChanged?: (brokerId: IndianBrokerId) => void;
   onOpenCoinDcxConnect?: () => void;
   onClose: () => void;
 }
@@ -119,6 +127,7 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
   hapticsEnabled = true,
   onSelectPaperTrading,
   onSelectIndianBroker,
+  onPrimaryBrokerChanged,
   onOpenCoinDcxConnect,
   onClose,
 }) => {
@@ -149,11 +158,16 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
   const [deltaBusy, setDeltaBusy] = useState(false);
   const [deltaFeedback, setDeltaFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const resolveWorkerContext = () => {
+  const resolveFreshWorkerContext = async (): Promise<{ baseUrl: string; token: string | null }> => {
     const cs = sharedCloudSyncClient.getState();
+    const baseUrl = (workerUrl || cs.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim();
+    const freshToken =
+      cs.token || cs.refreshToken
+        ? await sharedCloudSyncClient.ensureFreshAccessToken()
+        : authToken ?? null;
     return {
-      baseUrl: (workerUrl || cs.serverUrl || DEFAULT_CLOUD_SYNC_URL).trim(),
-      token: authToken ?? cs.token ?? null,
+      baseUrl,
+      token: freshToken ?? authToken ?? cs.token ?? null,
     };
   };
 
@@ -184,10 +198,10 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
     setMobileDataFeedMsg(null);
 
     if (!allowCoinDcxRealTrading) return;
-    const { baseUrl, token } = resolveWorkerContext();
-    if (!baseUrl || !token) return;
     let active = true;
-    void fetchDeltaLiveStatus(baseUrl, token).then((st) => {
+    void resolveFreshWorkerContext().then(async ({ baseUrl, token }) => {
+      if (!active || !baseUrl || !token) return;
+      const st = await fetchDeltaLiveStatus(baseUrl, token);
       if (!active || !st) return;
       setDeltaStatus(st);
       if (st.environment) setDeltaEnv(st.environment);
@@ -283,11 +297,6 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
   const handleDeltaConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!allowCoinDcxRealTrading || deltaBusy) return;
-    const { baseUrl, token } = resolveWorkerContext();
-    if (!token) {
-      setDeltaFeedback({ ok: false, text: 'Sign in to Insiderview Cloud Sync first to store Delta API keys.' });
-      return;
-    }
     const cleanKey = deltaApiKey.trim();
     const cleanSecret = deltaApiSecret.trim();
     if (!cleanKey || !cleanSecret) {
@@ -297,6 +306,30 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
     setDeltaBusy(true);
     setDeltaFeedback(null);
     try {
+      // Tier-2 Device Integrity Gate (block live API credential vaulting on rooted/hooked/debugged devices)
+      const integrity = await getNativeDeviceIntegrityStatus();
+      if (integrity && (!integrity.ok || integrity.liveTradingBlocked)) {
+        const why = (integrity.reasons || []).map(formatIntegrityReasonLabel).join(', ') || 'device integrity check failed';
+        setDeltaFeedback({ ok: false, text: `Live trading blocked on this device (${why}).` });
+        return;
+      }
+      // Tier-1 Biometric / Device PIN confirmation
+      const bioStatus = await getNativeBiometricStatus();
+      if (bioStatus?.available) {
+        const bioRes = await authenticateNativeBiometric({
+          title: 'Confirm Delta Exchange API Connection',
+          subtitle: 'Verify your identity to store encrypted live API keys.',
+        });
+        if (!bioRes.authenticated) {
+          setDeltaFeedback({ ok: false, text: bioRes.errorMessage || 'Biometric verification cancelled.' });
+          return;
+        }
+      }
+      const { baseUrl, token } = await resolveFreshWorkerContext();
+      if (!token) {
+        setDeltaFeedback({ ok: false, text: 'Sign in to Insiderview Cloud Sync first to store Delta API keys.' });
+        return;
+      }
       const levNum = Math.min(100, Math.max(1, Math.round(Number(deltaLeverage) || 5)));
       const res = await connectDeltaExchangeApi(baseUrl, token, {
         apiKey: cleanKey,
@@ -322,11 +355,22 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
 
   const handleDeltaDisconnect = async () => {
     if (deltaBusy) return;
-    const { baseUrl, token } = resolveWorkerContext();
-    if (!token) return;
     setDeltaBusy(true);
     setDeltaFeedback(null);
     try {
+      const bioStatus = await getNativeBiometricStatus();
+      if (bioStatus?.available) {
+        const bioRes = await authenticateNativeBiometric({
+          title: 'Disconnect Delta Exchange API',
+          subtitle: 'Verify your identity to wipe encrypted live API keys.',
+        });
+        if (!bioRes.authenticated) {
+          setDeltaFeedback({ ok: false, text: bioRes.errorMessage || 'Biometric verification cancelled.' });
+          return;
+        }
+      }
+      const { baseUrl, token } = await resolveFreshWorkerContext();
+      if (!token) return;
       const res = await disconnectDeltaExchangeApi(baseUrl, token);
       if (res.ok) {
         setDeltaStatus(null);
@@ -340,16 +384,17 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
   };
 
   const syncBrokerRequestToCloud = (brokerName: string) => {
-    const { baseUrl, token } = resolveWorkerContext();
-    if (!baseUrl) return;
-    void submitBrokerIntegrationRequest(
-      baseUrl,
-      { brokerName, platform: 'mobile' },
-      token,
-    ).then((res) => {
-      if (res.ok && res.message) {
-        setRequestAck(res.message);
-      }
+    void resolveFreshWorkerContext().then(({ baseUrl, token }) => {
+      if (!baseUrl) return;
+      void submitBrokerIntegrationRequest(
+        baseUrl,
+        { brokerName, platform: 'mobile' },
+        token,
+      ).then((res) => {
+        if (res.ok && res.message) {
+          setRequestAck(res.message);
+        }
+      });
     });
   };
 
@@ -1402,13 +1447,14 @@ export const MobileBrokerHubModal: React.FC<MobileBrokerHubModalProps> = memo(({
                             type="button"
                             disabled={mobileDataFeedBusy === indId}
                             onClick={async () => {
-                              const { baseUrl, token } = resolveWorkerContext();
-                              if (!token) return;
                               setMobileDataFeedBusy(indId);
                               try {
+                                const { baseUrl, token } = await resolveFreshWorkerContext();
+                                if (!token) return;
                                 const res = await setPrimaryBrokerAccount(baseUrl, token, indId);
                                 if (res.ok) {
                                   setMobilePrimaryOverride(indId);
+                                  onPrimaryBrokerChanged?.(indId);
                                   setMobileDataFeedMsg(`${broker.name} set as Primary NSE Chart Data Feed.`);
                                 }
                               } finally {

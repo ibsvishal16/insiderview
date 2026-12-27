@@ -175,10 +175,11 @@ describe('Wave 2 — Cloud Worker, Web Terminal, Logout Isolation, Desktop Flows
       }),
     };
 
-    // 0 */6 * * * cron must NOT query push_device_tokens for background alerts (*/5 * * * * owns it)
+    // 0 */6 * * * cron must NOT query push_device_tokens for background alerts (*/5 * * * * owns it);
+    // 90-day stale token DELETE cleanup is permitted.
     await workerDefault.scheduled({ scheduledTime: Date.now(), cron: '0 */6 * * *' }, env);
     const sixHourQueries = executedSqls.map((s) => s.query).join('\n');
-    expect(sixHourQueries).not.toContain('FROM push_device_tokens');
+    expect(sixHourQueries).not.toMatch(/SELECT[\s\S]*FROM push_device_tokens/i);
 
     // Oversized JSON payload (>1 MB on non-sync endpoint) is safely rejected instead of OOM-parsing
     const hugeBody = JSON.stringify({ confirmText: 'DELETE', pad: 'x'.repeat(1_200_000) });

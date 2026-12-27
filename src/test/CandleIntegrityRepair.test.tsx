@@ -230,7 +230,7 @@ describe('CADJPY Candle Integrity Repair (Defects A & C)', () => {
       expect(badge.textContent).toBe(expectedText);
       expect(badge.style.whiteSpace).toBe('nowrap');
       expect(badge.style.width).toBe('max-content');
-      expect(badge.style.minHeight).toBe('19px');
+      expect(badge.style.minHeight).toBe('14px');
       expect(badge.style.height).toBe('');
       unmount();
       vi.useRealTimers();

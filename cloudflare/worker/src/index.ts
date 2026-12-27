@@ -47,6 +47,7 @@ import {
   type UpdateRiskCapsInput,
 } from './tier3Security';
 import { fetchTrustedGithubAssetResponse, resolveLatestReleasePayload } from './latestRelease';
+import { fetchMultiVenueDeepOrderBook } from './deepOrderBook';
 import {
   getAuthProvidersInfo,
   handleEmailOtpRequest,
@@ -643,19 +644,19 @@ export async function handleWorkerRequest(
           if (res.revoked && res.userId) {
             await cleanupDevicePushToken(res.userId);
           }
-          return jsonResponse({ ok: true, revoked: 'refresh_token' }, 200, cors);
+          return jsonResponse({ ok: true, revoked: 'refresh_token' }, 200, cors, { 'Cache-Control': 'no-store' });
         } catch {
-          return jsonResponse({ ok: false, error: 'Unable to revoke session right now.' }, 503, cors);
+          return jsonResponse({ ok: false, error: 'Unable to revoke session right now.' }, 503, cors, { 'Cache-Control': 'no-store' });
         }
       }
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     try {
       await revokeSingleSession(env, claims, rawRefresh || null, rawToken);
       await cleanupDevicePushToken(claims.sub);
-      return jsonResponse({ ok: true, revoked: 'current_session' }, 200, cors);
+      return jsonResponse({ ok: true, revoked: 'current_session' }, 200, cors, { 'Cache-Control': 'no-store' });
     } catch {
-      return jsonResponse({ ok: false, error: 'Unable to revoke session right now.' }, 503, cors);
+      return jsonResponse({ ok: false, error: 'Unable to revoke session right now.' }, 503, cors, { 'Cache-Control': 'no-store' });
     }
   }
 
@@ -663,7 +664,7 @@ export async function handleWorkerRequest(
   if (pathname === '/api/auth/logout-all' && request.method === 'POST') {
     const claims = await authenticateRequest(request, env);
     if (!claims) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
     }
     try {
       const nextVersion = await revokeAllUserSessions(env, claims.sub);
@@ -677,9 +678,9 @@ export async function handleWorkerRequest(
         ipHash,
         deviceId: (request.headers.get('X-Device-Id') || '').trim() || null,
       });
-      return jsonResponse({ ok: true, revoked: 'all_sessions', tokenVersion: nextVersion }, 200, cors);
+      return jsonResponse({ ok: true, revoked: 'all_sessions', tokenVersion: nextVersion }, 200, cors, { 'Cache-Control': 'no-store' });
     } catch {
-      return jsonResponse({ ok: false, error: 'Unable to revoke all sessions right now.' }, 503, cors);
+      return jsonResponse({ ok: false, error: 'Unable to revoke all sessions right now.' }, 503, cors, { 'Cache-Control': 'no-store' });
     }
   }
 
@@ -726,7 +727,7 @@ export async function handleWorkerRequest(
     }
     const body = await readJsonBody<{ email?: string; purpose?: string }>(request);
     const out = await handleEmailOtpRequest(env, body, fetchFn);
-    return jsonResponse(out.payload, out.status, cors);
+    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   if (pathname === '/api/auth/otp/verify' && request.method === 'POST') {
@@ -740,6 +741,7 @@ export async function handleWorkerRequest(
     if (!rl.allowed) {
       return jsonResponse({ ok: false, error: 'Too many OTP verification attempts. Please wait and try again.' }, 429, cors, {
         'Retry-After': String(rl.retryAfterSec),
+        'Cache-Control': 'no-store',
       });
     }
     const body = await readJsonBody<{ email?: string; code?: string; displayName?: string }>(request);
@@ -760,7 +762,7 @@ export async function handleWorkerRequest(
         });
       }
     }
-    return jsonResponse(out.payload, out.status, cors);
+    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   if (pathname === '/api/auth/password/reset' && request.method === 'POST') {
@@ -774,6 +776,7 @@ export async function handleWorkerRequest(
     if (!rl.allowed) {
       return jsonResponse({ ok: false, error: 'Too many password reset attempts. Please try again later.' }, 429, cors, {
         'Retry-After': String(rl.retryAfterSec),
+        'Cache-Control': 'no-store',
       });
     }
     const body = await readJsonBody<{ email?: string; code?: string; newPassword?: string }>(request);
@@ -804,7 +807,7 @@ export async function handleWorkerRequest(
         }
       }
     }
-    return jsonResponse(out.payload, out.status, cors);
+    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   // 4d. Auth: Direct Google OAuth 2.0 + PKCE (Desktop system browser + Web PWA popup + Mobile APK)
@@ -819,12 +822,13 @@ export async function handleWorkerRequest(
     if (!rl.allowed) {
       return jsonResponse({ ok: false, error: 'Too many sign-in attempts. Please wait a moment.' }, 429, cors, {
         'Retry-After': String(rl.retryAfterSec),
+        'Cache-Control': 'no-store',
       });
     }
     const body = await readJsonBody<{ clientType?: string; returnOrigin?: string }>(request);
     const reqDeviceId = (request.headers.get('X-Device-Id') || '').trim() || null;
     const out = await handleGoogleOAuthInit(env, url.origin, body, Date.now(), getJwtSecret(env), reqDeviceId);
-    return jsonResponse(out.payload, out.status, cors);
+    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   if (pathname === '/api/auth/google/callback' && request.method === 'GET') {
@@ -861,11 +865,12 @@ export async function handleWorkerRequest(
     if (!rl.allowed) {
       return jsonResponse({ ok: false, status: 'error', error: 'Too many OAuth poll requests.' }, 429, cors, {
         'Retry-After': String(rl.retryAfterSec),
+        'Cache-Control': 'no-store',
       });
     }
     const state = url.searchParams.get('state') || '';
     const out = await handleGoogleOAuthPoll(env, state, Date.now(), getJwtSecret(env));
-    return jsonResponse(out.payload, out.status, cors);
+    return jsonResponse(out.payload, out.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   // 5. Cloud Sync: Pull (Full or Delta by sinceMs, bounded pagination + rate-limited)
@@ -1276,6 +1281,35 @@ export async function handleWorkerRequest(
         { ok: false, error: err instanceof Error ? err.message : 'Quote proxy fetch failed' },
         502,
         cors,
+      );
+    }
+  }
+
+  // 7c. Multi-Venue Wide-Range Crypto Order Book (5 Free Public Exchanges: Binance + Coinbase + Kraken + OKX + Bitfinex P2)
+  if (pathname === '/api/market/deep-book' && request.method === 'GET') {
+    const symbol = (url.searchParams.get('symbol') || '').trim();
+    if (!symbol || symbol.length > 48 || !/^[A-Za-z0-9:_-]+$/.test(symbol)) {
+      return jsonResponse({ ok: false, error: 'Invalid or missing symbol parameter.' }, 400, cors);
+    }
+    try {
+      const payload = await fetchMultiVenueDeepOrderBook(symbol, fetchFn);
+      if (!payload) {
+        return jsonResponse(
+          { ok: false, available: false, reason: 'Multi-venue deep order book is unavailable for this symbol.' },
+          200,
+          cors,
+          { 'Cache-Control': 'public, max-age=15' },
+        );
+      }
+      return jsonResponse(payload, 200, cors, {
+        'Cache-Control': 'public, max-age=8',
+      });
+    } catch (err) {
+      return jsonResponse(
+        { ok: false, available: false, reason: err instanceof Error ? err.message : 'Deep book fetch error' },
+        200,
+        cors,
+        { 'Cache-Control': 'no-store' },
       );
     }
   }
@@ -1716,7 +1750,7 @@ export async function handleWorkerRequest(
     const ipHash = await getHashedClientIp(request);
     const rl = await checkSlidingWindowRateLimit(env, {
       bucketKey: `telemetry:${ipHash}`,
-      maxAttempts: 60,
+      maxAttempts: 12,
       windowMs: 60 * 1000,
       blockMs: 5 * 60 * 1000,
     });
@@ -1726,7 +1760,7 @@ export async function handleWorkerRequest(
       });
     }
     try {
-      const rawText = await readBoundedText(request, 16_384);
+      const rawText = await readBoundedText(request, 8_192);
       if (rawText === null) {
         return jsonResponse({ ok: false, accepted: 0, error: 'Telemetry payload too large.' }, 413, cors);
       }
@@ -1767,6 +1801,17 @@ export async function handleWorkerRequest(
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `push:reg:${session.sub}`,
+      maxAttempts: 20,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Push registration rate limit reached.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
+    }
     const body = await readJsonBody<{
       deviceId?: string;
       platform?: string;
@@ -1789,6 +1834,17 @@ export async function handleWorkerRequest(
     const session = await authenticateRequest(request, env);
     if (!session) {
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+    }
+    const rl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `push:reg:${session.sub}`,
+      maxAttempts: 20,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return jsonResponse({ ok: false, error: 'Push unregistration rate limit reached.' }, 429, cors, {
+        'Retry-After': String(rl.retryAfterSec),
+      });
     }
     const deviceId = url.searchParams.get('deviceId') || request.headers.get('X-Device-Id') || '';
     try {
@@ -1818,7 +1874,7 @@ export async function handleWorkerRequest(
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
     const rl = await checkSlidingWindowRateLimit(env, {
-      bucketKey: `push:send:${session.sub}`,
+      bucketKey: `push:test:${session.sub}`,
       maxAttempts: 15,
       windowMs: 15 * 60 * 1000,
       blockMs: 15 * 60 * 1000,
@@ -1846,7 +1902,7 @@ export async function handleWorkerRequest(
       return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
     }
     const rl = await checkSlidingWindowRateLimit(env, {
-      bucketKey: `push:send:${session.sub}`,
+      bucketKey: `push:alert:${session.sub}`,
       maxAttempts: 30,
       windowMs: 15 * 60 * 1000,
       blockMs: 15 * 60 * 1000,
@@ -1857,14 +1913,14 @@ export async function handleWorkerRequest(
       });
     }
     const body = await readJsonBody<{
-      title?: string;
-      body?: string;
-      symbol?: string;
-      instrumentId?: string;
-      alertId?: string;
+      title?: unknown;
+      body?: unknown;
+      symbol?: unknown;
+      instrumentId?: unknown;
+      alertId?: unknown;
     }>(request);
-    const title = String(body?.title || '').trim();
-    const messageBody = String(body?.body || '').trim();
+    const title = typeof body?.title === 'string' ? body.title.trim() : '';
+    const messageBody = typeof body?.body === 'string' ? body.body.trim() : '';
     if (!title || !messageBody) {
       return jsonResponse({ ok: false, error: 'title and body are required.' }, 400, cors);
     }
@@ -1872,9 +1928,9 @@ export async function handleWorkerRequest(
       const res = await sendPushToUserDevices(env, session.sub, {
         title,
         body: messageBody,
-        symbol: body?.symbol,
-        instrumentId: body?.instrumentId,
-        alertId: body?.alertId,
+        symbol: typeof body?.symbol === 'string' ? body.symbol : undefined,
+        instrumentId: typeof body?.instrumentId === 'string' ? body.instrumentId : undefined,
+        alertId: typeof body?.alertId === 'string' ? body.alertId : undefined,
         kind: 'price_alert',
       });
       return jsonResponse(res, 200, cors);
@@ -1944,7 +2000,19 @@ export async function handleWorkerRequest(
   if (pathname === '/api/auth/account' && request.method === 'DELETE') {
     const session = await authenticateRequest(request, env);
     if (!session) {
-      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors);
+      return jsonResponse({ ok: false, error: 'Unauthorized' }, 401, cors, { 'Cache-Control': 'no-store' });
+    }
+    const delRl = await checkSlidingWindowRateLimit(env, {
+      bucketKey: `auth:delacct:${session.sub}`,
+      maxAttempts: 5,
+      windowMs: 15 * 60 * 1000,
+      blockMs: 15 * 60 * 1000,
+    });
+    if (!delRl.allowed) {
+      return jsonResponse({ ok: false, error: 'Too many account deletion attempts. Please wait.' }, 429, cors, {
+        'Retry-After': String(delRl.retryAfterSec),
+        'Cache-Control': 'no-store',
+      });
     }
     const body = await readJsonBody<{ confirmText?: string }>(request);
     if (String(body?.confirmText || '').trim().toUpperCase() !== 'DELETE') {
@@ -1952,10 +2020,11 @@ export async function handleWorkerRequest(
         { ok: false, error: 'Please pass confirmText: "DELETE" to permanently erase your account.' },
         400,
         cors,
+        { 'Cache-Control': 'no-store' },
       );
     }
     const res = await permanentlyDeleteUserAccount(env, session.sub, session.email);
-    return jsonResponse(res, res.ok ? 200 : 500, cors);
+    return jsonResponse(res, res.ok ? 200 : 500, cors, { 'Cache-Control': 'no-store' });
   }
   if (pathname === '/api/auth/account/delete-by-credentials' && request.method === 'POST') {
     const ipHash = await getHashedClientIp(request);
@@ -1969,18 +2038,21 @@ export async function handleWorkerRequest(
     if (!rl.allowed) {
       return jsonResponse({ ok: false, error: 'Too many account deletion attempts. Please wait and try again.' }, 429, cors, {
         'Retry-After': String(rl.retryAfterSec),
+        'Cache-Control': 'no-store',
       });
     }
     const body = await readJsonBody<{ email?: string; password?: string; confirmText?: string }>(request);
     if (String(body?.confirmText || '').trim().toUpperCase() !== 'DELETE') {
-      return jsonResponse({ ok: false, error: 'Type DELETE to confirm permanent account deletion.' }, 400, cors);
+      return jsonResponse({ ok: false, error: 'Type DELETE to confirm permanent account deletion.' }, 400, cors, {
+        'Cache-Control': 'no-store',
+      });
     }
     const res = await deleteAccountByEmailAndPassword(
       env,
       String(body?.email || ''),
       String(body?.password || ''),
     );
-    return jsonResponse(res.body, res.status, cors);
+    return jsonResponse(res.body, res.status, cors, { 'Cache-Control': 'no-store' });
   }
 
   // 9c. Public Multi-Broker BYO Direct Connect Vault (Dhan, Upstox, FYERS, Zerodha, Groww, Samco, 5paisa, Sahi, Angel One, Motilal Oswal)
@@ -4178,6 +4250,7 @@ export default {
         (normPath === '/api/market/candles' ||
           normPath === '/api/market/quote' ||
           normPath === '/api/market/depth' ||
+          normPath === '/api/market/deep-book' ||
           normPath === '/api/market/tickers' ||
           normPath === '/api/market/symbols' ||
           normPath === '/api/market/instruments' ||
@@ -4203,7 +4276,19 @@ export default {
           url.searchParams.get('forceRefresh') === 'true';
         const cacheUrl = new URL(url.toString());
         cacheUrl.pathname = normPath;
-        if (normPath === '/api/app/latest-release') {
+        if (normPath === '/api/options/chain') {
+          // Canonicalize strictly to provider/underlying/expiry so ticking spot_price or junk params never bust L1 cache
+          const cProv = (url.searchParams.get('provider') || 'COINDCX').trim().toUpperCase();
+          const cNormProv = cProv === 'NSE' || cProv === 'FYERS' ? cProv : 'COINDCX';
+          const cUnd = (url.searchParams.get('underlying') || (cNormProv === 'COINDCX' ? 'BTC' : 'NIFTY'))
+            .trim()
+            .toUpperCase()
+            .slice(0, 32);
+          const cExp = (url.searchParams.get('expiry') || '').trim().toUpperCase().slice(0, 32);
+          const canonQs = new URLSearchParams({ provider: cNormProv, underlying: cUnd });
+          if (cExp) canonQs.set('expiry', cExp);
+          cacheUrl.search = `?${canonQs.toString()}`;
+        } else if (normPath === '/api/app/latest-release') {
           // Canonicalize query params to prevent cache-busting DoS against GitHub API & D1
           const rawPlat = (url.searchParams.get('platform') || '').trim().toLowerCase();
           const canonPlat =

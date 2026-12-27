@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { TopToolbar } from '../components/layout/TopToolbar';
+import { BottomTradingLeftTabs } from '../components/layout/BottomTradingDockControls';
 import { TitleBar } from '../components/layout/TitleBar';
 import { ChartSettingsModal } from '../components/chart/ChartSettingsModal';
 import { useAppStore, sanitizeUserWorkspacePreferences } from '../store/useAppStore';
@@ -150,15 +151,22 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(useAppStore.getState().activeTimeframe).toBe('4h');
   });
 
-  it('switches Chart and Options workspaces via standalone toolbar buttons', () => {
-    render(<TopToolbar />);
+  it('keeps TopToolbar clean on Chart and launches Options/Scanner from the bottom bar', () => {
+    render(
+      <>
+        <TopToolbar />
+        <BottomTradingLeftTabs />
+      </>,
+    );
     expect(screen.queryByTestId('workspace-dropdown-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-nav-options')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-nav-scanner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('workspace-nav-chart')).not.toBeInTheDocument();
 
-    const chartBtn = screen.getByTestId('workspace-nav-chart');
-    const optionsBtn = screen.getByTestId('workspace-nav-options');
-    expect(chartBtn).toHaveTextContent('Chart');
-    expect(chartBtn).toHaveClass('active');
-    expect(optionsBtn).toHaveTextContent('Options');
+    const optionsBtn = screen.getByTestId('bottom-panel-options-pill');
+    const scannerBtn = screen.getByTestId('bottom-panel-scanner-pill');
+    expect(optionsBtn).toHaveTextContent('Option Chain');
+    expect(scannerBtn).toHaveTextContent('Scanner');
 
     fireEvent.click(optionsBtn);
     expect(useAppStore.getState().activeWorkspace).toBe('options');
@@ -167,11 +175,16 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(activeTab?.tabType).toBe('option-chain');
     expect(optState.chartTabs.some((t) => t.tabType !== 'option-chain')).toBe(true);
     expect(optionsBtn).toHaveClass('active');
-    expect(chartBtn).not.toHaveClass('active');
+    expect(screen.getByTestId('workspace-nav-chart')).toHaveTextContent('Back to Chart');
   });
 
-  it('hides chart-only toolbar controls when Options or Scanner workspace is active', () => {
-    render(<TopToolbar />);
+  it('hides chart-only toolbar controls when Options or Full-Tab Scanner workspace is active', () => {
+    render(
+      <>
+        <TopToolbar />
+        <BottomTradingLeftTabs />
+      </>,
+    );
 
     // Chart workspace shows symbol search, timeframe bar, replay, and layout controls
     expect(screen.getByTestId('active-symbol-pill')).toBeInTheDocument();
@@ -179,8 +192,10 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(screen.getByTestId('toolbar-replay-button')).toBeInTheDocument();
     expect(screen.getByTestId('toolbar-layout-button')).toBeInTheDocument();
 
-    // Switching to Scanner hides chart-only controls while preserving nav tabs and profile menu
-    fireEvent.click(screen.getByTestId('workspace-nav-scanner'));
+    // Switching to Full-Tab Scanner hides chart-only controls while preserving Back-to-Chart and profile menu
+    act(() => {
+      useAppStore.getState().setActiveWorkspace('scanner');
+    });
     expect(screen.queryByTestId('active-symbol-pill')).not.toBeInTheDocument();
     expect(screen.queryByTestId('timeframe-dropdown-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('toolbar-replay-button')).not.toBeInTheDocument();
@@ -188,19 +203,29 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(screen.getByTestId('workspace-nav-chart')).toBeInTheDocument();
     expect(screen.getByTestId('titlebar-user-badge')).toBeInTheDocument();
 
-    // Switching to Options also hides chart-only controls
-    fireEvent.click(screen.getByTestId('workspace-nav-options'));
+    // Switching to Options from bottom bar also hides chart-only controls
+    fireEvent.click(screen.getByTestId('bottom-panel-options-pill'));
     expect(screen.queryByTestId('active-symbol-pill')).not.toBeInTheDocument();
     expect(screen.queryByTestId('timeframe-dropdown-btn')).not.toBeInTheDocument();
     expect(screen.queryByTestId('toolbar-replay-button')).not.toBeInTheDocument();
     expect(screen.queryByTestId('toolbar-layout-button')).not.toBeInTheDocument();
 
-    // Returning to Chart brings chart controls right back
+    // Returning to Chart brings chart controls right back and hides Back-to-Chart button
     fireEvent.click(screen.getByTestId('workspace-nav-chart'));
     expect(screen.getByTestId('active-symbol-pill')).toBeInTheDocument();
     expect(screen.getByTestId('timeframe-dropdown-btn')).toBeInTheDocument();
     expect(screen.getByTestId('toolbar-replay-button')).toBeInTheDocument();
     expect(screen.getByTestId('toolbar-layout-button')).toBeInTheDocument();
+    expect(screen.getByTestId('toolbar-screenshot-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('toolbar-trade-cta')).toHaveTextContent('Trade');
+    expect(screen.queryByTestId('workspace-nav-chart')).not.toBeInTheDocument();
+
+    // Clicking high-contrast Trade CTA opens the bottom trading panel / broker hub
+    act(() => {
+      useAppStore.setState({ isPaperBottomPanelOpen: false });
+    });
+    fireEvent.click(screen.getByTestId('toolbar-trade-cta'));
+    expect(useAppStore.getState().isPaperBottomPanelOpen).toBe(true);
   });
 
   it('resets the symbol search input cleanly after selecting a symbol or closing the search dialog', () => {

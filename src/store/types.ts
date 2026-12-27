@@ -162,9 +162,11 @@ export interface UiSessionSnapshot {
 
 export interface AlertEvalBaseline {
   lastEvaluatedPrice?: number;
+  lastEvaluatedTargetPrice?: number;
   lastEvaluatedBarMs?: number;
   lastEvaluatedIndicatorValue?: number;
   lastTriggeredAtMs?: number;
+  lastTriggeredBarMs?: number;
 }
 
 export interface UserScopedBoolPref {
@@ -790,6 +792,7 @@ export interface AppState {
   addPriceAlert: (alert: Omit<PriceAlertItem, 'id' | 'createdAtMs'> & { id?: string }) => PriceAlertItem;
   updatePriceAlert: (id: string, updates: Partial<PriceAlertItem>) => void;
   deletePriceAlert: (id: string) => void;
+  clearAllPriceAlerts: () => void;
   togglePriceAlertStatus: (id: string) => void;
   dismissAlertToast: () => void;
   evaluatePriceAlerts: (instrumentId: string, currentPrice: number, currentTimeSec?: number) => void;

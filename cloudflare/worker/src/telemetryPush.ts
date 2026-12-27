@@ -11,8 +11,11 @@
 import type { D1DatabaseLike, WorkerEnv } from './types';
 
 export const TELEMETRY_RETENTION_DAYS = 14;
+export const PUSH_TOKEN_STALE_DAYS = 90;
+export const PUSH_MAX_DEVICES_PER_USER = 12;
 export const TELEMETRY_MAX_EVENTS_PER_BATCH = 10;
 export const TELEMETRY_MAX_BODY_BYTES = 8_192;
+const PUSH_TOKEN_CHARSET_RE = /^[A-Za-z0-9:._-]{16,512}$/;
 
 const ALLOWED_KINDS = new Set([
   'startup_vitals',
@@ -30,6 +33,8 @@ export function sanitizeTelemetryString(raw: unknown, maxLen: number): string {
   const scrubbed = str
     .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
+    .replace(/\b\d{5,15}:[A-Za-z0-9_-]{20,128}\b/g, '[REDACTED_BOT_TOKEN]')
+    .replace(/\b(password|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|token)\s*[:=]\s*[^\s,&;'"}\]]+/gi, '$1=[REDACTED]')
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[REDACTED_EMAIL]');
   return scrubbed.trim().slice(0, maxLen);
 }
@@ -50,7 +55,7 @@ export interface TelemetryReportResult {
   error?: string;
 }
 
-let schemaEnsured = false;
+const ensuredSchemaDbs = new WeakSet<object>();
 
 export function isD1QuotaError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err || '');
@@ -63,7 +68,7 @@ export function isD1QuotaError(err: unknown): boolean {
 }
 
 async function ensureTelemetryPushSchema(db: D1DatabaseLike): Promise<void> {
-  if (schemaEnsured) return;
+  if (ensuredSchemaDbs.has(db as unknown as object)) return;
   await db.batch([
     db.prepare(
       `CREATE TABLE IF NOT EXISTS client_telemetry_events (
@@ -91,14 +96,15 @@ async function ensureTelemetryPushSchema(db: D1DatabaseLike): Promise<void> {
       )`,
     ),
   ]);
-  schemaEnsured = true;
+  ensuredSchemaDbs.add(db as unknown as object);
 }
 
 export async function ingestTelemetryBatch(
   db: D1DatabaseLike,
   rawBodyText: string,
 ): Promise<{ status: number; body: TelemetryReportResult }> {
-  if (!rawBodyText || rawBodyText.length > TELEMETRY_MAX_BODY_BYTES) {
+  const rawByteLen = rawBodyText ? new TextEncoder().encode(rawBodyText).byteLength : 0;
+  if (!rawBodyText || rawByteLen > TELEMETRY_MAX_BODY_BYTES) {
     return {
       status: 413,
       body: { ok: false, accepted: 0, error: 'Telemetry payload exceeds 8 KB limit.' },
@@ -134,10 +140,21 @@ export async function ingestTelemetryBatch(
     const stack = ev?.stack ? sanitizeTelemetryString(ev.stack, 900) : null;
     const safeMetrics: Record<string, string | number | boolean> = {};
     if (ev?.metrics && typeof ev.metrics === 'object') {
+      let metricCount = 0;
       for (const [mk, mv] of Object.entries(ev.metrics)) {
-        if (typeof mv === 'number' && Number.isFinite(mv)) safeMetrics[mk] = mv;
-        else if (typeof mv === 'boolean') safeMetrics[mk] = mv;
-        else if (typeof mv === 'string') safeMetrics[mk] = sanitizeTelemetryString(mv, 80);
+        if (metricCount >= 20) break;
+        const safeKey = sanitizeTelemetryString(mk, 40);
+        if (!safeKey) continue;
+        if (typeof mv === 'number' && Number.isFinite(mv)) {
+          safeMetrics[safeKey] = mv;
+          metricCount += 1;
+        } else if (typeof mv === 'boolean') {
+          safeMetrics[safeKey] = mv;
+          metricCount += 1;
+        } else if (typeof mv === 'string') {
+          safeMetrics[safeKey] = sanitizeTelemetryString(mv, 80);
+          metricCount += 1;
+        }
       }
     }
     const mergedMetrics: Record<string, string | number | boolean> = {
@@ -272,10 +289,10 @@ export async function registerPushDeviceToken(
   const pushToken = String(payload?.token || '').trim();
   const appVersion = sanitizeTelemetryString(payload?.appVersion || 'unknown', 32) || 'unknown';
 
-  if (!deviceId || pushToken.length < 16 || pushToken.length > 512) {
+  if (!deviceId || !PUSH_TOKEN_CHARSET_RE.test(pushToken)) {
     return {
       status: 400,
-      body: { ok: false, error: 'Valid deviceId and push token (16-512 chars) are required.' },
+      body: { ok: false, error: 'Valid deviceId and push token (16-512 safe chars) are required.' },
     };
   }
 
@@ -298,6 +315,19 @@ export async function registerPushDeviceToken(
          updated_at_ms = excluded.updated_at_ms`,
     )
       .bind(userId, deviceId, platform, pushToken, appVersion, nowMs, nowMs)
+      .run();
+    // Enforce strict per-user device cap (newest 12 devices) to prevent D1 row/write exhaustion
+    await env.DB.prepare(
+      `DELETE FROM push_device_tokens
+        WHERE user_id = ?
+          AND id NOT IN (
+            SELECT id FROM push_device_tokens
+             WHERE user_id = ?
+             ORDER BY updated_at_ms DESC
+             LIMIT ?
+          )`,
+    )
+      .bind(userId, userId, PUSH_MAX_DEVICES_PER_USER)
       .run();
   } catch (err) {
     if (isD1QuotaError(err)) {
@@ -342,15 +372,28 @@ export async function unregisterPushDeviceToken(
 export async function pruneExpiredTelemetryEvents(
   db: D1DatabaseLike,
   nowMs = Date.now(),
-): Promise<{ deletedCount: number }> {
+): Promise<{ deletedCount: number; prunedStalePushTokens?: number }> {
   const cutoffMs = nowMs - TELEMETRY_RETENTION_DAYS * 86_400_000;
+  const pushCutoffMs = nowMs - PUSH_TOKEN_STALE_DAYS * 86_400_000;
+  let deletedCount = 0;
+  let prunedStalePushTokens = 0;
   try {
     const res = await db
       .prepare('DELETE FROM client_telemetry_events WHERE created_at_ms < ?')
       .bind(cutoffMs)
       .run();
-    return { deletedCount: Number(res.meta?.changes ?? 0) };
+    deletedCount = Number(res.meta?.changes ?? 0);
   } catch {
-    return { deletedCount: 0 };
+    deletedCount = 0;
   }
+  try {
+    const pushRes = await db
+      .prepare('DELETE FROM push_device_tokens WHERE updated_at_ms < ?')
+      .bind(pushCutoffMs)
+      .run();
+    prunedStalePushTokens = Number(pushRes.meta?.changes ?? 0);
+  } catch {
+    prunedStalePushTokens = 0;
+  }
+  return { deletedCount, prunedStalePushTokens };
 }

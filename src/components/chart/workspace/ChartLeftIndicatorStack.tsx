@@ -167,6 +167,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
   } | null>(null);
 
   const vdtProfileEnabled = useAppStore((s) => s.vdtProfileSettings.enabled);
+  const liquidityRadarEnabled = useAppStore((s) => s.liquidityRadarSettings.enabled);
   const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
   const updateDrawingObject = useAppStore((s) => s.updateDrawingObject);
 
@@ -217,6 +218,7 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
     (vrvpEnabled ? 1 : 0) +
     (vdpEnabled ? 1 : 0) +
     (vdtProfileEnabled ? 1 : 0) +
+    (liquidityRadarEnabled ? 1 : 0) +
     (isMarketProfileActive ? 1 : 0) +
     (divergenceMarkersEnabled ? 1 : 0) +
     (hvnProfileEnabled ? 1 : 0) +

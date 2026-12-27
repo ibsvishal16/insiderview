@@ -9,7 +9,10 @@ import {
 } from '../../chart-engine';
 import { useAppStore } from '../../store/useAppStore';
 import { isMarketSessionOpen } from '../../utils/marketHours';
-import { resolveChartDataSourceLabel } from '../../utils/liveDataSource';
+import {
+  resolveChartDataSourceLabel,
+  resolveChartMarketTypeLabel,
+} from '../../utils/liveDataSource';
 import type {
   CanonicalCandle,
   ChartSettings,
@@ -371,18 +374,16 @@ export const OhlcHeader: React.FC<OhlcHeaderProps> = React.memo(({
     candleSource: activeSourceCandle?.source,
   });
 
-  const marketTypeLabel = useMemo(() => {
-    const prod = String(currentInstrument?.productType || '').trim().toUpperCase();
-    const cat = String(currentInstrument?.assetCategory || '').trim().toUpperCase();
-    if (prod === 'PERP' || prod === 'PERPETUAL') return 'PERP';
-    if (prod === 'FUT' || prod === 'FUTURES') return 'FUT';
-    if (prod === 'OPT' || prod === 'OPTIONS') return 'OPT';
-    if (cat === 'FOREX' || cat === 'METALS' || cat === 'CRYPTO' || cat === 'INDEX' || cat === 'EQUITY') {
-      return cat;
-    }
-    if (prod) return prod;
-    return '';
-  }, [currentInstrument?.productType, currentInstrument?.assetCategory]);
+  const marketTypeLabel = useMemo(
+    () =>
+      resolveChartMarketTypeLabel({
+        symbol,
+        productType: currentInstrument?.productType,
+        assetCategory: currentInstrument?.assetCategory,
+        provider: brokerName || rawBrokerName,
+      }),
+    [symbol, currentInstrument?.productType, currentInstrument?.assetCategory, brokerName, rawBrokerName],
+  );
 
   const isCompactMultiChartHeader = Boolean(
     multiChartLayout !== '1x' && plotBounds && plotBounds.width > 40 && plotBounds.width < 740,

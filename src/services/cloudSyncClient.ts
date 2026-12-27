@@ -2280,11 +2280,15 @@ export class CloudSyncClient {
       headers.Authorization = `Bearer ${params.token}`;
     }
     try {
-      await this.fetchFn(`${params.serverUrl}/api/auth/logout`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ refreshToken: params.refreshToken }),
-      });
+      await this.fetchWithTimeout(
+        `${params.serverUrl}/api/auth/logout`,
+        {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ refreshToken: params.refreshToken }),
+        },
+        5_000,
+      );
     } catch {
       // Best-effort remote revocation
     }
@@ -2401,7 +2405,9 @@ export class CloudSyncClient {
             method: 'GET',
             headers: buildHeaders(currentToken),
           });
+          let pullRefreshAttempted = false;
           if (pullRes.status === 401 && this.state.refreshToken) {
+            pullRefreshAttempted = true;
             const rotated = await this.refreshSession();
             if (rotated) {
               currentToken = rotated;
@@ -2409,6 +2415,9 @@ export class CloudSyncClient {
                 method: 'GET',
                 headers: buildHeaders(currentToken),
               });
+            } else if (this.state.refreshToken) {
+              // Refresh failed due to transient network/5xx/429 (not 401/403 revocation) — preserve session!
+              throw new Error('Temporary session refresh failure. Please retry in a moment.');
             }
           }
           const rttMs = Math.max(0, Date.now() - reqStartMs);
@@ -2429,7 +2438,9 @@ export class CloudSyncClient {
             throw new CloudSyncRateLimitError(errMsg, retryMs);
           }
           if (pullRes.status === 401 || isRevokedSession403(pullRes.status, pullJson)) {
-            this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
+            if (!pullRefreshAttempted || !this.state.refreshToken) {
+              this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
+            }
             throw new Error('Cloud session expired. Please sign in again.');
           }
           if (!pullRes.ok || !pullJson?.ok) {
@@ -2510,7 +2521,9 @@ export class CloudSyncClient {
                 headers: buildHeaders(currentToken),
                 body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
               });
+              let pushRefreshAttempted = false;
               if (pushRes.status === 401 && this.state.refreshToken) {
+                pushRefreshAttempted = true;
                 const rotated = await this.refreshSession();
                 if (rotated) {
                   currentToken = rotated;
@@ -2519,11 +2532,15 @@ export class CloudSyncClient {
                     headers: buildHeaders(currentToken),
                     body: JSON.stringify({ deviceId: this.state.deviceId, entities: chunk }),
                   });
+                } else if (this.state.refreshToken) {
+                  // Transient refresh error (network/5xx/429) — do not destroy valid refreshToken
+                  throw new Error('Temporary session refresh failure. Please retry in a moment.');
                 }
               }
               const { data: pushJson, rawText } = await parseJsonResponseSafe<{
                 ok?: boolean;
                 accepted?: number;
+                deferred?: boolean;
                 code?: string;
                 retryAfterSec?: number;
                 error?: string;
@@ -2537,11 +2554,19 @@ export class CloudSyncClient {
                 throw new CloudSyncRateLimitError(errMsg, retryMs);
               }
               if (pushRes.status === 401 || isRevokedSession403(pushRes.status, pushJson)) {
-                this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
+                if (!pushRefreshAttempted || !this.state.refreshToken) {
+                  this.logout({ preserveTombstones: true, skipRemoteRevoke: true });
+                }
                 throw new Error('Cloud session expired. Please sign in again.');
               }
               if (!pushRes.ok || !pushJson?.ok) {
                 throw new Error(buildHttpErrorMessage('Push failed', pushRes.status, pushJson, rawText));
+              }
+
+              // HTTP 202 deferred (D1 daily write limit): DO NOT acknowledge entities in ledger
+              // so edits remain dirty and retry cleanly on the next sync!
+              if (pushRes.status === 202 || pushJson.deferred) {
+                continue;
               }
 
               for (const ent of chunk) {

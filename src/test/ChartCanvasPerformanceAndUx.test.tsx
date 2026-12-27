@@ -16,6 +16,8 @@ import {
   TimeScaleModel,
   aggregateCandlesByPixelColumn,
   createChart,
+  resolveMajorPriceAxisStep,
+  resolvePriceAxisTickStyle,
   snapDeviceStrokeCenterPx,
   type CandlestickData,
   type UTCTimestamp,
@@ -608,13 +610,51 @@ describe('Chart Canvas Performance, HiDPI Crispness, Pan/Zoom & Keyboard UX', ()
 
     const expectedYAfter = controller.priceToCoordinate(50_600)!;
     const boundsAfter = controller.getPlotAreaBounds();
-    const expectedTopAfter = Math.round(boundsAfter.top + Math.max(9, Math.min(boundsAfter.height - 9, expectedYAfter)) + 9);
+    const expectedTopAfter = Math.round(boundsAfter.top + Math.max(8, Math.min(boundsAfter.height - 8, expectedYAfter)) + 8);
     const topAfterZoom = parseFloat(badge.style.top);
     expect(topAfterZoom).not.toBe(topBeforeZoom);
     expect(Math.abs(topAfterZoom - expectedTopAfter)).toBeLessThanOrEqual(1);
+    expect(badge.style.minHeight).toBe('14px');
 
     unmount();
     controller.dispose();
     container.remove();
+  });
+
+  it('emphasizes TradingView-style 1,000-point round levels in bold high-contrast and softens sub-prices across themes', () => {
+    // 500-point sub-ticks (46000, 46500, 47000... 51000) -> every 1,000 is major!
+    const step500Ticks = [46000, 46500, 47000, 47500, 48000, 48500, 49000, 49500, 50000].map((price) => ({
+      price,
+    }));
+    expect(resolveMajorPriceAxisStep(step500Ticks)).toBe(1000);
+
+    // 200-point sub-ticks (48600, 48800, 49000... 50400) -> every 1,000 is major!
+    const step200Ticks = [48600, 48800, 49000, 49200, 49400, 49600, 49800, 50000, 50200].map((price) => ({
+      price,
+    }));
+    expect(resolveMajorPriceAxisStep(step200Ticks)).toBe(1000);
+
+    // 100-point sub-ticks crossing 50,000 -> 50,000 is major!
+    const step100Ticks = [49700, 49800, 49900, 50000, 50100, 50200].map((price) => ({ price }));
+    expect(resolveMajorPriceAxisStep(step100Ticks)).toBe(1000);
+
+    // Forex 0.002-step -> every 0.01 is major!
+    const fxTicks = [1.076, 1.078, 1.08, 1.082, 1.084].map((price) => ({ price }));
+    expect(resolveMajorPriceAxisStep(fxTicks)).toBeCloseTo(0.01, 6);
+
+    // Light theme: deep dark major (#0F172A) vs softer gray sub-price (#6B7280)
+    const lightStyle = resolvePriceAxisTickStyle('#5D606B', true);
+    expect(lightStyle.majorColor).toBe('#0F172A');
+    expect(lightStyle.minorColor).toBe('#6B7280');
+
+    // Dark/Midnight/Nebula theme: bright high-contrast major (#E6ECF5) vs softer muted sub-price (#7C8596)
+    const darkStyle = resolvePriceAxisTickStyle('#868993', false);
+    expect(darkStyle.majorColor).toBe('#E6ECF5');
+    expect(darkStyle.minorColor).toBe('#7C8596');
+
+    // Custom user scale color preserves hue while softening sub-prices cleanly
+    const customStyle = resolvePriceAxisTickStyle('#38BDF8', false);
+    expect(customStyle.majorColor).toBe('#38BDF8');
+    expect(customStyle.minorAlpha).toBeLessThan(0.75);
   });
 });

@@ -394,6 +394,7 @@ class InsiderPulseEngine {
   private eventSeq = 0;
   private storeUnsub: (() => void) | null = null;
   private onlineHandler: (() => void) | null = null;
+  private visibilityHandler: (() => void) | null = null;
 
   private tradeBuckets = new Map<string, SymbolTradeBucket>();
   private quoteVelocity = new Map<string, QuoteVelocityEntry>();
@@ -448,7 +449,9 @@ class InsiderPulseEngine {
 
   public ingestCryptoAggTrade(input: RawAggTradeInput): InsiderPulseEvent | null {
     if (this.paused) return null;
-    const { price, quantity, timestampMs, isBuyerMaker } = input;
+    const { price, quantity, isBuyerMaker } = input;
+    const timestampMs =
+      Number.isFinite(input.timestampMs) && input.timestampMs > 0 ? input.timestampMs : Date.now();
     const symbol = input.symbol.trim().toUpperCase();
     if (!symbol || !Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
       return null;
@@ -491,7 +494,9 @@ class InsiderPulseEngine {
     if (price < bucket.minPrice) bucket.minPrice = price;
     if (price > bucket.maxPrice) bucket.maxPrice = price;
     bucket.tradeCount += 1;
-    bucket.distinctPrices.add(price);
+    if (bucket.distinctPrices.size < 32) {
+      bucket.distinctPrices.add(price);
+    }
     if (side === 'BUY') {
       bucket.buyNotionalUsd += notionalUsd;
       bucket.buyQty += quantity;
@@ -616,7 +621,9 @@ class InsiderPulseEngine {
   public ingestCryptoLiquidation(input: RawForceOrderInput): InsiderPulseEvent | null {
     if (this.paused) return null;
     const symbol = input.symbol.trim().toUpperCase();
-    const { price, quantity, timestampMs, orderSide } = input;
+    const { price, quantity, orderSide } = input;
+    const timestampMs =
+      Number.isFinite(input.timestampMs) && input.timestampMs > 0 ? input.timestampMs : Date.now();
     if (!symbol || !Number.isFinite(price) || price <= 0 || !Number.isFinite(quantity) || quantity <= 0) {
       return null;
     }
@@ -859,6 +866,24 @@ class InsiderPulseEngine {
     if (!this.storeUnsub) {
       let prevSnaps = useAppStore.getState().tickerSnapshots;
       let prevLiveCandle = useAppStore.getState().latestLiveCandle;
+      let cachedInstrumentsRef: readonly Instrument[] | null = null;
+      let cachedInstById = new Map<string, Instrument>();
+      let cachedInstBySym = new Map<string, Instrument>();
+
+      const getInstrumentMaps = (list: readonly Instrument[]) => {
+        if (list !== cachedInstrumentsRef) {
+          cachedInstrumentsRef = list;
+          cachedInstById = new Map<string, Instrument>();
+          cachedInstBySym = new Map<string, Instrument>();
+          for (let i = 0; i < list.length; i += 1) {
+            const inst = list[i];
+            cachedInstById.set(inst.id, inst);
+            cachedInstBySym.set(inst.symbol.toUpperCase(), inst);
+          }
+        }
+        return { instById: cachedInstById, instBySym: cachedInstBySym };
+      };
+
       this.storeUnsub = useAppStore.subscribe((state) => {
         if (this.paused) {
           prevSnaps = state.tickerSnapshots;
@@ -867,12 +892,7 @@ class InsiderPulseEngine {
         }
         if (state.tickerSnapshots !== prevSnaps) {
           const nextSnaps = state.tickerSnapshots;
-          const instById = new Map<string, Instrument>();
-          const instBySym = new Map<string, Instrument>();
-          for (const inst of state.instruments) {
-            instById.set(inst.id, inst);
-            instBySym.set(inst.symbol.toUpperCase(), inst);
-          }
+          const { instById, instBySym } = getInstrumentMaps(state.instruments);
           for (const [key, snap] of Object.entries(nextSnaps)) {
             if (prevSnaps[key] === snap) continue;
             const tailSym = (snap.instrumentId || key).split(':').pop()?.toUpperCase() || '';
@@ -884,9 +904,10 @@ class InsiderPulseEngine {
         if (state.latestLiveCandle && state.latestLiveCandle !== prevLiveCandle) {
           const c = state.latestLiveCandle;
           prevLiveCandle = c;
+          const { instById, instBySym } = getInstrumentMaps(state.instruments);
           const activeInst =
-            state.instruments.find((i) => i.id === state.selectedInstrumentId) ??
-            state.instruments.find((i) => i.symbol.toUpperCase() === (c.symbol || '').toUpperCase()) ??
+            instById.get(state.selectedInstrumentId) ??
+            instBySym.get((c.symbol || '').toUpperCase()) ??
             null;
           this.ingestQuoteSnapshot(
             {
@@ -911,7 +932,7 @@ class InsiderPulseEngine {
       return;
     }
 
-    // 2. Immediately reconnect when network connectivity returns
+    // 2. Immediately reconnect when network connectivity or tab visibility returns
     if (typeof window !== 'undefined' && !this.onlineHandler) {
       this.onlineHandler = () => {
         if (this.listeners.size === 0 || this.ws) return;
@@ -923,6 +944,21 @@ class InsiderPulseEngine {
         this.connectBinanceWs();
       };
       window.addEventListener('online', this.onlineHandler);
+    }
+    if (typeof document !== 'undefined' && !this.visibilityHandler) {
+      this.visibilityHandler = () => {
+        if (document.hidden) return;
+        this.pruneStaleBuckets(Date.now());
+        if (this.listeners.size > 0 && !this.ws && !this.paused) {
+          this.reconnectAttempt = 0;
+          if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
+          this.connectBinanceWs();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityHandler);
     }
 
     // 3. Lightweight background Forex/NSE quote poller so FX/NSE stay live even when Watchlist drawer is closed
@@ -1140,6 +1176,10 @@ class InsiderPulseEngine {
     if (this.onlineHandler && typeof window !== 'undefined') {
       window.removeEventListener('online', this.onlineHandler);
       this.onlineHandler = null;
+    }
+    if (this.visibilityHandler && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
     }
     if (this.ws) {
       const sock = this.ws;

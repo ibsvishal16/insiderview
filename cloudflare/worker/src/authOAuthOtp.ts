@@ -655,22 +655,29 @@ export async function handleEmailOtpVerify(
   let row: (CachedOtpRecord & { fromDb?: boolean }) | null = null;
   if (latestDbRow) {
     if (latestDbRow.consumed_at_ms !== null && latestDbRow.consumed_at_ms !== undefined) {
-      await deleteOtpCache(email);
-      return {
-        status: 400,
-        payload: { ok: false, error: 'No active verification code found. Please request a new code.' },
+      // Check whether Edge/memory cache holds a NEWER OTP issued while D1 was temporarily write-limited
+      const cached = await getOtpCache(email);
+      if (cached && cached.id !== latestDbRow.id && Number(cached.expires_at_ms) > Number(latestDbRow.expires_at_ms)) {
+        row = cached;
+      } else {
+        await deleteOtpCache(email);
+        return {
+          status: 400,
+          payload: { ok: false, error: 'No active verification code found. Please request a new code.' },
+        };
+      }
+    } else {
+      row = {
+        id: latestDbRow.id,
+        purpose: latestDbRow.purpose || 'login',
+        code_hash: latestDbRow.code_hash,
+        salt: latestDbRow.salt,
+        attempts: latestDbRow.attempts,
+        max_attempts: latestDbRow.max_attempts,
+        expires_at_ms: latestDbRow.expires_at_ms,
+        fromDb: true,
       };
     }
-    row = {
-      id: latestDbRow.id,
-      purpose: latestDbRow.purpose || 'login',
-      code_hash: latestDbRow.code_hash,
-      salt: latestDbRow.salt,
-      attempts: latestDbRow.attempts,
-      max_attempts: latestDbRow.max_attempts,
-      expires_at_ms: latestDbRow.expires_at_ms,
-      fromDb: true,
-    };
   } else {
     row = await getOtpCache(email);
   }
@@ -866,22 +873,28 @@ export async function handlePasswordResetWithOtp(
   let row: (CachedOtpRecord & { fromDb?: boolean }) | null = null;
   if (latestDbRow) {
     if (latestDbRow.consumed_at_ms !== null && latestDbRow.consumed_at_ms !== undefined) {
-      await deleteOtpCache(email);
-      return {
-        status: 400,
-        payload: { ok: false, error: 'No active reset code found. Please request a new 6-digit code.' },
+      const cached = await getOtpCache(email);
+      if (cached && cached.id !== latestDbRow.id && Number(cached.expires_at_ms) > Number(latestDbRow.expires_at_ms)) {
+        row = cached;
+      } else {
+        await deleteOtpCache(email);
+        return {
+          status: 400,
+          payload: { ok: false, error: 'No active reset code found. Please request a new 6-digit code.' },
+        };
+      }
+    } else {
+      row = {
+        id: latestDbRow.id,
+        purpose: latestDbRow.purpose || 'reset',
+        code_hash: latestDbRow.code_hash,
+        salt: latestDbRow.salt,
+        attempts: latestDbRow.attempts,
+        max_attempts: latestDbRow.max_attempts,
+        expires_at_ms: latestDbRow.expires_at_ms,
+        fromDb: true,
       };
     }
-    row = {
-      id: latestDbRow.id,
-      purpose: latestDbRow.purpose || 'reset',
-      code_hash: latestDbRow.code_hash,
-      salt: latestDbRow.salt,
-      attempts: latestDbRow.attempts,
-      max_attempts: latestDbRow.max_attempts,
-      expires_at_ms: latestDbRow.expires_at_ms,
-      fromDb: true,
-    };
   } else {
     row = await getOtpCache(email);
   }
@@ -1266,7 +1279,7 @@ export async function handleGoogleOAuthCallback(
 
   const stateless = await verifyStatelessOAuthState(state, jwtSecret);
   if (stateless) {
-    if (isOAuthStateConsumed(state, nowMs)) {
+    if (isOAuthStateConsumed(state, nowMs) || memoryOAuthPollStore.has(state)) {
       return renderOAuthCallbackHtml({
         ok: false,
         title: 'Sign-In Session Expired',

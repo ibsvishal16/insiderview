@@ -103,11 +103,12 @@ export const SectorRotationPanel: React.FC<SectorRotationPanelProps> = React.mem
           refresh: forceRefresh,
         });
         if (!isMountedRef.current || reqId !== reqIdRef.current) return;
+        const nextSectors = Array.isArray(res?.sectors) ? res.sectors : [];
         setData(res);
         setHoveredSector(null);
         setSelectedIndex((prev) => {
-          if (prev && res.sectors.some((s) => s.index === prev)) return prev;
-          return res.sectors[0]?.index ?? null;
+          if (prev && nextSectors.some((s) => s.index === prev)) return prev;
+          return nextSectors[0]?.index ?? null;
         });
       } catch (err) {
         if (!isMountedRef.current || reqId !== reqIdRef.current) return;

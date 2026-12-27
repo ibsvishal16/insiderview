@@ -159,7 +159,7 @@ function toScalarString(v: RuntimeVal, fallback = ''): string {
 // ---------------------------------------------------------------------------
 
 function calcSma(src: readonly number[], period: number): number[] {
-  const p = Math.max(1, Math.round(period));
+  const p = Math.max(1, Math.min(5000, Math.round(period)));
   const out = new Array<number>(src.length).fill(Number.NaN);
   let sum = 0;
   let valid = 0;
@@ -184,7 +184,7 @@ function calcSma(src: readonly number[], period: number): number[] {
 }
 
 function calcEma(src: readonly number[], period: number): number[] {
-  const p = Math.max(1, Math.round(period));
+  const p = Math.max(1, Math.min(5000, Math.round(period)));
   const out = new Array<number>(src.length).fill(Number.NaN);
   const k = 2 / (p + 1);
   let ema = Number.NaN;
@@ -612,7 +612,7 @@ function calcRollingExtremum(src: readonly number[], period: number, isMax: bool
 }
 
 function calcShift(src: readonly number[], offset: number): number[] {
-  const k = Math.round(offset);
+  const k = Math.max(-5000, Math.min(5000, Math.round(offset)));
   const out = new Array<number>(src.length).fill(Number.NaN);
   for (let i = 0; i < src.length; i += 1) {
     const idx = i - k;
@@ -692,6 +692,9 @@ function tokenize(expr: string): Token[] {
         }
         str += expr[i];
         i += 1;
+      }
+      if (i >= expr.length || expr[i] !== q) {
+        throw new Error('Unterminated string literal in expression');
       }
       i += 1;
       tokens.push({ type: 'STRING', value: str });
@@ -1433,7 +1436,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
       }
       case 'ta.roc': {
         const src = toNumArray(getArg(0, 'series', env.get('close')!), n);
-        const period = Math.max(1, Math.round(toScalarNumber(getArg(1, 'period', 10), 10)));
+        const period = Math.max(1, Math.min(5000, Math.round(toScalarNumber(getArg(1, 'period', 10), 10))));
         const out = src.map((v, i) =>
           i >= period && Number.isFinite(v) && Number.isFinite(src[i - period]) && src[i - period] !== 0
             ? ((v - src[i - period]) / src[i - period]) * 100
@@ -1507,7 +1510,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         const side: 'BUY' | 'SELL' = sideStr.includes('SELL') || sideStr.includes('SHORT') ? 'SELL' : 'BUY';
         const label = toScalarString(kwArgs.label ?? positionalLabel ?? (side === 'BUY' ? 'Buy' : 'Sell'), side);
         const color = toScalarString(kwArgs.color ?? (side === 'BUY' ? '#089981' : '#F23645'));
-        for (let i = 0; i < n; i += 1) {
+        for (let i = 0; i < n && signalMarkers.length < 2000; i += 1) {
           if (mask[i]) {
             signalMarkers.push({
               timeSec: timesSec[i],
@@ -1686,14 +1689,15 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
     // Arithmetic ops (+, -, *, /, //, %, **)
     const calcNum = (a: number, b: number): number => {
       if (!Number.isFinite(a) || !Number.isFinite(b)) return Number.NaN;
-      if (op === '+') return a + b;
-      if (op === '-') return a - b;
-      if (op === '*') return a * b;
-      if (op === '/') return b === 0 ? Number.NaN : a / b;
-      if (op === '//') return b === 0 ? Number.NaN : Math.floor(a / b);
-      if (op === '%') return b === 0 ? Number.NaN : a % b;
-      if (op === '**') return Math.pow(a, b);
-      return Number.NaN;
+      let res = Number.NaN;
+      if (op === '+') res = a + b;
+      else if (op === '-') res = a - b;
+      else if (op === '*') res = a * b;
+      else if (op === '/') res = b === 0 ? Number.NaN : a / b;
+      else if (op === '//') res = b === 0 ? Number.NaN : Math.floor(a / b);
+      else if (op === '%') res = b === 0 ? Number.NaN : a % b;
+      else if (op === '**') res = Math.pow(a, b);
+      return Number.isFinite(res) ? res : Number.NaN;
     };
 
     if (isVector) {
@@ -1951,7 +1955,7 @@ export function runLocalPythonStrategy(input: LocalPythonRunInput): PythonScript
         if (peek().type === 'LPAREN') {
           next();
           const posArgs: RuntimeVal[] = [];
-          const kwArgs: Record<string, RuntimeVal> = {};
+          const kwArgs: Record<string, RuntimeVal> = Object.create(null);
           while (peek().type !== 'RPAREN' && peek().type !== 'EOF') {
             if (peek().type === 'IDENT' && tokens[pos + 1]?.type === 'EQ') {
               const kwName = next().value;

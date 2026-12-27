@@ -1680,6 +1680,10 @@ export const MobileApp: React.FC = () => {
     if (appBiometricLockedRef.current) {
       return true;
     }
+    if (chartShareSheet) {
+      if (!chartShareActionBusy) setChartShareSheet(null);
+      return true;
+    }
     if (closeNestedCoinDcxPickerRef.current?.()) {
       return true;
     }
@@ -2815,6 +2819,8 @@ export const MobileApp: React.FC = () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       if (!mobileAppIsActiveRef.current) return;
       if (Date.now() - lastAutoSyncAttemptMsRef.current < 4_000) return;
+      // Stamp debounce timestamp immediately before async auth refresh so simultaneous focus + appStateChange coalesce
+      lastAutoSyncAttemptMsRef.current = Date.now();
       void coordinateForegroundAuthRefresh().then(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         if (!mobileAppIsActiveRef.current) return;
@@ -2823,7 +2829,7 @@ export const MobileApp: React.FC = () => {
     };
     window.addEventListener('focus', handleReturnFocusSync);
     window.addEventListener('online', handleReturnFocusSync);
-    document.addEventListener('visibilitychange', handleReturnFocusSync);
+    // registerMobileAppStateChange already handles visibilitychange — avoid duplicate double sync on resume!
     const stopAppState = registerMobileAppStateChange((isActive) => {
       mobileAppIsActiveRef.current = isActive;
       if (isActive) handleReturnFocusSync();
@@ -2836,7 +2842,6 @@ export const MobileApp: React.FC = () => {
       window.clearTimeout(initTimer);
       window.removeEventListener('focus', handleReturnFocusSync);
       window.removeEventListener('online', handleReturnFocusSync);
-      document.removeEventListener('visibilitychange', handleReturnFocusSync);
       stopAppState();
       window.clearInterval(id);
     };
@@ -3320,37 +3325,37 @@ export const MobileApp: React.FC = () => {
         ...ind,
         params: { ...(ind.params ?? {}) },
       }));
+      // Compute synchronously outside React state updater (StrictMode & React 18 concurrent-safe)
+      const prevList = indicatorTemplatesRef.current;
+      const existing = prevList.find((t) => t.name.toLowerCase() === clean.toLowerCase());
       let savedId = '';
-      setIndicatorTemplates((prev) => {
-        const existing = prev.find((t) => t.name.toLowerCase() === clean.toLowerCase());
-        let nextList: IndicatorTemplate[];
-        if (existing) {
-          const updated: IndicatorTemplate = {
-            ...existing,
-            name: clean,
-            indicators: clonedIndicators,
-            overlays,
-            updatedAt: nowIso,
-          };
-          savedId = updated.id;
-          nextList = prev.map((t) => (t.id === existing.id ? updated : t));
-        } else {
-          const created: IndicatorTemplate = {
-            id: `ind-tpl-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-            name: clean,
-            favorite: false,
-            indicators: clonedIndicators,
-            overlays,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-          savedId = created.id;
-          nextList = [created, ...prev].slice(0, 30);
-        }
-        delete indicatorTemplateDeletedIdsRef.current[savedId];
-        indicatorTemplatesUpdatedAtRef.current = nowMs;
-        return nextList;
-      });
+      let nextList: IndicatorTemplate[];
+      if (existing) {
+        const updated: IndicatorTemplate = {
+          ...existing,
+          name: clean,
+          indicators: clonedIndicators,
+          overlays,
+          updatedAt: nowIso,
+        };
+        savedId = updated.id;
+        nextList = prevList.map((t) => (t.id === existing.id ? updated : t));
+      } else {
+        const created: IndicatorTemplate = {
+          id: `ind-tpl-${nowMs.toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          name: clean,
+          favorite: false,
+          indicators: clonedIndicators,
+          overlays,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        savedId = created.id;
+        nextList = [created, ...prevList].slice(0, 30);
+      }
+      delete indicatorTemplateDeletedIdsRef.current[savedId];
+      indicatorTemplatesUpdatedAtRef.current = nowMs;
+      setIndicatorTemplates(nextList);
       if (savedId) setActiveIndicatorTemplateId(savedId);
       triggerMobileHaptic('success', hapticsEnabled);
       showToast(`Saved template "${clean}"`, 2_400);
@@ -4108,8 +4113,14 @@ export const MobileApp: React.FC = () => {
       .filter(Boolean)
       .join(' · ');
     const prefix = orderOpts?.silentPrefix ? `${orderOpts.silentPrefix} · ` : '';
+    const fillPriceSym =
+      targetSym.provider.startsWith('COINDCX') && !targetSym.symbol.toUpperCase().endsWith('INR')
+        ? '$'
+        : currency === 'INR'
+          ? '₹'
+          : '$';
     showToast(
-      `${prefix}${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${targetSym.symbol} @ ${currency === 'INR' ? '₹' : '$'}${px.toFixed(targetSym.pricePrecision)}${slTpNote ? ` (${slTpNote})` : ''}`,
+      `${prefix}${PAPER_ACCOUNT_META[accountId].shortLabel} · ${side === 'LONG' ? 'Bought' : 'Sold'} ${qtyLabel} ${targetSym.symbol} @ ${fillPriceSym}${px.toFixed(targetSym.pricePrecision)}${slTpNote ? ` (${slTpNote})` : ''}`,
       3_800,
     );
     return true;
@@ -4185,7 +4196,7 @@ export const MobileApp: React.FC = () => {
 
   // Poll live CoinDCX positions, wallets & open orders every 7s ONLY while Trade -> CoinDCX Live is visible & foreground
   useEffect(() => {
-    if (!allowCoinDcxRealTrading || !cloudState.token || !coinDcxLiveStatus?.connected) return;
+    if (!allowCoinDcxRealTrading || (!cloudState.token && !cloudState.refreshToken) || !coinDcxLiveStatus?.connected) return;
     if (mobilePrimaryTab !== 'trade' || !coinDcxLiveTabVisible) return;
     let cancelled = false;
     let timer: ReturnType<typeof setInterval> | null = null;
@@ -4209,22 +4220,7 @@ export const MobileApp: React.FC = () => {
       void refreshCoinDcxLiveAccount();
       startTimer();
     }
-    const onVisibility = () => {
-      if (cancelled) return;
-      if (isForeground()) {
-        startTimer();
-        void coordinateForegroundAuthRefresh().then(() => {
-          if (!cancelled && isForeground()) {
-            void refreshCoinDcxLiveAccount();
-          }
-        });
-      } else {
-        stopTimer();
-      }
-    };
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibility);
-    }
+    // registerMobileAppStateChange already wraps visibilitychange — single listener avoids duplicate CoinDCX API calls
     const stopAppState = registerMobileAppStateChange((isActive) => {
       mobileAppIsActiveRef.current = isActive;
       if (cancelled) return;
@@ -4243,13 +4239,11 @@ export const MobileApp: React.FC = () => {
       cancelled = true;
       stopTimer();
       stopAppState();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibility);
-      }
     };
   }, [
     allowCoinDcxRealTrading,
     cloudState.token,
+    cloudState.refreshToken,
     coinDcxLiveStatus?.connected,
     mobilePrimaryTab,
     coinDcxLiveTabVisible,
@@ -5909,6 +5903,8 @@ export const MobileApp: React.FC = () => {
     pendingOrders,
     showToast,
     timeframe,
+    vpConfig,
+    activeVolumeBubbles,
     watchlistQuotes,
   ]);
 
@@ -6848,7 +6844,7 @@ export const MobileApp: React.FC = () => {
             alertsCount={alerts.length}
             renderAlertsBody={renderAlertsBody}
             allowCoinDcxRealTrading={allowCoinDcxRealTrading}
-            isSignedIn={Boolean(cloudState.token)}
+            isSignedIn={Boolean(cloudState.token || cloudState.refreshToken)}
             coinDcxLiveStatus={coinDcxLiveStatus}
             coinDcxLiveAccount={coinDcxLiveAccount}
             coinDcxLiveLoading={coinDcxLiveLoading}

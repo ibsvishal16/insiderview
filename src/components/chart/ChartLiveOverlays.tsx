@@ -228,23 +228,23 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
           el.style.visibility = 'hidden';
           return;
         }
-        const clampedPillCenterY = Math.max(9, Math.min(boundsH - 9, py));
+        const clampedPillCenterY = Math.max(8, Math.min(boundsH - 8, py));
         const nextTop = Math.min(
-          Math.max(4, boundsTop + boundsH - 21),
-          Math.max(4, Math.round(boundsTop + clampedPillCenterY + 9)),
+          Math.max(4, boundsTop + boundsH - 16),
+          Math.max(4, Math.round(boundsTop + clampedPillCenterY + 8)),
         );
         el.style.visibility = 'visible';
         el.style.top = `${nextTop}px`;
         if (scalePos === 'left') {
           const leftW = (liveBounds.left > 0 ? liveBounds.left : pb.left) || 62;
-          el.style.minWidth = `${Math.max(50, Math.min(92, leftW - 4))}px`;
+          el.style.minWidth = `${Math.max(52, Math.min(94, leftW - 2))}px`;
         } else {
           const totalW = wrapperRef.current?.clientWidth || 0;
           const bLeft = liveBounds.width > 0 ? liveBounds.left : pb.left;
           const bWidth = liveBounds.width > 0 ? liveBounds.width : pb.width;
           if (totalW > 0 && bWidth > 0) {
             const rightW = Math.max(54, Math.min(96, totalW - (bLeft + bWidth)));
-            el.style.minWidth = `${rightW - 4}px`;
+            el.style.minWidth = `${rightW - 2}px`;
           }
         }
       };
@@ -286,8 +286,8 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
     const badgeBg = pricePillColor || (isUp ? bullishColor : bearishColor);
     const badgeFg = pricePillColor ? pricePillTextColor : '#FFFFFF';
     const topPx = Math.min(
-      Math.max(4, plotBounds.top + boundsH - 21),
-      Math.max(4, Math.round(plotBounds.top + priceY + 9)),
+      Math.max(4, plotBounds.top + boundsH - 16),
+      Math.max(4, Math.round(plotBounds.top + Math.max(8, Math.min(boundsH - 8, priceY)) + 8)),
     );
 
     return (
@@ -300,23 +300,24 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
           position: 'absolute',
           top: `${topPx}px`,
           visibility: isInitiallyVisible ? 'visible' : 'hidden',
-          ...(isLeftOnly ? { left: '2px' } : { right: '2px' }),
+          ...(isLeftOnly ? { left: '1px' } : { right: '1px' }),
           backgroundColor: badgeBg,
+          backgroundImage: 'linear-gradient(rgba(0, 0, 0, 0.28), rgba(0, 0, 0, 0.28))',
           color: badgeFg,
           zIndex: 9,
           pointerEvents: 'none',
           fontFamily: 'var(--font-ui)',
           fontVariantNumeric: 'tabular-nums',
-          fontSize: '12px',
-          fontWeight: 700,
-          lineHeight: '19px',
-          minHeight: '19px',
-          minWidth: `${(isLeftOnly ? leftScaleW : rightScaleW) - 4}px`,
+          fontSize: '10.5px',
+          fontWeight: 600,
+          lineHeight: '14px',
+          minHeight: '14px',
+          minWidth: `${(isLeftOnly ? leftScaleW : rightScaleW) - 2}px`,
           width: 'max-content',
           whiteSpace: 'nowrap',
-          padding: '0 5px',
+          padding: '0 4px',
           borderRadius: '0 0 2px 2px',
-          borderTop: 'none',
+          borderTop: '1px solid rgba(255, 255, 255, 0.14)',
           textAlign: 'center',
           letterSpacing: '0.02em',
           boxShadow: 'none',

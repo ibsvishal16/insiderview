@@ -477,7 +477,10 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       underlying: optionChainUnderlying,
       provider: data?.provider || optionChainProvider,
       contractSymbol: selectedContract?.symbol,
-      backendMultiplier: isNseMode ? data?.contractMultiplier : undefined,
+      backendMultiplier:
+        isNseMode && data?.contractMultiplier && data.contractMultiplier > 1
+          ? data.contractMultiplier
+          : undefined,
     });
   }, [optionChainUnderlying, data?.provider, data?.contractMultiplier, optionChainProvider, selectedContract?.symbol, isNseMode]);
 
@@ -1131,13 +1134,14 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
         spotPrice: spotToUse,
       });
 
-      // DEF-OI-03 & Race Guard: Discard if component unmounted, superseded by newer request, or underlying/provider changed
+      // DEF-OI-03 & Race Guard: Discard if component unmounted, superseded by newer request, or underlying/provider/expiry changed
       const liveState = useAppStore.getState();
       if (
         !isMountedRef.current ||
         reqId !== modalReqIdRef.current ||
         targetUnderlying !== liveState.optionChainUnderlying ||
-        targetProvider !== liveState.optionChainProvider
+        targetProvider !== liveState.optionChainProvider ||
+        (targetExpiry && liveState.optionChainExpiry && targetExpiry !== liveState.optionChainExpiry)
       ) {
         return;
       }
@@ -1205,6 +1209,20 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       lastLoadedExpiryRef.current = null;
       pendingExpiryRef.current = null;
       void loadChain(false);
+      return;
+    }
+
+    // If user switched back to the already-loaded expiry while another expiry request was mid-flight, cancel stale request
+    if (
+      optionChainExpiry &&
+      optionChainExpiry === lastLoadedExpiryRef.current &&
+      pendingExpiryRef.current &&
+      pendingExpiryRef.current !== optionChainExpiry
+    ) {
+      modalReqIdRef.current += 1;
+      pendingExpiryRef.current = null;
+      foregroundLoadingRef.current = false;
+      setLoading(false);
       return;
     }
 
@@ -1496,9 +1514,17 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       ? 'INDIAN_MARKET'
       : 'COINDCX';
 
+    const cleanContractSym = String(contractSym || '')
+      .trim()
+      .replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|OPTION:|NSE:|BSE:)/i, '');
+    const canonicalInstrumentId = isIndianOpt
+      ? `FYERS:OPTIONS:${cleanContractSym || `${optionChainUnderlying}-${strikeVal}-${optType === 'CALL' ? 'CE' : 'PE'}`}`
+      : `COINDCX:OPTIONS:${cleanContractSym || `${optionChainUnderlying}-${strikeVal}-${optType === 'CALL' ? 'CE' : 'PE'}`}`;
+
     return {
       isIndianOpt,
       activeProvider,
+      instrumentId: canonicalInstrumentId,
       currency: isIndianOpt ? 'INR' : 'USD',
       exchange: resolvedExchange,
       displaySymbol: `${normalizeOptionUnderlyingKey(optionChainUnderlying) || optionChainUnderlying} ${strikeVal} ${optType === 'CALL' ? 'CE' : 'PE'}`,
@@ -1568,6 +1594,12 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
     const meta = strike !== undefined && type
       ? buildOrderOptionMeta(symbol, price, strike, type, iv, delta, gamma, theta, vega)
       : null;
+    const cleanQuickSym = String(symbol || '')
+      .trim()
+      .replace(/^(?:FYERS:OPTIONS:|COINDCX:OPTIONS:|OPTION:|NSE:|BSE:)/i, '');
+    const quickInstrumentId =
+      meta?.instrumentId ||
+      (isNseMode ? `FYERS:OPTIONS:${cleanQuickSym}` : `COINDCX:OPTIONS:${cleanQuickSym}`);
     publishOptionTicker(symbol, price);
     const orderRes = placePaperOrder({
       side,
@@ -1575,6 +1607,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       price,
       qty: qtyToUse,
       symbol: meta ? meta.displaySymbol : symbol,
+      instrumentId: quickInstrumentId,
       currency: meta?.currency,
       exchange: meta?.exchange,
       multiplier: lotMeta.lotSize,
@@ -1637,6 +1670,7 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
       price: finalPrice,
       qty: qtyToUse,
       symbol: meta.displaySymbol,
+      instrumentId: meta.instrumentId,
       currency: meta.currency,
       exchange: meta.exchange,
       multiplier: lotMeta.lotSize,
@@ -4260,7 +4294,12 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                             Put OI: {hoveredRow.put.oi.toLocaleString()} (Chg: {hoveredRow.put.oiChange >= 0 ? '+' : ''}{hoveredRow.put.oiChange})
                           </span>
                           <span>
-                            PCR: {(hoveredRow.put.oi / Math.max(1, hoveredRow.call.oi)).toFixed(2)}
+                            PCR:{' '}
+                            {hoveredRow.call.oi > 0
+                              ? (hoveredRow.put.oi / hoveredRow.call.oi).toFixed(2)
+                              : hoveredRow.put.oi > 0
+                                ? '∞'
+                                : '0.00'}
                           </span>
                           <span style={{ color: '#2962ff', fontSize: '10.5px' }}>
                             (Click bar to trade in Ticket Drawer)
@@ -4992,11 +5031,18 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                       provider={resolvedOptProvider}
                       isDark={isDark}
                       onOpenInMainTab={() => {
+                        const rawExp = data?.selectedExpiry || optionChainExpiry || '';
+                        const expMeta = data?.availableExpiriesMeta?.find((m) => m.code === rawExp);
+                        const resolvedExpiryMs = parseOptionExpiryTimestampMs(
+                          expMeta?.formatted || rawExp,
+                          { isIndian: isNseMode, fallbackDteDays: data?.dte },
+                        );
                         recordOptionContractMeta(resolvedOptInstrumentId, {
                           underlying: normalizeOptionUnderlyingKey(optionChainUnderlying) || optionChainUnderlying,
                           strike: activeContract.strike,
                           optionType: activeContract.type,
                           provider: isNseMode ? 'FYERS' : 'COINDCX',
+                          expiryMs: resolvedExpiryMs,
                         });
                         publishOptionTicker(activeContract.symbol, activeContract.price, activeContract.iv, resolvedOptProvider);
                         addChartTab({
@@ -5081,11 +5127,18 @@ export const OptionChainModal: React.FC<OptionChainModalProps> = ({ embedded = f
                     provider={drawerOptProvider}
                     isDark={isDark}
                     onOpenInMainTab={() => {
+                      const rawExp = data?.selectedExpiry || optionChainExpiry || '';
+                      const expMeta = data?.availableExpiriesMeta?.find((m) => m.code === rawExp);
+                      const resolvedExpiryMs = parseOptionExpiryTimestampMs(
+                        expMeta?.formatted || rawExp,
+                        { isIndian: isNseMode, fallbackDteDays: data?.dte },
+                      );
                       recordOptionContractMeta(drawerOptInstrumentId, {
                         underlying: normalizeOptionUnderlyingKey(optionChainUnderlying) || optionChainUnderlying,
                         strike: selectedContract.strike,
                         optionType: selectedContract.type,
                         provider: isNseMode ? 'FYERS' : 'COINDCX',
+                        expiryMs: resolvedExpiryMs,
                       });
                       publishOptionTicker(
                         selectedContract.symbol,

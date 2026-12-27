@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { sharedCloudSyncClient } from '../../services/cloudSyncClient';
 import { mergeCandlePreservingRange } from '../../utils/candle-merge';
 import {
@@ -60,6 +60,9 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
     activeOptionFyersContract,
   } = params;
 
+  const isLightRef = useRef(isLight);
+  isLightRef.current = isLight;
+
   useEffect(() => {
     if (!isAuthenticated || !vaultReady) return;
     let cancelled = false;
@@ -110,6 +113,19 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
     let lastRealPrice: number | null = null;
     let lastTickArrivedMs = 0;
 
+    const cancelPendingCandleAnim = () => {
+      if (
+        animRafId !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
+        window.cancelAnimationFrame(animRafId);
+      }
+      animRafId = null;
+      targetBar = null;
+      animFromClose = null;
+    };
+
     const updateHeaderPriceDom = (price: number, dir: 'up' | 'down' | 'flat') => {
       const span = livePriceSpanRef.current;
       const dot = liveTickDotRef.current;
@@ -117,7 +133,7 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
       if (span) {
         span.textContent = price.toFixed(activeSymbol.pricePrecision);
         if (!showLiveColor) {
-          span.style.color = isLight ? '#64748B' : '#94A3B8';
+          span.style.color = isLightRef.current ? '#64748B' : '#94A3B8';
           span.style.textShadow = 'none';
         } else if (dir === 'up') {
           span.style.color = '#10B981';
@@ -303,7 +319,7 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
         lastRealPrice = liveBar.close;
         updateHeaderPriceDom(liveBar.close, dir);
 
-        // Keep candlesRef 100% up-to-date via shallow clone (never mutate React state arrays in place)
+        // Update private candlesRef in place on same-bar ticks (avoids 2x O(N) 8,000-element array clones at 10-50Hz!)
         let mergedLiveBar = liveBar;
         let isRollover = false;
         if (curr.length === 0) {
@@ -313,7 +329,7 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
           const last = curr[curr.length - 1];
           if (last.openTimeMs === liveBar.openTimeMs) {
             mergedLiveBar = mergeCandlePreservingRange(last, liveBar);
-            candlesRef.current = [...curr.slice(0, -1), mergedLiveBar];
+            curr[curr.length - 1] = mergedLiveBar;
           } else if (liveBar.openTimeMs > last.openTimeMs) {
             candlesRef.current = [...curr, liveBar].slice(-MAX_LOADED_CANDLES);
             isRollover = true;
@@ -386,6 +402,7 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
               });
               const healed = sanitizeAndAlignMobileCandles(healedRaw, activeSymbol, timeframe);
               if (healed.length === 0) return;
+              cancelPendingCandleAnim();
               candlesRef.current = [...healed];
               const tail = healed[healed.length - 1];
               paintedOpenTimeMs = tail.openTimeMs;
@@ -496,6 +513,7 @@ export function useMobileChartDataStream(params: UseMobileChartDataStreamParams)
             }
           }
         }
+        cancelPendingCandleAnim();
         candlesRef.current = [...merged];
         if (merged.length > 0) {
           const tail = merged[merged.length - 1];

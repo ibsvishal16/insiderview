@@ -548,6 +548,61 @@ function computeBrowserVolumeProfile(
   };
 }
 
+export function resolveWebBinanceOrderflowTarget(
+  inst: Pick<Instrument, 'id' | 'symbol' | 'providerSymbol' | 'dataProvider' | 'productType'>,
+): {
+  binanceSymbol: string;
+  isFutures: boolean;
+  providerTag: 'BINANCE_SPOT' | 'BINANCE_FUTURES';
+} | null {
+  const provUpper = String(inst.dataProvider || '').toUpperCase();
+  const cleanId = String(inst.id || '').toUpperCase();
+  const cleanSym = String(inst.symbol || '')
+    .toUpperCase()
+    .replace(/^B-/, '')
+    .replace(/[^A-Z0-9]/g, '');
+
+  if (provUpper === 'BINANCE' || provUpper === 'BINANCE_SPOT' || provUpper === 'BINANCE_FUTURES') {
+    if (!cleanSym) return null;
+    const isFutures = provUpper === 'BINANCE_FUTURES' || inst.productType === 'FUTURES';
+    return {
+      binanceSymbol: cleanSym,
+      isFutures,
+      providerTag: isFutures ? 'BINANCE_FUTURES' : 'BINANCE_SPOT',
+    };
+  }
+
+  // EXNESS:FOREX:BTCUSD & EXNESS:FOREX:ETHUSD are already powered by Binance Spot candles/quotes
+  if (
+    (provUpper === 'EXNESS' || provUpper === 'EXNESS_API' || cleanId.startsWith('EXNESS:')) &&
+    (cleanSym === 'BTCUSD' || cleanSym === 'ETHUSD')
+  ) {
+    return {
+      binanceSymbol: `${cleanSym}T`,
+      isFutures: false,
+      providerTag: 'BINANCE_SPOT',
+    };
+  }
+
+  // CoinDCX USDT Spot/Futures pairs (e.g. B-BTC_USDT / BTCUSDT) mirror Binance USDT liquidity
+  if (provUpper === 'COINDCX') {
+    const rawPair = String(inst.providerSymbol || inst.symbol || '')
+      .toUpperCase()
+      .replace(/^B-/, '')
+      .replace(/[^A-Z0-9]/g, '');
+    if (rawPair.endsWith('USDT') && rawPair.length > 4) {
+      const isFutures = inst.productType === 'FUTURES';
+      return {
+        binanceSymbol: rawPair,
+        isFutures,
+        providerTag: isFutures ? 'BINANCE_FUTURES' : 'BINANCE_SPOT',
+      };
+    }
+  }
+
+  return null;
+}
+
 export function createWebBridge(): InsiderviewBridge {
   const startedAtMs = Date.now();
   const catalog: Instrument[] = [...CURATED_WEB_INSTRUMENTS];
@@ -1294,11 +1349,10 @@ export function createWebBridge(): InsiderviewBridge {
             ? params.aggregationStep
             : 0;
         const provUpper = String(inst.dataProvider || '').toUpperCase();
-        const isBinanceCrypto =
-          !isTestEnv &&
-          typeof fetch === 'function' &&
-          (provUpper === 'BINANCE' || provUpper === 'BINANCE_SPOT' || provUpper === 'BINANCE_FUTURES');
-        const isBinanceFutures = provUpper === 'BINANCE_FUTURES' || inst.productType === 'FUTURES';
+        const binanceTarget =
+          !isTestEnv && typeof fetch === 'function' ? resolveWebBinanceOrderflowTarget(inst) : null;
+        const isBinanceCrypto = Boolean(binanceTarget);
+        const isBinanceFutures = Boolean(binanceTarget?.isFutures);
         const isIndianNse =
           !isTestEnv &&
           typeof fetch === 'function' &&
@@ -1416,8 +1470,8 @@ export function createWebBridge(): InsiderviewBridge {
           }
         }
 
-        if (isBinanceCrypto) {
-          const cleanSym = inst.symbol.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+        if (isBinanceCrypto && binanceTarget) {
+          const cleanSym = binanceTarget.binanceSymbol;
           // Binance Futures /fapi/v1/depth ONLY accepts [5, 10, 20, 50, 100, 500, 1000] (other values return HTTP 400!)
           const snapFuturesLimit = (d: number): number =>
             d <= 5 ? 5 : d <= 10 ? 10 : d <= 20 ? 20 : d <= 50 ? 50 : d <= 100 ? 100 : d <= 500 ? 500 : 1_000;
@@ -1426,9 +1480,10 @@ export function createWebBridge(): InsiderviewBridge {
             : requestedDepth > 1_000
               ? [Math.min(5_000, requestedDepth), 1_000, 200]
               : [Math.min(1_000, requestedDepth), 200];
-          const depthEndpointBase = isBinanceFutures
-            ? 'https://fapi.binance.com/fapi/v1/depth'
-            : 'https://data-api.binance.vision/api/v3/depth';
+          const depthEndpoints = isBinanceFutures
+            ? ['https://fapi.binance.com/fapi/v1/depth']
+            : ['https://data-api.binance.vision/api/v3/depth', 'https://api.binance.com/api/v3/depth'];
+          for (const depthEndpointBase of depthEndpoints) {
           for (const lim of limitsToTry) {
             const raw = await fetchJsonWithTimeout<{
               lastUpdateId?: number;
@@ -1476,8 +1531,8 @@ export function createWebBridge(): InsiderviewBridge {
                 return {
                   instrumentId: inst.id,
                   symbol: inst.symbol,
-                  provider: inst.productType === 'FUTURES' ? 'BINANCE_FUTURES' : 'BINANCE_SPOT',
-                  productType: inst.productType || 'SPOT',
+                  provider: binanceTarget.providerTag,
+                  productType: inst.productType || (isBinanceFutures ? 'FUTURES' : 'SPOT'),
                   tickSize: effectiveTick,
                   status: 'SYNCHRONIZED',
                   statusReason: null,
@@ -1503,6 +1558,7 @@ export function createWebBridge(): InsiderviewBridge {
                 };
               }
             }
+          }
           }
         }
 
@@ -1542,31 +1598,40 @@ export function createWebBridge(): InsiderviewBridge {
       get: async (params): Promise<TimeSalesResponse> => {
         const inst = resolveInstrument(params.instrumentId, params.symbol);
         const provUpper = String(inst.dataProvider || '').toUpperCase();
-        const isBinanceCrypto =
-          !isTestEnv &&
-          typeof fetch === 'function' &&
-          (provUpper === 'BINANCE' || provUpper === 'BINANCE_SPOT' || provUpper === 'BINANCE_FUTURES');
-        const isBinanceFutures = provUpper === 'BINANCE_FUTURES' || inst.productType === 'FUTURES';
+        const binanceTarget =
+          !isTestEnv && typeof fetch === 'function' ? resolveWebBinanceOrderflowTarget(inst) : null;
+        const isBinanceCrypto = Boolean(binanceTarget);
+        const isBinanceFutures = Boolean(binanceTarget?.isFutures);
         const safeLimit = Math.max(1, Math.min(500, Math.floor(params.limit ?? 100)));
 
-        if (isBinanceCrypto) {
-          const cleanSym = inst.symbol.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
-          const baseUrl = isBinanceFutures
-            ? 'https://fapi.binance.com/fapi/v1/aggTrades'
-            : 'https://data-api.binance.vision/api/v3/aggTrades';
-          const rawTrades = await fetchJsonWithTimeout<
-            Array<{
-              a?: number; // Aggregate tradeId
-              p?: string; // Price
-              q?: string; // Quantity
-              T?: number; // Timestamp ms
-              m?: boolean; // True = buyer is maker -> aggressor is SELL
-            }>
-          >(`${baseUrl}?symbol=${encodeURIComponent(cleanSym)}&limit=${safeLimit}`, 3_500);
+        if (isBinanceCrypto && binanceTarget) {
+          const cleanSym = binanceTarget.binanceSymbol;
+          const baseUrls = isBinanceFutures
+            ? ['https://fapi.binance.com/fapi/v1/aggTrades']
+            : ['https://data-api.binance.vision/api/v3/aggTrades', 'https://api.binance.com/api/v3/aggTrades'];
+          let rawTrades: Array<{
+            a?: number;
+            p?: string;
+            q?: string;
+            T?: number;
+            m?: boolean;
+          }> | null = null;
+          for (const baseUrl of baseUrls) {
+            rawTrades = await fetchJsonWithTimeout<
+              Array<{
+                a?: number; // Aggregate tradeId
+                p?: string; // Price
+                q?: string; // Quantity
+                T?: number; // Timestamp ms
+                m?: boolean; // True = buyer is maker -> aggressor is SELL
+              }>
+            >(`${baseUrl}?symbol=${encodeURIComponent(cleanSym)}&limit=${safeLimit}`, 3_500);
+            if (Array.isArray(rawTrades)) break;
+          }
 
           if (Array.isArray(rawTrades)) {
             const nowMs = Date.now();
-            const providerTag = isBinanceFutures ? 'BINANCE_FUTURES' : 'BINANCE_SPOT';
+            const providerTag = binanceTarget.providerTag;
             const trades = rawTrades
               .map((t) => {
                 const price = Number(t.p);

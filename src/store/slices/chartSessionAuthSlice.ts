@@ -51,6 +51,7 @@ import {
 } from '../../utils/multiChartSyncBus';
 import { DEFAULT_HOTKEY_BINDINGS, normalizeComboString, type HotkeyBindingMap } from '../../utils/hotkeyManager';
 import { multiWindowLinkBus } from '../../utils/multiWindowLinkBus';
+import { alertAudioManager } from '../../utils/alert-audio';
 import { snapshotsNearlyEqual, type PriceCoordinateSnapshot } from '../../chart-engine/price-coordinate-contract';
 import { DEFAULT_CHART_SETTINGS, areChartSettingsEqual, sanitizeChartSettings } from '../../chart-engine/chart-settings';
 import { DEFAULT_FOOTPRINT_SETTINGS, sanitizeFootprintSettings } from '../../chart-engine/footprint';
@@ -62,6 +63,8 @@ import type {
 } from '../types';
 import {
   DEFAULT_WORKSPACE_LAYOUT,
+  alertEvalBaselineMap,
+  doesAlertMatchInstrument,
   createDefaultChartTab,
   persistChartTabs,
   capLogicalRangesRecord,
@@ -2297,8 +2300,19 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       if (storeState.isReplayActive) return;
       const candleSec = Number.isFinite(candle.openTimeMs) ? Math.floor(candle.openTimeMs / 1000) : undefined;
       storeState.evaluatePriceAlerts(targetKey, candle.close, candleSec);
-      if (storeState.candles.length >= 3) {
-        storeState.evaluateIndicatorAlerts(targetKey, storeState.candles);
+      if (storeState.candles.length >= 3 && matchedActiveKey) {
+        // Patch the live candle onto the tail so indicator alerts evaluate real-time ticks/bars instead of frozen initial-load candles
+        const baseCandles = storeState.candles;
+        const tail = baseCandles[baseCandles.length - 1];
+        let liveEvalCandles: readonly CanonicalCandle[] = baseCandles;
+        if (tail && Number.isFinite(candle.openTimeMs)) {
+          if (tail.openTimeMs === candle.openTimeMs) {
+            liveEvalCandles = [...baseCandles.slice(0, -1), candle];
+          } else if (candle.openTimeMs > tail.openTimeMs) {
+            liveEvalCandles = [...baseCandles, candle];
+          }
+        }
+        storeState.evaluateIndicatorAlerts(targetKey, liveEvalCandles);
       }
       if (hasPaperEvaluationTargetsForTick(storeState, targetKey)) {
         storeState.evaluatePaperOrdersAndPositions(candle, candle.openTimeMs, targetKey);
@@ -2439,20 +2453,13 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     }
     if (options?.skipAlertEvaluation) return;
     const state = get();
+    if (state.isReplayActive) return;
     const activeAlerts = state.alerts.filter((a) => a.status === 'ACTIVE');
     if (activeAlerts.length > 0) {
       for (let i = 0; i < entries.length; i++) {
         const [key, snap] = entries[i];
         if (snap.lastPrice <= 0) continue;
-        const normKey = key.trim().toUpperCase();
-        if (
-          activeAlerts.some(
-            (a) =>
-              a.instrumentId.toUpperCase() === normKey ||
-              a.symbol.toUpperCase() === normKey ||
-              (!normKey.startsWith('OPTION:') && normKey.endsWith(`:${a.symbol.toUpperCase()}`)),
-          )
-        ) {
+        if (activeAlerts.some((a) => doesAlertMatchInstrument(a, key))) {
           get().evaluatePriceAlerts(key, snap.lastPrice);
         }
       }
@@ -2944,6 +2951,12 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     } catch {
       // Non-fatal in headless/restricted storage environments
     }
+    alertEvalBaselineMap.clear();
+    try {
+      alertAudioManager.stopAlarm();
+    } catch {
+      // Non-fatal in headless environments
+    }
     const defaultTab = createDefaultChartTab();
     persistChartTabs([defaultTab], defaultTab.id);
     set({
@@ -2958,6 +2971,10 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       journalEntries: [],
       alerts: [],
       unifiedAlerts: [],
+      activeTriggeredAlertToast: null,
+      activeUnifiedAlertToast: null,
+      isCreateAlertModalOpen: false,
+      createAlertTarget: null,
       paperPositions: [],
       telegramAlertConfig: { enabled: false, botToken: '', chatId: '' },
       customScripts: [],

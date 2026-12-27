@@ -873,14 +873,21 @@ export class NseScannerService {
 
     const buildOut = (baseItems: Array<Record<string, unknown>>, fetchedAtMs: number): Record<string, unknown> => {
       let filtered = [...baseItems];
-      if (viewFilter === 'BANNED_ONLY') {
+      if (viewFilter === 'BANNED' || viewFilter === 'BANNED_ONLY') {
         filtered = filtered.filter((it) => Boolean(it.isBanned));
-      } else if (viewFilter === 'POSSIBLE_ENTRANTS') {
-        filtered = filtered.filter((it) => Boolean(it.possibleEntrant));
+      } else if (viewFilter === 'POSSIBLE_ENTRANT' || viewFilter === 'POSSIBLE_ENTRANTS') {
+        filtered = filtered.filter((it) => Boolean(it.possibleEntrant) || Boolean(it.nearBanExit));
       } else if (viewFilter === 'NEAR_BAN_EXIT') {
         filtered = filtered.filter((it) => Boolean(it.nearBanExit));
       } else if (viewFilter === 'OI_SPURTS') {
         filtered = filtered.filter((it) => Math.abs(Number(it.liveOiSpurtPct) || 0) >= 3);
+      } else if (viewFilter === 'ALL_WATCHLIST') {
+        filtered = filtered.filter(
+          (it) =>
+            Boolean(it.isBanned) ||
+            Number(it.mwplPct) >= 65 ||
+            Math.abs(Number(it.liveOiSpurtPct) || 0) >= 3,
+        );
       }
 
       if (sortBy === 'SYMBOL') {
@@ -1031,11 +1038,11 @@ export class NseScannerService {
             const daysRemaining = Math.round((dt - todayMs) / 86_400_000);
             if (daysRemaining < 0 || daysRemaining > 60) return;
             const upperTitle = `${title} ${details}`.toUpperCase();
-            let category = 'OTHER';
+            let category = sourceType === 'BOARD_MEETING' ? 'BOARD_MEETING' : 'OTHER';
             if (upperTitle.includes('RESULT') || upperTitle.includes('FINANCIAL')) category = 'RESULTS';
             else if (upperTitle.includes('DIVIDEND')) category = 'DIVIDEND';
-            else if (upperTitle.includes('BONUS') || upperTitle.includes('SPLIT')) category = 'BONUS_SPLIT';
-            else if (upperTitle.includes('FUND') || upperTitle.includes('QIP') || upperTitle.includes('RIGHTS')) category = 'FUND_RAISE';
+            else if (upperTitle.includes('BONUS') || upperTitle.includes('SPLIT') || upperTitle.includes('RIGHTS')) category = 'BONUS_SPLIT';
+            else if (upperTitle.includes('FUND') || upperTitle.includes('QIP')) category = 'FUND_RAISE';
             const urgency = daysRemaining <= 2 ? 'CRITICAL' : daysRemaining <= 7 ? 'THIS_WEEK' : 'UPCOMING';
             parsed.push({
               id,
@@ -1092,6 +1099,9 @@ export class NseScannerService {
 
       const filtered = allItems.filter((it) => {
         if (Number(it.daysRemaining) > windowDays) return false;
+        if (categoryFilter === 'BOARD_MEETING') {
+          return it.category === 'BOARD_MEETING' || it.sourceType === 'BOARD_MEETING';
+        }
         if (categoryFilter !== 'ALL' && it.category !== categoryFilter) return false;
         return true;
       });

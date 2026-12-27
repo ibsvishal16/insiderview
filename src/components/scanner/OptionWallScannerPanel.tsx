@@ -166,11 +166,13 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
           (Number.isFinite(a.distancePct) ? a.distancePct : 999) -
           (Number.isFinite(b.distancePct) ? b.distancePct : 999),
       );
-      const matchedWalls = sortedWalls.filter((w) => w.distancePct <= thresholdPct);
+      const matchedWalls = sortedWalls.filter(
+        (w) => Number.isFinite(w.distancePct) && w.distancePct <= thresholdPct,
+      );
       const nearest = sortedWalls[0] ?? null;
 
       let proximityStatus: OptionWallScanItem['proximityStatus'] = 'WATCH';
-      if (nearest && nearest.distancePct <= atLimit) {
+      if (nearest && Number.isFinite(nearest.distancePct) && nearest.distancePct <= atLimit) {
         proximityStatus = 'AT_WALL';
       } else if (matchedWalls.length > 0) {
         proximityStatus = 'NEAR_WALL';
@@ -181,7 +183,8 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
         nearestWallType: nearest?.type ?? null,
         nearestWallLabel: nearest?.label ?? null,
         nearestWallStrike: nearest?.strike ?? null,
-        nearestDistancePct: nearest?.distancePct ?? null,
+        nearestDistancePct:
+          nearest && Number.isFinite(nearest.distancePct) ? nearest.distancePct : null,
         proximityStatus,
         matchedWalls,
       };
@@ -192,7 +195,9 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
         s === 'AT_WALL' ? 0 : s === 'NEAR_WALL' ? 1 : 2;
       const rDiff = rank(a.proximityStatus) - rank(b.proximityStatus);
       if (rDiff !== 0) return rDiff;
-      return (a.nearestDistancePct ?? 999) - (b.nearestDistancePct ?? 999);
+      const da = Number.isFinite(a.nearestDistancePct) ? (a.nearestDistancePct as number) : 999;
+      const db = Number.isFinite(b.nearestDistancePct) ? (b.nearestDistancePct as number) : 999;
+      return da - db;
     });
 
     const summary = {
@@ -218,22 +223,21 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
       return;
     }
     const allInstruments = useAppStore.getState().instruments;
-    const matched = allInstruments.find((i) => {
-      const sym = i.symbol.toUpperCase();
-      const base = (i.baseCurrency || '').toUpperCase();
+    const spotCandidates = allInstruments.filter((i) => {
+      const prod = (i.productType || '').toUpperCase();
+      const cat = (i.assetCategory || '').toUpperCase();
+      if (prod === 'OPTIONS' || prod === 'FUTURES' || cat === 'OPTIONS') return false;
       const prov = (i.dataProvider || '').toUpperCase();
-      const isCryptoProv =
-        prov === 'BINANCE' ||
-        prov === 'BINANCE_SPOT' ||
-        prov === 'BINANCE_FUTURES' ||
-        prov === 'COINDCX' ||
-        prov === 'COINDCX_SPOT' ||
-        prov === 'COINDCX_FUTURES';
-      return (
-        isCryptoProv &&
-        (base === clean || sym === `${clean}USDT` || sym === `${clean}USD` || sym === clean)
-      );
+      return prov === 'BINANCE' || prov === 'BINANCE_SPOT' || prov === 'COINDCX' || prov === 'COINDCX_SPOT';
     });
+    const matched =
+      spotCandidates.find((i) => i.symbol.toUpperCase() === `${clean}USDT`) ??
+      spotCandidates.find(
+        (i) =>
+          (i.baseCurrency || '').toUpperCase() === clean &&
+          (i.quoteCurrency || '').toUpperCase() === 'USDT',
+      ) ??
+      spotCandidates.find((i) => i.symbol.toUpperCase() === `${clean}USD`);
     const instId = matched?.id || `BINANCE_SPOT:${clean}USDT`;
     const matchedProv = (matched?.dataProvider || '').toUpperCase();
     const resolvedExchange: 'FYERS' | 'BINANCE' | 'COINDCX' =
@@ -253,16 +257,43 @@ export const OptionWallScannerPanel: React.FC<OptionWallScannerPanelProps> = Rea
 
   const handleOpenChain = (item: OptionWallScanItem) => {
     const provUpper = (item.provider || '').toUpperCase();
-    const resolvedProvider =
+    const resolvedProvider: 'NSE' | 'FYERS' | 'COINDCX' =
       item.market === 'NSE'
         ? provUpper === 'FYERS'
           ? 'FYERS'
           : 'NSE'
         : 'COINDCX';
+    // Bypass setActiveWorkspace('options') chart-NSE auto-inference by opening/focusing an explicit option-chain tab!
     setOptionChainProvider(resolvedProvider);
     setOptionChainUnderlying(item.underlying);
     setOptionChainExpiry(item.selectedExpiry || '');
-    setActiveWorkspace('options');
+    const store = useAppStore.getState();
+    const existingOptTab = store.chartTabs.find(
+      (t) =>
+        t.tabType === 'option-chain' &&
+        (t.optionChainUnderlying || '').toUpperCase() === item.underlying.toUpperCase() &&
+        (t.optionChainProvider || '') === resolvedProvider,
+    );
+    if (existingOptTab) {
+      store.setActiveChartTab(existingOptTab.id);
+      if (item.selectedExpiry) {
+        setOptionChainExpiry(item.selectedExpiry);
+      }
+    } else {
+      addChartTab({
+        tabType: 'option-chain',
+        symbol: item.underlying,
+        instrumentId: `OPTION:${item.underlying}`,
+        title: `Option Chain · ${item.underlying}`,
+        timeframe: '1m',
+        chartType: 'candlestick',
+        optionChainUnderlying: item.underlying,
+        optionChainProvider: resolvedProvider,
+      });
+      if (item.selectedExpiry) {
+        setOptionChainExpiry(item.selectedExpiry);
+      }
+    }
   };
 
   return (

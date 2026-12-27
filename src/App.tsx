@@ -13,7 +13,8 @@ import { alertAudioManager } from './utils/alert-audio';
 import type { UnifiedAlertEvent } from './types/scanner';
 import type { ChartType } from './types/market';
 import { parseTimeframeInput } from './utils/timeframe';
-import { buildQuoteTickerSnapshot } from './utils/live-price';
+import { buildQuoteTickerSnapshot, findBestTickerSnapshot, isCandleMatchingChart } from './utils/live-price';
+import { formatBrowserTabTitle } from './utils/liveDataSource';
 import { matchHotkeyAction, sanitizeHotkeyBindings } from './utils/hotkeyManager';
 import { multiWindowLinkBus } from './utils/multiWindowLinkBus';
 import { computeAtmBracketPrices } from './utils/smartDomAtm';
@@ -722,6 +723,7 @@ const AppContent: React.FC = () => {
       ? bridge.stream.onEvent((event: { type: string; seq: number; timestampMs: number; payload: Record<string, unknown> }) => {
           if (!isMounted) return;
           if (event && event.type === 'ALERT_TRIGGERED' && event.payload) {
+            if (useAppStore.getState().isReplayActive) return;
             useAppStore.getState().addUnifiedAlert(event.payload as unknown as UnifiedAlertEvent);
             const alertId = typeof event.payload.id === 'string' ? event.payload.id : '';
             if (alertId && bridge.stream?.confirmAlertDelivery) {
@@ -960,6 +962,7 @@ const AppContent: React.FC = () => {
         state.frdpSettings !== prev.frdpSettings ||
         state.vdpSettings !== prev.vdpSettings ||
         state.vdtProfileSettings !== prev.vdtProfileSettings ||
+        state.liquidityRadarSettings !== prev.liquidityRadarSettings ||
         state.chartTabs !== prev.chartTabs ||
         state.activeTabId !== prev.activeTabId ||
         state.multiChartLayout !== prev.multiChartLayout ||
@@ -1038,6 +1041,7 @@ const AppContent: React.FC = () => {
         state.frdpSettings !== prev.frdpSettings ||
         state.vdpSettings !== prev.vdpSettings ||
         state.vdtProfileSettings !== prev.vdtProfileSettings ||
+        state.liquidityRadarSettings !== prev.liquidityRadarSettings ||
         state.isPaperBottomPanelOpen !== prev.isPaperBottomPanelOpen ||
         state.bottomTradingMode !== prev.bottomTradingMode ||
         state.paperBottomPanelHeight !== prev.paperBottomPanelHeight ||
@@ -1063,6 +1067,91 @@ const AppContent: React.FC = () => {
       window.removeEventListener('beforeunload', flushSnap);
       window.removeEventListener('pagehide', flushSnap);
       if (snapTimer) clearTimeout(snapTimer);
+    };
+  }, []);
+
+  // Live TradingView-style browser/window tab title (zero React re-renders; throttled 400ms on ticks)
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    let lastTitle = '';
+    let throttleTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastWriteMs = 0;
+
+    const computeTitle = () => {
+      const s = useAppStore.getState();
+      const inst =
+        s.instruments.find((i) => i.id === s.selectedInstrumentId) ??
+        s.instruments.find((i) => i.symbol === s.selectedSymbol);
+      const snap = findBestTickerSnapshot(s.tickerSnapshots, s.selectedInstrumentId, s.selectedSymbol);
+      const liveMatches =
+        s.latestLiveCandle &&
+        isCandleMatchingChart(s.latestLiveCandle, s.selectedInstrumentId, s.selectedSymbol, inst?.id);
+      const liveClose = liveMatches ? s.latestLiveCandle?.close : undefined;
+      const lastBar = s.candles.length > 0 ? s.candles[s.candles.length - 1] : null;
+      const price =
+        typeof liveClose === 'number' && Number.isFinite(liveClose) && liveClose > 0
+          ? liveClose
+          : typeof snap?.lastPrice === 'number' && Number.isFinite(snap.lastPrice) && snap.lastPrice > 0
+            ? snap.lastPrice
+            : typeof lastBar?.close === 'number' && Number.isFinite(lastBar.close) && lastBar.close > 0
+              ? lastBar.close
+              : null;
+
+      let changePercent: number | null =
+        typeof snap?.changePercent === 'number' && Number.isFinite(snap.changePercent)
+          ? snap.changePercent
+          : null;
+      if (changePercent === null && lastBar && lastBar.open > 0 && typeof price === 'number') {
+        changePercent = ((price - lastBar.open) / lastBar.open) * 100;
+      }
+
+      return formatBrowserTabTitle({
+        activeWorkspace: s.activeWorkspace,
+        symbol: inst?.symbol || s.selectedSymbol,
+        price,
+        changePercent,
+        precision: inst?.pricePrecision,
+      });
+    };
+
+    const writeTitle = () => {
+      const next = computeTitle();
+      if (next !== lastTitle) {
+        lastTitle = next;
+        document.title = next;
+      }
+      lastWriteMs = Date.now();
+    };
+
+    writeTitle();
+    const unsubTitle = useAppStore.subscribe((state, prev) => {
+      const immediateChange =
+        state.activeWorkspace !== prev.activeWorkspace ||
+        state.selectedSymbol !== prev.selectedSymbol ||
+        state.selectedInstrumentId !== prev.selectedInstrumentId;
+      const priceChange =
+        state.latestLiveCandle !== prev.latestLiveCandle ||
+        state.tickerSnapshots !== prev.tickerSnapshots ||
+        state.candles !== prev.candles;
+      if (!immediateChange && !priceChange) return;
+
+      if (immediateChange || Date.now() - lastWriteMs >= 400) {
+        if (throttleTimer) {
+          clearTimeout(throttleTimer);
+          throttleTimer = null;
+        }
+        writeTitle();
+      } else if (!throttleTimer) {
+        throttleTimer = setTimeout(() => {
+          throttleTimer = null;
+          writeTitle();
+        }, 400);
+      }
+    });
+
+    return () => {
+      unsubTitle();
+      if (throttleTimer) clearTimeout(throttleTimer);
     };
   }, []);
 
@@ -1390,6 +1479,11 @@ const AppContent: React.FC = () => {
         className={`app-shell ${isZenMode ? 'zen-mode' : ''}`}
         data-testid="insiderview-app-shell"
         data-theme={appTheme}
+        data-runtime={
+          typeof window !== 'undefined' && (!window.insiderview || Boolean(window.insiderview.__isWebRuntime))
+            ? 'web'
+            : 'desktop'
+        }
         data-ui-style="aura"
       >
         <TitleBar />

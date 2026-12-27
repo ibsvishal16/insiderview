@@ -59,8 +59,15 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
   const toggleVdtProfile = useAppStore((s) => s.toggleVdtProfile);
   const updateVdtProfileSettings = useAppStore((s) => s.updateVdtProfileSettings);
   const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
+  const liquidityRadarSettings = useAppStore((s) => s.liquidityRadarSettings);
+  const toggleLiquidityRadar = useAppStore((s) => s.toggleLiquidityRadar);
+  const updateLiquidityRadarSettings = useAppStore((s) => s.updateLiquidityRadarSettings);
+  const openLiquidityRadarSettingsModal = useAppStore((s) => s.openLiquidityRadarSettingsModal);
   const activePythonOverlays = useAppStore((s) => s.activePythonOverlays);
   const removeActivePythonOverlay = useAppStore((s) => s.removeActivePythonOverlay);
+  const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
+  const updateCompareOverlayConfig = useAppStore((s) => s.updateCompareOverlayConfig);
+  const setCompareModalOpen = useAppStore((s) => s.setCompareModalOpen);
 
   const [scope, setScope] = useState<ObjectTreeScope>('chart');
 
@@ -105,7 +112,7 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     } else if (d.tool === 'frdp' || d.tool === 'adp') {
       openDeltaProfileSettingsModal(d.tool, d.id);
     } else if (d.tool === 'frvdt') {
-      useAppStore.getState().openVdtProfileSettingsModal();
+      openVdtProfileSettingsModal();
     } else {
       setEditingDrawingId(d.id);
     }
@@ -276,6 +283,29 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
         onRemove: () => toggleVdtProfile(),
       });
     }
+    if (liquidityRadarSettings.enabled) {
+      list.push({
+        id: 'overlay-liquidity-radar',
+        name: 'Liquidity Radar (Spoof-Aware DOM & Rails)',
+        color: '#36D6B8',
+        visible: !liquidityRadarSettings.hidden,
+        onToggle: () => updateLiquidityRadarSettings({ hidden: !liquidityRadarSettings.hidden }),
+        onSettings: () => openLiquidityRadarSettingsModal(),
+        onRemove: () => toggleLiquidityRadar(),
+      });
+    }
+    if (compareOverlayConfig.enabled && compareOverlayConfig.benchmarkSymbol) {
+      const hidden = Boolean(compareOverlayConfig.hidden);
+      list.push({
+        id: 'overlay-compare-symbol',
+        name: `Compare: ${compareOverlayConfig.benchmarkSymbol}`,
+        color: compareOverlayConfig.color || '#F59E0B',
+        visible: !hidden,
+        onToggle: () => updateCompareOverlayConfig({ hidden: !hidden }),
+        onSettings: () => setCompareModalOpen(true),
+        onRemove: () => updateCompareOverlayConfig({ enabled: false, hidden: false }),
+      });
+    }
     for (const py of activePythonOverlays) {
       list.push({
         id: `overlay-py-${py.scriptId}`,
@@ -312,6 +342,12 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     vdtProfileSettings.hidden,
     vdtProfileSettings.scope,
     vdtProfileSettings.periodicPeriod,
+    liquidityRadarSettings.enabled,
+    liquidityRadarSettings.hidden,
+    compareOverlayConfig.enabled,
+    compareOverlayConfig.hidden,
+    compareOverlayConfig.benchmarkSymbol,
+    compareOverlayConfig.color,
     activePythonOverlays,
     toggleVolumeBubbles,
     setVolumeBubbleSettingsModalOpen,
@@ -324,7 +360,11 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     toggleVdtProfile,
     updateVdtProfileSettings,
     openVdtProfileSettingsModal,
-    toggleMarketProfile,
+    toggleLiquidityRadar,
+    updateLiquidityRadarSettings,
+    openLiquidityRadarSettingsModal,
+    updateCompareOverlayConfig,
+    setCompareModalOpen,
     openFRVPSettingsModal,
     openDeltaProfileSettingsModal,
     removeActivePythonOverlay,

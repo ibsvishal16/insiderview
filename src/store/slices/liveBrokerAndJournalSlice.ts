@@ -58,6 +58,11 @@ import {
   isLiveOrderTimeoutMessage,
   reconcileAmbiguousLiveOrder,
   inferJournalCurrency,
+  buildJournalImportDedupeIndex,
+  isPaperTradeInJournalIndex,
+  markPaperTradeInJournalIndex,
+  isLiveOrderInJournalIndex,
+  markLiveOrderInJournalIndex,
   buildJournalEntryFromPaperTrade,
   buildJournalEntryFromLiveOrder,
   appendAutoLoggedJournalEntries,
@@ -650,6 +655,12 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
               nextAccountsById,
               nowMs,
             );
+            const autoJournal = appendAutoLoggedJournalEntries(
+              state.journalEntries,
+              state.journalAutoLog,
+              acctCurr,
+              flatHistory,
+            );
             set({
               paperPositions: keptPositions,
               paperOrders: cancelledOrders,
@@ -658,6 +669,7 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
               paperAccountsUpdatedAtMs: nowMs,
               paperAccount: nextAccount,
               riskManagerState: lockedState,
+              ...(autoJournal ? { journalEntries: autoJournal } : {}),
             });
           } else {
             set({ riskManagerState: lockedState });
@@ -1278,18 +1290,48 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
 
   addJournalEntry: (entry) => {
     const id = `jnl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const safeNetPnl = Number.isFinite(entry.netPnl) ? entry.netPnl : 0;
+    const safePnlPct = Number.isFinite(entry.pnlPct) ? entry.pnlPct : 0;
+    const safeQty = Number.isFinite(entry.qty) && entry.qty > 0 ? entry.qty : 0;
+    const safeEntryPrice = Number.isFinite(entry.entryPrice) && entry.entryPrice > 0 ? entry.entryPrice : 0;
+    const safeExitPrice = Number.isFinite(entry.exitPrice) && entry.exitPrice > 0 ? entry.exitPrice : 0;
+    const safeFees = Number.isFinite(entry.fees) && entry.fees >= 0 ? entry.fees : 0;
+    const safeEntryTime = Number.isFinite(entry.entryTime) && entry.entryTime > 0 ? entry.entryTime : nowSec;
+    const safeExitTime =
+      Number.isFinite(entry.exitTime) && entry.exitTime >= safeEntryTime ? entry.exitTime : safeEntryTime;
+    const safeRating = Math.min(5, Math.max(1, Math.round(Number.isFinite(entry.rating) ? entry.rating : 3))) as
+      | 1
+      | 2
+      | 3
+      | 4
+      | 5;
+    const safePlannedRisk =
+      typeof entry.plannedRisk === 'number' && Number.isFinite(entry.plannedRisk) && entry.plannedRisk > 0
+        ? entry.plannedRisk
+        : null;
     const computedR =
       typeof entry.rMultiple === 'number' && Number.isFinite(entry.rMultiple)
         ? entry.rMultiple
-        : typeof entry.plannedRisk === 'number' && Number.isFinite(entry.plannedRisk) && entry.plannedRisk > 0
-          ? Number((entry.netPnl / entry.plannedRisk).toFixed(2))
+        : safePlannedRisk !== null
+          ? Number((safeNetPnl / safePlannedRisk).toFixed(2))
           : null;
     const fullEntry: JournalTradeEntry = {
       ...entry,
+      qty: safeQty,
+      entryPrice: safeEntryPrice,
+      exitPrice: safeExitPrice,
+      entryTime: safeEntryTime,
+      exitTime: safeExitTime,
+      fees: safeFees,
+      netPnl: safeNetPnl,
+      pnlPct: safePnlPct,
+      rating: safeRating,
+      plannedRisk: safePlannedRisk,
       currency: inferJournalCurrency(entry.symbol, entry.currency),
       rMultiple: computedR,
       id,
-      createdAt: Math.floor(Date.now() / 1000),
+      createdAt: nowSec,
     };
     set((prev) => {
       const next = [fullEntry, ...prev.journalEntries].slice(0, 2000);
@@ -1304,12 +1346,13 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
       const next = prev.journalEntries.map((e) => {
         if (e.id !== id) return e;
         const merged: JournalTradeEntry = { ...e, ...patch };
-        if ('plannedRisk' in patch && !('rMultiple' in patch)) {
+        if (('plannedRisk' in patch || 'netPnl' in patch) && !('rMultiple' in patch)) {
+          const safeNet = Number.isFinite(merged.netPnl) ? merged.netPnl : 0;
           merged.rMultiple =
             typeof merged.plannedRisk === 'number' &&
             Number.isFinite(merged.plannedRisk) &&
             merged.plannedRisk > 0
-              ? Number((merged.netPnl / merged.plannedRisk).toFixed(2))
+              ? Number((safeNet / merged.plannedRisk).toFixed(2))
               : null;
         }
         return merged;
@@ -1333,41 +1376,27 @@ export const createLiveBrokerAndJournalSlice = (set: StoreSet, get: StoreGet): L
 
   importPaperTradesToJournal: () => {
     const state = get();
-    const existingPaperKeys = new Set(
-      state.journalEntries
-        .filter((j) => j.source === 'paper')
-        .map((j) => `${j.paperTradeId ?? ''}:${j.entryTime}:${j.exitTime}:${j.symbol}`),
-    );
-    const existingLiveKeys = new Set(
-      state.journalEntries
-        .filter((j) => j.source === 'live')
-        .map((j) => `${j.liveOrderId ?? ''}:${j.exitTime}:${j.symbol}`),
-    );
+    const dedupeIndex = buildJournalImportDedupeIndex(state.journalEntries);
 
     const added: JournalTradeEntry[] = [];
     let skipped = 0;
 
     for (const pt of state.paperTradeHistory) {
-      const entrySec = Math.floor((pt.entryTimeMs || Date.now()) / 1000);
-      const exitSec = Math.floor((pt.exitTimeMs || Date.now()) / 1000);
-      const dedupeKey = `${pt.id}:${entrySec}:${exitSec}:${pt.symbol.toUpperCase()}`;
-      if (existingPaperKeys.has(dedupeKey)) {
+      if (isPaperTradeInJournalIndex(pt, dedupeIndex)) {
         skipped += 1;
         continue;
       }
-      existingPaperKeys.add(dedupeKey);
+      markPaperTradeInJournalIndex(pt, dedupeIndex);
       added.push(buildJournalEntryFromPaperTrade(pt, state.paperAccount.currency || 'USD'));
     }
 
     for (const lo of state.liveOrders) {
       if (lo.status !== 'CLOSED' || typeof lo.exitPrice !== 'number') continue;
-      const exitSec = Math.floor((lo.closedAtMs || lo.createdAtMs) / 1000);
-      const dedupeKey = `${lo.id}:${exitSec}:${lo.symbol.toUpperCase()}`;
-      if (existingLiveKeys.has(dedupeKey)) {
+      if (isLiveOrderInJournalIndex(lo, dedupeIndex)) {
         skipped += 1;
         continue;
       }
-      existingLiveKeys.add(dedupeKey);
+      markLiveOrderInJournalIndex(lo, dedupeIndex);
       const entry = buildJournalEntryFromLiveOrder(lo);
       if (entry) added.push(entry);
     }
