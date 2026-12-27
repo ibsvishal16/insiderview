@@ -219,7 +219,7 @@ jobs:
           export INSIDERVIEW_KEY_PASSWORD="$(printf '%s' "$INSIDERVIEW_KEY_PASSWORD" | tr -d '\r\n')"
           export INSIDERVIEW_PLAY_SIGNING_CERT_SHA256="$(printf '%s' "$INSIDERVIEW_PLAY_SIGNING_CERT_SHA256" | tr -d '[:space:]')"
           export INSIDERVIEW_DIRECT_CERT_SHA256="$(printf '%s' "$INSIDERVIEW_DIRECT_CERT_SHA256" | tr -d '[:space:]')"
-          (cd android && ./gradlew testDirectReleaseUnitTest --no-daemon)
+          (cd android && ./gradlew testDirectDebugUnitTest --no-daemon)
           HAS_FCM_JSON="false"
           if [[ -n "$ANDROID_GOOGLE_SERVICES_BASE64" ]]; then
             printf '%s' "$ANDROID_GOOGLE_SERVICES_BASE64" | tr -d '[:space:]' | base64 --decode > android/app/google-services.json

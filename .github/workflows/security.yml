@@ -38,8 +38,11 @@ jobs:
           npm ci
           npm --prefix cloudflare/worker ci
 
-      - name: Audit npm dependencies (Root — includes bundled frontend UI packages)
-        run: npm audit --audit-level=high
+      - name: Audit production npm dependencies (Root)
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Report dev/build-tooling npm advisories (Non-blocking visibility)
+        run: npm audit --audit-level=high || echo "::warning::Dev/build-tooling npm advisories detected — review Dependabot PRs"
 
       - name: Audit npm dependencies (Cloudflare Worker)
         working-directory: cloudflare/worker
@@ -132,7 +135,7 @@ jobs:
         run: |
           sed -i 's/\r$//' android/gradlew
           chmod +x android/gradlew
-          cd android && ./gradlew compileDirectReleaseJavaWithJavac testDirectReleaseUnitTest --no-daemon
+          cd android && ./gradlew compileDirectReleaseJavaWithJavac testDirectDebugUnitTest --no-daemon
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v3

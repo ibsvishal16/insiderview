@@ -88,7 +88,8 @@ export function parseBrowserExeFromRegistryCommand(
   }
 
   if (!candidate) return null;
-  const base = path.basename(candidate).toLowerCase();
+  // Always parse with Win32 basename rules because Windows registry commands use '\' separators
+  const base = path.win32.basename(candidate).toLowerCase();
   if (!CHROMIUM_BROWSER_EXES.has(base)) return null;
 
   return {

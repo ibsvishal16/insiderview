@@ -312,6 +312,10 @@ describe('High-Impact Economic News & Event Markers', () => {
   });
 
   it('opens Economic Calendar in a dedicated top tab from RightMarketDock and renders exact Forex Factory table columns, timer, High/Med/Low/Holiday filters, Detail & Graph', async () => {
+    // Pin mid-week timestamp (Wed 14:00 UTC) so +2h/+4h/+24h events stay inside "This Week" across all timezones (even Saturday night UTC!)
+    const pinnedMidWeek = new Date('2026-12-23T14:00:00Z');
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(pinnedMidWeek);
     const now = Date.now();
     const mockNews: EconomicNewsEvent[] = [
       {
@@ -446,6 +450,7 @@ describe('High-Impact Economic News & Event Markers', () => {
       expect(cs.eventsMarkersVisible).toBe(true);
       expect(cs.economicNewsShowVerticalLines).toBe(false);
     } finally {
+      vi.useRealTimers();
       fetchSpy.mockRestore();
       useAppStore.getState().setActiveWorkspace('chart');
     }

@@ -257,6 +257,108 @@ export class ProcessTreeMonitor {
           errorMessage: err instanceof Error ? err.message : String(err),
         };
       }
+    } else {
+      // Real POSIX / Linux process sampling (Ubuntu CI & macOS)
+      try {
+        const pidStr = this.pids.join(',');
+        const raw = execSync(`ps -p ${pidStr} -o pid=,comm=,rss=,vsz=`, {
+          encoding: 'utf-8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 4000,
+        }).trim();
+        const foundPidSet = new Set<number>();
+
+        if (raw) {
+          for (const line of raw.split(/\r?\n/)) {
+            const parts = line.trim().split(/\s+/);
+            if (parts.length < 4) continue;
+            const pid = Number(parts[0]);
+            const name = String(parts[1] || 'process');
+            const rssKb = Number(parts[2]) || 0;
+            const vszKb = Number(parts[3]) || 0;
+            if (!Number.isFinite(pid) || pid <= 0) continue;
+            foundPidSet.add(pid);
+            const wsMB = Number((rssKb / 1024).toFixed(2));
+            const pbMB = Number((vszKb / 1024).toFixed(2));
+            let cpuSec = 0;
+            let cpuPct = 0;
+            if (pid === process.pid) {
+              const u = process.cpuUsage();
+              cpuSec = (u.user + u.system) / 1_000_000;
+              if (this.lastCpuSample.has(pid)) {
+                const prev = this.lastCpuSample.get(pid)!;
+                const dtSec = (now - prev.timeMs) / 1000;
+                if (dtSec > 0.05) {
+                  const dCpuSec = Math.max(0, cpuSec - prev.cpuSeconds);
+                  cpuPct = Number(
+                    Math.min(100, Math.max(0, (dCpuSec / (dtSec * this.logicalCores)) * 100)).toFixed(2),
+                  );
+                }
+              }
+              this.lastCpuSample.set(pid, { cpuSeconds: cpuSec, timeMs: now });
+            }
+            results.push({
+              pid,
+              name,
+              processType: pid === process.pid ? 'main' : 'unknown',
+              workingSetMB: wsMB > 0 ? wsMB : Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2)),
+              privateBytesMB: pbMB,
+              cpuPercent: cpuPct,
+              cpuSeconds: cpuSec,
+            });
+          }
+        }
+
+        // Guarantee current Node process metrics even in minimal containers without procps `ps`
+        if (this.pids.includes(process.pid) && !foundPidSet.has(process.pid)) {
+          const mem = process.memoryUsage();
+          const u = process.cpuUsage();
+          foundPidSet.add(process.pid);
+          results.push({
+            pid: process.pid,
+            name: 'node',
+            processType: 'main',
+            workingSetMB: Number((mem.rss / (1024 * 1024)).toFixed(2)),
+            privateBytesMB: Number((mem.heapTotal / (1024 * 1024)).toFixed(2)),
+            cpuPercent: 0,
+            cpuSeconds: (u.user + u.system) / 1_000_000,
+          });
+        }
+
+        for (const p of this.pids) {
+          if (!foundPidSet.has(p)) {
+            missingPids.push(p);
+            if (this.knownPids.has(p)) {
+              terminatedPids.push(p);
+            }
+          }
+        }
+      } catch (err) {
+        if (this.pids.length === 1 && this.pids[0] === process.pid) {
+          const mem = process.memoryUsage();
+          const u = process.cpuUsage();
+          results.push({
+            pid: process.pid,
+            name: 'node',
+            processType: 'main',
+            workingSetMB: Number((mem.rss / (1024 * 1024)).toFixed(2)),
+            privateBytesMB: Number((mem.heapTotal / (1024 * 1024)).toFixed(2)),
+            cpuPercent: 0,
+            cpuSeconds: (u.user + u.system) / 1_000_000,
+          });
+        } else {
+          return {
+            timestampMs: now,
+            status: 'FAILED',
+            processes: [],
+            totalWorkingSetMB: 0,
+            totalPrivateBytesMB: 0,
+            totalCpuPercent: 0,
+            missingPids: [...this.pids],
+            errorMessage: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
     }
 
     if (results.length === 0) {

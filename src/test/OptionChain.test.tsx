@@ -163,6 +163,11 @@ const mockOptionChainData: OptionChainSnapshot = {
 describe('Dedicated Option Chain (Binance & Delta Exchange)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    try {
+      localStorage.removeItem('insiderview_option_visible_greeks');
+    } catch {
+      // ignore if localStorage unavailable
+    }
     vi.spyOn(backendClient, 'fetchOptionChain').mockResolvedValue(mockOptionChainData);
 
     act(() => {

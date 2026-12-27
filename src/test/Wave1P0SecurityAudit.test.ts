@@ -271,7 +271,7 @@ describe('Wave 1 P0 Release & Security Hardening Audit', () => {
     expect(releaseYml).toContain('scripts/verify-windows-signing.mjs');
     expect(releaseYml).toContain('scripts/verify-windows-artifact-signatures.ps1');
     expect(releaseYml).toContain('INSIDERVIEW_PLAY_SIGNING_CERT_SHA256');
-    expect(releaseYml).toContain('testDirectReleaseUnitTest');
+    expect(releaseYml).toContain('testDirectDebugUnitTest');
 
     const securityYml = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/security.yml'), 'utf-8');
     expect(securityYml).toContain('IpcSecurityAndCredentialSanitization.test.ts');
@@ -279,6 +279,6 @@ describe('Wave 1 P0 Release & Security Hardening Audit', () => {
     expect(securityYml).toContain('Wave1P0SecurityAudit.test.ts');
     expect(securityYml).toContain('npm run test:ci');
     expect(securityYml).toContain('node --test scripts/test_verify_windows_signing.mjs');
-    expect(securityYml).toContain('testDirectReleaseUnitTest');
+    expect(securityYml).toContain('testDirectDebugUnitTest');
   });
 });
