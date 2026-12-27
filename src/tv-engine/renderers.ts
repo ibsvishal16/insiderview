@@ -180,7 +180,7 @@ export function setCanvasDash(ctx: CanvasRenderingContext2D, style: LineStyle | 
   const s = Math.max(1, dpr);
   switch (style) {
     case LineStyle.Dotted:
-      ctx.setLineDash([1.5 * s, 2.5 * s]);
+      ctx.setLineDash([1 * s, 2 * s]);
       break;
     case LineStyle.Dashed:
       ctx.setLineDash([4 * s, 4 * s]);
@@ -199,8 +199,9 @@ export function setCanvasDash(ctx: CanvasRenderingContext2D, style: LineStyle | 
 }
 
 /**
- * Exact TradingView `optimalCandlestickWidth` proportions in physical device pixels.
- * Uses TradingView's smooth `atan` 0.80–0.86 body-to-slot ratio with guaranteed ≥1px gap.
+ * Sleek TradingView-calibrated candlestick body width in physical device pixels.
+ * Targets an airy ~63–68% body / ~32–37% inter-bar breathing gap across normal trading zoom
+ * levels so adjacent candles never feel crowded or brick-like, with guaranteed >=1px gap.
  */
 export function computeOptimalCandleBodyWidthPx(barSpacing: number, dpr: number): number {
   const unitPx = Math.max(1, Math.floor(dpr));
@@ -209,14 +210,12 @@ export function computeOptimalCandleBodyWidthPx(barSpacing: number, dpr: number)
   }
   const scaledBarSpacing = Math.floor(barSpacing * dpr);
   const maxPx = Math.max(unitPx, scaledBarSpacing - unitPx);
-  if (barSpacing >= 2.5 && barSpacing <= 4) {
-    return Math.max(unitPx, Math.min(Math.floor(3 * dpr), maxPx));
+  if (barSpacing < 3) {
+    return Math.max(unitPx, Math.min(Math.floor(barSpacing * 0.62 * dpr), maxPx));
   }
-  const barSpacingSpecialCaseTo = 4;
   const coeff =
-    1 -
-    (0.2 * Math.atan(Math.max(barSpacingSpecialCaseTo, barSpacing) - barSpacingSpecialCaseTo)) /
-      (Math.PI * 0.5);
+    0.74 -
+    (0.10 * Math.atan(Math.max(4, barSpacing) - 4)) / (Math.PI * 0.5);
   const rawPx = Math.floor(barSpacing * coeff * dpr);
   return Math.max(unitPx, Math.min(rawPx, maxPx));
 }
@@ -268,6 +267,8 @@ const DEFAULT_AXIS_TEXT_HEX_SET = new Set([
   '#868993',
   '#787B86',
   '#8B95A7',
+  '#8F96A6',
+  '#989CA6',
   '#94A3B8',
   '#64748B',
   '#475569',
@@ -350,23 +351,58 @@ function drawAxisPill(
   font: string,
   dpr: number,
   alignRight = false,
-  edgePad = 6,
+  edgePad = 9,
+  roundSide: 'left' | 'right' | 'both' | 'none' = 'none',
+  subText?: string | null,
+  subFont?: string,
+  subTextColor?: string,
 ): void {
-  const h = Math.round(height * dpr);
+  const hasSub = Boolean(subText && subText.trim());
+  const singleH = Math.round(height * dpr);
+  const subRowH = hasSub ? Math.round(Math.max(13, height - 4) * dpr) : 0;
+  const h = singleH + subRowH;
   const w = Math.round(width * dpr);
   const px = Math.round(x * dpr);
-  const py = Math.round(yCenter * dpr - h / 2);
+  // Keep top price row dead-centered on `yCenter` (price coordinate), with unified countdown flowing seamlessly below
+  const py = Math.round(yCenter * dpr - singleH / 2);
 
   ctx.save();
   ctx.fillStyle = bgColor;
-  ctx.fillRect(px, py, w, h);
+  const rad = roundSide === 'none' ? 0 : Math.min(Math.round(3 * dpr), Math.floor(h / 2));
+  if (rad > 0 && typeof ctx.quadraticCurveTo === 'function') {
+    const rTL = roundSide === 'left' || roundSide === 'both' ? rad : 0;
+    const rBL = roundSide === 'left' || roundSide === 'both' ? rad : 0;
+    const rTR = roundSide === 'right' || roundSide === 'both' ? rad : 0;
+    const rBR = roundSide === 'right' || roundSide === 'both' ? rad : 0;
+    ctx.beginPath();
+    ctx.moveTo(px + rTL, py);
+    ctx.lineTo(px + w - rTR, py);
+    if (rTR > 0) ctx.quadraticCurveTo(px + w, py, px + w, py + rTR);
+    ctx.lineTo(px + w, py + h - rBR);
+    if (rBR > 0) ctx.quadraticCurveTo(px + w, py + h, px + w - rBR, py + h);
+    ctx.lineTo(px + rBL, py + h);
+    if (rBL > 0) ctx.quadraticCurveTo(px, py + h, px, py + h - rBL);
+    ctx.lineTo(px, py + rTL);
+    if (rTL > 0) ctx.quadraticCurveTo(px, py, px + rTL, py);
+    ctx.closePath();
+    ctx.fill();
+  } else {
+    ctx.fillRect(px, py, w, h);
+  }
   ctx.fillStyle = textColor;
   ctx.font = font;
   ctx.textBaseline = 'middle';
   ctx.textAlign = alignRight ? 'right' : 'left';
   const padPx = Math.round(edgePad * dpr);
   const textX = alignRight ? px + w - padPx : px + padPx;
-  ctx.fillText(text, textX, py + h / 2 + 0.5 * dpr);
+  ctx.fillText(text, textX, py + singleH / 2 + 0.5 * dpr);
+
+  if (hasSub && subText) {
+    ctx.fillStyle =
+      subTextColor ?? (textColor.toUpperCase() === '#FFFFFF' ? 'rgba(255, 255, 255, 0.86)' : textColor);
+    ctx.font = subFont ?? font;
+    ctx.fillText(subText, textX, py + singleH + subRowH / 2 - 0.5 * dpr);
+  }
   ctx.restore();
 }
 
@@ -421,9 +457,9 @@ export function renderMainLayer(params: {
   const fontSize = Math.max(8, Math.min(20, layout.fontSize ?? 12));
   const fontFamily =
     layout.fontFamily ??
-    "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
-  const axisFont = `500 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
-  const boldTimeAxisFont = `700 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
+    "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif";
+  const axisFont = `400 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
+  const boldTimeAxisFont = `600 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
   const textColor = layout.textColor ?? '#868993';
   const hairlinePx = Math.max(1, Math.round(dpr));
   let lodColumnsRendered = 0;
@@ -608,8 +644,26 @@ export function renderMainLayer(params: {
     flushGpuLayerIfActive();
 
     // 2c. Render horizontal Price Lines inside plot area
-    const axisLabelsRight: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }> = [];
-    const axisLabelsLeft: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }> = [];
+    const axisLabelsRight: Array<{
+      y: number;
+      text: string;
+      subText?: string | null;
+      subTextColor?: string;
+      title?: string;
+      bg: string;
+      fg: string;
+      priority: number;
+    }> = [];
+    const axisLabelsLeft: Array<{
+      y: number;
+      text: string;
+      subText?: string | null;
+      subTextColor?: string;
+      title?: string;
+      bg: string;
+      fg: string;
+      priority: number;
+    }> = [];
 
     for (const series of orderedSeries) {
       if (series.options().visible === false) continue;
@@ -707,6 +761,7 @@ export function renderMainLayer(params: {
           if (sOpts.priceLineVisible) {
             ctx.save();
             ctx.strokeStyle = tagColor;
+            ctx.globalAlpha = 0.78;
             const liveStrokePx = Math.max(1, Math.round((sOpts.priceLineWidth ?? 1) * dpr));
             ctx.lineWidth = liveStrokePx;
             setCanvasDash(ctx, sOpts.priceLineStyle ?? LineStyle.Dashed, dpr);
@@ -719,9 +774,15 @@ export function renderMainLayer(params: {
           }
 
           if (sOpts.lastValueVisible) {
+            const subText =
+              typeof sOpts.lastValueSubText === 'string' && sOpts.lastValueSubText.trim()
+                ? sOpts.lastValueSubText.trim()
+                : null;
             const pill = {
               y: yAbs,
               text: scale.formatPrice(lastVal),
+              subText,
+              subTextColor: sOpts.lastValueSubTextColor,
               bg: tagColor,
               fg: getContrastTextColor(tagColor),
               priority: 1,
@@ -855,7 +916,16 @@ function renderPriceAxisColumn(params: {
   height: number;
   scale: PriceScaleModel;
   ticks: { price: number; y: number; label: string }[];
-  pills: Array<{ y: number; text: string; title?: string; bg: string; fg: string; priority: number }>;
+  pills: Array<{
+    y: number;
+    text: string;
+    subText?: string | null;
+    subTextColor?: string;
+    title?: string;
+    bg: string;
+    fg: string;
+    priority: number;
+  }>;
   textColor: string;
   isLightCanvas: boolean;
   font: string;
@@ -883,7 +953,7 @@ function renderPriceAxisColumn(params: {
   } = params;
   const sOpts = scale.options();
   const isEdgeAligned = sOpts.labelAlign === 'edge';
-  const edgePad = isEdgeAligned ? 3 : 6;
+  const edgePad = isEdgeAligned ? 3 : 9;
 
   ctx.save();
   ctx.beginPath();
@@ -920,7 +990,7 @@ function renderPriceAxisColumn(params: {
       textColor,
       isLightCanvas,
     );
-    const boldAxisFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '700 ') : `700 ${font}`;
+    const boldAxisFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '600 ') : `600 ${font}`;
 
     for (const t of ticks) {
       const ty = Math.round((top + t.y) * dpr);
@@ -936,24 +1006,78 @@ function renderPriceAxisColumn(params: {
     ctx.fillStyle = textColor;
   }
 
-  // Render axis price pills with compact institutional height & vertical collision avoidance
-  const pillH = Math.max(16, fontSize + 4);
+  // Render axis price pills with compact institutional height, TradingView unified countdown card & collision avoidance
+  const pillH = Math.max(17, fontSize + 5);
+  const subRowCssH = Math.max(13, pillH - 4);
   const pillFont = /^\d+\s+/.test(font) ? font.replace(/^\d+\s+/, '600 ') : `600 ${font}`;
-  const placedPills: Array<{ y: number; pill: { y: number; text: string; title?: string; bg: string; fg: string; priority: number } }> = [];
+  const subFont = (() => {
+    const subPx = Math.round(Math.max(9.5, fontSize - 1) * dpr);
+    const familyIdx = font.indexOf('px ');
+    const fam = familyIdx >= 0 ? font.slice(familyIdx + 3) : 'sans-serif';
+    return `500 ${subPx}px ${fam}`;
+  })();
+  const placedPills: Array<{
+    topY: number;
+    botY: number;
+    y: number;
+    pill: {
+      y: number;
+      text: string;
+      subText?: string | null;
+      subTextColor?: string;
+      title?: string;
+      bg: string;
+      fg: string;
+      priority: number;
+    };
+  }> = [];
   const sortedPills = [...pills].sort((a, b) => a.priority - b.priority);
   const pillAlignRight = isEdgeAligned ? side === 'right' : side === 'left';
   const pillX = isEdgeAligned ? (side === 'right' ? x + 1 : x) : x + 1;
   const pillW = isEdgeAligned ? Math.max(10, width - 1) : width - 2;
+  const pillRoundSide: 'left' | 'right' = side === 'right' ? 'left' : 'right';
   for (const pill of sortedPills) {
-    let targetY = Math.max(top + pillH * 0.5, Math.min(top + height - pillH * 0.5, pill.y));
+    const hasSub = Boolean(pill.subText && pill.subText.trim());
+    const extraBot = hasSub ? subRowCssH : 0;
+    let targetY = Math.max(
+      top + pillH * 0.5,
+      Math.min(top + height - pillH * 0.5 - extraBot, pill.y),
+    );
     for (const placed of placedPills) {
-      if (Math.abs(targetY - placed.y) < pillH) {
-        targetY = targetY >= placed.y ? placed.y + pillH : placed.y - pillH;
+      const curTop = targetY - pillH * 0.5;
+      const curBot = targetY + pillH * 0.5 + extraBot;
+      if (curTop < placed.botY && curBot > placed.topY) {
+        targetY =
+          targetY >= placed.y
+            ? placed.botY + pillH * 0.5
+            : placed.topY - pillH * 0.5 - extraBot;
       }
     }
     if (targetY < top + pillH * 0.4 || targetY > top + height - pillH * 0.4) continue;
-    placedPills.push({ y: targetY, pill });
-    drawAxisPill(ctx, pillX, targetY, pillW, pillH, pill.bg, pill.text, pill.fg, pillFont, dpr, pillAlignRight, edgePad);
+    placedPills.push({
+      topY: targetY - pillH * 0.5,
+      botY: targetY + pillH * 0.5 + extraBot,
+      y: targetY,
+      pill,
+    });
+    drawAxisPill(
+      ctx,
+      pillX,
+      targetY,
+      pillW,
+      pillH,
+      pill.bg,
+      pill.text,
+      pill.fg,
+      pillFont,
+      dpr,
+      pillAlignRight,
+      edgePad,
+      pillRoundSide,
+      pill.subText,
+      subFont,
+      pill.subTextColor,
+    );
   }
 
   ctx.restore();
@@ -1756,7 +1880,7 @@ export function renderTopLayer(params: {
   const fontSize = Math.max(8, Math.min(20, layout.fontSize ?? 12));
   const fontFamily =
     layout.fontFamily ??
-    "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
+    "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif";
   const axisFont = `600 ${Math.round(fontSize * dpr)}px ${fontFamily}`;
 
   const totalPanesH = totalHeight - timeAxisHeight;
@@ -1882,7 +2006,8 @@ export function renderTopLayer(params: {
             axisFont,
             dpr,
             isEdge,
-            isEdge ? 3 : 6,
+            isEdge ? 3 : 9,
+            'left',
           );
         }
       }
@@ -1903,7 +2028,8 @@ export function renderTopLayer(params: {
             axisFont,
             dpr,
             !isEdge,
-            isEdge ? 3 : 6,
+            isEdge ? 3 : 9,
+            'right',
           );
         }
       }

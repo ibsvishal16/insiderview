@@ -119,6 +119,8 @@ export class InsiderviewChart implements IChartApi {
   private baseDirty = true;
   private mainDirty = true;
   private topDirty = true;
+  private hasFullMainFrame = false;
+  private lastDynamicDirtyRects: Array<{ x: number; y: number; w: number; h: number }> | null = null;
   private rafId: number | null = null;
   private isRemoved = false;
   private renderStats: ChartRenderStats = {
@@ -127,6 +129,8 @@ export class InsiderviewChart implements IChartApi {
     topRedrawCount: 0,
     lastFrameMs: 0,
     lastLodColumns: 0,
+    dirtyRectBlitCount: 0,
+    lastDirtyAreaRatio: 1,
   };
 
   // Interactive gesture & kinetic pan inertia state
@@ -134,6 +138,7 @@ export class InsiderviewChart implements IChartApi {
   private dragStartX = 0;
   private dragStartY = 0;
   private dragLastX = 0;
+  private dragLastY = 0;
   private dragMoved = false;
   private dragPaneIdx = 0;
   private dragScaleId: 'left' | 'right' = 'right';
@@ -164,9 +169,9 @@ export class InsiderviewChart implements IChartApi {
         width: container.clientWidth || 800,
         height: container.clientHeight || 500,
         layout: {
-          background: { type: ColorType.Solid, color: '#0C0E14' },
-          textColor: '#868993',
-          fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+          background: { type: ColorType.Solid, color: '#11151E' },
+          textColor: '#8F96A6',
+          fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif",
           fontSize: 12,
           panes: {
             enableResize: true,
@@ -261,6 +266,8 @@ export class InsiderviewChart implements IChartApi {
     // Ensure Pane 0 always exists
     this.ensurePane(0);
     this.applyCanvasDimensions();
+    this.hasFullMainFrame = false;
+    this.lastDynamicDirtyRects = null;
     this.recomputeLayout();
 
     // Bind interactive pointer & touch handlers
@@ -579,36 +586,42 @@ export class InsiderviewChart implements IChartApi {
         }
       }
 
-      // Measure dynamic axis width so large prices (e.g. BTC 98500.00) never clip
+      // Measure dynamic axis width so comma-formatted large prices (e.g. BTC 98,500.00) never clip
       const fontSize = this.opts.layout?.fontSize ?? 11;
       const fontFamily =
         this.opts.layout?.fontFamily ??
-        "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif";
+        "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif";
       for (const side of ['right', 'left'] as const) {
         const sc = pane.getOrCreatePriceScale(side);
         if (!sc.options().visible) continue;
         const vr = sc.getVisibleRange();
         if (vr) {
           const sample = sc.formatPrice(vr.to);
-          const scOpts = sc.options();
-          if (scOpts.compactPadding) {
-            const sampleFrom = sc.formatPrice(vr.from);
-            const widest = sample.length >= sampleFrom.length ? sample : sampleFrom;
-            let textW = widest.length * (fontSize * 0.58);
-            if (this.mainCtx && typeof this.mainCtx.measureText === 'function') {
-              this.mainCtx.save();
-              this.mainCtx.font = `${fontSize}px ${fontFamily}`;
-              const measured = this.mainCtx.measureText(widest).width;
-              this.mainCtx.restore();
-              if (Number.isFinite(measured) && measured > 0) {
-                textW = measured;
-              }
+          const sampleFrom = sc.formatPrice(vr.from);
+          let widest = sample.length >= sampleFrom.length ? sample : sampleFrom;
+          for (const s of pane.getSeriesModels()) {
+            const sub = s.options().lastValueSubText;
+            if (typeof sub === 'string' && sub.trim().length > widest.length) {
+              widest = sub.trim();
             }
+          }
+          const scOpts = sc.options();
+          let textW = widest.length * (fontSize * (scOpts.compactPadding ? 0.58 : 0.62));
+          if (this.mainCtx && typeof this.mainCtx.measureText === 'function') {
+            this.mainCtx.save();
+            this.mainCtx.font = `600 ${fontSize}px ${fontFamily}`;
+            const measured = this.mainCtx.measureText(widest).width;
+            this.mainCtx.restore();
+            if (Number.isFinite(measured) && measured > 0) {
+              textW = measured;
+            }
+          }
+          if (scOpts.compactPadding) {
             const estW = Math.ceil(textW + 8);
             sc.setMeasuredWidth(Math.max(scOpts.minimumWidth ?? 52, estW));
           } else {
-            const estW = Math.ceil(sample.length * (fontSize * 0.64) + 18);
-            sc.setMeasuredWidth(Math.max(scOpts.minimumWidth ?? 68, estW));
+            const estW = Math.ceil(textW + 22);
+            sc.setMeasuredWidth(Math.max(scOpts.minimumWidth ?? 72, estW));
           }
         }
       }
@@ -641,19 +654,122 @@ export class InsiderviewChart implements IChartApi {
     if (this.rafId !== null) return;
 
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
-      this.rafId = window.requestAnimationFrame(() => {
+      let executedSynchronously = false;
+      const id = window.requestAnimationFrame(() => {
+        executedSynchronously = true;
         this.rafId = null;
         this.flushPaint();
       });
+      if (!executedSynchronously) {
+        this.rafId = id;
+      }
     } else {
       this.flushPaint();
     }
   }
 
+  /**
+   * Computes minimal clamped device-pixel dirty rectangles covering ONLY dynamic tail updates:
+   * - Each pane's live tail bar column(s)
+   * - Each pane's live horizontal price line strip (when visible)
+   * - Active right/left price axis columns (live price pill + native countdown)
+   */
+  private computeDynamicDirtyRects(
+    devW: number,
+    devH: number,
+    metrics: { leftW: number; rightW: number; plotLeft: number; plotWidth: number; timeAxisH: number },
+  ): Array<{ x: number; y: number; w: number; h: number }> {
+    const rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const dpr = this.dpr;
+    const barSpacing = this.timeScaleModel.options().barSpacing ?? 6;
+    const padPx = Math.ceil(Math.max(barSpacing * 2, 16) * dpr);
+    const pushClamped = (x: number, y: number, w: number, h: number) => {
+      const x0 = Math.max(0, Math.min(devW, Math.floor(x)));
+      const y0 = Math.max(0, Math.min(devH, Math.floor(y)));
+      const x1 = Math.max(x0, Math.min(devW, Math.ceil(x + w)));
+      const y1 = Math.max(y0, Math.min(devH, Math.ceil(y + h)));
+      if (x1 > x0 && y1 > y0) {
+        rects.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+      }
+    };
+
+    const plotLeftPx = metrics.plotLeft * dpr;
+    const plotWidthPx = metrics.plotWidth * dpr;
+
+    for (let pIdx = 0; pIdx < this.panesList.length; pIdx += 1) {
+      const pane = this.panesList[pIdx];
+      const paneTopPx = pane.getTop() * dpr;
+      const paneHPx = pane.getHeight() * dpr;
+      let anyRightPill = false;
+      let anyLeftPill = false;
+      const rightVisible = pane.getOrCreatePriceScale('right').options().visible !== false;
+      const leftVisible = pane.getOrCreatePriceScale('left').options().visible === true;
+
+      for (const s of pane.getSeriesModels()) {
+        const sOpts = s.options();
+        if (sOpts.visible === false || s.store.length === 0) continue;
+        const n = s.store.length;
+        const lastIdx = n - 1;
+        const isLineFamily = s.kind === 'Line' || s.kind === 'Area' || s.kind === 'Baseline';
+        const firstTailIdx = isLineFamily && n >= 2 ? n - 2 : lastIdx;
+
+        const tFirst = s.store.times[firstTailIdx];
+        const tLast = s.store.times[lastIdx];
+        const lFirst = this.timeScaleModel.indexOfTime(tFirst);
+        const lLast = this.timeScaleModel.indexOfTime(tLast);
+        const xFirst = lFirst >= 0 ? this.timeScaleModel.logicalToCoordinate(lFirst) : null;
+        const xLast = lLast >= 0 ? this.timeScaleModel.logicalToCoordinate(lLast) : null;
+        const extraMarkerPad = s.getInternalMarkers().length > 0 ? Math.ceil(48 * dpr) : 0;
+
+        if (xFirst !== null || xLast !== null) {
+          const minXCss = Math.min(xFirst ?? xLast!, xLast ?? xFirst!);
+          const maxXCss = Math.max(xFirst ?? xLast!, xLast ?? xFirst!);
+          const leftBound = Math.max(plotLeftPx, (metrics.plotLeft + minXCss) * dpr - padPx - extraMarkerPad);
+          const rightBound = Math.min(
+            plotLeftPx + plotWidthPx,
+            (metrics.plotLeft + maxXCss) * dpr + padPx + extraMarkerPad,
+          );
+          if (rightBound > leftBound) {
+            pushClamped(leftBound, paneTopPx, rightBound - leftBound, paneHPx);
+          }
+        }
+
+        const scale = s.getPriceScaleModel();
+        if (sOpts.priceLineVisible) {
+          const yRel = scale.priceToCoordinate(s.store.closes[lastIdx]);
+          if (yRel !== null && yRel >= -4 && yRel <= pane.getHeight() + 4) {
+            const linePad = Math.ceil(Math.max(3, (sOpts.priceLineWidth ?? 1) + 2) * dpr);
+            pushClamped(
+              plotLeftPx,
+              (pane.getTop() + yRel) * dpr - linePad,
+              plotWidthPx,
+              linePad * 2,
+            );
+          }
+        }
+
+        if (sOpts.lastValueVisible) {
+          if (rightVisible && scale.id === 'right') anyRightPill = true;
+          if (leftVisible && (scale.id === 'left' || (scale.id === 'right' && !rightVisible))) anyLeftPill = true;
+        }
+      }
+
+      if (anyRightPill && metrics.rightW > 0) {
+        pushClamped((metrics.plotLeft + metrics.plotWidth) * dpr, paneTopPx, metrics.rightW * dpr, paneHPx);
+      }
+      if (anyLeftPill && metrics.leftW > 0) {
+        pushClamped(0, paneTopPx, metrics.leftW * dpr, paneHPx);
+      }
+    }
+
+    return rects;
+  }
+
   private flushPaint(): void {
     if (this.isRemoved) return;
     const frameStartMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const { leftW, rightW, plotLeft, plotWidth, timeAxisH } = this.getAxisMetrics();
+    const metrics = this.getAxisMetrics();
+    const { leftW, rightW, plotLeft, plotWidth, timeAxisH } = metrics;
     const paintedMain = this.mainDirty;
 
     if (this.mainDirty) {
@@ -661,7 +777,13 @@ export class InsiderviewChart implements IChartApi {
       const devW = Math.max(1, Math.round(this.totalWidth * this.dpr));
       const devH = Math.max(1, Math.round(this.totalHeight * this.dpr));
       if (this.mainCtx && this.baseCtx) {
-        if (this.baseDirty || this.renderStats.baseRedrawCount === 0) {
+        const needBaseRedraw =
+          this.baseDirty ||
+          this.renderStats.baseRedrawCount === 0 ||
+          !this.hasFullMainFrame ||
+          !this.lastDynamicDirtyRects;
+
+        if (needBaseRedraw) {
           this.baseDirty = false;
           const baseRes = renderMainLayer({
             ctx: this.baseCtx,
@@ -682,28 +804,123 @@ export class InsiderviewChart implements IChartApi {
           });
           this.renderStats.baseRedrawCount += 1;
           this.renderStats.lastLodColumns = baseRes.lodColumnsRendered;
+
+          this.mainCtx.clearRect(0, 0, devW, devH);
+          this.mainCtx.imageSmoothingEnabled = false;
+          this.mainCtx.drawImage(this.baseCanvas, 0, 0);
+          renderMainLayer({
+            ctx: this.mainCtx,
+            totalWidth: this.totalWidth,
+            totalHeight: this.totalHeight,
+            dpr: this.dpr,
+            plotLeft,
+            plotWidth,
+            rightAxisWidth: rightW,
+            leftAxisWidth: leftW,
+            timeAxisHeight: timeAxisH,
+            panes: this.panesList,
+            timeScale: this.timeScaleModel,
+            chartOptions: this.opts,
+            renderHooks: this.renderHooks,
+            gpuRenderer: null,
+            layerMode: 'dynamic',
+          });
+          this.hasFullMainFrame = true;
+          this.lastDynamicDirtyRects = this.computeDynamicDirtyRects(devW, devH, metrics);
+          this.renderStats.lastDirtyAreaRatio = 1;
+          this.renderStats.mainRedrawCount += 1;
+        } else {
+          // Dirty-rect partial live tick blit: deduplicate identical/contained rects and repaint ONLY changed regions!
+          const nextRects = this.computeDynamicDirtyRects(devW, devH, metrics);
+          const rawCombined = [...(this.lastDynamicDirtyRects ?? []), ...nextRects];
+          const combinedRects: Array<{ x: number; y: number; w: number; h: number }> = [];
+          for (let i = 0; i < rawCombined.length; i += 1) {
+            const cand = rawCombined[i];
+            let covered = false;
+            for (let j = 0; j < combinedRects.length; j += 1) {
+              const ex = combinedRects[j];
+              if (
+                cand.x >= ex.x &&
+                cand.y >= ex.y &&
+                cand.x + cand.w <= ex.x + ex.w &&
+                cand.y + cand.h <= ex.y + ex.h
+              ) {
+                covered = true;
+                break;
+              }
+            }
+            if (!covered) combinedRects.push(cand);
+          }
+          const totalPx = Math.max(1, devW * devH);
+          let dirtyPx = 0;
+          for (let i = 0; i < combinedRects.length; i += 1) {
+            dirtyPx += combinedRects[i].w * combinedRects[i].h;
+          }
+          const dirtyRatio = Math.min(1, dirtyPx / totalPx);
+          const canUseDirtyRects =
+            combinedRects.length > 0 &&
+            dirtyRatio < 0.65 &&
+            typeof this.mainCtx.rect === 'function' &&
+            typeof this.mainCtx.clip === 'function';
+
+          if (canUseDirtyRects) {
+            this.mainCtx.save();
+            this.mainCtx.imageSmoothingEnabled = false;
+            this.mainCtx.beginPath();
+            for (let i = 0; i < combinedRects.length; i += 1) {
+              const r = combinedRects[i];
+              this.mainCtx.clearRect(r.x, r.y, r.w, r.h);
+              this.mainCtx.drawImage(this.baseCanvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+              this.mainCtx.rect(r.x, r.y, r.w, r.h);
+            }
+            this.mainCtx.clip();
+            renderMainLayer({
+              ctx: this.mainCtx,
+              totalWidth: this.totalWidth,
+              totalHeight: this.totalHeight,
+              dpr: this.dpr,
+              plotLeft,
+              plotWidth,
+              rightAxisWidth: rightW,
+              leftAxisWidth: leftW,
+              timeAxisHeight: timeAxisH,
+              panes: this.panesList,
+              timeScale: this.timeScaleModel,
+              chartOptions: this.opts,
+              renderHooks: this.renderHooks,
+              gpuRenderer: null,
+              layerMode: 'dynamic',
+            });
+            this.mainCtx.restore();
+            this.lastDynamicDirtyRects = nextRects;
+            this.renderStats.dirtyRectBlitCount = (this.renderStats.dirtyRectBlitCount ?? 0) + 1;
+            this.renderStats.lastDirtyAreaRatio = Number(dirtyRatio.toFixed(4));
+          } else {
+            this.mainCtx.clearRect(0, 0, devW, devH);
+            this.mainCtx.imageSmoothingEnabled = false;
+            this.mainCtx.drawImage(this.baseCanvas, 0, 0);
+            renderMainLayer({
+              ctx: this.mainCtx,
+              totalWidth: this.totalWidth,
+              totalHeight: this.totalHeight,
+              dpr: this.dpr,
+              plotLeft,
+              plotWidth,
+              rightAxisWidth: rightW,
+              leftAxisWidth: leftW,
+              timeAxisHeight: timeAxisH,
+              panes: this.panesList,
+              timeScale: this.timeScaleModel,
+              chartOptions: this.opts,
+              renderHooks: this.renderHooks,
+              gpuRenderer: null,
+              layerMode: 'dynamic',
+            });
+            this.lastDynamicDirtyRects = nextRects;
+            this.renderStats.lastDirtyAreaRatio = 1;
+          }
+          this.renderStats.mainRedrawCount += 1;
         }
-        this.mainCtx.clearRect(0, 0, devW, devH);
-        this.mainCtx.imageSmoothingEnabled = false;
-        this.mainCtx.drawImage(this.baseCanvas, 0, 0);
-        renderMainLayer({
-          ctx: this.mainCtx,
-          totalWidth: this.totalWidth,
-          totalHeight: this.totalHeight,
-          dpr: this.dpr,
-          plotLeft,
-          plotWidth,
-          rightAxisWidth: rightW,
-          leftAxisWidth: leftW,
-          timeAxisHeight: timeAxisH,
-          panes: this.panesList,
-          timeScale: this.timeScaleModel,
-          chartOptions: this.opts,
-          renderHooks: this.renderHooks,
-          gpuRenderer: null,
-          layerMode: 'dynamic',
-        });
-        this.renderStats.mainRedrawCount += 1;
       } else if (this.mainCtx) {
         this.baseDirty = false;
         const fullRes = renderMainLayer({
@@ -949,6 +1166,8 @@ export class InsiderviewChart implements IChartApi {
       return;
     }
     this.applyCanvasDimensions();
+    this.hasFullMainFrame = false;
+    this.lastDynamicDirtyRects = null;
     this.recomputeLayout();
     this.recomputeAutoScales();
     if (forceRepaint) {
@@ -1235,6 +1454,7 @@ export class InsiderviewChart implements IChartApi {
     this.dragStartX = e.clientX;
     this.dragStartY = e.clientY;
     this.dragLastX = e.clientX;
+    this.dragLastY = e.clientY;
     this.dragMoved = false;
 
     if (hit.onSeparatorOfPane !== null) {
@@ -1264,6 +1484,7 @@ export class InsiderviewChart implements IChartApi {
 
     if (this.isPressedMouseMoveEnabled()) {
       this.dragMode = 'pan';
+      this.dragPaneIdx = hit.paneIndex;
     }
   }
 
@@ -1305,12 +1526,69 @@ export class InsiderviewChart implements IChartApi {
       snappedIdx >= 0 && snappedIdx < this.timeScaleModel.barCount()
         ? this.timeScaleModel.getTimeAt(snappedIdx)
         : null;
-    const price = primaryScale ? primaryScale.coordinateToPrice(hit.localY) : null;
+    let effectiveY = hit.localY;
+    let price = primaryScale ? primaryScale.coordinateToPrice(hit.localY) : null;
+
+    // Native TradingView Crosshair Magnet (`Magnet` snaps to close, `MagnetOHLC` snaps to nearest O/H/L/C vertex)
+    const chMode = this.opts.crosshair?.mode ?? CrosshairMode.Normal;
+    if (
+      pane &&
+      primaryScale &&
+      timeSec !== null &&
+      (chMode === CrosshairMode.Magnet || chMode === CrosshairMode.MagnetOHLC)
+    ) {
+      const seriesList = pane.getSeriesModels();
+      const targetSeries =
+        seriesList.find((s) => s.options().visible !== false && s.store.isOhlc() && s.store.length > 0) ??
+        seriesList.find((s) => s.options().visible !== false && s.kind !== 'Histogram' && s.store.length > 0);
+      if (targetSeries) {
+        const sIdx = targetSeries.store.indexOfTime(timeSec);
+        if (sIdx >= 0) {
+          const sScale = targetSeries.getPriceScaleModel();
+          let snapPrice: number | null = null;
+          let snapY: number | null = null;
+          if (chMode === CrosshairMode.MagnetOHLC && targetSeries.store.isOhlc()) {
+            const candidates = [
+              targetSeries.store.opens[sIdx],
+              targetSeries.store.highs[sIdx],
+              targetSeries.store.lows[sIdx],
+              targetSeries.store.closes[sIdx],
+            ];
+            let bestDist = Infinity;
+            for (let ci = 0; ci < candidates.length; ci += 1) {
+              const candVal = candidates[ci];
+              if (!Number.isFinite(candVal)) continue;
+              const cy = sScale.priceToCoordinate(candVal);
+              if (cy === null) continue;
+              const dist = Math.abs(cy - hit.localY);
+              if (dist < bestDist) {
+                bestDist = dist;
+                snapPrice = candVal;
+                snapY = cy;
+              }
+            }
+          } else {
+            const closeVal = targetSeries.store.closes[sIdx];
+            if (Number.isFinite(closeVal)) {
+              const cy = sScale.priceToCoordinate(closeVal);
+              if (cy !== null) {
+                snapPrice = closeVal;
+                snapY = cy;
+              }
+            }
+          }
+          if (snapPrice !== null && snapY !== null) {
+            price = snapPrice;
+            effectiveY = snapY;
+          }
+        }
+      }
+    }
 
     this.crosshairState = {
       visible: true,
       x: snappedX,
-      y: hit.localY,
+      y: effectiveY,
       paneIndex: hit.paneIndex,
       timeSec,
       price,
@@ -1318,22 +1596,38 @@ export class InsiderviewChart implements IChartApi {
     this.requestPaint(false, true);
     this.emitMouseEvent(
       this.crosshairListeners,
-      this.buildMouseEventParams(plotX, hit.localY, hit.paneIndex, logical ?? undefined, e),
+      this.buildMouseEventParams(plotX, effectiveY, hit.paneIndex, logical ?? undefined, e),
     );
   }
 
   private handleWindowMouseMove(e: MouseEvent): void {
     if (this.dragMode === 'none') return;
     const dx = e.clientX - this.dragLastX;
+    const dy = e.clientY - this.dragLastY;
     if (Math.abs(e.clientX - this.dragStartX) > 3 || Math.abs(e.clientY - this.dragStartY) > 3) {
       this.dragMoved = true;
     }
     this.dragLastX = e.clientX;
+    this.dragLastY = e.clientY;
 
     if (this.dragMode === 'pan') {
       if (dx !== 0) {
         this.recordPanVelocitySample(dx);
         this.timeScaleModel.panByPixels(dx);
+      }
+      // Native 2D free vertical pan when Auto Scale is disabled and native price-axis dragging is enabled
+      if (dy !== 0 && this.isAxisDragEnabled('price')) {
+        const pane = this.panesList[this.dragPaneIdx];
+        if (pane) {
+          const rightSc = pane.getOrCreatePriceScale('right');
+          const leftSc = pane.getOrCreatePriceScale('left');
+          if (rightSc.options().visible && !rightSc.isAutoScale()) {
+            rightSc.panByPixels(dy);
+          }
+          if (leftSc.options().visible && !leftSc.isAutoScale()) {
+            leftSc.panByPixels(dy);
+          }
+        }
       }
     } else if (this.dragMode === 'timeScale') {
       if (dx !== 0) {
@@ -1346,12 +1640,10 @@ export class InsiderviewChart implements IChartApi {
     } else if (this.dragMode === 'priceScale' && this.dragInitialRange) {
       const totalDy = e.clientY - this.dragStartY;
       const factor = Math.exp(totalDy * 0.005);
-      const mid = (this.dragInitialRange.from + this.dragInitialRange.to) * 0.5;
-      const half = Math.max(1e-9, (this.dragInitialRange.to - this.dragInitialRange.from) * 0.5 * factor);
       const sc = this.panesList[this.dragPaneIdx]?.getOrCreatePriceScale(this.dragScaleId);
       if (sc) {
         sc.applyOptions({ autoScale: false });
-        sc.setVisibleRange({ from: mid - half, to: mid + half });
+        sc.scaleAroundRange(this.dragInitialRange, factor);
       }
     } else if (this.dragMode === 'paneResize') {
       const totalDy = e.clientY - this.dragStartY;
@@ -1506,6 +1798,9 @@ export class InsiderviewChart implements IChartApi {
       this.dragMoved = false;
       this.activeTouchId = e.touches[0].identifier;
       this.dragLastX = e.touches[0].clientX;
+      this.dragLastY = e.touches[0].clientY;
+      const rect = this.rootEl.getBoundingClientRect();
+      this.dragPaneIdx = this.findPaneAtY(e.touches[0].clientY - rect.top).paneIndex;
     }
   }
 
@@ -1545,11 +1840,32 @@ export class InsiderviewChart implements IChartApi {
         if (touch.identifier !== this.activeTouchId) return;
       }
       const dx = touch.clientX - this.dragLastX;
+      const dy = touch.clientY - this.dragLastY;
       this.dragLastX = touch.clientX;
+      this.dragLastY = touch.clientY;
       if (dx !== 0) {
         this.dragMoved = true;
         this.recordPanVelocitySample(dx);
         this.timeScaleModel.panByPixels(dx);
+      }
+      const allowVertTouch =
+        typeof this.opts.handleScroll === 'boolean'
+          ? this.opts.handleScroll
+          : this.opts.handleScroll?.vertTouchDrag !== false;
+      if (dy !== 0 && allowVertTouch && this.isAxisDragEnabled('price')) {
+        const pane = this.panesList[this.dragPaneIdx];
+        if (pane) {
+          const rightSc = pane.getOrCreatePriceScale('right');
+          const leftSc = pane.getOrCreatePriceScale('left');
+          if (rightSc.options().visible && !rightSc.isAutoScale()) {
+            this.dragMoved = true;
+            rightSc.panByPixels(dy);
+          }
+          if (leftSc.options().visible && !leftSc.isAutoScale()) {
+            this.dragMoved = true;
+            leftSc.panByPixels(dy);
+          }
+        }
       }
     }
   }

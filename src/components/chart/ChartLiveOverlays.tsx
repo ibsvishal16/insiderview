@@ -199,10 +199,22 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
       isCountdownActive,
     };
 
+    // Native Canvas Unified Price + Countdown Pill sync: paints the countdown directly inside
+    // tv-engine's rounded price pill (zero DOM drift at any DPI, included in PNG screenshots,
+    // dirty-rect 74px strip blit). Falls back to visible DOM badge only for minimal test mocks.
+    const activeCtrl = controllerRef.current;
+    const hasNativeCanvasCountdown = typeof activeCtrl?.setLiveCountdownText === 'function';
+    useEffect(() => {
+      if (!activeCtrl || typeof activeCtrl.setLiveCountdownText !== 'function') return;
+      activeCtrl.setLiveCountdownText(isCountdownActive ? candleCountdownText : null);
+      return () => {
+        activeCtrl.setLiveCountdownText(null);
+      };
+    }, [activeCtrl, isCountdownActive, candleCountdownText]);
+
     // Zero-lag same-frame DOM positioning: runs synchronously inside tv-engine's flushPaint
     // (afterPaint) AND visibleRangeChange so the countdown pill moves on the EXACT same frame
     // as the canvas price label during mousewheel zoom-in/zoom-out, pan, and price-axis scaling.
-    const activeCtrl = controllerRef.current;
     useEffect(() => {
       if (!activeCtrl || !isCountdownActive) return;
       const syncDomPosition = () => {
@@ -300,26 +312,25 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
           position: 'absolute',
           top: `${topPx}px`,
           visibility: isInitiallyVisible ? 'visible' : 'hidden',
+          opacity: hasNativeCanvasCountdown ? 0 : 1,
           ...(isLeftOnly ? { left: '1px' } : { right: '1px' }),
           backgroundColor: badgeBg,
-          backgroundImage: 'linear-gradient(rgba(0, 0, 0, 0.28), rgba(0, 0, 0, 0.28))',
-          color: badgeFg,
+          color: pricePillColor ? badgeFg : 'rgba(255, 255, 255, 0.88)',
           zIndex: 9,
           pointerEvents: 'none',
           fontFamily: 'var(--font-ui)',
           fontVariantNumeric: 'tabular-nums',
-          fontSize: '10.5px',
-          fontWeight: 600,
+          fontSize: '11px',
+          fontWeight: 500,
           lineHeight: '14px',
           minHeight: '14px',
           minWidth: `${(isLeftOnly ? leftScaleW : rightScaleW) - 2}px`,
           width: 'max-content',
           whiteSpace: 'nowrap',
-          padding: '0 4px',
-          borderRadius: '0 0 2px 2px',
-          borderTop: '1px solid rgba(255, 255, 255, 0.14)',
-          textAlign: 'center',
-          letterSpacing: '0.02em',
+          padding: isLeftOnly ? '0 9px 1px 4px' : '0 4px 1px 9px',
+          borderRadius: isLeftOnly ? '0 0 3px 0' : '0 0 0 3px',
+          textAlign: isLeftOnly ? 'right' : 'left',
+          letterSpacing: '0.01em',
           boxShadow: 'none',
         }}
       >

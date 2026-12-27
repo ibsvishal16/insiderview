@@ -207,8 +207,8 @@ describe('Insiderview Aura UI — Command Palette, Focus Mode & StatusBar Teleme
       (ctrl as unknown as { resolveThemePalette: () => { backgroundColor: string } }).resolveThemePalette()
         .backgroundColor;
 
-    // Legacy #0C0E14 upgrades to new deep Obsidian Dark #090C12
-    expect(resolveBg()).toBe('#090C12');
+    // Legacy #0C0E14 upgrades to calibrated Matte Charcoal Dark #11151E
+    expect(resolveBg()).toBe('#11151E');
 
     // Switching to Light theme MUST switch canvas to pure white #FFFFFF (not stay dark #0C0E14!)
     ctrl.setAppTheme('light');

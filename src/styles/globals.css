@@ -986,8 +986,8 @@ body.iv-reordering-watchlist {
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 6px 0;
-  gap: 4px;
+  padding: 8px 0;
+  gap: clamp(8px, 1.2vh, 12px);
   overflow-y: auto;
   overflow-x: hidden;
 }

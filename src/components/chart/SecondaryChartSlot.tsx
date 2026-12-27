@@ -431,7 +431,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
         ? '#05070C'
         : appTheme === 'nebula'
           ? '#060917'
-          : '#090C12';
+          : '#11151E';
   const slotHeaderBg =
     appTheme === 'light'
       ? '#F1F3F6'
@@ -439,7 +439,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
         ? '#080B11'
         : appTheme === 'nebula'
           ? '#090D1F'
-          : '#0C0F16';
+          : '#141924';
   const slotGridColor =
     appTheme === 'light'
       ? 'rgba(235, 238, 244, 0.7)'
@@ -447,7 +447,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
         ? 'rgba(20, 26, 38, 0.45)'
         : appTheme === 'nebula'
           ? 'rgba(21, 28, 54, 0.52)'
-          : 'rgba(22, 27, 38, 0.45)';
+          : 'rgba(29, 35, 50, 0.42)';
   const slotBorderColor =
     appTheme === 'light'
       ? 'rgba(224, 227, 235, 0.8)'
@@ -1319,6 +1319,10 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
     chartSettings.logScale,
     chartSettings.bullishColor,
     chartSettings.bearishColor,
+    chartSettings.bullishBorderColor,
+    chartSettings.bearishBorderColor,
+    chartSettings.bullishWickColor,
+    chartSettings.bearishWickColor,
     tab.priceScaleMode,
     tab.autoScale,
   ]);

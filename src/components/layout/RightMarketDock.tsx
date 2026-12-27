@@ -2273,7 +2273,7 @@ export const RightMarketDock: React.FC = () => {
                     handleVerticalTabClick(id);
                   }}
                 >
-                  <Icon size={22} strokeWidth={1.35} />
+                  <Icon size={20} strokeWidth={1.4} />
                   <span className="right-rail-label">{label}</span>
                 </button>
 
@@ -2298,7 +2298,7 @@ export const RightMarketDock: React.FC = () => {
                         setActiveWorkspace(activeWorkspace === 'calendar' ? 'chart' : 'calendar');
                       }}
                     >
-                      <CalendarClock size={22} strokeWidth={1.35} />
+                      <CalendarClock size={20} strokeWidth={1.4} />
                       <span className="right-rail-label">News</span>
                     </button>
 
@@ -2320,11 +2320,19 @@ export const RightMarketDock: React.FC = () => {
                         setActiveWorkspace(activeWorkspace === 'cot' ? 'chart' : 'cot');
                       }}
                     >
-                      <BarChart3 size={22} strokeWidth={1.35} />
+                      <BarChart3 size={20} strokeWidth={1.4} />
                       <span className="right-rail-label">COT</span>
                     </button>
 
-                    <div ref={layersWrapRef} style={{ position: 'relative' }}>
+                    <div
+                      ref={layersWrapRef}
+                      style={{
+                        position: 'relative',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
                       <button
                         ref={layersBtnRef}
                         type="button"
@@ -2341,7 +2349,7 @@ export const RightMarketDock: React.FC = () => {
                           setLayersOpen((prev) => !prev);
                         }}
                       >
-                        <Layers size={22} strokeWidth={1.35} />
+                        <Layers size={20} strokeWidth={1.4} />
                         <span className="right-rail-label">Layers</span>
                       </button>
 
@@ -3571,7 +3579,7 @@ export const RightMarketDock: React.FC = () => {
               st.setPythonStudioOpen(!st.isPythonStudioOpen);
             }}
           >
-            <Code2 size={22} strokeWidth={1.35} />
+            <Code2 size={20} strokeWidth={1.4} />
             <span className="right-rail-label">Script</span>
           </button>
           <button
@@ -3588,7 +3596,7 @@ export const RightMarketDock: React.FC = () => {
               st.setAiAssistantOpen(!st.isAiAssistantOpen);
             }}
           >
-            <Sparkles size={20} strokeWidth={1.35} />
+            <Sparkles size={20} strokeWidth={1.4} />
             <span className="right-rail-label">AI</span>
           </button>
           <button

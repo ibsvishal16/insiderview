@@ -35,7 +35,7 @@ import type {
 export const WATCHLIST_MIN_WIDTH = 190;
 export const WATCHLIST_MAX_WIDTH = 720;
 export const WATCHLIST_DEFAULT_WIDTH = 310;
-export const WATCHLIST_COLLAPSED_WIDTH = 38;
+export const WATCHLIST_COLLAPSED_WIDTH = 40;
 
 export const LEFT_PANEL_MIN_WIDTH = 185;
 export const LEFT_PANEL_MAX_WIDTH = 360;

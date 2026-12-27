@@ -158,6 +158,7 @@ import {
   type MobileClosedTrade,
   type MobilePaperPosition,
   type MobilePrimaryTab,
+  type MobileScannerTab,
 } from './MobileScreens';
 import {
   authenticateNativeBiometric,
@@ -356,6 +357,7 @@ export const MobileApp: React.FC = () => {
   const [chartDepthSheetOpen, setChartDepthSheetOpen] = useState<boolean>(false);
   const [paperQtyInput, setPaperQtyInput] = useState('0.1');
   const [mobilePrimaryTab, setMobilePrimaryTab] = useState<MobilePrimaryTab>('chart');
+  const [scannerInitialTab, setScannerInitialTab] = useState<MobileScannerTab>('sector');
   const mobilePrimaryTabRef = useRef<MobilePrimaryTab>(mobilePrimaryTab);
   mobilePrimaryTabRef.current = mobilePrimaryTab;
   const [favorites, setFavorites] = useState<string[]>(initial.favorites);
@@ -1394,12 +1396,12 @@ export const MobileApp: React.FC = () => {
   const isNebula = appTheme === 'nebula';
   const P = useMemo(
     () => ({
-      bg: isLight ? '#FFFFFF' : isNebula ? '#060917' : isMidnight ? '#05070C' : '#090C12',
-      surface: isLight ? '#FFFFFF' : isNebula ? '#090D1F' : isMidnight ? '#080B11' : '#0C0F16',
-      surfaceAlt: isLight ? '#F2F2F2' : isNebula ? '#10162E' : isMidnight ? '#101520' : '#121722',
-      inputBg: isLight ? '#FFFFFF' : isNebula ? '#070B1C' : isMidnight ? '#080B11' : '#121722',
-      border: isLight ? '#EBEBEB' : isNebula ? '#1B2342' : isMidnight ? '#171D2B' : '#181D29',
-      borderStrong: isLight ? '#D6D6D6' : isNebula ? '#28335C' : isMidnight ? '#242D40' : '#232A3B',
+      bg: isLight ? '#FFFFFF' : isNebula ? '#060917' : isMidnight ? '#05070C' : '#11151E',
+      surface: isLight ? '#FFFFFF' : isNebula ? '#090D1F' : isMidnight ? '#080B11' : '#141924',
+      surfaceAlt: isLight ? '#F2F2F2' : isNebula ? '#10162E' : isMidnight ? '#101520' : '#191F2D',
+      inputBg: isLight ? '#FFFFFF' : isNebula ? '#070B1C' : isMidnight ? '#080B11' : '#141924',
+      border: isLight ? '#EBEBEB' : isNebula ? '#1B2342' : isMidnight ? '#171D2B' : '#202636',
+      borderStrong: isLight ? '#D6D6D6' : isNebula ? '#28335C' : isMidnight ? '#242D40' : '#2A3245',
       text: isLight ? '#0F0F0F' : isNebula ? '#BAC5E2' : isMidnight ? '#B6C0D2' : '#B8BCC7',
       textStrong: isLight ? '#000000' : isNebula ? '#E5ECFF' : isMidnight ? '#E5EBF5' : '#E8EBF2',
       muted: isLight ? '#787B86' : isNebula ? '#7C89AC' : isMidnight ? '#7A869E' : '#7D8393',
@@ -6789,6 +6791,7 @@ export const MobileApp: React.FC = () => {
               quotes={watchlistQuotes}
               favorites={favorites}
               serverUrl={cloudState.serverUrl}
+              initialTab={scannerInitialTab}
               onToggleFavorite={handleToggleFavorite}
               onRefreshQuotes={() => {
                 void loadFullMobileCatalog(true);
@@ -6870,6 +6873,11 @@ export const MobileApp: React.FC = () => {
             activeProvider={activeSymbol.provider}
             onSelectPaperTrading={() => {
               setMobilePrimaryTab('trade');
+            }}
+            onOpenScannerTab={(tab) => {
+              triggerMobileHaptic('light', hapticsEnabled);
+              setScannerInitialTab(tab);
+              setMobilePrimaryTab('scanner');
             }}
             theme={appTheme}
             onChangeTheme={(nextTheme) => {

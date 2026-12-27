@@ -3,6 +3,7 @@ import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
+  TRADINGVIEW_DARK_THEME,
   TRADINGVIEW_NEBULA_THEME,
   resolveEffectiveThemeCandleColors,
 } from '../chart-engine';
@@ -27,23 +28,45 @@ describe('Nebula Theme (Deep Cosmic Indigo + Mint-Teal / Electric-Violet Candles
     expect(nebulaColors.pricePillColor).toBe('#F87185');
     expect(nebulaColors.pricePillTextColor).toBe('#0B0F1E');
 
-    // Switching back to Dark restores standard green/red defaults without mutating settings
+    // Dark & Midnight apply balanced dark-mode bodies (#10B093 / #EC4854) with ~24% softer wicks (#0D826D / #B63A43)
     const darkColors = resolveEffectiveThemeCandleColors(DEFAULT_CHART_SETTINGS, 'dark');
-    expect(darkColors.bullishColor).toBe(DEFAULT_CHART_SETTINGS.bullishColor);
-    expect(darkColors.bearishColor).toBe(DEFAULT_CHART_SETTINGS.bearishColor);
+    expect(darkColors.bullishColor).toBe(TRADINGVIEW_DARK_THEME.bullishColor);
+    expect(darkColors.bearishColor).toBe(TRADINGVIEW_DARK_THEME.bearishColor);
+    expect(darkColors.bullishWickColor).toBe(TRADINGVIEW_DARK_THEME.bullishWickColor);
+    expect(darkColors.bearishWickColor).toBe(TRADINGVIEW_DARK_THEME.bearishWickColor);
     expect(darkColors.pricePillColor).toBeNull();
+
+    const midnightColors = resolveEffectiveThemeCandleColors(DEFAULT_CHART_SETTINGS, 'midnight');
+    expect(midnightColors.bullishColor).toBe('#10B093');
+    expect(midnightColors.bullishWickColor).toBe('#0D826D');
+    expect(midnightColors.bearishColor).toBe('#EC4854');
+    expect(midnightColors.bearishWickColor).toBe('#B63A43');
+
+    // Light theme keeps classic high-contrast TradingView colors untouched
+    const lightColors = resolveEffectiveThemeCandleColors(DEFAULT_CHART_SETTINGS, 'light');
+    expect(lightColors.bullishColor).toBe(DEFAULT_CHART_SETTINGS.bullishColor);
+    expect(lightColors.bearishColor).toBe(DEFAULT_CHART_SETTINGS.bearishColor);
+    expect(lightColors.bullishWickColor).toBe(DEFAULT_CHART_SETTINGS.bullishWickColor);
+    expect(lightColors.bearishWickColor).toBe(DEFAULT_CHART_SETTINGS.bearishWickColor);
+    expect(lightColors.pricePillColor).toBeNull();
   });
 
-  it('respects user custom candle colors even when Nebula theme is active', () => {
+  it('respects user custom candle and wick colors across Dark and Nebula themes', () => {
     const customSettings = {
       ...DEFAULT_CHART_SETTINGS,
       bullishColor: '#FACC15',
       bearishColor: '#EC4899',
+      bullishWickColor: '#38BDF8',
+      bearishWickColor: '#FB923C',
     };
-    const resolved = resolveEffectiveThemeCandleColors(customSettings, 'nebula');
-    expect(resolved.bullishColor).toBe('#FACC15');
-    expect(resolved.bearishColor).toBe('#EC4899');
-    expect(resolved.pricePillColor).toBeNull();
+    for (const theme of ['dark', 'midnight', 'nebula'] as const) {
+      const resolved = resolveEffectiveThemeCandleColors(customSettings, theme);
+      expect(resolved.bullishColor).toBe('#FACC15');
+      expect(resolved.bearishColor).toBe('#EC4899');
+      expect(resolved.bullishWickColor).toBe('#38BDF8');
+      expect(resolved.bearishWickColor).toBe('#FB923C');
+      expect(resolved.pricePillColor).toBeNull();
+    }
   });
 
   it('preserves nebula theme through workspace preference sanitization and mobile status bar sync', () => {

@@ -2890,6 +2890,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     }
   }, [activeDrawingTool]);
 
+  useEffect(() => {
+    controllerRef.current?.setCrosshairMagnetMode(magnetEnabled ? magnetMode : 'off');
+  }, [magnetEnabled, magnetMode]);
+
   const currentInstrumentKey = activeInstrument?.id ?? `SYM:${selectedSymbol}`;
   const effectiveDrawingReplayCutoffMs =
     isReplayActive && !isReplaySelecting ? replayMaxTimestampMs : null;

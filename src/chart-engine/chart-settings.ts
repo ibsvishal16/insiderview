@@ -20,7 +20,7 @@ import type {
 
 export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   // Core / Legacy fields
-  backgroundColor: '#090C12',
+  backgroundColor: '#11151E',
   bullishColor: '#089981',
   bearishColor: '#F23645',
   showGrid: true,
@@ -120,8 +120,8 @@ export const DEFAULT_CHART_SETTINGS: Readonly<ChartSettings> = Object.freeze({
   lockPriceScale: false,
   invertPriceScale: false,
   priceScaleMode: 'regular',
-  scaleMarginTop: 0.12,
-  scaleMarginBottom: 0.10,
+  scaleMarginTop: 0.15,
+  scaleMarginBottom: 0.13,
   timeScaleVisible: true,
   showDateLabels: true,
   showTimeLabels: true,

@@ -144,6 +144,10 @@ export interface SeriesOptionsCommon {
   priceLineColor?: string;
   priceLineStyle?: LineStyle;
   lastValueVisible?: boolean;
+  /** Optional second-line countdown / status text rendered natively inside the unified live price pill. */
+  lastValueSubText?: string | null;
+  /** Optional override text color for `lastValueSubText` (defaults to subtle 86% contrast ink). */
+  lastValueSubTextColor?: string;
   title?: string;
   priceFormat?: PriceFormatOptions;
   crosshairMarkerVisible?: boolean;
@@ -325,6 +329,8 @@ export interface IPriceScaleApi {
   setVisibleRange(range: IRange<number>): void;
   getVisibleRange(): IRange<number> | null;
   setAutoScale(on: boolean): void;
+  panByPixels?(deltaYPx: number): boolean;
+  scaleAroundRange?(initialRange: IRange<number>, factor: number): boolean;
 }
 
 export interface ResolvedTimeScaleOptions extends TimeScaleOptions {
@@ -341,6 +347,8 @@ export interface ChartRenderStats {
   topRedrawCount: number;
   lastFrameMs: number;
   lastLodColumns: number;
+  dirtyRectBlitCount?: number;
+  lastDirtyAreaRatio?: number;
 }
 
 export interface ITimeScaleApi<TTime = Time> {

@@ -261,6 +261,83 @@ export class PriceScaleModel implements IPriceScaleApi {
   }
 
   /**
+   * Shifts the visible price range vertically by `deltaYPx` screen pixels in transformed space
+   * (exact linear shift in Regular/Percentage/Indexed100, exact geometric shift in Logarithmic mode,
+   * automatically honoring `invertScale`).
+   */
+  public panByPixels(deltaYPx: number): boolean {
+    if (!this.hasRange || this.paneHeight <= 0 || !Number.isFinite(deltaYPx) || deltaYPx === 0) {
+      return false;
+    }
+    const tMin = this.toTransformed(this.minPrice);
+    const tMax = this.toTransformed(this.maxPrice);
+    const tSpan = tMax - tMin;
+    if (!Number.isFinite(tSpan) || tSpan <= 0) return false;
+    const dir = this.opts.invertScale ? -1 : 1;
+    const tDelta = (deltaYPx / this.paneHeight) * tSpan * dir;
+    let nextTMin = tMin + tDelta;
+    let nextTMax = tMax + tDelta;
+    if (this.isEffectiveLogMode()) {
+      const clampedSpan = Math.min(20, tSpan);
+      nextTMin = Math.max(-12, Math.min(12 - clampedSpan, nextTMin));
+      nextTMax = nextTMin + clampedSpan;
+    }
+    const nextMin = this.fromTransformed(nextTMin);
+    const nextMax = this.fromTransformed(nextTMax);
+    if (!Number.isFinite(nextMin) || !Number.isFinite(nextMax) || !(nextMax > nextMin)) {
+      return false;
+    }
+    this.minPrice = nextMin;
+    this.maxPrice = nextMax;
+    this.onChange();
+    return true;
+  }
+
+  /**
+   * Scales an initial visible range by `factor` around its transformed midpoint.
+   * Preserves true geometric symmetry in Logarithmic mode and exact linear symmetry in Regular mode.
+   */
+  public scaleAroundRange(initialRange: IRange<number>, factor: number): boolean {
+    if (
+      !initialRange ||
+      !Number.isFinite(initialRange.from) ||
+      !Number.isFinite(initialRange.to) ||
+      !Number.isFinite(factor) ||
+      factor <= 0
+    ) {
+      return false;
+    }
+    const lo = Math.min(initialRange.from, initialRange.to);
+    const hi = Math.max(initialRange.from, initialRange.to);
+    if (!(hi > lo)) return false;
+
+    const useLog = this.opts.mode === PriceScaleMode.Logarithmic && lo > LOG_MIN_EPSILON && hi > 0;
+    let nextFrom: number;
+    let nextTo: number;
+    if (useLog) {
+      const logLo = toLogSpace(lo);
+      const logHi = toLogSpace(hi);
+      const logMid = (logLo + logHi) * 0.5;
+      const logHalf = Math.max(1e-6, Math.min(6, (logHi - logLo) * 0.5 * factor));
+      nextFrom = Math.max(LOG_MIN_EPSILON, fromLogSpace(logMid - logHalf));
+      nextTo = Math.max(nextFrom * (1 + 1e-9), fromLogSpace(logMid + logHalf));
+    } else {
+      const mid = (lo + hi) * 0.5;
+      const half = Math.max(1e-9, (hi - lo) * 0.5 * factor);
+      nextFrom = mid - half;
+      nextTo = mid + half;
+    }
+    if (!Number.isFinite(nextFrom) || !Number.isFinite(nextTo) || !(nextTo > nextFrom)) {
+      return false;
+    }
+    this.minPrice = nextFrom;
+    this.maxPrice = nextTo;
+    this.hasRange = true;
+    this.onChange();
+    return true;
+  }
+
+  /**
    * Update auto-scaled bounds from raw visible data min/max, applying configured top/bottom margins.
    */
   public updateAutoRange(dataMin: number, dataMax: number): void {
@@ -384,7 +461,17 @@ export class PriceScaleModel implements IPriceScaleApi {
       typeof this.priceFormat.precision === 'number' && Number.isFinite(this.priceFormat.precision)
         ? Math.max(0, Math.min(10, Math.round(this.priceFormat.precision)))
         : 2;
-    return price.toFixed(prec);
+    const fixed = price.toFixed(prec);
+    if (Math.abs(price) < 1000) {
+      return fixed;
+    }
+    const dotIdx = fixed.indexOf('.');
+    const intRaw = dotIdx >= 0 ? fixed.slice(0, dotIdx) : fixed;
+    const fracPart = dotIdx >= 0 ? fixed.slice(dotIdx) : '';
+    const isNeg = intRaw.startsWith('-');
+    const digits = isNeg ? intRaw.slice(1) : intRaw;
+    const grouped = digits.replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return `${isNeg ? '-' : ''}${grouped}${fracPart}`;
   }
 
   /**

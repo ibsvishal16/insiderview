@@ -121,20 +121,24 @@ import {
 } from './volume-series';
 
 export const TRADINGVIEW_DARK_THEME = Object.freeze({
-  backgroundColor: '#090C12',
-  panelColor: '#0C0F16',
-  gridBaseHex: '#161B26',
-  gridColor: 'rgba(22, 27, 38, 0.50)',
-  borderColor: '#181D29',
-  textColor: '#989CA6',
+  backgroundColor: '#11151E',
+  panelColor: '#141924',
+  gridBaseHex: '#1D2332',
+  gridColor: 'rgba(29, 35, 50, 0.42)',
+  borderColor: '#222838',
+  textColor: '#8F96A6',
   accentBlue: '#2962FF',
-  crosshairColor: '#677082',
-  crosshairLabelBg: '#202634',
-  separatorColor: '#181D29',
-  bullishColor: '#089981',
-  bearishColor: '#F23645',
-  volumeBullishColor: 'rgba(8, 153, 129, 0.38)',
-  volumeBearishColor: 'rgba(242, 54, 69, 0.38)',
+  crosshairColor: '#6E778B',
+  crosshairLabelBg: '#252C3D',
+  separatorColor: '#222838',
+  bullishColor: '#10B093',
+  bullishBorderColor: '#10B093',
+  bullishWickColor: '#0D826D',
+  bearishColor: '#EC4854',
+  bearishBorderColor: '#EC4854',
+  bearishWickColor: '#B63A43',
+  volumeBullishColor: 'rgba(16, 176, 147, 0.36)',
+  volumeBearishColor: 'rgba(236, 72, 84, 0.36)',
 });
 
 export const TRADINGVIEW_LIGHT_THEME = Object.freeze({
@@ -195,9 +199,12 @@ function isDefaultColorValue(actual: string | undefined, defaultVal: string): bo
 
 /**
  * Resolves effective candle & live-price pill colors for the active workspace theme.
- * On `'nebula'`, automatically applies Mint-Teal (Up), Electric-Violet (Down), and Coral-Rose
- * price-pill colors whenever the user has not explicitly customized their candle colors.
- * Switching away from `'nebula'` restores standard colors cleanly without mutating user settings.
+ * - On `'dark'` / `'midnight'`, applies a balanced institutional dark-mode palette (crisp bodies
+ *   `#10B093` / `#EC4854` with ~24% softer wicks `#0D826D` / `#B63A43`) whenever the user has
+ *   not explicitly customized a color in Chart Settings.
+ * - On `'nebula'`, applies Mint-Teal (Up), Electric-Violet (Down), and Coral-Rose price-pill colors.
+ * - On `'light'`, keeps classic crisp `#089981` / `#F23645` defaults untouched.
+ * Switching themes always restores cleanly without mutating user settings.
  */
 export function resolveEffectiveThemeCandleColors(
   settings: ChartSettings,
@@ -216,40 +223,81 @@ export function resolveEffectiveThemeCandleColors(
   pricePillTextColor: string;
 } {
   const isNebula = appTheme === 'nebula';
-  const useNebulaBull = isNebula && isDefaultColorValue(settings.bullishColor, DEFAULT_CHART_SETTINGS.bullishColor);
-  const useNebulaBear = isNebula && isDefaultColorValue(settings.bearishColor, DEFAULT_CHART_SETTINGS.bearishColor);
-  const useNebulaBullBorder =
-    isNebula && isDefaultColorValue(settings.bullishBorderColor, DEFAULT_CHART_SETTINGS.bullishBorderColor);
-  const useNebulaBearBorder =
-    isNebula && isDefaultColorValue(settings.bearishBorderColor, DEFAULT_CHART_SETTINGS.bearishBorderColor);
-  const useNebulaBullWick =
-    isNebula && isDefaultColorValue(settings.bullishWickColor, DEFAULT_CHART_SETTINGS.bullishWickColor);
-  const useNebulaBearWick =
-    isNebula && isDefaultColorValue(settings.bearishWickColor, DEFAULT_CHART_SETTINGS.bearishWickColor);
-  const useNebulaRenkoBull =
-    isNebula && isDefaultColorValue(settings.renkoBullishColor, DEFAULT_CHART_SETTINGS.renkoBullishColor);
-  const useNebulaRenkoBear =
-    isNebula && isDefaultColorValue(settings.renkoBearishColor, DEFAULT_CHART_SETTINGS.renkoBearishColor);
+  const isDarkStandard = appTheme === 'dark' || appTheme === 'midnight';
+  const isDefaultBull = isDefaultColorValue(settings.bullishColor, DEFAULT_CHART_SETTINGS.bullishColor);
+  const isDefaultBear = isDefaultColorValue(settings.bearishColor, DEFAULT_CHART_SETTINGS.bearishColor);
+  const isDefaultBullBorder = isDefaultColorValue(
+    settings.bullishBorderColor,
+    DEFAULT_CHART_SETTINGS.bullishBorderColor,
+  );
+  const isDefaultBearBorder = isDefaultColorValue(
+    settings.bearishBorderColor,
+    DEFAULT_CHART_SETTINGS.bearishBorderColor,
+  );
+  const isDefaultBullWick = isDefaultColorValue(
+    settings.bullishWickColor,
+    DEFAULT_CHART_SETTINGS.bullishWickColor,
+  );
+  const isDefaultBearWick = isDefaultColorValue(
+    settings.bearishWickColor,
+    DEFAULT_CHART_SETTINGS.bearishWickColor,
+  );
+  const isDefaultRenkoBull = isDefaultColorValue(
+    settings.renkoBullishColor,
+    DEFAULT_CHART_SETTINGS.renkoBullishColor,
+  );
+  const isDefaultRenkoBear = isDefaultColorValue(
+    settings.renkoBearishColor,
+    DEFAULT_CHART_SETTINGS.renkoBearishColor,
+  );
   const defaultLineColor = DEFAULT_CHART_SETTINGS.lineColor || TRADINGVIEW_DARK_THEME.accentBlue;
   const useNebulaLine = isNebula && isDefaultColorValue(settings.lineColor, defaultLineColor);
 
   return {
-    bullishColor: useNebulaBull ? TRADINGVIEW_NEBULA_THEME.bullishColor : settings.bullishColor,
-    bearishColor: useNebulaBear ? TRADINGVIEW_NEBULA_THEME.bearishColor : settings.bearishColor,
-    bullishBorderColor: useNebulaBullBorder
+    bullishColor: isNebula && isDefaultBull
+      ? TRADINGVIEW_NEBULA_THEME.bullishColor
+      : isDarkStandard && isDefaultBull
+        ? TRADINGVIEW_DARK_THEME.bullishColor
+        : settings.bullishColor,
+    bearishColor: isNebula && isDefaultBear
+      ? TRADINGVIEW_NEBULA_THEME.bearishColor
+      : isDarkStandard && isDefaultBear
+        ? TRADINGVIEW_DARK_THEME.bearishColor
+        : settings.bearishColor,
+    bullishBorderColor: isNebula && isDefaultBullBorder
       ? TRADINGVIEW_NEBULA_THEME.bullishBorderColor
-      : settings.bullishBorderColor,
-    bearishBorderColor: useNebulaBearBorder
+      : isDarkStandard && isDefaultBullBorder
+        ? TRADINGVIEW_DARK_THEME.bullishBorderColor
+        : settings.bullishBorderColor,
+    bearishBorderColor: isNebula && isDefaultBearBorder
       ? TRADINGVIEW_NEBULA_THEME.bearishBorderColor
-      : settings.bearishBorderColor,
-    bullishWickColor: useNebulaBullWick ? TRADINGVIEW_NEBULA_THEME.bullishWickColor : settings.bullishWickColor,
-    bearishWickColor: useNebulaBearWick ? TRADINGVIEW_NEBULA_THEME.bearishWickColor : settings.bearishWickColor,
-    renkoBullishColor: useNebulaRenkoBull ? TRADINGVIEW_NEBULA_THEME.bullishColor : settings.renkoBullishColor,
-    renkoBearishColor: useNebulaRenkoBear ? TRADINGVIEW_NEBULA_THEME.bearishColor : settings.renkoBearishColor,
+      : isDarkStandard && isDefaultBearBorder
+        ? TRADINGVIEW_DARK_THEME.bearishBorderColor
+        : settings.bearishBorderColor,
+    bullishWickColor: isNebula && isDefaultBullWick
+      ? TRADINGVIEW_NEBULA_THEME.bullishWickColor
+      : isDarkStandard && isDefaultBullWick
+        ? TRADINGVIEW_DARK_THEME.bullishWickColor
+        : settings.bullishWickColor,
+    bearishWickColor: isNebula && isDefaultBearWick
+      ? TRADINGVIEW_NEBULA_THEME.bearishWickColor
+      : isDarkStandard && isDefaultBearWick
+        ? TRADINGVIEW_DARK_THEME.bearishWickColor
+        : settings.bearishWickColor,
+    renkoBullishColor: isNebula && isDefaultRenkoBull
+      ? TRADINGVIEW_NEBULA_THEME.bullishColor
+      : isDarkStandard && isDefaultRenkoBull
+        ? TRADINGVIEW_DARK_THEME.bullishColor
+        : settings.renkoBullishColor,
+    renkoBearishColor: isNebula && isDefaultRenkoBear
+      ? TRADINGVIEW_NEBULA_THEME.bearishColor
+      : isDarkStandard && isDefaultRenkoBear
+        ? TRADINGVIEW_DARK_THEME.bearishColor
+        : settings.renkoBearishColor,
     lineColor: useNebulaLine ? TRADINGVIEW_NEBULA_THEME.lineColor : settings.lineColor || defaultLineColor,
-    pricePillColor: useNebulaBull && useNebulaBear ? TRADINGVIEW_NEBULA_THEME.pricePillColor : null,
+    pricePillColor: isNebula && isDefaultBull && isDefaultBear ? TRADINGVIEW_NEBULA_THEME.pricePillColor : null,
     pricePillTextColor:
-      useNebulaBull && useNebulaBear ? TRADINGVIEW_NEBULA_THEME.pricePillTextColor : '#FFFFFF',
+      isNebula && isDefaultBull && isDefaultBear ? TRADINGVIEW_NEBULA_THEME.pricePillTextColor : '#FFFFFF',
   };
 }
 
@@ -823,7 +871,7 @@ export class CandlestickChartController {
         attributionLogo: false,
         background: lwcBackground,
         textColor: effectiveScaleTextColor,
-        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif",
         fontSize: this.currentSettings.scaleTextSize,
         panes: {
           enableResize: true,
@@ -854,9 +902,7 @@ export class CandlestickChartController {
         },
       },
       crosshair: {
-        mode: this.currentSettings.showCrosshair
-          ? CrosshairMode.Normal
-          : CrosshairMode.Hidden,
+        mode: this.resolveEffectiveCrosshairMode(),
         vertLine: {
           visible: this.currentSettings.showCrosshair,
           labelVisible:
@@ -883,10 +929,10 @@ export class CandlestickChartController {
         autoScale: this.currentSettings.autoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.2,
+        tickMarkDensity: 3.8,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: this.compactPriceScale ? 54 : 68,
+        minimumWidth: this.compactPriceScale ? 54 : 74,
         labelAlign: this.compactPriceScale ? 'edge' : 'inner',
         compactPadding: this.compactPriceScale,
         scaleMargins: {
@@ -903,10 +949,10 @@ export class CandlestickChartController {
         autoScale: this.currentSettings.autoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.2,
+        tickMarkDensity: 3.8,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: this.compactPriceScale ? 54 : 68,
+        minimumWidth: this.compactPriceScale ? 54 : 74,
         labelAlign: this.compactPriceScale ? 'edge' : 'inner',
         compactPadding: this.compactPriceScale,
         scaleMargins: {
@@ -1559,6 +1605,7 @@ export class CandlestickChartController {
       wickDownColor: isFootprintMode ? 'rgba(0, 0, 0, 0)' : bearWickHex,
       priceLineVisible: hasCandleData && this.currentSettings.showCurrentPriceLine,
       lastValueVisible: hasCandleData && this.currentSettings.showCurrentPriceLine,
+      lastValueSubText: hasCandleData && isCandleMode ? this.liveCountdownText : null,
       priceLineColor: candlePriceLineColor,
       priceFormat,
     });
@@ -1574,6 +1621,7 @@ export class CandlestickChartController {
         visible: this.isPrimarySeriesVisible && isLineMode,
         hasData: hasLineData && this.currentSettings.showCurrentPriceLine,
       }),
+      lastValueSubText: hasLineData && isLineMode ? this.liveCountdownText : null,
       lineWidth,
       lineType: 0,
     });
@@ -1845,7 +1893,7 @@ export class CandlestickChartController {
   }
 
   private getEffectiveSeriesSettings(): ChartSettings {
-    if (this.appTheme !== 'nebula') return this.currentSettings;
+    if (this.appTheme === 'light') return this.currentSettings;
     const c = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
     return {
       ...this.currentSettings,
@@ -1882,6 +1930,7 @@ export class CandlestickChartController {
       !rawBgLower ||
       rawBgLower === DEFAULT_CHART_SETTINGS.backgroundColor.toLowerCase() ||
       rawBgLower === '#ffffff' ||
+      rawBgLower === '#11151e' ||
       rawBgLower === '#090c12' ||
       rawBgLower === '#0c0e14' ||
       rawBgLower === '#0f131c' ||
@@ -2399,7 +2448,10 @@ export class CandlestickChartController {
         borderColor: palette.borderColor,
       },
     });
-    if (prevTheme !== theme && (prevTheme === 'nebula' || theme === 'nebula')) {
+    if (
+      prevTheme !== theme &&
+      (prevTheme === 'nebula' || theme === 'nebula' || prevTheme === 'light' || theme === 'light')
+    ) {
       (this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor = undefined;
       if (this.validCandles.length > 0) {
         this.renderCurrentSeries(false, false, false, true);
@@ -3304,18 +3356,59 @@ export class CandlestickChartController {
     }
   }
 
+  private crosshairVisibleOverride = true;
+  private crosshairMagnetMode: 'off' | 'weak' | 'strong' = 'off';
+  private liveCountdownText: string | null = null;
+
+  private resolveEffectiveCrosshairMode(visibleOverride = this.crosshairVisibleOverride): CrosshairMode {
+    const effective = visibleOverride && this.currentSettings.showCrosshair;
+    if (!effective) return CrosshairMode.Hidden;
+    return this.crosshairMagnetMode === 'strong' ? CrosshairMode.MagnetOHLC : CrosshairMode.Normal;
+  }
+
   public setCrosshairVisible(visible: boolean): void {
+    this.crosshairVisibleOverride = visible;
     if (this.isDisposed || !this.chart) {
       return;
     }
     const effective = visible && this.currentSettings.showCrosshair;
     this.chart.applyOptions({
       crosshair: {
-        mode: effective ? CrosshairMode.Normal : CrosshairMode.Hidden,
+        mode: this.resolveEffectiveCrosshairMode(visible),
         vertLine: { visible: effective, labelVisible: effective },
         horzLine: { visible: effective, labelVisible: effective },
       },
     });
+  }
+
+  public setCrosshairMagnetMode(mode: 'off' | 'weak' | 'strong'): void {
+    if (this.crosshairMagnetMode === mode) return;
+    this.crosshairMagnetMode = mode;
+    if (this.isDisposed || !this.chart) return;
+    this.chart.applyOptions({
+      crosshair: {
+        mode: this.resolveEffectiveCrosshairMode(),
+      },
+    });
+  }
+
+  /**
+   * Renders the live candle-close countdown natively inside the unified Canvas price pill
+   * (zero DOM jitter, exact DPI alignment, automatic chart PNG screenshot capture, dirty-rect blit).
+   */
+  public setLiveCountdownText(text: string | null): void {
+    const normalized = text && text.trim() ? text.trim() : null;
+    if (this.liveCountdownText === normalized) return;
+    this.liveCountdownText = normalized;
+    if (this.isDisposed) return;
+    const isLineMode = this.activeChartType === 'line';
+    if (isLineMode) {
+      this.lineSeries?.applyOptions({ lastValueSubText: normalized });
+      this.candleSeries?.applyOptions({ lastValueSubText: null });
+    } else {
+      this.candleSeries?.applyOptions({ lastValueSubText: normalized });
+      this.lineSeries?.applyOptions({ lastValueSubText: null });
+    }
   }
 
   public getPlotAreaBounds(): { left: number; top: number; width: number; height: number } {
@@ -6563,8 +6656,9 @@ export class CandlestickChartController {
           }
           this.syncVisibleHighLowPriceLines();
           if (canUpdateVolume) {
+            const lineThemeColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
             const volColor = hexToRgba(
-              isBullish ? this.currentSettings.bullishColor : this.currentSettings.bearishColor,
+              isBullish ? lineThemeColors.bullishColor : lineThemeColors.bearishColor,
               this.currentSettings.volumeOpacity,
             );
             this.ensureVolumeSeries()?.update({
@@ -6601,8 +6695,9 @@ export class CandlestickChartController {
           }
           this.syncVisibleHighLowPriceLines();
           if (canUpdateVolume) {
+            const lineThemeColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
             const volColor = hexToRgba(
-              isBullish ? this.currentSettings.bullishColor : this.currentSettings.bearishColor,
+              isBullish ? lineThemeColors.bullishColor : lineThemeColors.bearishColor,
               this.currentSettings.volumeOpacity,
             );
             this.ensureVolumeSeries()?.update({
@@ -6687,11 +6782,12 @@ export class CandlestickChartController {
         : haClose >= haOpen
       : haClose >= haOpen;
 
+    const haThemeColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
     const bullBodyColor = this.currentSettings.candleBodyVisible
-      ? hexToRgba(this.currentSettings.bullishColor, this.currentSettings.bullishColorOpacity)
+      ? hexToRgba(haThemeColors.bullishColor, this.currentSettings.bullishColorOpacity)
       : 'rgba(0, 0, 0, 0)';
     const bearBodyColor = this.currentSettings.candleBodyVisible
-      ? hexToRgba(this.currentSettings.bearishColor, this.currentSettings.bearishColorOpacity)
+      ? hexToRgba(haThemeColors.bearishColor, this.currentSettings.bearishColorOpacity)
       : 'rgba(0, 0, 0, 0)';
     const barColor = this.currentSettings.colorBarsBasedOnPreviousClose
       ? isBull
@@ -6709,11 +6805,11 @@ export class CandlestickChartController {
         ? {
             color: barColor,
             borderColor: isBull
-              ? this.currentSettings.bullishBorderColor || this.currentSettings.bullishColor
-              : this.currentSettings.bearishBorderColor || this.currentSettings.bearishColor,
+              ? haThemeColors.bullishBorderColor || haThemeColors.bullishColor
+              : haThemeColors.bearishBorderColor || haThemeColors.bearishColor,
             wickColor: isBull
-              ? this.currentSettings.bullishWickColor || this.currentSettings.bullishColor
-              : this.currentSettings.bearishWickColor || this.currentSettings.bearishColor,
+              ? haThemeColors.bullishWickColor || haThemeColors.bullishColor
+              : haThemeColors.bearishWickColor || haThemeColors.bearishColor,
           }
         : {}),
     };
@@ -6745,7 +6841,6 @@ export class CandlestickChartController {
     this.runTrackedRangeMutation(
       isUpdatingLast ? 'controller.updateCandle.haExisting' : 'controller.updateCandle.haNewBar',
       () => {
-        const haThemeColors = resolveEffectiveThemeCandleColors(this.currentSettings, this.appTheme);
         const nextPriceLineColor =
           haThemeColors.pricePillColor ?? (isBull ? haThemeColors.bullishColor : haThemeColors.bearishColor);
         if ((this as { _lastCandlePriceLineColor?: string })._lastCandlePriceLineColor !== nextPriceLineColor) {
@@ -7065,7 +7160,7 @@ export class CandlestickChartController {
         attributionLogo: false,
         background: lwcBackground,
         textColor: effectiveScaleTextColor,
-        fontFamily: "-apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif",
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif",
         fontSize: this.currentSettings.scaleTextSize,
         panes: {
           enableResize: true,
@@ -7086,9 +7181,7 @@ export class CandlestickChartController {
         },
       },
       crosshair: {
-        mode: this.currentSettings.showCrosshair
-          ? CrosshairMode.Normal
-          : CrosshairMode.Hidden,
+        mode: this.resolveEffectiveCrosshairMode(),
         vertLine: {
           visible: this.currentSettings.showCrosshair,
           labelVisible:
@@ -7113,10 +7206,10 @@ export class CandlestickChartController {
         autoScale: effectiveAutoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.2,
+        tickMarkDensity: 3.8,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: this.compactPriceScale ? 54 : 68,
+        minimumWidth: this.compactPriceScale ? 54 : 74,
         labelAlign: this.compactPriceScale ? 'edge' : 'inner',
         compactPadding: this.compactPriceScale,
         scaleMargins: {
@@ -7133,10 +7226,10 @@ export class CandlestickChartController {
         autoScale: effectiveAutoScale,
         invertScale: this.currentSettings.invertPriceScale,
         mode: scaleMode,
-        tickMarkDensity: 2.2,
+        tickMarkDensity: 3.8,
         alignLabels: true,
         entireTextOnly: true,
-        minimumWidth: this.compactPriceScale ? 54 : 68,
+        minimumWidth: this.compactPriceScale ? 54 : 74,
         labelAlign: this.compactPriceScale ? 'edge' : 'inner',
         compactPadding: this.compactPriceScale,
         scaleMargins: {

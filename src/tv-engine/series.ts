@@ -173,15 +173,27 @@ export class SeriesModel<T extends SeriesType = SeriesType> implements ISeriesAp
 
   public applyOptions(options: Partial<SeriesOptionsCommon>): void {
     if (!options) return;
+    const keys = Object.keys(options);
+    if (keys.length === 0) return;
+    // Short-circuit pure countdown/subText no-op ticks (0 repaints, 0 allocations)
+    if (
+      keys.length === 1 &&
+      keys[0] === 'lastValueSubText' &&
+      (this.opts.lastValueSubText ?? null) === (options.lastValueSubText ?? null)
+    ) {
+      return;
+    }
     const prevScaleId = this.opts.priceScaleId;
     let tailOnly = true;
-    for (const k of Object.keys(options)) {
+    for (const k of keys) {
       if (
         k !== 'priceLineColor' &&
         k !== 'priceLineVisible' &&
         k !== 'priceLineWidth' &&
         k !== 'priceLineStyle' &&
-        k !== 'lastValueVisible'
+        k !== 'lastValueVisible' &&
+        k !== 'lastValueSubText' &&
+        k !== 'lastValueSubTextColor'
       ) {
         tailOnly = false;
         break;

@@ -1,14 +1,14 @@
 :root {
-  /* TradingView Pro Deep Obsidian Dark Theme (Calibrated Low-Glare Contrast) */
-  --bg-canvas: #090c12;
-  --bg-panel: #0c0f16;
-  --bg-panel-elevated: #121722;
-  --bg-hover: #1a202e;
-  --bg-glass: rgba(18, 23, 34, 0.96);
-  --bg-glass-strong: rgba(18, 23, 34, 0.99);
+  /* TradingView Pro Calibrated Matte Charcoal Dark Theme (Zero-Glare Institutional Contrast) */
+  --bg-canvas: #11151e;
+  --bg-panel: #141924;
+  --bg-panel-elevated: #191f2d;
+  --bg-hover: #21283a;
+  --bg-glass: rgba(20, 25, 36, 0.96);
+  --bg-glass-strong: rgba(20, 25, 36, 0.99);
 
-  --border-subtle: #181d29;
-  --border-strong: #232a3b;
+  --border-subtle: #202636;
+  --border-strong: #2a3245;
   --border-focus: #2962ff;
 
   /* TradingView Calibrated Institutional Palette */
@@ -17,19 +17,19 @@
   --accent-primary-muted: rgba(41, 98, 255, 0.22);
   --accent-aura: #38bdf8;
   --accent-aura-muted: rgba(56, 189, 248, 0.14);
-  --color-bullish: #089981;
-  --color-bullish-muted: rgba(8, 153, 129, 0.16);
-  --color-bearish: #f23645;
-  --color-bearish-muted: rgba(242, 54, 69, 0.16);
+  --color-bullish: #10b093;
+  --color-bullish-muted: rgba(16, 176, 147, 0.16);
+  --color-bearish: #ec4854;
+  --color-bearish-muted: rgba(236, 72, 84, 0.16);
   --color-warning: #f59e0b;
 
   /* Typography (Calm TradingView Silver Ink — Zero Harsh White Glare) */
   --text-primary: #b8bcc7;
   --text-bright: #e8ebf2;
-  --text-secondary: #7d8393;
-  --text-muted: #596070;
+  --text-secondary: #838b9e;
+  --text-muted: #5d6578;
 
-  --font-ui: -apple-system, BlinkMacSystemFont, 'Trebuchet MS', Roboto, Ubuntu, sans-serif;
+  --font-ui: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif;
   --font-sans: var(--font-ui);
   --font-mono: var(--font-ui);
   --font-numeric: var(--font-ui);
@@ -42,7 +42,7 @@
   --radius-pill: 9999px;
   --panel-radius: 6px;
   --shell-gutter: 4px;
-  --shell-gutter-bg: #141822;
+  --shell-gutter-bg: #0c1018;
   --shadow-aura: 0 8px 26px rgba(0, 0, 0, 0.64);
   --shadow-hud: 0 4px 18px rgba(0, 0, 0, 0.58);
 
@@ -50,7 +50,7 @@
   --titlebar-height: 28px;
   --top-toolbar-height: 34px;
   --left-toolbar-width: 40px;
-  --right-rail-width: 38px;
+  --right-rail-width: 40px;
   --right-watchlist-width: 290px;
   --statusbar-height: 28px;
 }

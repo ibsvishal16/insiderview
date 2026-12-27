@@ -3,6 +3,7 @@ import {
   ArrowDownToLine,
   Bell,
   Briefcase,
+  CalendarDays,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -11,6 +12,7 @@ import {
   FileText,
   Fingerprint,
   Flame,
+  Landmark,
   Link2,
   Lock,
   LogOut,
@@ -876,6 +878,9 @@ export const MobileWatchlistScreen: React.FC<{
  * 2. MARKET SCANNER / EXPLORE SCREEN (Top Movers + Market Breadth)
  * ============================================================================ */
 const LazyInstitutionalScannerPanels = lazy(() => import('./MobileInstitutionalScannerPanels'));
+const LazyMobileMacroPanels = lazy(() => import('./MobileMacroPanels'));
+
+export type MobileScannerTab = 'sector' | 'fii-dii' | 'delivery' | 'calendar' | 'cot' | 'movers';
 
 export const MobileScannerScreen: React.FC<{
   palette: MobilePalette;
@@ -883,6 +888,7 @@ export const MobileScannerScreen: React.FC<{
   quotes: Record<string, WatchlistQuoteItem>;
   favorites: string[];
   serverUrl?: string;
+  initialTab?: MobileScannerTab;
   onToggleFavorite: (instrumentId: string) => void;
   onSelectSymbol: (instrumentId: string) => void;
   onRefreshQuotes?: () => void;
@@ -893,16 +899,23 @@ export const MobileScannerScreen: React.FC<{
   quotes,
   favorites,
   serverUrl,
+  initialTab,
   onToggleFavorite,
   onSelectSymbol,
   onRefreshQuotes,
   isRefreshing = false,
 }) => {
-  const [scannerTab, setScannerTab] = useState<'sector' | 'fii-dii' | 'delivery' | 'movers'>('sector');
+  const [scannerTab, setScannerTab] = useState<MobileScannerTab>(initialTab ?? 'sector');
   const [instRefreshSignal, setInstRefreshSignal] = useState(0);
   const [filter, setFilter] = useState<'movers' | 'gainers' | 'losers' | 'forex'>('movers');
   const [visibleLimit, setVisibleLimit] = useState(60);
   const favSet = useMemo(() => new Set(favorites), [favorites]);
+
+  useEffect(() => {
+    if (initialTab) {
+      setScannerTab(initialTab);
+    }
+  }, [initialTab]);
 
   const breadth = useMemo(() => {
     if (scannerTab !== 'movers') {
@@ -991,7 +1004,11 @@ export const MobileScannerScreen: React.FC<{
                     ? 'FII / DII Cash & Participant F&O OI Flow'
                     : scannerTab === 'delivery'
                       ? 'NSE EOD Delivery % Accumulation Scanner'
-                      : 'Real-time Volatility & Momentum Movers'}
+                      : scannerTab === 'calendar'
+                        ? 'Global High-Impact Economic Calendar & Releases'
+                        : scannerTab === 'cot'
+                          ? 'Official CFTC Weekly Institutional COT Positioning'
+                          : 'Real-time Volatility & Momentum Movers'}
               </div>
             </div>
           </div>
@@ -1008,7 +1025,15 @@ export const MobileScannerScreen: React.FC<{
                 whiteSpace: 'nowrap',
               }}
             >
-              {scannerTab !== 'movers' ? 'NSE EDGE' : hasLiveQuotes ? 'LIVE' : 'SYNCING'}
+              {scannerTab === 'calendar'
+                ? 'MACRO LIVE'
+                : scannerTab === 'cot'
+                  ? 'CFTC COT'
+                  : scannerTab !== 'movers'
+                    ? 'NSE EDGE'
+                    : hasLiveQuotes
+                      ? 'LIVE'
+                      : 'SYNCING'}
             </span>
             <button
               type="button"
@@ -1038,14 +1063,14 @@ export const MobileScannerScreen: React.FC<{
           </div>
         </div>
 
-        {/* Primary 4-Tab Institutional Scanner Switcher */}
+        {/* Scrollable 6-Tab Institutional Scanner & Macro Switcher */}
         <div
           role="tablist"
           aria-label="Scanner sections"
           style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+            display: 'flex',
             gap: 5,
+            overflowX: 'auto',
             padding: 3,
             borderRadius: 10,
             backgroundColor: P.inputBg,
@@ -1057,6 +1082,8 @@ export const MobileScannerScreen: React.FC<{
               { id: 'sector', label: 'Sector' },
               { id: 'fii-dii', label: 'FII / DII' },
               { id: 'delivery', label: 'Delivery' },
+              { id: 'calendar', label: 'Calendar' },
+              { id: 'cot', label: 'COT' },
               { id: 'movers', label: 'Movers' },
             ] as const
           ).map((t) => {
@@ -1070,7 +1097,9 @@ export const MobileScannerScreen: React.FC<{
                 data-testid={`scanner-tab-${t.id}`}
                 onClick={() => setScannerTab(t.id)}
                 style={{
-                  padding: '7px 4px',
+                  flex: '1 0 auto',
+                  minWidth: 64,
+                  padding: '7px 8px',
                   borderRadius: 7,
                   border: active ? `1px solid ${P.accent}` : '1px solid transparent',
                   backgroundColor: active ? P.accentSoft : 'transparent',
@@ -1171,8 +1200,36 @@ export const MobileScannerScreen: React.FC<{
         )}
       </div>
 
-      {/* Institutional Lazy Panels (Sector Rotation, FII/DII Flow, NSE Delivery Accumulation) */}
-      {scannerTab !== 'movers' ? (
+      {/* Institutional & Macro Lazy Panels (Sector, FII/DII, Delivery, Economic Calendar, CFTC COT) */}
+      {scannerTab === 'calendar' || scannerTab === 'cot' ? (
+        <Suspense
+          fallback={
+            <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {[0, 1, 2, 3].map((k) => (
+                <div
+                  key={k}
+                  style={{
+                    height: 76,
+                    borderRadius: 12,
+                    backgroundColor: P.surface,
+                    border: `1px solid ${P.border}`,
+                    opacity: 0.65,
+                  }}
+                />
+              ))}
+            </div>
+          }
+        >
+          <LazyMobileMacroPanels
+            mode={scannerTab}
+            palette={P}
+            serverUrl={serverUrl}
+            symbols={symbols}
+            onSelectSymbol={onSelectSymbol}
+            refreshSignal={instRefreshSignal}
+          />
+        </Suspense>
+      ) : scannerTab !== 'movers' ? (
         <Suspense
           fallback={
             <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -2468,6 +2525,7 @@ export const MobileMenuScreen: React.FC<{
   activeSymbol?: string;
   activeProvider?: string;
   onSelectPaperTrading?: () => void;
+  onOpenScannerTab?: (tab: MobileScannerTab) => void;
   biometricAvailable?: boolean;
   biometricAppLockEnabled?: boolean;
   onToggleBiometricAppLock?: () => void;
@@ -2507,6 +2565,7 @@ export const MobileMenuScreen: React.FC<{
   activeSymbol,
   activeProvider,
   onSelectPaperTrading,
+  onOpenScannerTab,
   biometricAvailable = false,
   biometricAppLockEnabled = false,
   onToggleBiometricAppLock,
@@ -2884,6 +2943,101 @@ export const MobileMenuScreen: React.FC<{
             <ArrowDownToLine size={13} />
             Update
           </button>
+        </div>
+      )}
+
+      {/* 2b. Macro Intelligence Quick Shortcuts (Economic Calendar + CFTC COT Report) */}
+      {onOpenScannerTab && (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 7, flexShrink: 0 }}>
+          <span
+            style={{
+              fontSize: 11,
+              fontWeight: 800,
+              color: P.muted,
+              textTransform: 'uppercase',
+              letterSpacing: '0.05em',
+              padding: '0 2px',
+            }}
+          >
+            Macro Intelligence
+          </span>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}>
+            <button
+              type="button"
+              data-testid="mobile-menu-open-calendar"
+              onClick={() => onOpenScannerTab('calendar')}
+              style={{
+                padding: '11px 10px',
+                borderRadius: 13,
+                backgroundColor: P.surface,
+                border: `1px solid ${P.borderStrong}`,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 9,
+                textAlign: 'left',
+                cursor: 'pointer',
+              }}
+            >
+              <div
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 9,
+                  backgroundColor: 'rgba(245, 158, 11, 0.14)',
+                  color: '#F59E0B',
+                  display: 'grid',
+                  placeItems: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <CalendarDays size={16} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>Calendar</div>
+                <div style={{ fontSize: 10, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  CPI · FOMC · NFP
+                </div>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              data-testid="mobile-menu-open-cot"
+              onClick={() => onOpenScannerTab('cot')}
+              style={{
+                padding: '11px 10px',
+                borderRadius: 13,
+                backgroundColor: P.surface,
+                border: `1px solid ${P.borderStrong}`,
+                display: 'flex',
+                alignItems: 'center',
+                gap: 9,
+                textAlign: 'left',
+                cursor: 'pointer',
+              }}
+            >
+              <div
+                style={{
+                  width: 32,
+                  height: 32,
+                  borderRadius: 9,
+                  backgroundColor: P.accentSoft,
+                  color: P.accentText,
+                  display: 'grid',
+                  placeItems: 'center',
+                  flexShrink: 0,
+                }}
+              >
+                <Landmark size={16} />
+              </div>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 800, color: P.textStrong }}>COT Report</div>
+                <div style={{ fontSize: 10, color: P.muted, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  CFTC Smart Money
+                </div>
+              </div>
+            </button>
+          </div>
         </div>
       )}
 
