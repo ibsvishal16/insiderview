@@ -494,6 +494,127 @@ export class CoinDcxWsStreamEngine {
     this.emaLatencyMs = this.emaLatencyMs === 0 ? sampleMs : this.emaLatencyMs * 0.85 + sampleMs * 0.15;
   }
 
+  private resolveLease(rawPair: string, preferFutures: boolean): CoinDcxWsLease | undefined {
+    if (!rawPair) return undefined;
+    const p = rawPair.toUpperCase();
+    return (
+      (preferFutures ? this.pairToLease.get(`F:${p}`) : undefined) ??
+      this.pairToLease.get(`S:${p}`) ??
+      this.pairToLease.get(`F:${p}`)
+    );
+  }
+
+  private applyDepthObjSide(target: Map<number, number>, rawMap: Record<string, string> | undefined): void {
+    if (!rawMap || typeof rawMap !== 'object') return;
+    for (const pStr in rawMap) {
+      if (!Object.prototype.hasOwnProperty.call(rawMap, pStr)) continue;
+      const p = Number(pStr);
+      const q = Number(rawMap[pStr]);
+      if (!Number.isFinite(p) || p <= 0) continue;
+      if (!Number.isFinite(q) || q <= 0) {
+        target.delete(p);
+      } else {
+        target.set(p, q);
+      }
+    }
+  }
+
+  private applyDepthArrSide(target: Map<number, number>, rawArr: Array<[string, string]> | undefined): void {
+    if (!rawArr) return;
+    for (let i = 0; i < rawArr.length; i += 1) {
+      const tupleEntry = rawArr[i];
+      if (!Array.isArray(tupleEntry) || tupleEntry.length < 2) continue;
+      const p = Number(tupleEntry[0]);
+      const q = Number(tupleEntry[1]);
+      if (!Number.isFinite(p) || p <= 0) continue;
+      if (!Number.isFinite(q) || q <= 0) {
+        target.delete(p);
+      } else {
+        target.set(p, q);
+      }
+    }
+  }
+
+  private mapToOrderBookLevels(map: Map<number, number>, desc: boolean): OrderBookLevelDTO[] {
+    const size = map.size;
+    if (size === 0) return [];
+    const keys = Array.from(map.keys());
+    keys.sort(desc ? (a, b) => b - a : (a, b) => a - b);
+    const lim = size > 50 ? 50 : size;
+    const out: OrderBookLevelDTO[] = new Array(lim);
+    let cum = 0;
+    for (let i = 0; i < lim; i += 1) {
+      const price = keys[i];
+      const quantity = map.get(price) ?? 0;
+      cum += quantity;
+      out[i] = { price, quantity, total: cum };
+    }
+    return out;
+  }
+
+  private emitParsedCandle(
+    item: Record<string, unknown>,
+    data: Record<string, unknown>,
+    body: Record<string, unknown>,
+    channelHint: string,
+    prHint: string,
+    isNestedArray: boolean,
+    nowMs: number,
+  ): void {
+    const rawItemPair = item.pair ?? item.symbol ?? item.s ?? data.s ?? data.pair ?? body.pair ?? '';
+    const itemPair = typeof rawItemPair === 'string' ? rawItemPair : String(rawItemPair);
+    const rawItemPr = item.pr ?? prHint;
+    const itemPr = typeof rawItemPr === 'string' ? rawItemPr.toLowerCase() : String(rawItemPr).toLowerCase();
+    const isFuturesCandle =
+      channelHint.includes('-futures') ||
+      itemPr === 'f' ||
+      itemPr === 'futures' ||
+      isNestedArray;
+    const lease = this.resolveLease(itemPair, isFuturesCandle);
+    if (!lease) return;
+
+    const provider = lease.productType === 'FUTURES' ? 'COINDCX_FUTURES' : 'COINDCX_SPOT';
+    this.lastInstrumentEventMs.set(lease.instrumentId.toUpperCase(), nowMs);
+
+    const openTimeMs = Number(item.open_time ?? item.t ?? item.time);
+    const open = Number(item.open ?? item.o);
+    const high = Number(item.high ?? item.h);
+    const low = Number(item.low ?? item.l);
+    const close = Number(item.close ?? item.c);
+    const volume = Number(item.volume ?? item.v ?? 0);
+    if (
+      !Number.isFinite(openTimeMs) ||
+      !Number.isFinite(open) ||
+      !Number.isFinite(high) ||
+      !Number.isFinite(low) ||
+      !Number.isFinite(close)
+    ) {
+      return;
+    }
+    const rawIvVal = item.duration ?? item.i ?? lease.timeframe;
+    const rawIv = typeof rawIvVal === 'string' ? rawIvVal : String(rawIvVal);
+    const canonicalTf = rawIv === '1d' ? '1D' : rawIv === '1w' ? '1W' : rawIv;
+    const isClosed = Boolean(item.is_closed ?? item.x ?? false);
+    const candle: StoredCandle = {
+      instrumentId: lease.instrumentId,
+      symbol: lease.symbol,
+      provider,
+      productType: lease.productType,
+      timeframe: canonicalTf,
+      openTimeMs: openTimeMs < 1e12 ? openTimeMs * 1000 : openTimeMs,
+      open,
+      high,
+      low,
+      close,
+      volume: Number.isFinite(volume) ? volume : 0,
+      isComplete: isClosed,
+      source: 'coindcx_ws',
+      updatedAtMs: nowMs,
+    };
+    this.candlesReceived += 1;
+    this.callbacks.onCandleUpdate(candle, isClosed);
+  }
+
   private handleFrame(raw: string, nowMs: number): void {
     if (!raw) return;
     if (raw === '3') {
@@ -511,11 +632,10 @@ export class CoinDcxWsStreamEngine {
       }
       return;
     }
-    if (raw.startsWith('0{')) {
-      // Socket.IO open packet:
-      // - On EIO=3 (CoinDCX production), the server AUTOMATICALLY sends `40` for the default namespace;
-      //   echoing `40` back causes CoinDCX to immediately kick the socket with CLOSED_1005!
-      // - On EIO=4, the client must send `40` to connect the default namespace.
+    if (raw.charCodeAt(0) === 48 && raw.charCodeAt(1) === 123) {
+      // Socket.IO open packet (`0{...}`):
+      // - On EIO=3 (CoinDCX production), server auto-sends `40`; echoing `40` causes CLOSED_1005.
+      // - On EIO=4, client must send `40` to connect default namespace.
       if (this.wsUrl.includes('EIO=4')) {
         try {
           this.ws?.send?.('40');
@@ -534,7 +654,7 @@ export class CoinDcxWsStreamEngine {
       }
       return;
     }
-    if (!raw.startsWith('42')) return;
+    if (raw.charCodeAt(0) !== 52 || raw.charCodeAt(1) !== 50) return; // fast check for '42'
 
     let tuple: unknown;
     try {
@@ -543,110 +663,63 @@ export class CoinDcxWsStreamEngine {
       return;
     }
     if (!Array.isArray(tuple) || tuple.length < 2) return;
-    const eventName = String(tuple[0] ?? '');
+    const eventName = typeof tuple[0] === 'string' ? tuple[0] : String(tuple[0] ?? '');
     const rawBody = tuple[1];
     let body: Record<string, unknown>;
-    try {
-      body =
-        typeof rawBody === 'string'
-          ? (JSON.parse(rawBody) as Record<string, unknown>)
-          : ((rawBody ?? {}) as Record<string, unknown>);
-    } catch {
-      return;
+    if (typeof rawBody === 'string') {
+      try {
+        body = JSON.parse(rawBody) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+    } else {
+      body = (rawBody ?? {}) as Record<string, unknown>;
     }
-    const data =
-      typeof body.data === 'string'
-        ? (() => {
-            try {
-              return JSON.parse(body.data) as Record<string, unknown>;
-            } catch {
-              return body;
-            }
-          })()
-        : ((body.data && typeof body.data === 'object' ? body.data : body) as Record<string, unknown>);
 
-    const channelHint = String(body.channel ?? data.channel ?? body.channelName ?? '').toLowerCase();
-    const prHint = String(data.pr ?? data.pcode ?? '').toLowerCase();
-    const resolveLease = (rawPair: string, preferFutures: boolean): CoinDcxWsLease | undefined => {
-      const p = rawPair.toUpperCase();
-      if (!p) return undefined;
-      return (
-        (preferFutures ? this.pairToLease.get(`F:${p}`) : undefined) ??
-        this.pairToLease.get(`S:${p}`) ??
-        this.pairToLease.get(`F:${p}`)
-      );
-    };
+    let data: Record<string, unknown>;
+    if (typeof body.data === 'string') {
+      try {
+        data = JSON.parse(body.data) as Record<string, unknown>;
+      } catch {
+        data = body;
+      }
+    } else if (body.data && typeof body.data === 'object') {
+      data = body.data as Record<string, unknown>;
+    } else {
+      data = body;
+    }
+
+    const rawCh = body.channel ?? data.channel ?? body.channelName ?? '';
+    const channelHint = (typeof rawCh === 'string' ? rawCh : String(rawCh)).toLowerCase();
+    const rawPr = data.pr ?? data.pcode ?? '';
+    const prHint = (typeof rawPr === 'string' ? rawPr : String(rawPr)).toLowerCase();
 
     if (eventName === 'candlestick') {
-      // CoinDCX Futures wraps candlesticks inside `data.data: [{ open_time, open, high, low, close, volume, pair, symbol, duration, is_closed }]`
-      // while Spot sends flat `{ t, o, h, l, c, v, i, s, x }`.
+      // CoinDCX Futures wraps candlesticks inside `data.data: [...]`, Spot sends flat `{ t, o, h, l, c, v, i, s, x }`.
       const nestedArray = Array.isArray(data.data) ? (data.data as Array<Record<string, unknown>>) : null;
-      const items = nestedArray ?? [data];
-      for (const item of items) {
-        if (!item || typeof item !== 'object') continue;
-        const itemPair = String(
-          item.pair ?? item.symbol ?? item.s ?? data.s ?? data.pair ?? body.pair ?? '',
-        ).toUpperCase();
-        const itemPr = String(item.pr ?? prHint).toLowerCase();
-        const isFuturesCandle =
-          channelHint.includes('-futures') ||
-          itemPr === 'f' ||
-          itemPr === 'futures' ||
-          nestedArray !== null;
-        const lease = resolveLease(itemPair, isFuturesCandle);
-        if (!lease) continue;
-
-        const provider = lease.productType === 'FUTURES' ? 'COINDCX_FUTURES' : 'COINDCX_SPOT';
-        this.lastInstrumentEventMs.set(lease.instrumentId.toUpperCase(), nowMs);
-
-        const openTimeMs = Number(item.open_time ?? item.t ?? item.time);
-        const open = Number(item.open ?? item.o);
-        const high = Number(item.high ?? item.h);
-        const low = Number(item.low ?? item.l);
-        const close = Number(item.close ?? item.c);
-        const volume = Number(item.volume ?? item.v ?? 0);
-        if (
-          !Number.isFinite(openTimeMs) ||
-          !Number.isFinite(open) ||
-          !Number.isFinite(high) ||
-          !Number.isFinite(low) ||
-          !Number.isFinite(close)
-        ) {
-          continue;
+      if (nestedArray) {
+        for (let i = 0; i < nestedArray.length; i += 1) {
+          const item = nestedArray[i];
+          if (item && typeof item === 'object') {
+            this.emitParsedCandle(item, data, body, channelHint, prHint, true, nowMs);
+          }
         }
-        const rawIv = String(item.duration ?? item.i ?? lease.timeframe);
-        const canonicalTf = rawIv === '1d' ? '1D' : rawIv === '1w' ? '1W' : rawIv;
-        const isClosed = Boolean(item.is_closed ?? item.x ?? false);
-        const candle: StoredCandle = {
-          instrumentId: lease.instrumentId,
-          symbol: lease.symbol,
-          provider,
-          productType: lease.productType,
-          timeframe: canonicalTf,
-          openTimeMs: openTimeMs < 1e12 ? openTimeMs * 1000 : openTimeMs,
-          open,
-          high,
-          low,
-          close,
-          volume: Number.isFinite(volume) ? volume : 0,
-          isComplete: isClosed,
-          source: 'coindcx_ws',
-          updatedAtMs: nowMs,
-        };
-        this.candlesReceived += 1;
-        this.callbacks.onCandleUpdate(candle, isClosed);
+      } else {
+        this.emitParsedCandle(data, data, body, channelHint, prHint, false, nowMs);
       }
       return;
     }
 
-    const pair = String(data.s ?? data.pair ?? body.pair ?? '').toUpperCase();
+    const rawPair = data.s ?? data.pair ?? body.pair ?? '';
+    const pair = typeof rawPair === 'string' ? rawPair : String(rawPair);
     const isFuturesHint =
       channelHint.includes('-futures') || prHint === 'f' || prHint === 'futures';
-    const lease = resolveLease(pair, isFuturesHint);
+    const lease = this.resolveLease(pair, isFuturesHint);
     if (!lease) return;
 
     const provider = lease.productType === 'FUTURES' ? 'COINDCX_FUTURES' : 'COINDCX_SPOT';
-    this.lastInstrumentEventMs.set(lease.instrumentId.toUpperCase(), nowMs);
+    const upperInstId = lease.instrumentId.toUpperCase();
+    this.lastInstrumentEventMs.set(upperInstId, nowMs);
 
     if (eventName === 'new-trade') {
       const price = Number(data.p ?? data.price);
@@ -689,48 +762,23 @@ export class CoinDcxWsStreamEngine {
       const rawAsksArr = Array.isArray(data.a) ? (data.a as Array<[string, string]>) : undefined;
       if (!rawBidsObj && !rawAsksObj && !rawBidsArr && !rawAsksArr) return;
 
-      const bookKey = lease.instrumentId.toUpperCase();
-      let localBook = this.depthBooks.get(bookKey);
-      if (
-        !localBook ||
+      let localBook = this.depthBooks.get(upperInstId);
+      if (!localBook) {
+        localBook = { bids: new Map<number, number>(), asks: new Map<number, number>() };
+        this.depthBooks.set(upperInstId, localBook);
+      } else if (
         eventName === 'depth-snapshot' ||
         eventName === 'depth-update-20' ||
         eventName === 'depth-update-10'
       ) {
-        localBook = { bids: new Map<number, number>(), asks: new Map<number, number>() };
-        this.depthBooks.set(bookKey, localBook);
+        // Reuse existing Map instances via clear() to eliminate 2 Map allocations per depth snapshot
+        localBook.bids.clear();
+        localBook.asks.clear();
       }
-      const applyObjSide = (target: Map<number, number>, rawMap: Record<string, string> | undefined) => {
-        if (!rawMap || typeof rawMap !== 'object') return;
-        for (const [pStr, qStr] of Object.entries(rawMap)) {
-          const p = Number(pStr);
-          const q = Number(qStr);
-          if (!Number.isFinite(p) || p <= 0) continue;
-          if (!Number.isFinite(q) || q <= 0) {
-            target.delete(p);
-          } else {
-            target.set(p, q);
-          }
-        }
-      };
-      const applyArrSide = (target: Map<number, number>, rawArr: Array<[string, string]> | undefined) => {
-        if (!rawArr) return;
-        for (const tupleEntry of rawArr) {
-          if (!Array.isArray(tupleEntry) || tupleEntry.length < 2) continue;
-          const p = Number(tupleEntry[0]);
-          const q = Number(tupleEntry[1]);
-          if (!Number.isFinite(p) || p <= 0) continue;
-          if (!Number.isFinite(q) || q <= 0) {
-            target.delete(p);
-          } else {
-            target.set(p, q);
-          }
-        }
-      };
-      applyObjSide(localBook.bids, rawBidsObj);
-      applyObjSide(localBook.asks, rawAsksObj);
-      applyArrSide(localBook.bids, rawBidsArr);
-      applyArrSide(localBook.asks, rawAsksArr);
+      this.applyDepthObjSide(localBook.bids, rawBidsObj);
+      this.applyDepthObjSide(localBook.asks, rawAsksObj);
+      this.applyDepthArrSide(localBook.bids, rawBidsArr);
+      this.applyDepthArrSide(localBook.asks, rawAsksArr);
 
       // Bound local map size
       if (localBook.bids.size > 300) {
@@ -742,19 +790,8 @@ export class CoinDcxWsStreamEngine {
         for (let i = 150; i < keys.length; i += 1) localBook.asks.delete(keys[i]);
       }
 
-      const toLevels = (map: Map<number, number>, desc: boolean): OrderBookLevelDTO[] => {
-        const entries = Array.from(map.entries())
-          .sort((a, b) => (desc ? b[0] - a[0] : a[0] - b[0]))
-          .slice(0, 50);
-        let cum = 0;
-        return entries.map(([price, quantity]) => {
-          cum += quantity;
-          return { price, quantity, total: cum };
-        });
-      };
-
-      const bids = toLevels(localBook.bids, true);
-      const asks = toLevels(localBook.asks, false);
+      const bids = this.mapToOrderBookLevels(localBook.bids, true);
+      const asks = this.mapToOrderBookLevels(localBook.asks, false);
       if (bids.length === 0 && asks.length === 0) return;
 
       const bestBid = bids.length > 0 ? bids[0].price : null;

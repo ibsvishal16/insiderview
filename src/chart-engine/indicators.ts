@@ -13,6 +13,7 @@ import type { UTCTimestamp } from '../tv-engine';
 import type { CanonicalCandle, IndicatorConfig, IndicatorTypeId } from '../types/market';
 import {
   computeCVD,
+  computeSessionDayIndexForMode,
   formatSessionDayKeyForMode,
   resolveSessionDayMode,
   type CVDCandlePoint,
@@ -575,7 +576,7 @@ function runVwapAccumulator(
   candles: readonly CanonicalCandle[],
   source: string,
   bands: Partial<NonNullable<IndicatorConfig['bands']>> | undefined,
-  getKey: (c: CanonicalCandle) => string,
+  getKey: (c: CanonicalCandle) => string | number,
   startIndex = 0,
 ): VwapSeriesResult {
   if (candles.length === 0 || startIndex >= candles.length) return { vwap: [] };
@@ -593,7 +594,7 @@ function runVwapAccumulator(
   const mult3 = bands?.band3Mult ?? 3;
 
   // West / Welford numerically stable online volume-weighted mean & variance
-  let currentKey = '';
+  let currentKey: string | number = '';
   let cumVol = 0;
   let vwapMean = 0;
   let weightedM2 = 0;
@@ -696,8 +697,16 @@ export function calculateVwapSeries(
   const symbol = context?.symbol ?? candles[0]?.symbol;
   const instrumentId = context?.instrumentId ?? candles[0]?.instrumentId;
   const dayMode = resolveSessionDayMode(resetTimezone, provider, symbol, instrumentId);
-  return runVwapAccumulator(candles, source, config?.bands, (c) =>
-    formatPeriodKeyForMode(c.openTimeMs, period, dayMode),
+  const isSessionPeriod = (period || 'Session').toLowerCase() === 'session';
+  const useFastNumericDay =
+    isSessionPeriod && dayMode !== 'AMERICA_NY' && dayMode !== 'EUROPE_LON';
+  return runVwapAccumulator(
+    candles,
+    source,
+    config?.bands,
+    useFastNumericDay
+      ? (c) => computeSessionDayIndexForMode(c.openTimeMs, dayMode)!
+      : (c) => formatPeriodKeyForMode(c.openTimeMs, period, dayMode),
   );
 }
 
@@ -2768,6 +2777,7 @@ function computeIndicatorSeriesUncached(
       detectHidden,
       lookback,
       color,
+      includeCandles: isCandles,
     });
     const provenanceLabel =
       res.deltaProvenance === 'ESTIMATED_OHLCV'

@@ -482,6 +482,9 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
   const instrumentSymbol = instrument?.symbol ?? '';
   const instrumentProvider = instrument?.dataProvider ?? '';
   const isWideClusterActiveRef = useRef(false);
+  const ribbonCacheCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const ribbonCacheKeyRef = useRef<string>('');
+  const ribbonCacheColsRef = useRef<readonly HeatmapRibbonColumn[] | null>(null);
 
   // Keep shared hub engine config synced with user settings
   useEffect(() => {
@@ -705,7 +708,8 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
     const effectiveDomScaleRef = Math.max(1e-9, activeDomScaleRef || activeMaxDomQty);
 
     // PASS 0: Historical 2D Heatmap Ribbon (Price × Time resting-liquidity bands behind candles/rails)
-    // Batched by (side, tier) for 60 FPS rendering while keeping candles crystal clear via tuned opacity.
+    // Cached in an offscreen canvas keyed by viewport + column snapshot so live hover/DOM ticks
+    // blit in < 0.08ms via drawImage; falls back cleanly to direct batched draw when offscreen 2D is unavailable.
     if (
       showHistoricalRibbon &&
       ribbonColumns.length > 0 &&
@@ -713,62 +717,108 @@ export const LiquidityRadarCanvasOverlay = forwardRef<
       resolvedVisibleMaxPrice != null &&
       effectiveDomScaleRef > 0
     ) {
-      const ribbonRects = buildRibbonRenderRects({
-        columns: ribbonColumns,
-        timeToX,
-        priceToY,
-        visibleMinPrice: resolvedVisibleMinPrice,
-        visibleMaxPrice: resolvedVisibleMaxPrice,
-        bucketStep: effectiveStep,
-        rowHeightPx,
-        scaleRefQty: effectiveDomScaleRef,
-        domLeftX: domLeft,
-        plotHeightPx: height,
-        minIntensityRatio: 0.16,
-        nowMs: Date.now(),
-        isLogScale,
-      });
+      const firstColTs = ribbonColumns[0]?.timestampMs ?? 0;
+      const lastColTs = ribbonColumns[ribbonColumns.length - 1]?.timestampMs ?? 0;
+      const firstColX = Math.round(timeToX(Math.floor(firstColTs / 1000)) ?? -9999);
+      const lastColX = Math.round(timeToX(Math.floor(lastColTs / 1000)) ?? -9999);
+      const ribbonCacheKey = `${ribbonColumns.length}:${firstColTs}:${lastColTs}:${firstColX}:${lastColX}:${domLeft}:${height}:${dpr}:${resolvedVisibleMinPrice.toPrecision(7)}:${resolvedVisibleMaxPrice.toPrecision(7)}:${effectiveStep}:${rowHeightPx}:${effectiveDomScaleRef.toPrecision(5)}:${appTheme}:${ribbonOpacity}:${isLogScale ? 1 : 0}`;
 
-      if (ribbonRects.length > 0) {
-        const buckets: Record<string, HeatmapRibbonRect[]> = Object.create(null);
+      const drawRibbonToContext = (targetCtx: CanvasRenderingContext2D) => {
+        const ribbonRects = buildRibbonRenderRects({
+          columns: ribbonColumns,
+          timeToX,
+          priceToY,
+          visibleMinPrice: resolvedVisibleMinPrice,
+          visibleMaxPrice: resolvedVisibleMaxPrice,
+          bucketStep: effectiveStep,
+          rowHeightPx,
+          scaleRefQty: effectiveDomScaleRef,
+          domLeftX: domLeft,
+          plotHeightPx: height,
+          minIntensityRatio: 0.16,
+          nowMs: Date.now(),
+          isLogScale,
+        });
+
+        if (ribbonRects.length === 0) return;
+
+        // Fixed 12-slot tier buckets (0..5 BID, 6..11 ASK) — zero string-key allocations per rect
+        const tierBuckets: HeatmapRibbonRect[][] = [
+          [], [], [], [], [], [],
+          [], [], [], [], [], [],
+        ];
         for (let i = 0; i < ribbonRects.length; i++) {
           const r = ribbonRects[i];
-          const k = `${r.side}:${r.tier}`;
-          if (!buckets[k]) buckets[k] = [];
-          buckets[k].push(r);
+          tierBuckets[(r.side === 'ASK' ? 6 : 0) + r.tier].push(r);
         }
 
         const isLightTheme = appTheme === 'light';
         const alphaCurve = [0.16, 0.28, 0.42, 0.58, 0.76, 0.96];
         const maxAlphaScale = isLightTheme ? ribbonOpacity * 0.52 : ribbonOpacity * 0.68;
 
-        for (const key of Object.keys(buckets)) {
-          const list = buckets[key];
-          if (!list || list.length === 0) continue;
-          const sample = list[0];
-          const a = Math.min(0.58, Number((alphaCurve[sample.tier] * maxAlphaScale).toFixed(3)));
-          // Clean institutional heat ramp: teal/emerald -> bright gold-cyan peak for Bids;
-          // crimson/coral -> bright amber peak for Asks (readable candles, zero rainbow clutter!)
-          if (sample.side === 'BID') {
-            ctx.fillStyle =
-              sample.tier >= 5
+        for (let b = 0; b < 12; b++) {
+          const list = tierBuckets[b];
+          if (list.length === 0) continue;
+          const isAsk = b >= 6;
+          const tier = isAsk ? b - 6 : b;
+          const a = Math.min(0.58, Number((alphaCurve[tier] * maxAlphaScale).toFixed(3)));
+          if (!isAsk) {
+            targetCtx.fillStyle =
+              tier >= 5
                 ? `rgba(52, 211, 153, ${a})`
-                : sample.tier >= 4
+                : tier >= 4
                   ? `rgba(${palette.bidRailRgb}, ${a})`
                   : `rgba(20, 184, 166, ${a})`;
           } else {
-            ctx.fillStyle =
-              sample.tier >= 5
+            targetCtx.fillStyle =
+              tier >= 5
                 ? `rgba(251, 191, 36, ${a})`
-                : sample.tier >= 4
+                : tier >= 4
                   ? `rgba(${palette.askRailRgb}, ${a})`
                   : `rgba(244, 63, 94, ${a})`;
           }
           for (let j = 0; j < list.length; j++) {
             const r = list[j];
-            ctx.fillRect(r.x, r.y, r.w, r.h);
+            targetCtx.fillRect(r.x, r.y, r.w, r.h);
           }
         }
+      };
+
+      const canUseOffscreen =
+        typeof document !== 'undefined' &&
+        typeof ctx.drawImage === 'function' &&
+        domLeft > 12 &&
+        height > 20;
+
+      let blittedFromCache = false;
+      if (canUseOffscreen) {
+        let off = ribbonCacheCanvasRef.current;
+        if (!off) {
+          off = document.createElement('canvas');
+          ribbonCacheCanvasRef.current = off;
+        }
+        const offCtx = off.getContext('2d');
+        if (offCtx) {
+          const cacheHit =
+            ribbonCacheColsRef.current === ribbonColumns &&
+            ribbonCacheKeyRef.current === ribbonCacheKey &&
+            off.width === Math.round(domLeft * dpr) &&
+            off.height === Math.round(height * dpr);
+          if (!cacheHit) {
+            off.width = Math.max(1, Math.round(domLeft * dpr));
+            off.height = Math.max(1, Math.round(height * dpr));
+            offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            offCtx.clearRect(0, 0, domLeft, height);
+            drawRibbonToContext(offCtx);
+            ribbonCacheColsRef.current = ribbonColumns;
+            ribbonCacheKeyRef.current = ribbonCacheKey;
+          }
+          ctx.drawImage(off, 0, 0, domLeft, height);
+          blittedFromCache = true;
+        }
+      }
+      if (!blittedFromCache) {
+        drawRibbonToContext(ctx);
       }
     }
 

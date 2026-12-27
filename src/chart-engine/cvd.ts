@@ -57,6 +57,7 @@ export interface CVDOpts {
   detectHidden?: boolean; // default: true (hidden divergence included when signals are on)
   lookback?: number; // pivot lookback window, default: 5 (range 2 - 15)
   color?: string; // default: '#00BCD4' (cyan)
+  includeCandles?: boolean; // default: true; pass false in line mode to skip unused candle object allocation
 }
 
 export interface CVDResult {
@@ -159,6 +160,30 @@ export function resolveSessionDayMode(
   return 'UTC';
 }
 
+/**
+ * Fast integer epoch-day session index for zero-allocation VWAP/CVD boundary checks.
+ * Returns `null` only for IANA DST wall-clock modes (`AMERICA_NY`, `EUROPE_LON`) that require `Intl`.
+ */
+export function computeSessionDayIndexForMode(timeMs: number, mode: SessionDayMode): number | null {
+  switch (mode) {
+    case 'UTC':
+      return Math.floor(timeMs / DAY_MS);
+    case 'NSE':
+      return Math.floor((timeMs - IST_NSE_OPEN_SHIFT_MS) / DAY_MS);
+    case 'MCX':
+      return Math.floor((timeMs - IST_MCX_OPEN_SHIFT_MS) / DAY_MS);
+    case 'FOREX_NY': {
+      const nyRolloverShiftMs = (24 - getUsDstNyRolloverUtcHour(timeMs)) * 3_600_000;
+      return Math.floor((timeMs + nyRolloverShiftMs) / DAY_MS);
+    }
+    case 'AMERICA_NY':
+    case 'EUROPE_LON':
+      return null;
+    default:
+      return Math.floor(timeMs / DAY_MS);
+  }
+}
+
 export function formatSessionDayKeyForMode(timeMs: number, mode: SessionDayMode): string {
   switch (mode) {
     case 'NSE':
@@ -228,32 +253,45 @@ export function computeCVD(
   const detectDivergence = options.detectDivergence ?? false;
   const detectHidden = options.detectHidden ?? true;
   const lookback = Math.max(2, Math.min(15, options.lookback ?? 5));
+  const includeCandles = options.includeCandles !== false;
+  const useNumericSession = sessionDayMode !== 'AMERICA_NY' && sessionDayMode !== 'EUROPE_LON';
 
-  const cvdLine: LinePoint[] = new Array(candles.length);
-  const cvdCandles: CVDCandlePoint[] = new Array(candles.length);
-  const zeroLine: LinePoint[] = new Array(candles.length);
-  const cvdValues = new Float64Array(candles.length);
-  const sessionKeys: string[] = new Array(candles.length);
+  const n = candles.length;
+  const cvdLine: LinePoint[] = new Array(n);
+  const cvdCandles: CVDCandlePoint[] = includeCandles ? new Array(n) : [];
+  const zeroLine: LinePoint[] = new Array(n);
+  const cvdValues = detectDivergence ? new Float64Array(n) : null;
+  const sessionKeys: Array<string | number> | null = detectDivergence ? new Array(n) : null;
 
   let runningCvd = 0;
-  let lastSessionKey = '';
+  let lastSessionNum = Number.NaN;
+  let lastSessionStr = '';
   let latestDelta = 0;
   let usedEstimatedDelta = false;
   let usedFootprintDelta = false;
+  const hasFootprintMap = Boolean(footprintMap && footprintMap.size > 0);
 
-  const round6 = (v: number): number => Math.round(v * 1e6) / 1e6;
-
-  for (let i = 0; i < candles.length; i++) {
+  for (let i = 0; i < n; i++) {
     const c = candles[i];
-    const timeSec = toUtcSec(c.openTimeMs);
-    const currentSessionKey = formatSessionDayKeyForMode(c.openTimeMs, sessionDayMode);
-    sessionKeys[i] = currentSessionKey;
+    const timeSec = Math.floor(c.openTimeMs / 1000) as UTCTimestamp;
 
-    // Reset at configured session boundary (00:00 UTC or NSE 09:15 IST) if requested
-    if (resetOnSession && lastSessionKey !== '' && currentSessionKey !== lastSessionKey) {
-      runningCvd = 0;
+    if (resetOnSession || detectDivergence) {
+      if (useNumericSession) {
+        const curNum = computeSessionDayIndexForMode(c.openTimeMs, sessionDayMode)!;
+        if (sessionKeys) sessionKeys[i] = curNum;
+        if (resetOnSession && lastSessionNum === lastSessionNum && curNum !== lastSessionNum) {
+          runningCvd = 0;
+        }
+        lastSessionNum = curNum;
+      } else {
+        const curStr = formatSessionDayKeyForMode(c.openTimeMs, sessionDayMode);
+        if (sessionKeys) sessionKeys[i] = curStr;
+        if (resetOnSession && lastSessionStr !== '' && curStr !== lastSessionStr) {
+          runningCvd = 0;
+        }
+        lastSessionStr = curStr;
+      }
     }
-    lastSessionKey = currentSessionKey;
     const cvdOpen = runningCvd;
 
     // Determine bar delta:
@@ -261,7 +299,7 @@ export function computeCVD(
     // Priority 2: Genuine exchange taker buyVolume / sellVolume on CanonicalCandle (when non-zero)
     // Priority 3: Intrabar OHLCV shape estimation (preserving fractional precision for BTC/ETH/PAXG)
     let delta = 0;
-    const fpCandle = footprintMap?.get(c.openTimeMs) ?? footprintMap?.get(timeSec);
+    const fpCandle = hasFootprintMap ? (footprintMap!.get(c.openTimeMs) ?? footprintMap!.get(timeSec)) : undefined;
     const cBuyVol = typeof c.buyVolume === 'number' && Number.isFinite(c.buyVolume) ? c.buyVolume : 0;
     const cSellVol = typeof c.sellVolume === 'number' && Number.isFinite(c.sellVolume) ? c.sellVolume : 0;
     const hasCandleTakerSplit = cBuyVol + cSellVol > 0;
@@ -274,64 +312,60 @@ export function computeCVD(
         usedFootprintDelta = true;
       }
     } else if (hasCandleTakerSplit) {
-      delta = round6(cBuyVol - cSellVol);
+      delta = Math.round((cBuyVol - cSellVol) * 1e6) / 1e6;
       usedFootprintDelta = true;
     } else {
-      // Intrabar estimated delta calculation:
-      // Uses candle displacement and wick exhaustion ratio without integer truncation
       const range = c.high - c.low;
       const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 100;
       if (range > 0) {
-        const body = c.close - c.open;
-        // Directional delta factor (-1.0 to +1.0)
-        const factor = body / range;
-        delta = round6(vol * factor * 0.65);
+        delta = Math.round(vol * ((c.close - c.open) / range) * 0.65 * 1e6) / 1e6;
       } else {
         delta = 0;
       }
       usedEstimatedDelta = true;
     }
 
-    runningCvd = round6(runningCvd + delta);
+    runningCvd = Math.round((runningCvd + delta) * 1e6) / 1e6;
     latestDelta = delta;
 
-    // Derive intrabar CVD High/Low excursions from candle upper/lower rejection wicks
-    const range = c.high - c.low;
-    const bodyMax = Math.max(cvdOpen, runningCvd);
-    const bodyMin = Math.min(cvdOpen, runningCvd);
-    let cvdHigh = bodyMax;
-    let cvdLow = bodyMin;
-    if (range > 0) {
-      const effVol = fpCandle
-        ? fpCandle.totalVolume || Math.abs(delta) || 100
-        : Number.isFinite(c.volume) && c.volume > 0
-          ? c.volume
-          : 100;
-      const wickBase = Math.max(Math.abs(delta), effVol * 0.25);
-      const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
-      const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
-      cvdHigh = round6(bodyMax + upperRatio * wickBase * 0.65);
-      cvdLow = round6(bodyMin - lowerRatio * wickBase * 0.65);
-    }
-
     cvdLine[i] = { time: timeSec, value: runningCvd };
-    cvdCandles[i] = {
-      time: timeSec,
-      open: cvdOpen,
-      high: cvdHigh,
-      low: cvdLow,
-      close: runningCvd,
-    };
     zeroLine[i] = { time: timeSec, value: 0 };
-    cvdValues[i] = runningCvd;
+    if (cvdValues) cvdValues[i] = runningCvd;
+
+    if (includeCandles) {
+      const range = c.high - c.low;
+      const bodyMax = cvdOpen > runningCvd ? cvdOpen : runningCvd;
+      const bodyMin = cvdOpen < runningCvd ? cvdOpen : runningCvd;
+      let cvdHigh = bodyMax;
+      let cvdLow = bodyMin;
+      if (range > 0) {
+        const effVol = fpCandle
+          ? fpCandle.totalVolume || Math.abs(delta) || 100
+          : Number.isFinite(c.volume) && c.volume > 0
+            ? c.volume
+            : 100;
+        const wickBase = Math.max(Math.abs(delta), effVol * 0.25);
+        const upperRatio = Math.max(0, c.high - Math.max(c.open, c.close)) / range;
+        const lowerRatio = Math.max(0, Math.min(c.open, c.close) - c.low) / range;
+        cvdHigh = Math.round((bodyMax + upperRatio * wickBase * 0.65) * 1e6) / 1e6;
+        cvdLow = Math.round((bodyMin - lowerRatio * wickBase * 0.65) * 1e6) / 1e6;
+      }
+      cvdCandles[i] = {
+        time: timeSec,
+        open: cvdOpen,
+        high: cvdHigh,
+        low: cvdLow,
+        close: runningCvd,
+      };
+    }
   }
 
   // Auto-Divergence Detection across Pivot Swings
   const divergences: CVDDivergence[] = [];
 
-  if (detectDivergence && candles.length >= lookback * 2 + 1) {
-    const swingHighs: Array<{ idx: number; time: UTCTimestamp; price: number; cvd: number; sessionKey: string }> = [];
-    const swingLows: Array<{ idx: number; time: UTCTimestamp; price: number; cvd: number; sessionKey: string }> = [];
+  if (detectDivergence && cvdValues && sessionKeys && candles.length >= lookback * 2 + 1) {
+    const swingHighs: Array<{ idx: number; time: UTCTimestamp; price: number; cvd: number; sessionKey: string | number }> = [];
+    const swingLows: Array<{ idx: number; time: UTCTimestamp; price: number; cvd: number; sessionKey: string | number }> = [];
 
     // Find local pivot highs and lows (right-strict tie-breaking avoids duplicate flat-top plateaus)
     for (let i = lookback; i < candles.length - lookback; i++) {

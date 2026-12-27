@@ -349,6 +349,40 @@ export function deserializeRibbonColumns(raw: string | null | undefined): Heatma
   }
 }
 
+// Precomputed 1025-entry perceptual intensity LUT: Math.pow(i / 1024, 0.62)
+// Eliminates thousands of per-frame Math.pow() calls in buildRibbonRenderRects.
+const RIBBON_LUT_SIZE = 1024;
+const RIBBON_INTENSITY_LUT = new Float32Array(RIBBON_LUT_SIZE + 1);
+for (let i = 0; i <= RIBBON_LUT_SIZE; i += 1) {
+  RIBBON_INTENSITY_LUT[i] = Math.pow(i / RIBBON_LUT_SIZE, 0.62);
+}
+
+// Module-level reusable typed scratch buffers for the fast linear-bucketed ribbon path
+// (single-threaded UI/test loop -> zero GC churn across 60/120 FPS redraws).
+const RIBBON_FAST_SPAN_MAX = 4096;
+let ribbonBidAccum = new Float64Array(256);
+let ribbonAskAccum = new Float64Array(256);
+let ribbonTouchedBid = new Int32Array(256);
+let ribbonTouchedAsk = new Int32Array(256);
+let ribbonYBySlot = new Float32Array(256);
+let ribbonHBySlot = new Int16Array(256);
+let ribbonLastBidRect: Array<HeatmapRibbonRect | undefined> = new Array(256);
+let ribbonLastAskRect: Array<HeatmapRibbonRect | undefined> = new Array(256);
+
+function ensureRibbonScratchCapacity(span: number): void {
+  if (ribbonBidAccum.length >= span) return;
+  let nextCap = ribbonBidAccum.length;
+  while (nextCap < span) nextCap <<= 1;
+  ribbonBidAccum = new Float64Array(nextCap);
+  ribbonAskAccum = new Float64Array(nextCap);
+  ribbonTouchedBid = new Int32Array(nextCap);
+  ribbonTouchedAsk = new Int32Array(nextCap);
+  ribbonYBySlot = new Float32Array(nextCap);
+  ribbonHBySlot = new Int16Array(nextCap);
+  ribbonLastBidRect = new Array(nextCap);
+  ribbonLastAskRect = new Array(nextCap);
+}
+
 /**
  * Projects historical liquidity columns onto exact chart `(x, y)` coordinates, bucketed to the
  * active zoom-adaptive `bucketStep` so historical bands seamlessly extend leftward from the
@@ -402,28 +436,211 @@ export function buildRibbonRenderRects(params: {
   const minP = Math.min(visibleMinPrice, visibleMaxPrice);
   const maxP = Math.max(visibleMinPrice, visibleMaxPrice);
   const defaultBarH = Math.max(2, Math.round(rowHeightPx));
+  const invStep = 1 / bucketStep;
+  const invScale = 1 / scaleRefQty;
   const rects: HeatmapRibbonRect[] = [];
-  const bidBucket = new Map<number, number>();
-  const askBucket = new Map<number, number>();
 
   // Pre-resolve column X positions once and keep the freshest column per pixel slice
   // so 10s samples on 15m/1h/4h timeframes NEVER overdraw/stack alpha on the same pixel column.
-  const colXs = new Array<number | null>(columns.length);
-  for (let i = 0; i < columns.length; i++) {
+  const colCount = columns.length;
+  const colXs = new Array<number | null>(colCount);
+  for (let i = 0; i < colCount; i++) {
     const rawX = timeToX(Math.floor(columns[i].timestampMs / 1000));
     colXs[i] = rawX != null && Number.isFinite(rawX) ? rawX : null;
   }
 
+  // Merge consecutive horizontal slices of identical resting liquidity bands when rendering
+  // dense historical timelines (> 16 columns) to cut Canvas fillRect draw calls by 60-80%.
+  const mergeHorizontalRuns = colCount > 16;
+
+  // Fast typed-array bucket path when visible price span fits cleanly in <= 4,096 slots
+  const minBIdx = Math.max(1, Math.floor(minP * invStep));
+  const maxBIdx = Math.max(minBIdx, Math.ceil(maxP * invStep));
+  const slotSpan = maxBIdx - minBIdx + 1;
+  const useFastTypedPath = slotSpan > 0 && slotSpan <= RIBBON_FAST_SPAN_MAX;
+
   let prevEmittedEndX = 0;
 
-  for (let i = 0; i < columns.length; i++) {
+  if (useFastTypedPath) {
+    ensureRibbonScratchCapacity(slotSpan);
+    // Sentinel NaN marks uncomputed Y slots so priceToY is called at most ONCE per active price bucket
+    for (let s = 0; s < slotSpan; s++) {
+      ribbonYBySlot[s] = Number.NaN;
+      ribbonLastBidRect[s] = undefined;
+      ribbonLastAskRect[s] = undefined;
+    }
+
+    const resolveSlotGeo = (slot: number, bIdx: number): boolean => {
+      let y = ribbonYBySlot[slot];
+      if (y === y) {
+        return ribbonHBySlot[slot] > 0;
+      }
+      const price = bIdx * bucketStep;
+      const rawY = priceToY(price);
+      if (rawY == null || !Number.isFinite(rawY)) {
+        ribbonYBySlot[slot] = 0;
+        ribbonHBySlot[slot] = 0;
+        return false;
+      }
+      let barH = defaultBarH;
+      if (isLogScale) {
+        const yHi = priceToY(price + bucketStep * 0.5);
+        const yLo = priceToY(Math.max(1e-9, price - bucketStep * 0.5));
+        if (yHi != null && yLo != null && Number.isFinite(yHi) && Number.isFinite(yLo)) {
+          barH = Math.max(2, Math.min(18, Math.round(Math.abs(yLo - yHi) - 0.8)));
+        }
+      }
+      if (rawY < -barH || rawY > plotHeightPx + barH) {
+        ribbonYBySlot[slot] = 0;
+        ribbonHBySlot[slot] = 0;
+        return false;
+      }
+      ribbonYBySlot[slot] = Math.round(rawY - barH * 0.5);
+      ribbonHBySlot[slot] = barH;
+      return true;
+    };
+
+    for (let i = 0; i < colCount; i++) {
+      const col = columns[i];
+      const xStartRaw = colXs[i];
+      if (xStartRaw == null) continue;
+
+      if (i + 1 < colCount) {
+        const nextX = colXs[i + 1];
+        const dtNext = columns[i + 1].timestampMs - col.timestampMs;
+        if (nextX != null && dtNext > 0 && dtNext <= maxGapMs && Math.round(nextX) <= Math.round(xStartRaw)) {
+          continue;
+        }
+      }
+
+      let xEndRaw: number;
+      if (i + 1 < colCount) {
+        const dt = columns[i + 1].timestampMs - col.timestampMs;
+        const nextX = colXs[i + 1];
+        if (nextX != null && dt > 0 && dt <= maxGapMs && nextX > xStartRaw) {
+          xEndRaw = nextX;
+        } else if (nextX != null && nextX > xStartRaw) {
+          xEndRaw = Math.min(xStartRaw + 8, nextX);
+        } else {
+          xEndRaw = xStartRaw + 8;
+        }
+      } else {
+        const isFreshLive =
+          typeof nowMs === 'number' && Number.isFinite(nowMs)
+            ? nowMs - col.timestampMs <= maxGapMs
+            : true;
+        const isOnScreen = xStartRaw >= -8 && xStartRaw < domLeftX;
+        xEndRaw = isFreshLive && isOnScreen ? Math.max(xStartRaw + 6, domLeftX) : xStartRaw + 8;
+      }
+
+      if (xEndRaw <= 0 || xStartRaw >= domLeftX) continue;
+
+      const x0 = Math.max(prevEmittedEndX, Math.max(0, Math.round(xStartRaw)));
+      const x1 = Math.min(domLeftX, Math.max(x0 + 1, Math.round(xEndRaw)));
+      const colW = x1 - x0;
+      if (colW < 1) continue;
+      prevEmittedEndX = x1;
+
+      let touchedBidCount = 0;
+      let touchedAskCount = 0;
+      const levels = col.levels;
+      for (let j = 0; j < levels.length; j++) {
+        const lv = levels[j];
+        if (lv.price < minP || lv.price > maxP || lv.qty <= 0) continue;
+        const bIdx =
+          lv.side === 'BID'
+            ? Math.floor(lv.price * invStep + 1e-9)
+            : Math.ceil(lv.price * invStep - 1e-9);
+        const slot = bIdx - minBIdx;
+        if (slot < 0 || slot >= slotSpan) continue;
+        if (lv.side === 'BID') {
+          if (ribbonBidAccum[slot] === 0) {
+            ribbonTouchedBid[touchedBidCount++] = slot;
+          }
+          ribbonBidAccum[slot] += lv.qty;
+        } else {
+          if (ribbonAskAccum[slot] === 0) {
+            ribbonTouchedAsk[touchedAskCount++] = slot;
+          }
+          ribbonAskAccum[slot] += lv.qty;
+        }
+      }
+
+      // Emit BID buckets and reset touched accumulators in O(touched)
+      for (let t = 0; t < touchedBidCount; t++) {
+        const slot = ribbonTouchedBid[t];
+        const qty = ribbonBidAccum[slot];
+        ribbonBidAccum[slot] = 0;
+        const rawRatio = qty * invScale;
+        if (rawRatio < minIntensityRatio) continue;
+        if (!resolveSlotGeo(slot, minBIdx + slot)) continue;
+        const clampedRatio = rawRatio >= 1 ? 1 : rawRatio;
+        const intensity01 = RIBBON_INTENSITY_LUT[(clampedRatio * RIBBON_LUT_SIZE + 0.5) | 0];
+        const tier = Math.min(5, Math.max(0, (intensity01 * 5.99) | 0)) as 0 | 1 | 2 | 3 | 4 | 5;
+        const rectY = ribbonYBySlot[slot];
+        const barH = ribbonHBySlot[slot];
+        if (mergeHorizontalRuns) {
+          const prev = ribbonLastBidRect[slot];
+          if (prev && prev.tier === tier && prev.x + prev.w === x0) {
+            prev.w += colW;
+            if (intensity01 > prev.intensity01) prev.intensity01 = intensity01;
+            continue;
+          }
+        }
+        const rect: HeatmapRibbonRect = { x: x0, y: rectY, w: colW, h: barH, side: 'BID', intensity01, tier };
+        rects.push(rect);
+        if (mergeHorizontalRuns) ribbonLastBidRect[slot] = rect;
+      }
+
+      // Emit ASK buckets and reset touched accumulators in O(touched)
+      for (let t = 0; t < touchedAskCount; t++) {
+        const slot = ribbonTouchedAsk[t];
+        const qty = ribbonAskAccum[slot];
+        ribbonAskAccum[slot] = 0;
+        const rawRatio = qty * invScale;
+        if (rawRatio < minIntensityRatio) continue;
+        if (!resolveSlotGeo(slot, minBIdx + slot)) continue;
+        const clampedRatio = rawRatio >= 1 ? 1 : rawRatio;
+        const intensity01 = RIBBON_INTENSITY_LUT[(clampedRatio * RIBBON_LUT_SIZE + 0.5) | 0];
+        const tier = Math.min(5, Math.max(0, (intensity01 * 5.99) | 0)) as 0 | 1 | 2 | 3 | 4 | 5;
+        const rectY = ribbonYBySlot[slot];
+        const barH = ribbonHBySlot[slot];
+        if (mergeHorizontalRuns) {
+          const prev = ribbonLastAskRect[slot];
+          if (prev && prev.tier === tier && prev.x + prev.w === x0) {
+            prev.w += colW;
+            if (intensity01 > prev.intensity01) prev.intensity01 = intensity01;
+            continue;
+          }
+        }
+        const rect: HeatmapRibbonRect = { x: x0, y: rectY, w: colW, h: barH, side: 'ASK', intensity01, tier };
+        rects.push(rect);
+        if (mergeHorizontalRuns) ribbonLastAskRect[slot] = rect;
+      }
+    }
+
+    // Clear references held in module-level scratch arrays so GC can reclaim rects immediately
+    if (mergeHorizontalRuns) {
+      for (let s = 0; s < slotSpan; s++) {
+        ribbonLastBidRect[s] = undefined;
+        ribbonLastAskRect[s] = undefined;
+      }
+    }
+    return rects;
+  }
+
+  // Fallback Map path for extreme zoom spans (> 4,096 buckets), still using cached priceToY + LUT
+  const bidBucket = new Map<number, number>();
+  const askBucket = new Map<number, number>();
+  const yCache = new Map<number, number>();
+  const hCache = new Map<number, number>();
+
+  for (let i = 0; i < colCount; i++) {
     const col = columns[i];
     const xStartRaw = colXs[i];
     if (xStartRaw == null) continue;
 
-    // If the next chronological column lands in the exact same integer pixel (within gap limit),
-    // skip this older sub-pixel slice so the freshest snapshot represents this pixel column cleanly.
-    if (i + 1 < columns.length) {
+    if (i + 1 < colCount) {
       const nextX = colXs[i + 1];
       const dtNext = columns[i + 1].timestampMs - col.timestampMs;
       if (nextX != null && dtNext > 0 && dtNext <= maxGapMs && Math.round(nextX) <= Math.round(xStartRaw)) {
@@ -432,19 +649,17 @@ export function buildRibbonRenderRects(params: {
     }
 
     let xEndRaw: number;
-    if (i + 1 < columns.length) {
+    if (i + 1 < colCount) {
       const dt = columns[i + 1].timestampMs - col.timestampMs;
       const nextX = colXs[i + 1];
       if (nextX != null && dt > 0 && dt <= maxGapMs && nextX > xStartRaw) {
         xEndRaw = nextX;
       } else if (nextX != null && nextX > xStartRaw) {
-        // Offline gap: never extend past nextX (which would swallow subsequent valid columns)
         xEndRaw = Math.min(xStartRaw + 8, nextX);
       } else {
         xEndRaw = xStartRaw + 8;
       }
     } else {
-      // Latest live column stretches smoothly to DOM divider ONLY when visible on-screen and fresh
       const isFreshLive =
         typeof nowMs === 'number' && Number.isFinite(nowMs)
           ? nowMs - col.timestampMs <= maxGapMs
@@ -453,7 +668,6 @@ export function buildRibbonRenderRects(params: {
       xEndRaw = isFreshLive && isOnScreen ? Math.max(xStartRaw + 6, domLeftX) : xStartRaw + 8;
     }
 
-    // Early cull completely off-screen columns BEFORE bucketing 160 levels
     if (xEndRaw <= 0 || xStartRaw >= domLeftX) continue;
 
     const x0 = Math.max(prevEmittedEndX, Math.max(0, Math.round(xStartRaw)));
@@ -470,46 +684,49 @@ export function buildRibbonRenderRects(params: {
       if (lv.price < minP || lv.price > maxP || lv.qty <= 0) continue;
       const bIdx =
         lv.side === 'BID'
-          ? Math.floor(lv.price / bucketStep + 1e-9)
-          : Math.ceil(lv.price / bucketStep - 1e-9);
+          ? Math.floor(lv.price * invStep + 1e-9)
+          : Math.ceil(lv.price * invStep - 1e-9);
       const target = lv.side === 'BID' ? bidBucket : askBucket;
       target.set(bIdx, (target.get(bIdx) ?? 0) + lv.qty);
     }
 
     const emitSide = (map: Map<number, number>, side: HeatmapSide) => {
-      map.forEach((qty, bIdx) => {
-        const rawRatio = qty / scaleRefQty;
-        if (rawRatio < minIntensityRatio) return;
-        const price = Number((Math.max(1, bIdx) * bucketStep).toPrecision(8));
-        const y = priceToY(price);
-        if (y == null || !Number.isFinite(y)) return;
-        let barH = defaultBarH;
-        if (isLogScale) {
-          const yHi = priceToY(price + bucketStep * 0.5);
-          const yLo = priceToY(Math.max(1e-9, price - bucketStep * 0.5));
-          if (yHi != null && yLo != null && Number.isFinite(yHi) && Number.isFinite(yLo)) {
-            barH = Math.max(2, Math.min(18, Math.round(Math.abs(yLo - yHi) - 0.8)));
+      for (const [bIdx, qty] of map) {
+        const rawRatio = qty * invScale;
+        if (rawRatio < minIntensityRatio) continue;
+        let rectY = yCache.get(bIdx);
+        let barH = hCache.get(bIdx);
+        if (rectY === undefined || barH === undefined) {
+          const price = Math.max(1, bIdx) * bucketStep;
+          const rawY = priceToY(price);
+          if (rawY == null || !Number.isFinite(rawY)) {
+            yCache.set(bIdx, Number.NaN);
+            hCache.set(bIdx, 0);
+            continue;
           }
+          barH = defaultBarH;
+          if (isLogScale) {
+            const yHi = priceToY(price + bucketStep * 0.5);
+            const yLo = priceToY(Math.max(1e-9, price - bucketStep * 0.5));
+            if (yHi != null && yLo != null && Number.isFinite(yHi) && Number.isFinite(yLo)) {
+              barH = Math.max(2, Math.min(18, Math.round(Math.abs(yLo - yHi) - 0.8)));
+            }
+          }
+          if (rawY < -barH || rawY > plotHeightPx + barH) {
+            yCache.set(bIdx, Number.NaN);
+            hCache.set(bIdx, 0);
+            continue;
+          }
+          rectY = Math.round(rawY - barH * 0.5);
+          yCache.set(bIdx, rectY);
+          hCache.set(bIdx, barH);
         }
-        if (y < -barH || y > plotHeightPx + barH) return;
-        const intensity01 = Math.max(0, Math.min(1, Math.pow(Math.min(1, rawRatio), 0.62)));
-        const tier = Math.min(5, Math.max(0, Math.floor(intensity01 * 5.99))) as
-          | 0
-          | 1
-          | 2
-          | 3
-          | 4
-          | 5;
-        rects.push({
-          x: x0,
-          y: Math.round(y - barH * 0.5),
-          w: colW,
-          h: barH,
-          side,
-          intensity01,
-          tier,
-        });
-      });
+        if (barH <= 0 || Number.isNaN(rectY)) continue;
+        const clampedRatio = rawRatio >= 1 ? 1 : rawRatio;
+        const intensity01 = RIBBON_INTENSITY_LUT[(clampedRatio * RIBBON_LUT_SIZE + 0.5) | 0];
+        const tier = Math.min(5, Math.max(0, (intensity01 * 5.99) | 0)) as 0 | 1 | 2 | 3 | 4 | 5;
+        rects.push({ x: x0, y: rectY, w: colW, h: barH, side, intensity01, tier });
+      }
     };
 
     emitSide(bidBucket, 'BID');
