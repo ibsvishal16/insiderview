@@ -756,11 +756,25 @@ export class HistoricalDataManager {
           latestCandleMs > 0 &&
           !isClosedForex &&
           nowMs - latestCandleMs > maxForexStaleLagMs;
-        const isRecentlyAccessed = nowMs - existing.lastAccessedAtMs < 60_000 && !isSeverelyStaleForex;
+        const isSecondsTf = isSecondsTimeframe(params.timeframe);
+        const isTickTf = isTickTimeframe(params.timeframe);
+        const recentAccessWindowMs = isTickTf
+          ? 0
+          : isSecondsTf
+            ? Math.min(5_000, Math.max(2_000, tfMs * 2))
+            : 60_000;
+        const maxFreshLagMs = isSecondsTf
+          ? Math.max(4_000, tfMs * 3)
+          : 2 * tfMs + 60_000;
+        const isRecentlyAccessed =
+          recentAccessWindowMs > 0 &&
+          nowMs - existing.lastAccessedAtMs < recentAccessWindowMs &&
+          !isSeverelyStaleForex;
         const isFresh =
-          isRecentlyAccessed ||
-          (latestCandleMs > 0 &&
-            (latestCandleMs >= nowMs - (2 * tfMs + 60_000) || isClosedForex));
+          !isTickTf &&
+          (isRecentlyAccessed ||
+            (latestCandleMs > 0 &&
+              (latestCandleMs >= nowMs - maxFreshLagMs || isClosedForex)));
         const isContinuous = isCandleSeriesContinuous(
           existing.candles,
           params.timeframe,

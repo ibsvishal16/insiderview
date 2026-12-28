@@ -15,6 +15,7 @@ import {
   Grid2X2,
   LayoutTemplate,
   Link2,
+  Pencil,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -38,6 +39,7 @@ import type { ChartType, Instrument, Timeframe } from '../../types/market';
 import {
   TIMEFRAME_UNIT_OPTIONS,
   buildCanonicalTimeframe,
+  parseTimeframeInput,
   sortTimeframesAscending,
   type TimeframeUnit,
 } from '../../utils/timeframe';
@@ -60,19 +62,29 @@ interface TimeframeGroupDef {
 
 const DEFAULT_TIMEFRAME_GROUPS: readonly TimeframeGroupDef[] = [
   {
-    group: 'Minutes',
+    group: 'SECONDS',
+    unitMatcher: (tf: string) => tf.endsWith('s'),
+    defaultItems: ['1s', '5s', '10s', '15s', '30s', '45s'],
+  },
+  {
+    group: 'MINUTES',
     unitMatcher: (tf: string) => tf.endsWith('m'),
-    defaultItems: ['1m', '3m', '5m', '15m', '30m'],
+    defaultItems: ['1m', '2m', '3m', '5m', '10m', '15m', '30m', '45m'],
   },
   {
-    group: 'Hours',
+    group: 'HOURS',
     unitMatcher: (tf: string) => tf.endsWith('h'),
-    defaultItems: ['1h', '2h', '4h', '6h', '12h'],
+    defaultItems: ['1h', '2h', '3h', '4h', '6h', '12h'],
   },
   {
-    group: 'Days / Weeks / Months',
+    group: 'DAYS',
     unitMatcher: (tf: string) => tf.endsWith('D') || tf.endsWith('W') || tf.endsWith('M'),
-    defaultItems: ['1D', '1W', '1M'],
+    defaultItems: ['1D', '1W', '1M', '3M', '6M', '12M'],
+  },
+  {
+    group: 'TICKS',
+    unitMatcher: (tf: string) => tf.endsWith('T'),
+    defaultItems: ['1T', '10T', '100T', '1000T'],
   },
 ];
 
@@ -246,6 +258,9 @@ export const TopToolbar: React.FC = () => {
   const [customTfNumber, setCustomTfNumber] = useState('3');
   const [customTfUnit, setCustomTfUnit] = useState<TimeframeUnit>('h');
   const [customTfNotice, setCustomTfNotice] = useState<string | null>(null);
+  const [tfSearchQuery, setTfSearchQuery] = useState('');
+  const [tfEditMode, setTfEditMode] = useState(false);
+  const tfSearchInputRef = useRef<HTMLInputElement>(null);
 
   const multiChartLayout = useAppStore((s) => s.multiChartLayout);
   const setMultiChartLayout = useAppStore((s) => s.setMultiChartLayout);
@@ -588,6 +603,54 @@ export const TopToolbar: React.FC = () => {
 
   const currentChartMeta =
     CHART_TYPES.find((c) => c.id === activeChartType) ?? CHART_TYPES[0];
+
+  useEffect(() => {
+    if (openMenu !== 'timeframe') {
+      setTfSearchQuery('');
+      setTfEditMode(false);
+    }
+  }, [openMenu]);
+
+  const parsedTfSearch = useMemo(() => {
+    const q = tfSearchQuery.trim();
+    if (!q) return null;
+    return parseTimeframeInput(q);
+  }, [tfSearchQuery]);
+
+  const filteredTimeframeGroups = useMemo(() => {
+    const q = tfSearchQuery.trim().toLowerCase();
+    if (!q) return dynamicTimeframeGroups;
+    const parsedCanonical = parsedTfSearch?.canonical.toLowerCase() ?? '';
+    return dynamicTimeframeGroups
+      .map((grp) => {
+        const groupMatches = grp.group.toLowerCase().includes(q);
+        const items = groupMatches
+          ? grp.items
+          : grp.items.filter((item) => {
+              const idLower = item.id.toLowerCase();
+              return idLower.includes(q) || (parsedCanonical && idLower === parsedCanonical);
+            });
+        return { ...grp, items };
+      })
+      .filter((grp) => grp.items.length > 0);
+  }, [dynamicTimeframeGroups, tfSearchQuery, parsedTfSearch]);
+
+  const allKnownTimeframeIds = useMemo(
+    () => new Set(dynamicTimeframeGroups.flatMap((g) => g.items.map((i) => i.id))),
+    [dynamicTimeframeGroups],
+  );
+
+  const handleSearchAddTfSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!parsedTfSearch) return;
+    const canonical = parsedTfSearch.canonical;
+    if (!allKnownTimeframeIds.has(canonical)) {
+      addCustomTimeframe(canonical);
+    }
+    setActiveTimeframe(canonical as Timeframe);
+    setTfSearchQuery('');
+    setOpenMenu(null);
+  };
 
   const handleAddCustomTf = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1129,9 +1192,58 @@ export const TopToolbar: React.FC = () => {
         })()}
 
         {openMenu === 'timeframe' && (
-          <div className="header-popover timeframe-popover" data-testid="timeframe-menu">
-            {dynamicTimeframeGroups.map((grp) => (
-              <div key={grp.group} className="tf-group-block">
+          <div
+            className={`header-popover timeframe-popover ${tfEditMode ? 'edit-mode' : ''}`}
+            data-testid="timeframe-menu"
+          >
+            <div className="tf-popover-header">
+              <span className="tf-popover-title">Chart interval</span>
+              <button
+                type="button"
+                className={`tf-edit-toggle-btn ${tfEditMode ? 'active' : ''}`}
+                data-testid="tf-edit-toggle"
+                title={tfEditMode ? 'Done customizing favorites' : 'Customize favorites & intervals'}
+                aria-label="Customize chart intervals"
+                onClick={() => setTfEditMode((v) => !v)}
+              >
+                <Pencil size={14} strokeWidth={1.8} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSearchAddTfSubmit} className="tf-search-add-form">
+              <input
+                ref={tfSearchInputRef}
+                type="text"
+                value={tfSearchQuery}
+                onChange={(e) => setTfSearchQuery(e.target.value)}
+                placeholder="Search or add: 5s, 5m, 2h, 100T"
+                data-testid="tf-search-add-input"
+                aria-label="Search or add chart interval"
+                className="tf-search-add-input"
+              />
+              {parsedTfSearch && (
+                <button
+                  type="submit"
+                  className="tf-search-add-pill"
+                  data-testid="tf-search-add-submit"
+                  title={`Switch to ${parsedTfSearch.canonical} (${parsedTfSearch.label})`}
+                >
+                  <Plus size={12} />
+                  <span>
+                    {allKnownTimeframeIds.has(parsedTfSearch.canonical)
+                      ? `Open ${parsedTfSearch.canonical}`
+                      : `Add ${parsedTfSearch.canonical} (${parsedTfSearch.label})`}
+                  </span>
+                </button>
+              )}
+            </form>
+
+            {filteredTimeframeGroups.map((grp) => (
+              <div
+                key={grp.group}
+                className="tf-group-block"
+                data-testid={`tf-group-${grp.group.toLowerCase()}`}
+              >
                 <div className="popover-section-title">{grp.group}</div>
                 <div className="tf-group-grid">
                   {grp.items.map((item) => {
@@ -1140,7 +1252,7 @@ export const TopToolbar: React.FC = () => {
                     return (
                       <div
                         key={item.id}
-                        className={`tf-grid-cell ${isSelected ? 'active' : ''} ${item.isCustom ? 'is-custom' : ''}`}
+                        className={`tf-grid-cell ${isSelected ? 'active' : ''} ${isFav ? 'is-fav' : ''} ${item.isCustom ? 'is-custom' : ''}`}
                       >
                         <button
                           type="button"
@@ -1160,12 +1272,15 @@ export const TopToolbar: React.FC = () => {
                           data-testid={`tf-star-${item.id}`}
                           aria-label={`Favorite ${item.label}`}
                           title={isFav ? 'Remove favorite' : 'Add favorite'}
-                          onClick={() => toggleFavoriteTimeframe(item.id as Timeframe)}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleFavoriteTimeframe(item.id as Timeframe);
+                          }}
                         >
                           <Star
-                            size={14}
-                            fill={isFav ? '#F59E0B' : 'none'}
-                            color={isFav ? '#F59E0B' : 'currentColor'}
+                            size={11}
+                            strokeWidth={2}
+                            fill={isFav ? 'currentColor' : 'none'}
                           />
                         </button>
                         {item.isCustom && (
@@ -1180,7 +1295,7 @@ export const TopToolbar: React.FC = () => {
                               removeCustomTimeframe(item.id);
                             }}
                           >
-                            <X size={12} />
+                            <X size={10} strokeWidth={2.4} />
                           </button>
                         )}
                       </div>
@@ -1190,8 +1305,8 @@ export const TopToolbar: React.FC = () => {
               </div>
             ))}
 
-            <div className="tf-group-block" style={{ marginTop: 8 }}>
-              <div className="popover-section-title">Custom Timeframe</div>
+            <div className="tf-group-block tf-custom-builder-block">
+              <div className="popover-section-title">CUSTOM INTERVAL</div>
               <form onSubmit={handleAddCustomTf} className="custom-tf-form">
                 <input
                   type="number"

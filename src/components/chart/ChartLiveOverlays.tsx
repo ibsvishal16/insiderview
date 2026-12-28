@@ -22,7 +22,11 @@ import type {
   Timeframe,
 } from '../../types/market';
 import { isMarketSessionOpen } from '../../utils/marketHours';
-import { formatCandleCloseCountdown, isTickTimeframe } from '../../utils/timeframe';
+import {
+  formatCandleCloseCountdown,
+  isSecondsTimeframe,
+  isTickTimeframe,
+} from '../../utils/timeframe';
 import type { FootprintCanvasHandle } from './FootprintCanvasOverlay';
 
 const FootprintCanvasOverlay = lazy(() =>
@@ -144,7 +148,12 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
       if (!hasValidCandles || !isOnline || isReplayActive) return;
       const syncNow = () => setCountdownNowMs(Date.now());
       syncNow();
-      const intervalMs = isMarketOpen ? 1000 : 15000;
+      // Sub-minute Seconds timeframes tick at 250ms so 1s/5s/15s countdowns never skip numbers due to timer phase jitter
+      const intervalMs = !isMarketOpen
+        ? 15000
+        : isSecondsTimeframe(activeTimeframe)
+          ? 250
+          : 1000;
       const id = window.setInterval(syncNow, intervalMs);
       return () => window.clearInterval(id);
     }, [hasValidCandles, isOnline, isReplayActive, activeTimeframe, isMarketOpen, selectedSymbol, selectedInstrumentId]);
@@ -166,7 +175,10 @@ export const CandleCloseCountdownBadge: React.FC<CandleCloseCountdownBadgeProps>
           (selectedInstrumentId
             ? tickAggregator.getLiveProgress(selectedInstrumentId, activeTimeframe)
             : null) ?? tickAggregator.getLiveProgress(selectedSymbol, activeTimeframe);
-        return progress ? `${progress.currentTicks}/${progress.targetTicks} T` : activeTimeframe;
+        if (!progress) return activeTimeframe;
+        return progress.targetTicks <= 1
+          ? '1T'
+          : `${progress.currentTicks}/${progress.targetTicks} T`;
       }
       if (!activeLatestCandle) return null;
       return formatCandleCloseCountdown(activeTimeframe, activeLatestCandle.openTimeMs, countdownNowMs, {

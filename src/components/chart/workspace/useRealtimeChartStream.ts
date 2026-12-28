@@ -108,6 +108,94 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
     const expectedProduct = activeInstrument?.productType;
 
     let isEffectDisposed = false;
+    let lastDirectTradeTickMs = 0;
+    let lastTickQuotePrice = 0;
+    let pendingTickFormingCandle: CanonicalCandle | null = null;
+    let tickFrameRafId: number | null = null;
+
+    const flushPendingTickFrame = () => {
+      tickFrameRafId = null;
+      if (isEffectDisposed || useAppStore.getState().isReplayActive) {
+        pendingTickFormingCandle = null;
+        return;
+      }
+      const latest = pendingTickFormingCandle;
+      pendingTickFormingCandle = null;
+      if (!latest) return;
+      controllerRef.current?.updateCandle(latest);
+      liveMarketBus.publishCandle(
+        effectiveInstrumentId || selectedInstrumentId || selectedSymbol,
+        activeTimeframe,
+        latest,
+      );
+      candleFlusher.enqueue(latest);
+      chartPricePublisherRef.current();
+    };
+
+    const pushAggregatedTick = (
+      price: number,
+      qty: number,
+      timestampMs: number,
+      side?: 'BUY' | 'SELL' | 'UNKNOWN',
+      fallbackInstId?: string,
+    ) => {
+      if (!isTickTimeframe(activeTimeframe) || !Number.isFinite(price) || price <= 0) return;
+      const tickSeriesIdentity = effectiveInstrumentId || selectedInstrumentId || selectedSymbol;
+      const tickRes = tickAggregator.processTick(
+        tickSeriesIdentity,
+        activeTimeframe,
+        {
+          price,
+          quantity: qty,
+          timestampMs,
+          side,
+        },
+        {
+          symbol: selectedSymbol,
+          instrumentId: effectiveInstrumentId || selectedInstrumentId || fallbackInstId,
+        },
+      );
+      if (!tickRes) return;
+      rendererFrameCapController.recordEventReceived('candle');
+      // Commit completed tick bars immediately so multi-bar bursts never drop a bar
+      if (tickRes.completedCandle) {
+        controllerRef.current?.updateCandle({
+          ...tickRes.completedCandle,
+          instrumentId: effectiveInstrumentId || selectedInstrumentId || fallbackInstId,
+        });
+      }
+      pendingTickFormingCandle = {
+        ...tickRes.updatedCandle,
+        instrumentId: effectiveInstrumentId || selectedInstrumentId || fallbackInstId,
+      };
+      // Coalesce forming-bar paint + DOM price publish to 1 frame (60 FPS smooth even at 500 trades/sec!)
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (tickFrameRafId === null) {
+          tickFrameRafId = window.requestAnimationFrame(flushPendingTickFrame);
+        }
+      } else {
+        flushPendingTickFrame();
+      }
+    };
+
+    const matchesActiveInstrumentEvent = (rawInstId: unknown, rawSym: unknown): boolean => {
+      const evInstId = String(rawInstId || '').trim().toUpperCase();
+      if (
+        evInstId &&
+        (evInstId === targetKey ||
+          (effectiveInstrumentId && evInstId === effectiveInstrumentId.toUpperCase()))
+      ) {
+        return true;
+      }
+      const targetSym = String(rawSym || '').trim().toUpperCase();
+      if (!targetSym) return false;
+      const curSym = selectedSymbol.toUpperCase();
+      if (targetSym === curSym) return true;
+      const normTargetSym = targetSym.replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+      const normCurSym = curSym.replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+      return normTargetSym === normCurSym;
+    };
+
     const quoteFlusher = new CoalescedQuoteFlusher(200, (batch) => {
       if (useAppStore.getState().isReplayActive) return;
       // Price alerts are already evaluated at 0ms on each live_quote_update; skip duplicate alert pass here!
@@ -273,40 +361,20 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             (effectiveInstrumentId && eventInstId === effectiveInstrumentId.toUpperCase()) ||
             symMatch);
 
-        if (isTickTimeframe(activeTimeframe) && (symMatch || eventInstId === targetKey) && rawCandle && isValidCanonicalCandle(rawCandle)) {
-          const tickSeriesIdentity = effectiveInstrumentId || selectedInstrumentId || selectedSymbol;
-          const tickRes = tickAggregator.processTick(
-            tickSeriesIdentity,
-            activeTimeframe,
-            {
-              price: rawCandle.close,
-              quantity: rawCandle.volume,
-              timestampMs: rawCandle.openTimeMs,
-            },
-            {
-              symbol: selectedSymbol,
-              instrumentId: effectiveInstrumentId || selectedInstrumentId || rawCandle.instrumentId,
-            },
+        if (
+          isTickTimeframe(activeTimeframe) &&
+          Date.now() - lastDirectTradeTickMs > 2_500 &&
+          (symMatch || eventInstId === targetKey) &&
+          rawCandle &&
+          isValidCanonicalCandle(rawCandle)
+        ) {
+          pushAggregatedTick(
+            rawCandle.close,
+            rawCandle.volume,
+            Date.now(),
+            'UNKNOWN',
+            rawCandle.instrumentId,
           );
-          if (tickRes) {
-            if (tickRes.completedCandle) {
-              controllerRef.current?.updateCandle(tickRes.completedCandle);
-            }
-            const enrichedTickCandle: CanonicalCandle = {
-              ...tickRes.updatedCandle,
-              instrumentId:
-                effectiveInstrumentId || selectedInstrumentId || rawCandle.instrumentId,
-            };
-            controllerRef.current?.updateCandle(enrichedTickCandle);
-            liveMarketBus.publishCandle(
-              effectiveInstrumentId || selectedInstrumentId || selectedSymbol,
-              activeTimeframe,
-              enrichedTickCandle,
-            );
-            candleFlusher.enqueue(enrichedTickCandle);
-            chartPricePublisherRef.current();
-            rendererFrameCapController.recordEventReceived('candle');
-          }
         }
 
         if (isActiveMatch && rawCandle && isValidCanonicalCandle(rawCandle)) {
@@ -589,6 +657,28 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
             );
           }
         }
+      } else if (event.type === 'live_trade_update') {
+        if (isTickTimeframe(activeTimeframe)) {
+          const p = event.payload as Record<string, unknown> | undefined;
+          if (p && matchesActiveInstrumentEvent(p.instrumentId, p.symbol)) {
+            const price = Number(p.price ?? p.p);
+            const qty = Number(p.qty ?? p.quantity ?? p.q ?? 1);
+            const ts = Number(p.timestampMs ?? p.ts ?? Date.now());
+            const rawSide = String(p.side || '').toUpperCase();
+            const side: 'BUY' | 'SELL' | 'UNKNOWN' =
+              rawSide === 'BUY' || rawSide === 'SELL' ? rawSide : 'UNKNOWN';
+            if (Number.isFinite(price) && price > 0) {
+              lastDirectTradeTickMs = Date.now();
+              pushAggregatedTick(
+                price,
+                Number.isFinite(qty) && qty > 0 ? qty : 1,
+                Number.isFinite(ts) && ts > 0 ? ts : Date.now(),
+                side,
+                typeof p.instrumentId === 'string' ? p.instrumentId : undefined,
+              );
+            }
+          }
+        }
       } else if (event.type === 'live_quote_update') {
         const p = event.payload;
         const instId = String(p?.instrumentId || '').trim();
@@ -609,6 +699,22 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
                 quoteSnap.updatedAtMs || Date.now(),
                 quoteSnap.instrumentId,
               );
+              // Quote-driven Tick Bar fallback for Forex/CFD/NSE instruments without trade tape
+              if (
+                isTickTimeframe(activeTimeframe) &&
+                Date.now() - lastDirectTradeTickMs > 2_000 &&
+                matchesActiveInstrumentEvent(quoteSnap.instrumentId, p?.symbol) &&
+                quoteSnap.lastPrice !== lastTickQuotePrice
+              ) {
+                lastTickQuotePrice = quoteSnap.lastPrice;
+                pushAggregatedTick(
+                  quoteSnap.lastPrice,
+                  1,
+                  quoteSnap.updatedAtMs || Date.now(),
+                  'UNKNOWN',
+                  quoteSnap.instrumentId,
+                );
+              }
             }
           }
         }
@@ -724,6 +830,15 @@ export function useRealtimeChartStream(params: UseRealtimeChartStreamParams): vo
 
     return () => {
       isEffectDisposed = true;
+      pendingTickFormingCandle = null;
+      if (
+        tickFrameRafId !== null &&
+        typeof window !== 'undefined' &&
+        typeof window.cancelAnimationFrame === 'function'
+      ) {
+        window.cancelAnimationFrame(tickFrameRafId);
+        tickFrameRafId = null;
+      }
       // Dispose without flushing so symbol/timeframe switches never write stale candles/quotes into Zustand
       quoteFlusher.dispose();
       candleFlusher.dispose();

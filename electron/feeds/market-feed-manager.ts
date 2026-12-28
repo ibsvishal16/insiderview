@@ -63,6 +63,7 @@ import {
 import {
   alignTimeframeBucketOpenMs,
   computeTimeframeBucketCloseMs,
+  expandMinuteCandlesToSeconds,
   getTimeframeDurationMs,
   resampleStoredCandles,
   resolveScheduleModeForInstrument,
@@ -228,6 +229,7 @@ export class MarketFeedManager {
   private readonly lastDepthCaptureAtMs = new Map<string, number>();
   private readonly activeLeases = new Map<string, ActiveLeaseEntry>();
   private readonly latestLiveCandleByLease = new Map<string, StoredCandle>();
+  private readonly lastTradeTickAtMsByInstrument = new Map<string, number>();
   private readonly lastTradeWatermark = new Map<string, { maxMs: number; seenIdsAtMaxMs: Set<string> }>();
   private readonly lastExness1sBar = new Map<
     string,
@@ -626,6 +628,7 @@ export class MarketFeedManager {
     this.footprintAssembler.clear();
     this.activeLeases.clear();
     this.latestLiveCandleByLease.clear();
+    this.lastTradeTickAtMsByInstrument.clear();
     this.leasesByInstrument.clear();
     this.instrumentMetaCache.clear();
     this.inFlightLeases.clear();
@@ -940,6 +943,31 @@ export class MarketFeedManager {
         ...(nextBid !== undefined && nextAsk !== undefined ? { bid: nextBid, ask: nextAsk } : {}),
         timestampMs: updatedAtMs,
       });
+      // Drive real-time sub-minute seconds bars (1s..45s) from live L1 quotes on Forex / NSE
+      // whenever no trade-tape tick arrived within the last 1.5s.
+      const instLeases = this.leasesByInstrument.get(params.instrumentId);
+      const lastTradeMs = this.lastTradeTickAtMsByInstrument.get(params.instrumentId) ?? 0;
+      if (
+        instLeases &&
+        updatedAtMs - lastTradeMs > 1_500 &&
+        instLeases.some((l) => /^[1-9][0-9]*s$/.test(l.timeframe.trim()))
+      ) {
+        const providerTag = params.instrumentId.includes(':')
+          ? params.instrumentId.split(':')[0]
+          : 'EXNESS_API';
+        this.pushTickToActiveCandles({
+          instrumentId: params.instrumentId,
+          symbol: params.symbol,
+          provider: providerTag,
+          tradeId: `q:${updatedAtMs}`,
+          timestampMs: updatedAtMs,
+          price: lastPrice,
+          qty: 0,
+          quoteValue: 0,
+          side: lastPrice >= (existing?.lastPrice ?? lastPrice) ? 'BUY' : 'SELL',
+          isBuyerMaker: false,
+        });
+      }
     }
   }
 
@@ -961,17 +989,89 @@ export class MarketFeedManager {
     const matchingLeases = this.leasesByInstrument.get(tick.instrumentId);
     if (!matchingLeases || matchingLeases.length === 0) return;
     const tickTs = Number.isFinite(tick.timestampMs) && tick.timestampMs > 0 ? tick.timestampMs : Date.now();
+    const tickQty = Number.isFinite(tick.qty) && tick.qty > 0 ? tick.qty : 0;
     for (const lease of matchingLeases) {
       const leaseKey = `${lease.instrumentId}::${lease.timeframe}`;
-      const prev = this.latestLiveCandleByLease.get(leaseKey);
-      if (!prev || prev.isComplete) continue;
       const tfMs = getTimeframeDurationMs(lease.timeframe) ?? 0;
-      if (tfMs > 0 && (tickTs < prev.openTimeMs || tickTs >= prev.openTimeMs + tfMs)) {
+      const isSubMinuteSecondsLease = tfMs > 0 && tfMs < 60_000 && /^[1-9][0-9]*s$/.test(lease.timeframe.trim());
+      const isSpotNative1s =
+        lease.timeframe.trim() === '1s' && lease.instrumentId.startsWith('BINANCE_SPOT:');
+      const prev = this.latestLiveCandleByLease.get(leaseKey);
+
+      if (!prev) {
+        if (!isSubMinuteSecondsLease || isSpotNative1s) continue;
+        const bucketOpenMs = Math.floor(tickTs / tfMs) * tfMs;
+        const freshSecCandle: StoredCandle = {
+          instrumentId: lease.instrumentId,
+          symbol: lease.symbol,
+          provider: tick.provider,
+          productType: lease.instrumentId.includes('FUTURES') ? 'FUTURES' : 'SPOT',
+          timeframe: lease.timeframe,
+          openTimeMs: bucketOpenMs,
+          open: tick.price,
+          high: tick.price,
+          low: tick.price,
+          close: tick.price,
+          volume: tickQty,
+          buyVolume: tick.side === 'BUY' ? tickQty : 0,
+          sellVolume: tick.side === 'SELL' ? tickQty : 0,
+          tradeCount: 1,
+          isComplete: false,
+          source: 'tick_seconds_builder',
+          updatedAtMs: tickTs,
+        };
+        this.latestLiveCandleByLease.set(leaseKey, freshSecCandle);
+        this.liveBatcher.pushCandleUpdate(freshSecCandle, {
+          completedCandle: null,
+          wasRollover: false,
+        });
         continue;
       }
+
+      if (prev.isComplete && !(isSubMinuteSecondsLease && !isSpotNative1s)) continue;
+
+      if (tfMs > 0 && tickTs >= prev.openTimeMs + tfMs) {
+        if (!isSubMinuteSecondsLease || isSpotNative1s) continue;
+        const bucketOpenMs = Math.floor(tickTs / tfMs) * tfMs;
+        const completedCandle: StoredCandle = {
+          ...prev,
+          isComplete: true,
+        };
+        const nextOpen = prev.close > 0 ? prev.close : tick.price;
+        const rolledCandle: StoredCandle = {
+          ...prev,
+          openTimeMs: bucketOpenMs,
+          open: nextOpen,
+          high: Math.max(nextOpen, tick.price),
+          low: Math.min(nextOpen, tick.price),
+          close: tick.price,
+          volume: tickQty,
+          buyVolume: tick.side === 'BUY' ? tickQty : 0,
+          sellVolume: tick.side === 'SELL' ? tickQty : 0,
+          tradeCount: 1,
+          isComplete: false,
+          updatedAtMs: tickTs,
+        };
+        this.latestLiveCandleByLease.set(leaseKey, rolledCandle);
+        this.liveBatcher.pushCandleUpdate(rolledCandle, {
+          completedCandle,
+          wasRollover: true,
+        });
+        continue;
+      }
+
+      if (tfMs > 0 && tickTs < prev.openTimeMs) {
+        continue;
+      }
+
       const nextHigh = Math.max(prev.high, tick.price);
       const nextLow = Math.min(prev.low, tick.price);
-      if (nextHigh === prev.high && nextLow === prev.low && tick.price === prev.close) {
+      if (
+        !isSubMinuteSecondsLease &&
+        nextHigh === prev.high &&
+        nextLow === prev.low &&
+        tick.price === prev.close
+      ) {
         continue;
       }
       const updated: StoredCandle = {
@@ -979,6 +1079,14 @@ export class MarketFeedManager {
         high: nextHigh,
         low: nextLow,
         close: tick.price,
+        ...(isSubMinuteSecondsLease && !isSpotNative1s
+          ? {
+              volume: prev.volume + tickQty,
+              buyVolume: (prev.buyVolume ?? 0) + (tick.side === 'BUY' ? tickQty : 0),
+              sellVolume: (prev.sellVolume ?? 0) + (tick.side === 'SELL' ? tickQty : 0),
+              tradeCount: (prev.tradeCount ?? 0) + 1,
+            }
+          : {}),
         updatedAtMs: tickTs,
       };
       this.latestLiveCandleByLease.set(leaseKey, updated);
@@ -1000,6 +1108,7 @@ export class MarketFeedManager {
             ? 'fyers_rest'
             : 'binance_rest');
       this.liveBatcher.pushTradeUpdate(tick, src);
+      this.lastTradeTickAtMsByInstrument.set(tick.instrumentId, tick.timestampMs || Date.now());
       this.emitLiveFootprintForTick(tick);
       this.pushTickToActiveCandles(tick);
       const notional =
@@ -1236,8 +1345,11 @@ export class MarketFeedManager {
           ? 1_400
           : 1000;
 
+    const isSubMinuteSeconds =
+      tfMs > 0 && tfMs < 60_000 && /^[1-9][0-9]*s$/.test(timeframe.trim());
+
     if (targetBars <= singleRequestMax || tfMs <= 0) {
-      return adapter.fetchCandles({
+      const direct = await adapter.fetchCandles({
         instrumentId,
         symbol,
         timeframe,
@@ -1248,6 +1360,28 @@ export class MarketFeedManager {
         ...(priority ? { priority } : {}),
         ...(signal ? { signal } : {}),
       });
+      if (direct.length > 0 || !isSubMinuteSeconds) {
+        return direct;
+      }
+      // Graceful 1m -> Ns seed fallback for providers without native 1s REST history (Forex, NSE, CoinDCX)
+      const minuteLimit = Math.max(
+        10,
+        Math.min(60, Math.ceil((Math.min(targetBars, 600) * tfMs) / 60_000) + 4),
+      );
+      const baseMinuteBars = await adapter
+        .fetchCandles({
+          instrumentId,
+          symbol,
+          timeframe: '1m',
+          limit: minuteLimit,
+          startTimeMs,
+          endTimeMs,
+          ...(priority ? { priority } : {}),
+          ...(signal ? { signal } : {}),
+        })
+        .catch(() => [] as StoredCandle[]);
+      if (baseMinuteBars.length === 0) return [];
+      return expandMinuteCandlesToSeconds(baseMinuteBars, timeframe, Math.min(targetBars, 600));
     }
 
     const effectiveEndMs =
@@ -3360,6 +3494,7 @@ export class MarketFeedManager {
   public releaseAllLeases(): void {
     this.activeLeases.clear();
     this.latestLiveCandleByLease.clear();
+    this.lastTradeTickAtMsByInstrument.clear();
     this.stopPoller();
     this.syncWsLeases();
   }
@@ -3583,8 +3718,11 @@ export class MarketFeedManager {
             !hadOutage &&
             Boolean(this.fyersWsEngine?.isInstrumentFresh(entry.instrumentId, 8_000));
 
+          const binanceProductType: 'SPOT' | 'FUTURES' = entry.instrumentId.startsWith('BINANCE_FUTURES:')
+            ? 'FUTURES'
+            : 'SPOT';
           const skipRestCandles =
-            (binanceWsFresh && isBinanceWsNativeTimeframe(entry.timeframe)) ||
+            (binanceWsFresh && isBinanceWsNativeTimeframe(entry.timeframe, binanceProductType)) ||
             (coinDcxWsFresh && isCoinDcxWsNativeTimeframe(entry.timeframe));
           const skipRestTrades = binanceWsFresh || coinDcxWsFresh || fyersWsFresh;
           const skipRestBook =

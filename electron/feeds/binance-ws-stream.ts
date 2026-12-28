@@ -100,6 +100,7 @@ export class RollingTickRateMeter {
 }
 
 const BINANCE_NATIVE_KLINE_MAP: Record<string, string> = {
+  '1s': '1s',
   '1m': '1m',
   '3m': '3m',
   '5m': '5m',
@@ -119,8 +120,13 @@ const BINANCE_NATIVE_KLINE_MAP: Record<string, string> = {
   '1M': '1M',
 };
 
-export function isBinanceWsNativeTimeframe(timeframe: string): boolean {
-  return Boolean(BINANCE_NATIVE_KLINE_MAP[timeframe.trim()]);
+export function isBinanceWsNativeTimeframe(
+  timeframe: string,
+  productType: 'SPOT' | 'FUTURES' = 'SPOT',
+): boolean {
+  const tf = timeframe.trim();
+  if (tf === '1s' && productType === 'FUTURES') return false;
+  return Boolean(BINANCE_NATIVE_KLINE_MAP[tf]);
 }
 
 /**
@@ -752,11 +758,17 @@ export class BinanceWsStreamEngine {
       const symLower = lease.symbol.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
       if (!symLower) continue;
 
-      const binanceIv = BINANCE_NATIVE_KLINE_MAP[lease.timeframe];
+      const tfTrimmed = lease.timeframe.trim();
+      const isSecondsTf = /^[1-9][0-9]*s$/.test(tfTrimmed);
+      const isTickTf = /^[1-9][0-9]*T$/i.test(tfTrimmed);
+      const binanceIv =
+        isBinanceWsNativeTimeframe(tfTrimmed, productType)
+          ? BINANCE_NATIVE_KLINE_MAP[tfTrimmed]
+          : undefined;
       if (binanceIv) {
         streams.add(`${symLower}@kline_${binanceIv}`);
       }
-      if (lease.includeTrades) {
+      if (lease.includeTrades || isSecondsTf || isTickTf) {
         streams.add(`${symLower}@aggTrade`);
       }
       if (lease.includeOrderBook) {

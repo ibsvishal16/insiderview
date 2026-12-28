@@ -158,7 +158,7 @@ describe('Orderflow Markers & Removed Indicators Regression Guard', () => {
     expect(screen.queryByText(/Dynamic Levels/i)).toBeNull();
     expect(screen.queryByTestId('script-row-atas_dynamic_levels')).toBeNull();
 
-    const indTab = screen.getByRole('button', { name: /Indicators/i });
+    const indTab = screen.getByTestId('indicators-pill-all');
     fireEvent.click(indTab);
 
     expect(screen.queryByText(/Cluster Search/i)).toBeNull();
@@ -194,7 +194,7 @@ describe('Orderflow Markers & Removed Indicators Regression Guard', () => {
     useAppStore.setState({ isIndicatorsModalOpen: true });
     render(<IndicatorsModal />);
 
-    fireEvent.click(screen.getByRole('button', { name: /Indicators/i }));
+    fireEvent.click(screen.getByTestId('indicators-pill-all'));
     const gearBtn = screen.getByTestId('script-settings-btn-atas_sweep_divergence');
     fireEvent.click(gearBtn);
     expect(useAppStore.getState().orderflowMarkersSettings.divergenceMarkersEnabled).toBe(true);

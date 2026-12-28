@@ -40,6 +40,7 @@ import {
   formatCandleCloseCountdown,
   getNominalTimeframeDurationSec,
   isSameTimeframe,
+  isSecondsTimeframe,
   isTickTimeframe,
 } from '../../utils/timeframe';
 import {
@@ -161,7 +162,11 @@ const SecondarySlotCountdownBadge: React.FC<SecondarySlotCountdownBadgeProps> = 
       if (!latestCandle || !isOnline || isReplayActive) return;
       const syncNow = () => setCountdownNowMs(Date.now());
       syncNow();
-      const intervalMs = isMarketOpen ? 1000 : 15000;
+      const intervalMs = !isMarketOpen
+        ? 15000
+        : isSecondsTimeframe(timeframe)
+          ? 250
+          : 1000;
       const id = window.setInterval(syncNow, intervalMs);
       return () => window.clearInterval(id);
     }, [latestCandle !== null, isOnline, isReplayActive, timeframe, isMarketOpen, symbol, instrumentId]);
@@ -173,7 +178,10 @@ const SecondarySlotCountdownBadge: React.FC<SecondarySlotCountdownBadgeProps> = 
         const progress =
           (instrumentId ? tickAggregator.getLiveProgress(instrumentId, timeframe) : null) ??
           tickAggregator.getLiveProgress(symbol, timeframe);
-        return progress ? `${progress.currentTicks}/${progress.targetTicks} T` : timeframe;
+        if (!progress) return timeframe;
+        return progress.targetTicks <= 1
+          ? '1T'
+          : `${progress.currentTicks}/${progress.targetTicks} T`;
       }
       if (!latestCandle || !isValidCanonicalCandle(latestCandle)) return null;
       return formatCandleCloseCountdown(timeframe, latestCandle.openTimeMs, countdownNowMs, {
@@ -1241,11 +1249,12 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
   useEffect(() => {
     if (!window.insiderview?.stream) return;
     const ownerId = `chart-slot:${tab.id}`;
+    const streamTf: Timeframe = isTickTimeframe(tab.timeframe) ? '1m' : tab.timeframe;
     void backendClient
       .subscribeStream({
         instrumentId: tab.instrumentId,
         symbol: tab.symbol,
-        timeframe: tab.timeframe,
+        timeframe: streamTf,
         exclusiveView: false,
         autoBackfill: false,
         ownerId,
@@ -1258,7 +1267,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
       void backendClient
         .unsubscribeStream({
           instrumentId: tab.instrumentId || tab.symbol,
-          timeframe: tab.timeframe,
+          timeframe: streamTf,
           ownerId,
         })
         .catch(() => {});
@@ -1289,6 +1298,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
       },
       timeScale: {
         borderColor: slotBorderColor,
+        secondsVisible: isSecondsTimeframe(tab.timeframe) || isTickTimeframe(tab.timeframe),
       },
       rightPriceScale: {
         borderColor: slotBorderColor,
@@ -1325,6 +1335,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
     chartSettings.bearishWickColor,
     tab.priceScaleMode,
     tab.autoScale,
+    tab.timeframe,
   ]);
 
   // Live WebSocket streaming listener (throttled state header updates on secondary panels)
@@ -1334,10 +1345,170 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
     let cancelled = false;
     let pendingCandle: CanonicalCandle | null = null;
     let pendingCompletedCandle: CanonicalCandle | null = null;
+    let lastDirectTradeMs = 0;
+    let lastQuoteTickPrice = 0;
+
+    const scheduleSecondaryLiveBar = (
+      bar: CanonicalCandle,
+      completedBar?: CanonicalCandle,
+    ) => {
+      pendingCandle = bar;
+      if (completedBar && isValidCanonicalCandle(completedBar)) {
+        pendingCompletedCandle = completedBar;
+      }
+      rendererFrameCapController.scheduleChartOverlay(panelKey, 'series-live', () => {
+        if (cancelled || useAppStore.getState().isReplayActive) return;
+        const c = pendingCandle;
+        const completed = pendingCompletedCandle;
+        pendingCompletedCandle = null;
+        if (!c || !seriesRef.current) return;
+        setHasLiveTick(true);
+        if (!initialLoadSettledRef.current && candlesCacheRef.current.length === 0) {
+          setLastPrice(c.close);
+          setLatestCandle(c);
+          return;
+        }
+        const ct = chartTypeRef.current;
+        const cache = candlesCacheRef.current;
+        const upsertCacheBar = (item: CanonicalCandle) => {
+          const barSec = Math.floor(item.openTimeMs / 1000);
+          for (let i = cache.length - 1; i >= Math.max(0, cache.length - 8); i--) {
+            const itemSec = Math.floor(cache[i].openTimeMs / 1000);
+            if (itemSec === barSec) {
+              cache[i] = item;
+              return;
+            }
+            if (itemSec < barSec) {
+              if (i === cache.length - 1) cache.push(item);
+              else cache.splice(i + 1, 0, item);
+              return;
+            }
+          }
+          if (cache.length === 0 || Math.floor(cache[cache.length - 1].openTimeMs / 1000) < barSec) {
+            cache.push(item);
+          }
+        };
+        if (completed) {
+          upsertCacheBar(completed);
+        }
+        upsertCacheBar(c);
+        if (
+          usesLogicalOrderflowTimeMap(ct) ||
+          ct === 'heikin-ashi' ||
+          ct === 'hollow-candles' ||
+          ct === 'volume-candles'
+        ) {
+          renderSlotData(cache, false);
+          return;
+        }
+        const pushBarToSeries = (item: CanonicalCandle) => {
+          const barSec = Math.floor(item.openTimeMs / 1000);
+          const lastRenderedSec =
+            renderedTimeSecsRef.current.length > 0
+              ? renderedTimeSecsRef.current[renderedTimeSecsRef.current.length - 1]
+              : undefined;
+          if (lastRenderedSec !== undefined && barSec < lastRenderedSec) {
+            return;
+          }
+          const t = barSec as Time;
+          if (ct === 'line') {
+            lineSeriesRef.current?.update({ time: t, value: item.close });
+          } else {
+            seriesRef.current?.update({
+              time: t,
+              open: item.open,
+              high: item.high,
+              low: item.low,
+              close: item.close,
+            });
+          }
+          if (lastRenderedSec === undefined || barSec > lastRenderedSec) {
+            renderedTimeSecsRef.current.push(barSec);
+            renderedCountRef.current = renderedTimeSecsRef.current.length;
+          }
+        };
+        if (completed) {
+          pushBarToSeries(completed);
+        }
+        pushBarToSeries(c);
+        setLastPrice(c.close);
+        setLatestCandle(c);
+      });
+    };
+
+    const matchesSecondaryInstrument = (rawInstId: unknown, rawSym: unknown): boolean => {
+      const targetId = tab.instrumentId || tab.symbol;
+      const pId = String(rawInstId || rawSym || '');
+      if (pId && isSameInstrumentId(pId, targetId)) return true;
+      const normTargetSym = tab.symbol.trim().toUpperCase().replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+      const normPayloadSym = String(rawSym || '').trim().toUpperCase().replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
+      return !rawInstId && normPayloadSym !== '' && normPayloadSym === normTargetSym;
+    };
+
+    const pushSecondaryTick = (
+      price: number,
+      qty: number,
+      timestampMs: number,
+      side: 'BUY' | 'SELL' | 'UNKNOWN',
+    ) => {
+      if (!isTickTimeframe(tab.timeframe) || !Number.isFinite(price) || price <= 0 || !seriesRef.current) {
+        return;
+      }
+      const targetId = tab.instrumentId || tab.symbol;
+      const tickRes = tickAggregator.processTick(
+        targetId,
+        tab.timeframe,
+        { price, quantity: qty, timestampMs, side },
+        { symbol: tab.symbol, instrumentId: targetId },
+      );
+      if (!tickRes) return;
+      scheduleSecondaryLiveBar(
+        { ...tickRes.updatedCandle, instrumentId: targetId },
+        tickRes.completedCandle ? { ...tickRes.completedCandle, instrumentId: targetId } : undefined,
+      );
+    };
 
     const unsubscribe = window.insiderview.stream.onEvent((event) => {
       // Never inject live future ticks into secondary panes during Bar Replay
       if (cancelled || useAppStore.getState().isReplayActive) return;
+
+      if (event.type === 'live_trade_update' && event.payload && isTickTimeframe(tab.timeframe)) {
+        const p = event.payload as Record<string, unknown>;
+        if (matchesSecondaryInstrument(p.instrumentId, p.symbol)) {
+          const price = Number(p.price ?? p.p);
+          const qty = Number(p.qty ?? p.quantity ?? p.q ?? 1);
+          const ts = Number(p.timestampMs ?? p.ts ?? Date.now());
+          const rawSide = String(p.side || '').toUpperCase();
+          const side: 'BUY' | 'SELL' | 'UNKNOWN' =
+            rawSide === 'BUY' || rawSide === 'SELL' ? rawSide : 'UNKNOWN';
+          if (Number.isFinite(price) && price > 0) {
+            lastDirectTradeMs = Date.now();
+            pushSecondaryTick(
+              price,
+              Number.isFinite(qty) && qty > 0 ? qty : 1,
+              Number.isFinite(ts) && ts > 0 ? ts : Date.now(),
+              side,
+            );
+          }
+        }
+        return;
+      }
+
+      if (event.type === 'live_quote_update' && event.payload && isTickTimeframe(tab.timeframe)) {
+        const p = event.payload as Record<string, unknown>;
+        if (
+          Date.now() - lastDirectTradeMs > 2_000 &&
+          matchesSecondaryInstrument(p.instrumentId, p.symbol)
+        ) {
+          const price = Number(p.lastPrice ?? p.ltp ?? p.mid ?? p.price);
+          const ts = Number(p.timestampMs ?? p.updatedAtMs ?? Date.now());
+          if (Number.isFinite(price) && price > 0 && price !== lastQuoteTickPrice) {
+            lastQuoteTickPrice = price;
+            pushSecondaryTick(price, 1, Number.isFinite(ts) && ts > 0 ? ts : Date.now(), 'UNKNOWN');
+          }
+        }
+        return;
+      }
 
       if (event.type === 'live_candle_update' && event.payload) {
         const payload = event.payload as unknown as {
@@ -1348,12 +1519,7 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
           completedCandle?: CanonicalCandle;
         };
         const targetId = tab.instrumentId || tab.symbol;
-        const pId = payload.instrumentId || payload.symbol || '';
-        const normTargetSym = tab.symbol.trim().toUpperCase().replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
-        const normPayloadSym = String(payload.symbol || '').trim().toUpperCase().replace(/^(?:NSE|BSE):/i, '').replace(/[-_/]/g, '');
-        const matchesInstrument =
-          (pId && isSameInstrumentId(pId, targetId)) ||
-          (!payload.instrumentId && normPayloadSym !== '' && normPayloadSym === normTargetSym);
+        const matchesInstrument = matchesSecondaryInstrument(payload.instrumentId, payload.symbol);
         if (
           matchesInstrument &&
           isSameTimeframe(payload.timeframe, tab.timeframe) &&
@@ -1373,91 +1539,10 @@ export const SecondaryChartSlot: React.FC<SecondaryChartSlotProps> = React.memo(
               }
             }
           }
-          pendingCandle = mergeCandlePreservingRange(prevMatching, payload.candle);
-          if (payload.completedCandle && isValidCanonicalCandle(payload.completedCandle)) {
-            pendingCompletedCandle = payload.completedCandle;
-          }
-          rendererFrameCapController.scheduleChartOverlay(panelKey, 'series-live', () => {
-            if (cancelled || useAppStore.getState().isReplayActive) return;
-            const c = pendingCandle;
-            const completed = pendingCompletedCandle;
-            pendingCompletedCandle = null;
-            if (!c || !seriesRef.current) return;
-            setHasLiveTick(true);
-            // While initial historical fetch is still in-flight and no bars are rendered yet,
-            // only update the header price so a single live bar never paints a lone stub at index 0.
-            if (!initialLoadSettledRef.current && candlesCacheRef.current.length === 0) {
-              setLastPrice(c.close);
-              setLatestCandle(c);
-              return;
-            }
-            const ct = chartTypeRef.current;
-            const cache = candlesCacheRef.current;
-            const upsertCacheBar = (bar: CanonicalCandle) => {
-              const barSec = Math.floor(bar.openTimeMs / 1000);
-              // O(1) tail-backward check preserves strict chronological order
-              for (let i = cache.length - 1; i >= Math.max(0, cache.length - 8); i--) {
-                const itemSec = Math.floor(cache[i].openTimeMs / 1000);
-                if (itemSec === barSec) {
-                  cache[i] = bar;
-                  return;
-                }
-                if (itemSec < barSec) {
-                  if (i === cache.length - 1) cache.push(bar);
-                  else cache.splice(i + 1, 0, bar);
-                  return;
-                }
-              }
-              if (cache.length === 0 || Math.floor(cache[cache.length - 1].openTimeMs / 1000) < barSec) {
-                cache.push(bar);
-              }
-            };
-            if (completed) {
-              upsertCacheBar(completed);
-            }
-            upsertCacheBar(c);
-            if (
-              usesLogicalOrderflowTimeMap(ct) ||
-              ct === 'heikin-ashi' ||
-              ct === 'hollow-candles' ||
-              ct === 'volume-candles'
-            ) {
-              renderSlotData(cache, false);
-              return;
-            }
-            const pushBarToSeries = (bar: CanonicalCandle) => {
-              const barSec = Math.floor(bar.openTimeMs / 1000);
-              const lastRenderedSec =
-                renderedTimeSecsRef.current.length > 0
-                  ? renderedTimeSecsRef.current[renderedTimeSecsRef.current.length - 1]
-                  : undefined;
-              if (lastRenderedSec !== undefined && barSec < lastRenderedSec) {
-                return;
-              }
-              const t = barSec as Time;
-              if (ct === 'line') {
-                lineSeriesRef.current?.update({ time: t, value: bar.close });
-              } else {
-                seriesRef.current?.update({
-                  time: t,
-                  open: bar.open,
-                  high: bar.high,
-                  low: bar.low,
-                  close: bar.close,
-                });
-              }
-              if (lastRenderedSec === undefined || barSec > lastRenderedSec) {
-                renderedTimeSecsRef.current.push(barSec);
-                renderedCountRef.current = renderedTimeSecsRef.current.length;
-              }
-            };
-            if (completed) {
-              pushBarToSeries(completed);
-            }
-            pushBarToSeries(c);
-            setLastPrice(c.close);
-            setLatestCandle(c);
-          });
+          scheduleSecondaryLiveBar(
+            mergeCandlePreservingRange(prevMatching, payload.candle),
+            payload.completedCandle,
+          );
         }
       } else if (event.type === 'candles_reconciled' && event.payload) {
         const payload = event.payload as unknown as {

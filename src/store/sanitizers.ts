@@ -125,8 +125,6 @@ import { getIndicatorMeta } from '../chart-engine/indicators';
 import { DEFAULT_CHART_SETTINGS, sanitizeChartSettings } from '../chart-engine/chart-settings';
 import { DEFAULT_FOOTPRINT_SETTINGS, sanitizeFootprintSettings } from '../chart-engine/footprint';
 import {
-  isSecondsTimeframe,
-  isTickTimeframe,
   isValidCanonicalTimeframe,
   sortTimeframesAscending,
 } from '../utils/timeframe';
@@ -2581,12 +2579,9 @@ export function sanitizeUserWorkspacePreferences(
   const activeChartType: ChartType = ALLOWED_CHART_TYPES_SET.has(rawChartType as ChartType)
     ? (rawChartType as ChartType)
     : d.activeChartType;
-  const activeTimeframe: Timeframe =
-    isValidCanonicalTimeframe(raw.activeTimeframe) &&
-    !isSecondsTimeframe(raw.activeTimeframe) &&
-    !isTickTimeframe(raw.activeTimeframe)
-      ? (raw.activeTimeframe.trim() as Timeframe)
-      : d.activeTimeframe;
+  const activeTimeframe: Timeframe = isValidCanonicalTimeframe(raw.activeTimeframe)
+    ? (raw.activeTimeframe.trim() as Timeframe)
+    : d.activeTimeframe;
 
   const watchlistsRaw = Array.isArray(raw.watchlists) ? raw.watchlists : d.watchlists;
   const watchlists: UserWatchlistCollection[] = watchlistsRaw
@@ -2611,28 +2606,42 @@ export function sanitizeUserWorkspacePreferences(
   }
 
   const BUILTIN_TIMEFRAME_SET = new Set<string>([
+    '1s',
+    '5s',
+    '10s',
+    '15s',
+    '30s',
+    '45s',
     '1m',
+    '2m',
     '3m',
     '5m',
+    '10m',
     '15m',
     '30m',
+    '45m',
     '1h',
     '2h',
+    '3h',
     '4h',
     '6h',
     '12h',
     '1D',
     '1W',
     '1M',
+    '3M',
+    '6M',
+    '12M',
+    '1T',
+    '10T',
+    '100T',
+    '1000T',
   ]);
   const customTimeframes = sortTimeframesAscending(
     Array.isArray(raw.customTimeframes)
       ? Array.from(
           new Set(
-            raw.customTimeframes.filter(
-              (t): t is string =>
-                isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
-            ),
+            raw.customTimeframes.filter((t): t is string => isValidCanonicalTimeframe(t)),
           ),
         ).slice(0, 12)
       : [],
@@ -2645,8 +2654,6 @@ export function sanitizeUserWorkspacePreferences(
             raw.favoriteTimeframes.filter(
               (t): t is Timeframe =>
                 isValidCanonicalTimeframe(t) &&
-                !isSecondsTimeframe(t) &&
-                !isTickTimeframe(t) &&
                 (BUILTIN_TIMEFRAME_SET.has(t) || customTimeframeSet.has(t)),
             ),
           ),

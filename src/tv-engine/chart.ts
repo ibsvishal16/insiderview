@@ -123,6 +123,11 @@ export class InsiderviewChart implements IChartApi {
   private lastDynamicDirtyRects: Array<{ x: number; y: number; w: number; h: number }> | null = null;
   private rafId: number | null = null;
   private isRemoved = false;
+  private exactDeviceWidth: number | null = null;
+  private exactDeviceHeight: number | null = null;
+  private devicePixelObserver: ResizeObserver | null = null;
+  private dprMediaQuery: MediaQueryList | null = null;
+  private boundDprChange: (() => void) | null = null;
   private renderStats: ChartRenderStats = {
     baseRedrawCount: 0,
     mainRedrawCount: 0,
@@ -266,6 +271,7 @@ export class InsiderviewChart implements IChartApi {
     // Ensure Pane 0 always exists
     this.ensurePane(0);
     this.applyCanvasDimensions();
+    this.setupHiDpiPixelObservers();
     this.hasFullMainFrame = false;
     this.lastDynamicDirtyRects = null;
     this.recomputeLayout();
@@ -366,10 +372,101 @@ export class InsiderviewChart implements IChartApi {
     return Math.max(1, Math.min(3, rawDpr));
   }
 
+  /**
+   * Observe Chromium/Electron's exact physical `device-pixel-content-box` dimensions
+   * (TradingView `fancy-canvas` standard) and live DPR/zoom changes so the canvas backing
+   * store ALWAYS matches physical display pixels 1.0000:1.0000 with zero bilinear blur.
+   */
+  private setupHiDpiPixelObservers(): void {
+    if (typeof ResizeObserver !== 'undefined') {
+      try {
+        const ro = new ResizeObserver((entries) => {
+          if (this.isRemoved) return;
+          const entry = entries[entries.length - 1] as ResizeObserverEntry & {
+            devicePixelContentBoxSize?: ReadonlyArray<{ inlineSize: number; blockSize: number }>;
+          };
+          const dp = entry?.devicePixelContentBoxSize?.[0];
+          if (!dp || !Number.isFinite(dp.inlineSize) || !Number.isFinite(dp.blockSize)) return;
+          const nextW = Math.max(1, Math.round(dp.inlineSize));
+          const nextH = Math.max(1, Math.round(dp.blockSize));
+          if (nextW !== this.exactDeviceWidth || nextH !== this.exactDeviceHeight) {
+            this.exactDeviceWidth = nextW;
+            this.exactDeviceHeight = nextH;
+            this.applyCanvasDimensions();
+            this.hasFullMainFrame = false;
+            this.lastDynamicDirtyRects = null;
+            this.requestPaint(true, true, true);
+          }
+        });
+        ro.observe(this.rootEl, { box: 'device-pixel-content-box' as ResizeObserverBoxOptions });
+        this.devicePixelObserver = ro;
+      } catch {
+        this.devicePixelObserver = null;
+      }
+    }
+    this.attachDprMediaWatcher();
+  }
+
+  private attachDprMediaWatcher(): void {
+    if (this.isRemoved || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    this.detachDprMediaWatcher();
+    const curDpr =
+      Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    try {
+      const mql = window.matchMedia(`(resolution: ${curDpr}dppx)`);
+      const onChange = () => {
+        if (this.isRemoved) return;
+        this.exactDeviceWidth = null;
+        this.exactDeviceHeight = null;
+        this.applyCanvasDimensions();
+        this.hasFullMainFrame = false;
+        this.lastDynamicDirtyRects = null;
+        this.requestPaint(true, true, true);
+        this.attachDprMediaWatcher();
+      };
+      this.dprMediaQuery = mql;
+      this.boundDprChange = onChange;
+      if (typeof mql.addEventListener === 'function') {
+        mql.addEventListener('change', onChange);
+      } else if (typeof mql.addListener === 'function') {
+        mql.addListener(onChange);
+      }
+    } catch {
+      this.dprMediaQuery = null;
+      this.boundDprChange = null;
+    }
+  }
+
+  private detachDprMediaWatcher(): void {
+    if (!this.dprMediaQuery || !this.boundDprChange) return;
+    try {
+      if (typeof this.dprMediaQuery.removeEventListener === 'function') {
+        this.dprMediaQuery.removeEventListener('change', this.boundDprChange);
+      } else if (typeof this.dprMediaQuery.removeListener === 'function') {
+        this.dprMediaQuery.removeListener(this.boundDprChange);
+      }
+    } catch {
+      // ignore
+    }
+    this.dprMediaQuery = null;
+    this.boundDprChange = null;
+  }
+
   private applyCanvasDimensions(): void {
     this.dpr = this.resolveEffectiveDpr();
-    const devW = Math.max(1, Math.round(this.totalWidth * this.dpr));
-    const devH = Math.max(1, Math.round(this.totalHeight * this.dpr));
+    const fallbackDevW = Math.max(1, Math.round(this.totalWidth * this.dpr));
+    const fallbackDevH = Math.max(1, Math.round(this.totalHeight * this.dpr));
+    const useExactBox =
+      this.exactDeviceWidth !== null &&
+      this.exactDeviceHeight !== null &&
+      Math.abs(this.exactDeviceWidth - fallbackDevW) <= 4 &&
+      Math.abs(this.exactDeviceHeight - fallbackDevH) <= 4;
+    const devW = useExactBox ? this.exactDeviceWidth! : fallbackDevW;
+    const devH = useExactBox ? this.exactDeviceHeight! : fallbackDevH;
 
     this.rootEl.style.width = `${this.totalWidth}px`;
     this.rootEl.style.height = `${this.totalHeight}px`;
@@ -377,11 +474,17 @@ export class InsiderviewChart implements IChartApi {
     if (this.baseCanvas.width !== devW) this.baseCanvas.width = devW;
     if (this.baseCanvas.height !== devH) this.baseCanvas.height = devH;
 
+    // Lock displayed canvas CSS box 1:1 to exact physical backing pixels:
+    // - With exact `devicePixelContentBoxSize`, `100%` maps 1.0000:1.0000 onto hardware pixels.
+    // - Otherwise `devW / dpr` CSS px guarantees `(cssWidth * dpr) === canvas.width` (zero bilinear stretch
+    //   on 125% / 150% Windows DPI or browser zoom).
+    const cssW = useExactBox ? '100%' : `${devW / this.dpr}px`;
+    const cssH = useExactBox ? '100%' : `${devH / this.dpr}px`;
     for (const canvas of [this.mainCanvas, this.topCanvas]) {
       if (canvas.width !== devW) canvas.width = devW;
       if (canvas.height !== devH) canvas.height = devH;
-      canvas.style.width = `${this.totalWidth}px`;
-      canvas.style.height = `${this.totalHeight}px`;
+      canvas.style.width = cssW;
+      canvas.style.height = cssH;
     }
     this.baseDirty = true;
   }
@@ -775,8 +878,8 @@ export class InsiderviewChart implements IChartApi {
 
     if (this.mainDirty) {
       this.mainDirty = false;
-      const devW = Math.max(1, Math.round(this.totalWidth * this.dpr));
-      const devH = Math.max(1, Math.round(this.totalHeight * this.dpr));
+      const devW = this.mainCanvas.width || Math.max(1, Math.round(this.totalWidth * this.dpr));
+      const devH = this.mainCanvas.height || Math.max(1, Math.round(this.totalHeight * this.dpr));
       if (this.mainCtx && this.baseCtx) {
         const needBaseRedraw =
           this.baseDirty ||
@@ -1307,6 +1410,15 @@ export class InsiderviewChart implements IChartApi {
   public remove(): void {
     this.isRemoved = true;
     this.cancelKineticPan();
+    if (this.devicePixelObserver) {
+      try {
+        this.devicePixelObserver.disconnect();
+      } catch {
+        // ignore
+      }
+      this.devicePixelObserver = null;
+    }
+    this.detachDprMediaWatcher();
     if (this.rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
       window.cancelAnimationFrame(this.rafId);
       this.rafId = null;

@@ -58,6 +58,7 @@ import type {
 import {
   computeReplayCutoffTimestampMs,
   isSecondsTimeframe,
+  isTickTimeframe,
   parseTimeframeInput,
 } from '../../utils/timeframe';
 import { usesLogicalOrderflowTimeMap } from '../../chart-engine/chart-type-switcher';
@@ -1939,17 +1940,21 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       !cachedWindow &&
       !isDerivedLogicalChart &&
       !isFootprintActive &&
+      !isSecondsTimeframe(activeTimeframe) &&
+      !isTickTimeframe(activeTimeframe) &&
       typeof initialLimitOverride === 'number' &&
       initialLimitOverride >= 500;
     const stage1Limit = useTwoStageInstantPaint ? 260 : initialLimitOverride;
 
-    // Overlap WS subscription with initial historical load (eliminates serial waterfall)
+    // Overlap WS subscription with initial historical load (eliminates serial waterfall).
+    // Tick timeframes (1T..1000T) subscribe to the underlying 1m/trade feed so live ticks flow cleanly.
+    const streamTimeframe: Timeframe = isTickTimeframe(activeTimeframe) ? '1m' : activeTimeframe;
     if (window.insiderview?.stream) {
       void backendClient
         .subscribeStream({
           instrumentId: effectiveInstrumentId,
           symbol: selectedSymbol,
-          timeframe: activeTimeframe,
+          timeframe: streamTimeframe,
           exclusiveView: !isMultiChartActive,
           autoBackfill: false,
           ownerId,
@@ -2101,7 +2106,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         void backendClient
           .unsubscribeStream({
             instrumentId: targetIdentifier,
-            timeframe: activeTimeframe,
+            timeframe: streamTimeframe,
             ownerId,
           })
           .catch(() => {});
@@ -2910,7 +2915,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   }, [appTheme]);
 
   useEffect(() => {
-    controllerRef.current?.setSecondsVisible(isSecondsTimeframe(activeTimeframe));
+    controllerRef.current?.setSecondsVisible(
+      isSecondsTimeframe(activeTimeframe) || isTickTimeframe(activeTimeframe),
+    );
   }, [activeTimeframe]);
 
   useEffect(() => {

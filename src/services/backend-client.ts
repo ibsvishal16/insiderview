@@ -6,7 +6,9 @@ import {
   isCandleSeriesContinuous,
   isForexMarketClosedAt,
   isForexNyInstrument,
+  isSecondsTimeframe,
   isTickTimeframe,
+  parseTickCount,
   parseTimeframeInput,
 } from '../utils/timeframe';
 import { tickAggregator } from '../chart-engine/tick-aggregator';
@@ -399,7 +401,7 @@ export class BackendCommunicationClient {
       !isRangeQuery && !params.bypassCache && (params.limit ?? 350) >= 50;
     const identityKey = (params.instrumentId || params.symbol).trim().toUpperCase();
     const key = this.getCacheKey(identityKey, params.timeframe);
-    if (isChartSeriesQuery && this.seriesCache.has(key)) {
+    if (isChartSeriesQuery && !isTickTimeframe(params.timeframe) && this.seriesCache.has(key)) {
       const entry = this.seriesCache.get(key)!;
       const tfSec = getNominalTimeframeDurationSec(params.timeframe) ?? 60;
       const tfMs = tfSec * 1000;
@@ -409,9 +411,12 @@ export class BackendCommunicationClient {
           ? entry.candles[entry.candles.length - 1].openTimeMs
           : 0;
       const isForex = identityKey.startsWith('EXNESS') || identityKey.includes('FOREX');
+      const maxFreshLagMs = isSecondsTimeframe(params.timeframe)
+        ? Math.max(4_000, tfMs * 3)
+        : 2 * tfMs + 60_000;
       const isFresh =
         latestCandleMs > 0 &&
-        (latestCandleMs >= nowMs - (2 * tfMs + 60_000) ||
+        (latestCandleMs >= nowMs - maxFreshLagMs ||
           (isForex && isForexMarketClosedAt(nowMs, latestCandleMs, identityKey)));
       const isContinuous = isCandleSeriesContinuous(
         entry.candles,
@@ -463,24 +468,75 @@ export class BackendCommunicationClient {
     }
 
     if (isTickTimeframe(params.timeframe)) {
+      const isStaleTickSeries =
+        Boolean(params.forceRefresh || params.bypassCache) ||
+        tickAggregator.isSeriesStale(identityKey, params.timeframe, 30_000);
+      if (isStaleTickSeries) {
+        tickAggregator.reset(identityKey, params.timeframe);
+      }
       let tickCandles = tickAggregator.getCandles(identityKey, params.timeframe);
-      if (tickCandles.length === 0 && window.insiderview?.candles) {
-        try {
-          const baseResp = await window.insiderview.candles.get({
-            ...(params.instrumentId ? { instrumentId: params.instrumentId } : {}),
-            symbol: params.symbol,
-            timeframe: '1m',
-            limit: Math.max(500, params.limit ?? 500),
-          });
-          if (baseResp?.candles && baseResp.candles.length > 0) {
-            tickAggregator.seedFromCandles(identityKey, params.timeframe, baseResp.candles, {
+      if (tickCandles.length === 0) {
+        const targetTicks = parseTickCount(params.timeframe) ?? 100;
+        // For fine tick resolutions (1T, 10T), seed directly from real recent exchange trades first when available
+        if (targetTicks <= 10 && window.insiderview?.timesales?.get) {
+          try {
+            const recentTradesResp = await window.insiderview.timesales.get({
+              ...(params.instrumentId ? { instrumentId: params.instrumentId } : {}),
               symbol: params.symbol,
-              instrumentId: identityKey,
+              limit: 1000,
+              seedRecent: true,
             });
-            tickCandles = tickAggregator.getCandles(identityKey, params.timeframe);
+            const tradeRows = Array.isArray(recentTradesResp?.trades) ? recentTradesResp.trades : [];
+            if (tradeRows.length >= Math.max(15, targetTicks * 12)) {
+              tickAggregator.seedFromTrades(
+                identityKey,
+                params.timeframe,
+                tradeRows.map((tr) => ({
+                  price: tr.price,
+                  quantity: tr.quantity,
+                  timestampMs: tr.timestampMs || tr.receiveTimestampMs,
+                  side:
+                    tr.aggressorSide === 'BUY' || tr.aggressorSide === 'SELL'
+                      ? tr.aggressorSide
+                      : 'UNKNOWN',
+                })),
+                {
+                  symbol: params.symbol,
+                  instrumentId: identityKey,
+                },
+                { forceReset: true },
+              );
+              tickCandles = tickAggregator.getCandles(identityKey, params.timeframe);
+            }
+          } catch {
+            // Fall through cleanly to 1m OHLC base seed
           }
-        } catch (err) {
-          console.warn('[TickAggregator] Base seed fetch fallback:', err);
+        }
+
+        if (tickCandles.length === 0 && window.insiderview?.candles) {
+          try {
+            const baseResp = await window.insiderview.candles.get({
+              ...(params.instrumentId ? { instrumentId: params.instrumentId } : {}),
+              symbol: params.symbol,
+              timeframe: '1m',
+              limit: Math.max(500, params.limit ?? 500),
+            });
+            if (baseResp?.candles && baseResp.candles.length > 0) {
+              tickAggregator.seedFromCandles(
+                identityKey,
+                params.timeframe,
+                baseResp.candles,
+                {
+                  symbol: params.symbol,
+                  instrumentId: identityKey,
+                },
+                { forceReset: true },
+              );
+              tickCandles = tickAggregator.getCandles(identityKey, params.timeframe);
+            }
+          } catch (err) {
+            console.warn('[TickAggregator] Base seed fetch fallback:', err);
+          }
         }
       }
 
@@ -493,14 +549,6 @@ export class BackendCommunicationClient {
         gaps: [],
         hasMoreBefore: false,
       };
-      if (!isRangeQuery && tickCandles.length > 0) {
-        this.seriesCache.set(key, {
-          candles: tickResp.candles,
-          gaps: tickResp.gaps,
-          hasMoreBefore: tickResp.hasMoreBefore,
-          cachedAtMs: Date.now(),
-        });
-      }
       return tickResp;
     }
 

@@ -216,7 +216,7 @@ export function computeOptimalCandleBodyWidthPx(barSpacing: number, dpr: number)
   const coeff =
     0.74 -
     (0.10 * Math.atan(Math.max(4, barSpacing) - 4)) / (Math.PI * 0.5);
-  const rawPx = Math.floor(barSpacing * coeff * dpr);
+  const rawPx = Math.round(barSpacing * coeff * dpr);
   return Math.max(unitPx, Math.min(rawPx, maxPx));
 }
 
@@ -451,8 +451,8 @@ export function renderMainLayer(params: {
       ? 'onlyTail'
       : 'full';
 
-  const devW = Math.round(totalWidth * dpr);
-  const devH = Math.round(totalHeight * dpr);
+  const devW = ctx.canvas?.width || Math.round(totalWidth * dpr);
+  const devH = ctx.canvas?.height || Math.round(totalHeight * dpr);
   const layout = chartOptions.layout ?? {};
   const fontSize = Math.max(8, Math.min(20, layout.fontSize ?? 12));
   const fontFamily =
@@ -1866,8 +1866,8 @@ export function renderTopLayer(params: {
     renderHooks,
   } = params;
 
-  const devW = Math.round(totalWidth * dpr);
-  const devH = Math.round(totalHeight * dpr);
+  const devW = ctx.canvas?.width || Math.round(totalWidth * dpr);
+  const devH = ctx.canvas?.height || Math.round(totalHeight * dpr);
   ctx.clearRect(0, 0, devW, devH);
 
   // Native ATAS topLayer render hooks

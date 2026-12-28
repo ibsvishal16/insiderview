@@ -186,6 +186,7 @@ export const CLOUD_MARKET_CATALOG: readonly CloudCatalogEntry[] = [
 ];
 
 const BINANCE_INTERVAL_MAP: Record<string, string> = {
+  '1s': '1s',
   '1m': '1m',
   '3m': '3m',
   '5m': '5m',
@@ -302,6 +303,7 @@ function snapToMondayUtcMs(midnightUtcMs: number): number {
 }
 
 const CLOUD_NATIVE_TFS = new Set<string>([
+  '1s',
   '1m',
   '3m',
   '5m',
@@ -321,13 +323,13 @@ const CLOUD_NATIVE_TFS = new Set<string>([
   '12M',
 ]);
 
-function parseCloudCustomTf(tf: string): { count: number; unit: 'm' | 'h' | 'D' | 'W' | 'M' } | null {
-  const m = /^([1-9][0-9]{0,3})([mhDWMd])$/.exec(tf.trim());
+function parseCloudCustomTf(tf: string): { count: number; unit: 's' | 'm' | 'h' | 'D' | 'W' | 'M' } | null {
+  const m = /^([1-9][0-9]{0,3})([smhDWMd])$/.exec(tf.trim());
   if (!m) return null;
   const count = Number(m[1]);
   const rawUnit = m[2];
-  const unit = rawUnit === 'd' ? 'D' : (rawUnit as 'm' | 'h' | 'D' | 'W' | 'M');
-  const maxByUnit: Record<string, number> = { m: 1440, h: 168, D: 365, W: 52, M: 60 };
+  const unit = rawUnit === 'd' ? 'D' : (rawUnit as 's' | 'm' | 'h' | 'D' | 'W' | 'M');
+  const maxByUnit: Record<string, number> = { s: 300, m: 1440, h: 168, D: 365, W: 52, M: 60 };
   if (!Number.isInteger(count) || count < 1 || count > maxByUnit[unit]) return null;
   return { count, unit };
 }
@@ -339,6 +341,9 @@ function resolveCloudBaseTfPlan(tf: string): { baseTf: string; needsResample: bo
   }
   const parsed = parseCloudCustomTf(norm);
   if (!parsed) return { baseTf: '1h', needsResample: false, multiplier: 1 };
+  if (parsed.unit === 's') {
+    return { baseTf: '1s', needsResample: parsed.count > 1, multiplier: parsed.count };
+  }
   if (parsed.unit === 'm') {
     if (parsed.count % 30 === 0) return { baseTf: '30m', needsResample: true, multiplier: parsed.count / 30 };
     if (parsed.count % 15 === 0) return { baseTf: '15m', needsResample: true, multiplier: parsed.count / 15 };
@@ -354,6 +359,12 @@ function resolveCloudBaseTfPlan(tf: string): { baseTf: string; needsResample: bo
 function cloudTfToMs(tf: string): number {
   const norm = tf.trim();
   switch (norm) {
+    case '1s': return 1_000;
+    case '5s': return 5_000;
+    case '10s': return 10_000;
+    case '15s': return 15_000;
+    case '30s': return 30_000;
+    case '45s': return 45_000;
     case '1m': return 60_000;
     case '3m': return 180_000;
     case '5m': return 300_000;

@@ -14,11 +14,13 @@ export const TIMEFRAME_UNIT_OPTIONS: ReadonlyArray<{
   plural: string;
   maxCount: number;
 }> = [
+  { unit: 's', label: 'Seconds', singular: 'Second', plural: 'Seconds', maxCount: 300 },
   { unit: 'm', label: 'Minutes', singular: 'Minute', plural: 'Minutes', maxCount: 1440 },
   { unit: 'h', label: 'Hours', singular: 'Hour', plural: 'Hours', maxCount: 168 },
   { unit: 'D', label: 'Days', singular: 'Day', plural: 'Days', maxCount: 365 },
   { unit: 'W', label: 'Weeks', singular: 'Week', plural: 'Weeks', maxCount: 52 },
   { unit: 'M', label: 'Months', singular: 'Month', plural: 'Months', maxCount: 60 },
+  { unit: 'T', label: 'Ticks', singular: 'Tick', plural: 'Ticks', maxCount: 100000 },
 ];
 
 const MAX_BY_UNIT: Record<TimeframeUnit, number> = {
@@ -533,6 +535,10 @@ export function formatCandleCloseCountdown(
 export function getTimeframeSortDurationSec(tf: string): number {
   const parsed = parseTimeframeInput(tf);
   if (!parsed) return Number.MAX_SAFE_INTEGER;
+  // Keep Tick intervals cleanly grouped in ascending order after time-based intervals (1s..12M -> 1T..1000T)
+  if (parsed.unit === 'T') {
+    return 1e12 + parsed.count;
+  }
   return parsed.count * UNIT_DURATION_SEC[parsed.unit];
 }
 

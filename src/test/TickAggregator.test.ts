@@ -54,8 +54,8 @@ describe('Institutional Tick Aggregator Engine', () => {
       expect(parsed3?.count).toBe(100);
     });
 
-    it('keeps TIMEFRAME_UNIT_OPTIONS clean (m/h/D/W/M) while canonical Ticks still build explicitly', () => {
-      expect(TIMEFRAME_UNIT_OPTIONS.map((opt) => opt.unit)).toEqual(['m', 'h', 'D', 'W', 'M']);
+    it('exposes Seconds, Intraday/Positional, and Ticks units cleanly in TIMEFRAME_UNIT_OPTIONS', () => {
+      expect(TIMEFRAME_UNIT_OPTIONS.map((opt) => opt.unit)).toEqual(['s', 'm', 'h', 'D', 'W', 'M', 'T']);
       const builtTick = buildCanonicalTimeframe(500, 'T');
       expect(builtTick).not.toBeNull();
       expect(builtTick?.canonical).toBe('500T');

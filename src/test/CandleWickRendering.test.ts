@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_CHART_SETTINGS } from '../chart-engine/chart-settings';
+import { TRADINGVIEW_LIGHT_THEME } from '../chart-engine/CandlestickChartController';
 import { buildChartSeriesForType } from '../chart-engine/chart-type-switcher';
 import {
   CandlestickSeries,
@@ -379,6 +380,48 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
 
       chart.remove();
     } finally {
+      Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+        value: origGetCtx,
+        writable: true,
+        configurable: true,
+      });
+      container.remove();
+    }
+  });
+
+  it('locks canvas backing store 1:1 to physical display pixels at 125% fractional DPI and matches TradingView pure Light colors', () => {
+    // 1. TradingView exact pure light-theme colors (uniform body/border/wick with zero dark muddy edges)
+    expect(TRADINGVIEW_LIGHT_THEME.bullishColor).toBe('#089981');
+    expect(TRADINGVIEW_LIGHT_THEME.bullishBorderColor).toBe('#089981');
+    expect(TRADINGVIEW_LIGHT_THEME.bullishWickColor).toBe('#089981');
+    expect(TRADINGVIEW_LIGHT_THEME.bearishColor).toBe('#F23645');
+    expect(TRADINGVIEW_LIGHT_THEME.bearishBorderColor).toBe('#F23645');
+    expect(TRADINGVIEW_LIGHT_THEME.bearishWickColor).toBe('#F23645');
+
+    // 2. Fractional 125% Windows DPI (1441 CSS px -> 1801.25 dev px -> 1801 backing px -> exact 1440.8px CSS lock!)
+    const origDpr = window.devicePixelRatio;
+    const origGetCtx = HTMLCanvasElement.prototype.getContext;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true });
+    Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+      value: () => null,
+      writable: true,
+      configurable: true,
+    });
+
+    try {
+      const chart = createChart(container, { width: 1441, height: 717 });
+      const canvas = container.querySelector('canvas');
+      expect(canvas).not.toBeNull();
+      expect(canvas!.width).toBe(1801);
+      expect(canvas!.height).toBe(896);
+      // CSS width * dpr must equal canvas.width with zero sub-pixel stretch
+      expect(parseFloat(canvas!.style.width) * 1.25).toBeCloseTo(canvas!.width, 5);
+      expect(parseFloat(canvas!.style.height) * 1.25).toBeCloseTo(canvas!.height, 5);
+      chart.remove();
+    } finally {
+      Object.defineProperty(window, 'devicePixelRatio', { value: origDpr, configurable: true });
       Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
         value: origGetCtx,
         writable: true,

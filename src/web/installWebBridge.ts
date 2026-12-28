@@ -52,6 +52,7 @@ import {
   saveCachedWebCandles,
 } from '../mobile/webHistoryCache';
 import { sanitizeAndAlignMobileCandles } from '../mobile/mobileTimeframeAlign';
+import { isSecondsTimeframe } from '../utils/timeframe';
 import type {
   AiChatResponse,
   AiConfigStatus,
@@ -1602,7 +1603,7 @@ export function createWebBridge(): InsiderviewBridge {
           !isTestEnv && typeof fetch === 'function' ? resolveWebBinanceOrderflowTarget(inst) : null;
         const isBinanceCrypto = Boolean(binanceTarget);
         const isBinanceFutures = Boolean(binanceTarget?.isFutures);
-        const safeLimit = Math.max(1, Math.min(500, Math.floor(params.limit ?? 100)));
+        const safeLimit = Math.max(1, Math.min(1000, Math.floor(params.limit ?? 100)));
 
         if (isBinanceCrypto && binanceTarget) {
           const cleanSym = binanceTarget.binanceSymbol;
@@ -1972,8 +1973,13 @@ export function createWebBridge(): InsiderviewBridge {
             }
           }
 
-          // Initial or refresh candle load: combine IndexedDB cache + fresh network fetch
-          const rawCached = await loadCachedWebCandles(inst.id, tf).catch(() => [] as CanonicalCandle[]);
+          // Initial or refresh candle load: combine IndexedDB cache + fresh network fetch.
+          // Skip IndexedDB read/write for sub-minute Seconds timeframes (1s..45s) where bars turn stale
+          // within seconds, avoiding 50-150ms serialization overhead and stale IDB pollution.
+          const isSecondsSeries = isSecondsTimeframe(tf);
+          const rawCached = isSecondsSeries
+            ? ([] as CanonicalCandle[])
+            : await loadCachedWebCandles(inst.id, tf).catch(() => [] as CanonicalCandle[]);
           const cached = rawCached.length > 0 ? sanitizeAndAlignMobileCandles(rawCached, entry, tf) : [];
           try {
             const fresh = await fetchMobileOhlcCandles(entry, tf, getWorkerUrl(), limit);
@@ -2000,7 +2006,9 @@ export function createWebBridge(): InsiderviewBridge {
             });
             const merged = sanitizeAndAlignMobileCandles(rawMerged, entry, tf);
             setCachedCandleSeries(cacheKey, merged);
-            void saveCachedWebCandles(inst.id, tf, merged);
+            if (!isSecondsSeries) {
+              void saveCachedWebCandles(inst.id, tf, merged);
+            }
             const sliced = merged.slice(-Math.max(limit, 500));
             return {
               instrumentId: inst.id,
@@ -2151,6 +2159,8 @@ export function createWebBridge(): InsiderviewBridge {
           const startUnderlying = () => {
             currentStop();
             streamRecord.state = 'CONNECTING';
+            // Pass tick timeframes directly: subscribeMobileLiveCandle opens lean trade-only @aggTrade
+            // WebSocket streams (50% lower bandwidth vs dual @aggTrade + @kline_1m) while still firing onTradeTick!
             currentStop = subscribeMobileLiveCandle(
               entry,
               tf,
@@ -2239,6 +2249,21 @@ export function createWebBridge(): InsiderviewBridge {
                     timestampMs: q.updatedAtMs,
                     updatedAtMs: q.updatedAtMs,
                     source: entry.provider === 'EXNESS_API' ? 'swissquote_edge' : 'binance_ws',
+                  });
+                },
+                onTradeTick: (t) => {
+                  if (streamRecord.state !== 'CONNECTED') {
+                    emitStreamStatus('CONNECTED', streamRecord.transport, null);
+                  }
+                  emitStreamEvent('live_trade_update', {
+                    instrumentId: inst.id,
+                    symbol: inst.symbol,
+                    provider: inst.dataProvider,
+                    price: t.price,
+                    qty: t.qty,
+                    side: t.side,
+                    timestampMs: t.timestampMs,
+                    source: t.source,
                   });
                 },
                 onStateChange: (nextState, transport) => {

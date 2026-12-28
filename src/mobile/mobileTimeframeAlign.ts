@@ -171,6 +171,9 @@ export function resolveMobileBaseFetchPlan(tf: Timeframe | string): MobileBaseFe
   if (!parsed) {
     return { baseTf: '1h', needsResample: false, multiplier: 1 };
   }
+  if (parsed.unit === 's') {
+    return { baseTf: '1s', needsResample: parsed.count > 1, multiplier: parsed.count };
+  }
   if (parsed.unit === 'm') {
     if (parsed.count % 30 === 0) return { baseTf: '30m', needsResample: true, multiplier: parsed.count / 30 };
     if (parsed.count % 15 === 0) return { baseTf: '15m', needsResample: true, multiplier: parsed.count / 15 };
@@ -245,13 +248,23 @@ export function resolveMobileMarketAlignKind(
 export function timeframeToMobileMs(tf: Timeframe | string): number {
   const trimmed = String(tf || '').trim();
   switch (trimmed) {
+    case '1s': return 1_000;
+    case '5s': return 5_000;
+    case '10s': return 10_000;
+    case '15s': return 15_000;
+    case '30s': return 30_000;
+    case '45s': return 45_000;
     case '1m': return 60_000;
+    case '2m': return 120_000;
     case '3m': return 180_000;
     case '5m': return 300_000;
+    case '10m': return 600_000;
     case '15m': return 900_000;
     case '30m': return 1_800_000;
+    case '45m': return 2_700_000;
     case '1h': return 3_600_000;
     case '2h': return 7_200_000;
+    case '3h': return 10_800_000;
     case '4h': return 14_400_000;
     case '6h': return 21_600_000;
     case '8h': return 28_800_000;
@@ -261,10 +274,13 @@ export function timeframeToMobileMs(tf: Timeframe | string): number {
     case '1W':
     case '1w': return 604_800_000;
     case '1M': return 2_592_000_000;
+    case '3M': return 7_776_000_000;
+    case '6M': return 15_552_000_000;
     case '12M': return 31_536_000_000;
     default: {
       const parsed = parseTimeframeInput(trimmed);
       if (!parsed) return 3_600_000;
+      if (parsed.unit === 's') return parsed.count * 1_000;
       if (parsed.unit === 'm') return parsed.count * 60_000;
       if (parsed.unit === 'h') return parsed.count * 3_600_000;
       if (parsed.unit === 'D') return parsed.count * 86_400_000;

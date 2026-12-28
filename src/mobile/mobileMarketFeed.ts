@@ -13,6 +13,8 @@ import type { CanonicalCandle, ProductType, Timeframe } from '../types/market';
 import {
   alignForexMultiHourBucketOpenMs,
   isForexNyInstrument,
+  isSecondsTimeframe,
+  isTickTimeframe,
   type CandleCountdownMarketContext,
 } from '../utils/timeframe';
 import { generateOptionCandles } from '../services/trading/OptionPricingEngine';
@@ -110,6 +112,7 @@ export const MOBILE_DEFAULT_SYMBOLS: readonly MobileSymbolEntry[] = [
 ];
 
 const BINANCE_TF_MAP: Record<string, string> = {
+  '1s': '1s',
   '1m': '1m',
   '3m': '3m',
   '5m': '5m',
@@ -126,6 +129,69 @@ const BINANCE_TF_MAP: Record<string, string> = {
   '1M': '1M',
   '12M': '1M',
 };
+
+/**
+ * Deterministic expansion of 1m OHLC candles into continuous 1s seed bars for providers
+ * that do not expose native historical 1-second REST klines (e.g. Forex, NSE, CoinDCX).
+ */
+function expandMinuteCandlesToOneSecondSeed(
+  minuteCandles: readonly CanonicalCandle[],
+  entry: MobileSymbolEntry,
+  limit: number,
+): CanonicalCandle[] {
+  if (minuteCandles.length === 0) return [];
+  const minutesNeeded = Math.max(2, Math.min(minuteCandles.length, Math.ceil(limit / 60) + 2));
+  const slice = minuteCandles.slice(-minutesNeeded);
+  const nowSecMs = Math.floor(Date.now() / 1_000) * 1_000;
+  const out: CanonicalCandle[] = [];
+  for (let mIdx = 0; mIdx < slice.length; mIdx += 1) {
+    const m = slice[mIdx];
+    const open = m.open;
+    const high = m.high;
+    const low = m.low;
+    const close = m.close;
+    const bullish = close >= open;
+    const firstExt = bullish ? low : high;
+    const secondExt = bullish ? high : low;
+    const maxSec = m.isComplete ? 60 : Math.max(1, Math.min(60, Math.floor((nowSecMs - m.openTimeMs) / 1_000) + 1));
+    const perSecVol = m.volume > 0 ? m.volume / maxSec : 0;
+    let prevPx = open;
+    for (let s = 0; s < maxSec; s += 1) {
+      const frac = maxSec <= 1 ? 1 : s / (maxSec - 1);
+      let target: number;
+      if (frac <= 0.3) {
+        target = open + (firstExt - open) * (frac / 0.3);
+      } else if (frac <= 0.72) {
+        target = firstExt + (secondExt - firstExt) * ((frac - 0.3) / 0.42);
+      } else {
+        target = secondExt + (close - secondExt) * ((frac - 0.72) / 0.28);
+      }
+      const barOpen = prevPx;
+      const barClose = s === maxSec - 1 ? close : target;
+      const barHigh = Math.min(high, Math.max(barOpen, barClose));
+      const barLow = Math.max(low, Math.min(barOpen, barClose));
+      prevPx = barClose;
+      const openTimeMs = m.openTimeMs + s * 1_000;
+      out.push({
+        instrumentId: entry.id,
+        symbol: entry.symbol,
+        provider: entry.provider,
+        productType: entry.productType,
+        timeframe: '1s',
+        openTimeMs,
+        open: barOpen,
+        high: barHigh,
+        low: barLow,
+        close: barClose,
+        volume: Number(perSecVol.toFixed(6)),
+        isComplete: m.isComplete || s < maxSec - 1,
+        source: `${m.source || 'derived'}_1s_seed`,
+        ingestedAt: m.ingestedAt,
+      });
+    }
+  }
+  return out.slice(-limit);
+}
 
 export function timeframeToMs(tf: Timeframe): number {
   return timeframeToMobileMs(tf);
@@ -217,10 +283,54 @@ export async function fetchMobileOhlcCandles(
   // and resample locally with exact Crypto UTC / Forex NY 17:00 / NSE 09:15 IST alignment.
   const customPlan = resolveMobileBaseFetchPlan(timeframe);
   if (customPlan.needsResample) {
-    const scaledLimit = Math.min(
-      1_000,
-      Math.max(limit, Math.ceil(limit * customPlan.multiplier) + customPlan.multiplier),
-    );
+    const rawNeeded = Math.ceil(limit * customPlan.multiplier) + customPlan.multiplier;
+    const bareUpperSym = entry.symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const isCryptoDirectSeconds =
+      customPlan.baseTf === '1s' &&
+      rawNeeded > 1_000 &&
+      (entry.provider === 'BINANCE_SPOT' ||
+        entry.provider === 'BINANCE_FUTURES' ||
+        (entry.provider === 'EXNESS_API' && CRYPTO_247_SYMBOLS.has(bareUpperSym)));
+
+    if (isCryptoDirectSeconds) {
+      // Fetch up to 3 pages of 1,000 native 1s klines in parallel (~3,000s = 50m) so 15s/30s/45s charts
+      // immediately render rich multi-bar structure instead of only ~22 bars from a single 1,000-bar call.
+      const pagesCount = Math.min(3, Math.ceil(rawNeeded / 1_000));
+      const anchorEndMs = safeEndTimeMs ?? Date.now();
+      const pagePromises: Array<Promise<{ candles: CanonicalCandle[]; source: 'cloudflare_proxy' | 'binance_direct' }>> = [];
+      for (let p = 0; p < pagesCount; p += 1) {
+        const pageEndMs = p === 0 ? safeEndTimeMs : anchorEndMs - p * 1_000_000;
+        pagePromises.push(
+          fetchMobileOhlcCandles(
+            entry,
+            '1s',
+            cloudWorkerUrl,
+            1_000,
+            fetchFn,
+            pageEndMs,
+            signal,
+          ).catch(() => ({ candles: [] as CanonicalCandle[], source: 'binance_direct' as const })),
+        );
+      }
+      const pages = await Promise.all(pagePromises);
+      const byTime = new Map<number, CanonicalCandle>();
+      let primarySource: 'cloudflare_proxy' | 'binance_direct' = 'binance_direct';
+      for (const pg of pages) {
+        if (pg.candles.length > 0) primarySource = pg.source;
+        for (const c of pg.candles) {
+          byTime.set(c.openTimeMs, c);
+        }
+      }
+      const mergedOneSec = Array.from(byTime.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
+      if (mergedOneSec.length > 0) {
+        return {
+          source: primarySource,
+          candles: resampleMobileCandles(mergedOneSec, timeframe, entry).slice(-limit),
+        };
+      }
+    }
+
+    const scaledLimit = Math.min(1_000, Math.max(limit, rawNeeded));
     const baseRes = await fetchMobileOhlcCandles(
       entry,
       customPlan.baseTf,
@@ -430,10 +540,17 @@ export async function fetchMobileOhlcCandles(
     };
   }
 
-  // 1. Try Cloudflare Worker OHLC Edge Proxy first (required for CORS-free Forex/Metals & CoinDCX)
+  // 1. Try Cloudflare Worker OHLC Edge Proxy first (required for CORS-free Forex/Metals & CoinDCX).
+  //    Bypass Worker for native Binance/Crypto 1s klines (direct Vision REST is faster and immune
+  //    to older Worker deployments falling back to 1h).
   const cleanWorker = cloudWorkerUrl.trim().replace(/\/+$/, '');
+  const bareEntrySym = entry.symbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const isCryptoCfd1s = entry.provider === 'EXNESS_API' && CRYPTO_247_SYMBOLS.has(bareEntrySym);
+  const bypassWorkerForDirect1s =
+    timeframe === '1s' &&
+    (entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES' || isCryptoCfd1s);
   let workerErrorDetail = '';
-  if (cleanWorker) {
+  if (cleanWorker && !bypassWorkerForDirect1s) {
     try {
       const qs = new URLSearchParams({
         provider: entry.provider,
@@ -495,10 +612,21 @@ export async function fetchMobileOhlcCandles(
               ingestedAt: nowIso,
             };
           });
-          return {
-            source: 'cloudflare_proxy',
-            candles: sanitizeAndAlignMobileCandles(mappedCandles, entry, timeframe),
-          };
+          const workerCandles = sanitizeAndAlignMobileCandles(mappedCandles, entry, timeframe);
+          // Guard: if an older Worker deployment silently fell back to 1m/1h when asked for 1s,
+          // reject the mismatched-interval candles and fall through to 1s direct/seed path.
+          const hasMismatched1sSpacing =
+            timeframe === '1s' &&
+            workerCandles.length >= 2 &&
+            workerCandles[workerCandles.length - 1].openTimeMs -
+              workerCandles[workerCandles.length - 2].openTimeMs >=
+              30_000;
+          if (!hasMismatched1sSpacing) {
+            return {
+              source: 'cloudflare_proxy',
+              candles: workerCandles,
+            };
+          }
         }
         workerErrorDetail = json.error ? ` (${json.error})` : ' (empty candles)';
       } else {
@@ -511,8 +639,12 @@ export async function fetchMobileOhlcCandles(
     }
   }
 
-  // 2. Direct Browser Fallback for Binance Spot & Futures (works without any Worker running!)
-  if (entry.provider === 'BINANCE_SPOT' || entry.provider === 'BINANCE_FUTURES') {
+  // 2. Direct Browser Fallback for Binance Spot, Futures & 24/7 Crypto CFDs (`BTCUSD`/`ETHUSD` on 1s)
+  if (
+    entry.provider === 'BINANCE_SPOT' ||
+    entry.provider === 'BINANCE_FUTURES' ||
+    (timeframe === '1s' && isCryptoCfd1s)
+  ) {
     const iv = BINANCE_TF_MAP[timeframe] ?? '1h';
     // Binance REST /klines strictly rejects limit > 1000 with HTTP 400
     const effLimit =
@@ -520,10 +652,16 @@ export async function fetchMobileOhlcCandles(
         ? Math.min(1_000, Math.max(limit * 12, 240))
         : Math.max(10, Math.min(1_000, Math.floor(limit)));
     const endQ = safeEndTimeMs ? `&endTime=${safeEndTimeMs}` : '';
+    const binanceSym = isCryptoCfd1s
+      ? `${bareEntrySym.replace(/USD$/, '')}USDT`
+      : entry.symbol;
+    // Binance USD-M Futures (/fapi/v1/klines) does NOT support interval=1s (HTTP 400);
+    // cleanly route 1s historical klines via Spot Vision REST (same pattern as Electron adapter).
+    const useSpotForOneSec = iv === '1s' || isCryptoCfd1s;
     const url =
-      entry.provider === 'BINANCE_FUTURES'
-        ? `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(entry.symbol)}&interval=${iv}&limit=${effLimit}${endQ}`
-        : `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(entry.symbol)}&interval=${iv}&limit=${effLimit}${endQ}`;
+      entry.provider === 'BINANCE_FUTURES' && !useSpotForOneSec
+        ? `https://fapi.binance.com/fapi/v1/klines?symbol=${encodeURIComponent(binanceSym)}&interval=${iv}&limit=${effLimit}${endQ}`
+        : `https://data-api.binance.vision/api/v3/klines?symbol=${encodeURIComponent(binanceSym)}&interval=${iv}&limit=${effLimit}${endQ}`;
     const res = await fetchWithTimeout(fetchFn, url, 10_000, signal);
     if (!res.ok) {
       throw new Error(`Binance HTTP ${res.status}`);
@@ -564,6 +702,31 @@ export async function fetchMobileOhlcCandles(
       .filter((c) => Number.isFinite(c.openTimeMs) && c.close > 0);
     const candles = sanitizeAndAlignMobileCandles(rawCandles, entry, timeframe).slice(-limit);
     return { source: 'binance_direct', candles };
+  }
+
+  // 3. Graceful 1s seed fallback for Forex / NSE / CoinDCX when Worker lacks native 1s history:
+  //    fetch recent 1m bars and synthesize continuous 1s seed candles so live ticks can stream seamlessly on top.
+  if (timeframe === '1s') {
+    try {
+      const minuteLimit = Math.max(15, Math.min(60, Math.ceil(limit / 60) + 4));
+      const minRes = await fetchMobileOhlcCandles(
+        entry,
+        '1m',
+        cloudWorkerUrl,
+        minuteLimit,
+        fetchFn,
+        safeEndTimeMs,
+        signal,
+      );
+      if (minRes.candles.length > 0) {
+        return {
+          source: minRes.source,
+          candles: expandMinuteCandlesToOneSecondSeed(minRes.candles, entry, limit),
+        };
+      }
+    } catch {
+      // Fall through to standard connection error below
+    }
   }
 
   throw new Error(
@@ -919,6 +1082,14 @@ export interface MobileLiveStreamCallbacks {
     ask: number | null;
     updatedAtMs: number;
   }) => void;
+  /** Real-time trade/tick callback used by Tick Charts (1T, 10T, 100T, 1000T) on Web & Desktop */
+  onTradeTick?: (trade: {
+    price: number;
+    qty: number;
+    timestampMs: number;
+    side: 'BUY' | 'SELL' | 'UNKNOWN';
+    source: string;
+  }) => void;
   onStateChange?: (state: 'CONNECTED' | 'RECONNECTING', transport: 'WEBSOCKET' | 'REST_FALLBACK') => void;
   /** Fired when a live tick arrives across an open-market multi-bar gap (e.g. after background sleep) so the chart can silently backfill contiguous bars instead of stitching a hole. */
   onGapDetected?: () => void;
@@ -986,6 +1157,13 @@ export function subscribeMobileLiveCandle(
       bid: typeof bid === 'number' && Number.isFinite(bid) && bid > 0 ? bid : null,
       ask: typeof ask === 'number' && Number.isFinite(ask) && ask > 0 ? ask : null,
       updatedAtMs: safeTs,
+    });
+    callbacks?.onTradeTick?.({
+      price,
+      qty: Number.isFinite(qty) && qty > 0 ? qty : 1,
+      timestampMs: safeTs,
+      side: aggressorSide === 'buy' ? 'BUY' : aggressorSide === 'sell' ? 'SELL' : 'UNKNOWN',
+      source,
     });
     const prev = getLatestCandle();
     if (!prev || prev.instrumentId !== entry.id || prev.timeframe !== timeframe) return;
@@ -1738,17 +1916,25 @@ export function subscribeMobileLiveCandle(
       const kind = wsCandidates[candidateIdx] ?? wsCandidates[0];
 
       let wsUrl = '';
+      const isSecondsTf = isSecondsTimeframe(timeframe);
+      const isTickTf = isTickTimeframe(timeframe);
       if (kind === 'binance_vision_spot') {
-        const streams =
-          timeframe === '12M'
-            ? `${symLower}@aggTrade`
-            : `${symLower}@aggTrade/${symLower}@kline_${iv}`;
+        // Binance Spot WS supports native @kline_1s; higher sub-minute intervals (5s..45s) and Tick charts
+        // build directly from real-time @aggTrade executions without subscribing to mismatched kline streams.
+        const useKline =
+          timeframe !== '12M' &&
+          !isTickTf &&
+          (!isSecondsTf || timeframe === '1s');
+        const streams = useKline
+          ? `${symLower}@aggTrade/${symLower}@kline_${timeframe === '1s' ? '1s' : iv}`
+          : `${symLower}@aggTrade`;
         wsUrl = `wss://data-stream.binance.vision/stream?streams=${streams}`;
       } else if (kind === 'binance_futures') {
-        const streams =
-          timeframe === '12M'
-            ? `${symLower}@aggTrade`
-            : `${symLower}@aggTrade/${symLower}@kline_${iv}`;
+        // Binance USD-M Futures WS does not support @kline_1s; build 1s..45s and Tick bars directly from @aggTrade.
+        const useKline = timeframe !== '12M' && !isSecondsTf && !isTickTf;
+        const streams = useKline
+          ? `${symLower}@aggTrade/${symLower}@kline_${iv}`
+          : `${symLower}@aggTrade`;
         wsUrl = `wss://fstream.binance.com/market/stream?streams=${streams}`;
       } else if (kind === 'coindcx_ws') {
         wsUrl = 'wss://stream.coindcx.com/socket.io/?EIO=3&transport=websocket';

@@ -162,6 +162,12 @@ export function hasUnexpectedCandleTimeGap(
   const parsed = parseTimeframeInput(tf);
   const tfMs = webCacheTfToMs(tf);
 
+  if (parsed?.unit === 'T') {
+    return false;
+  }
+  if (parsed?.unit === 's') {
+    return diffMs > Math.max(tfMs * 4, 15_000);
+  }
   if (parsed?.unit === 'M') {
     const maxMonthDays = parsed.count >= 12 ? parsed.count * 34 : Math.max(45, parsed.count * 35);
     return diffMs > maxMonthDays * 86_400_000;

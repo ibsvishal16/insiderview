@@ -129,21 +129,21 @@ describe('TopToolbar — Icon-Only Chart Type & Timeframe Overflow Slider', () =
     expect(useAppStore.getState().isSettingsModalOpen).toBe(true);
   });
 
-  it('omits mini-scalp Ticks and Seconds groups and renders Intraday/Swing/Positional timeframes', () => {
+  it('renders TradingView-style Seconds, Minutes, Hours, Days, and Ticks groups inside Chart interval popover', () => {
     render(<TopToolbar />);
     const tfDropdownBtn = screen.getByTestId('timeframe-dropdown-btn');
     fireEvent.click(tfDropdownBtn);
 
-    // Mini-scalp Ticks and Seconds groups are removed
-    expect(screen.queryByText('Ticks')).toBeNull();
-    expect(screen.queryByText('Seconds')).toBeNull();
-    expect(screen.queryByText('100T')).toBeNull();
-    expect(screen.queryByText('5s')).toBeNull();
-
-    // Intraday / Swing / Positional groups & timeframes are present
-    expect(screen.getAllByText('Minutes').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText('Hours').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByText('Days').length).toBeGreaterThanOrEqual(1);
+    // Seconds & Ticks groups plus standard Intraday/Swing/Positional groups are all present
+    expect(screen.getByTestId('tf-group-seconds')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-group-minutes')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-group-hours')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-group-days')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-group-ticks')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-option-5s')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-option-45s')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-option-1T')).toBeInTheDocument();
+    expect(screen.getByTestId('tf-option-100T')).toBeInTheDocument();
 
     // Clicking 4h selects it as active timeframe
     const fourHourButtons = screen.getAllByText('4h');

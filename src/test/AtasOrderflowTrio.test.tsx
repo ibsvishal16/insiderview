@@ -371,7 +371,7 @@ describe('ATAS-Style Institutional Orderflow Trio (HVN Profile · Imbalance Leve
       </>,
     );
 
-    fireEvent.click(screen.getByRole('button', { name: /Indicators/i }));
+    fireEvent.click(screen.getByTestId('indicators-pill-all'));
 
     fireEvent.click(screen.getByTestId('script-row-hvn_profile'));
     fireEvent.click(screen.getByTestId('script-row-imbalance_levels'));

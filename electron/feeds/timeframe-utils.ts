@@ -323,3 +323,77 @@ export function resampleStoredCandles(
 
   return Array.from(buckets.values()).sort((a, b) => a.openTimeMs - b.openTimeMs);
 }
+
+/**
+ * Deterministic 1m -> 1s -> Ns seed expander for Electron providers without native
+ * historical 1-second REST klines (Dukascopy Forex, FYERS NSE, CoinDCX).
+ */
+export function expandMinuteCandlesToSeconds(
+  minuteCandles: readonly StoredCandle[],
+  targetTimeframe: string,
+  limit: number,
+): StoredCandle[] {
+  const parsed = parseCanonicalTimeframe(targetTimeframe);
+  if (!parsed || parsed.unit !== 's' || minuteCandles.length === 0) return [];
+  const stepSec = parsed.count;
+  const totalSecNeeded = Math.max(60, limit * stepSec + stepSec);
+  const minutesNeeded = Math.max(2, Math.min(minuteCandles.length, Math.ceil(totalSecNeeded / 60) + 2));
+  const slice = [...minuteCandles]
+    .sort((a, b) => a.openTimeMs - b.openTimeMs)
+    .slice(-minutesNeeded);
+
+  const nowSecMs = Math.floor(Date.now() / 1_000) * 1_000;
+  const oneSecBars: StoredCandle[] = [];
+  for (let mIdx = 0; mIdx < slice.length; mIdx += 1) {
+    const m = slice[mIdx];
+    const open = m.open;
+    const high = m.high;
+    const low = m.low;
+    const close = m.close;
+    const bullish = close >= open;
+    const firstExt = bullish ? low : high;
+    const secondExt = bullish ? high : low;
+    const maxSec = m.isComplete
+      ? 60
+      : Math.max(1, Math.min(60, Math.floor((nowSecMs - m.openTimeMs) / 1_000) + 1));
+    const perSecVol = m.volume > 0 ? m.volume / maxSec : 0;
+    let prevPx = open;
+    for (let s = 0; s < maxSec; s += 1) {
+      const frac = maxSec <= 1 ? 1 : s / (maxSec - 1);
+      let target: number;
+      if (frac <= 0.3) {
+        target = open + (firstExt - open) * (frac / 0.3);
+      } else if (frac <= 0.72) {
+        target = firstExt + (secondExt - firstExt) * ((frac - 0.3) / 0.42);
+      } else {
+        target = secondExt + (close - secondExt) * ((frac - 0.72) / 0.28);
+      }
+      const barOpen = prevPx;
+      const barClose = s === maxSec - 1 ? close : target;
+      const barHigh = Math.min(high, Math.max(barOpen, barClose));
+      const barLow = Math.max(low, Math.min(barOpen, barClose));
+      prevPx = barClose;
+      const openTimeMs = m.openTimeMs + s * 1_000;
+      oneSecBars.push({
+        ...m,
+        timeframe: '1s',
+        openTimeMs,
+        open: barOpen,
+        high: barHigh,
+        low: barLow,
+        close: barClose,
+        volume: Number(perSecVol.toFixed(6)),
+        buyVolume: typeof m.buyVolume === 'number' ? Number((m.buyVolume / maxSec).toFixed(6)) : undefined,
+        sellVolume: typeof m.sellVolume === 'number' ? Number((m.sellVolume / maxSec).toFixed(6)) : undefined,
+        isComplete: m.isComplete || s < maxSec - 1,
+        source: `${m.source || 'derived'}_1s_seed`,
+        updatedAtMs: m.updatedAtMs,
+      });
+    }
+  }
+
+  if (stepSec === 1) {
+    return oneSecBars.slice(-limit);
+  }
+  return resampleStoredCandles(oneSecBars, targetTimeframe, parsed.durationMs, Date.now()).slice(-limit);
+}

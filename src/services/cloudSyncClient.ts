@@ -28,8 +28,6 @@ import {
   type CloudSyncedPaperAccountsSnapshot,
 } from './trading/DualPaperAccounts';
 import {
-  isSecondsTimeframe,
-  isTickTimeframe,
   isValidCanonicalTimeframe,
   sortTimeframesAscending,
 } from '../utils/timeframe';
@@ -1091,8 +1089,7 @@ export function buildSyncEntitiesFromSnapshot(
       Array.from(
         new Set(
           snapshot.timeframePrefs.favoriteTimeframes.filter(
-            (t): t is Timeframe =>
-              isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+            (t): t is Timeframe => isValidCanonicalTimeframe(t),
           ),
         ),
       ),
@@ -1121,8 +1118,7 @@ export function buildSyncEntitiesFromSnapshot(
       Array.from(
         new Set(
           snapshot.timeframePrefs.customTimeframes.filter(
-            (t): t is string =>
-              isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+            (t): t is string => isValidCanonicalTimeframe(t),
           ),
         ),
       ).slice(0, 12),
@@ -1403,8 +1399,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
             Array.from(
               new Set(
                 remoteObj.items.filter(
-                  (t): t is Timeframe =>
-                    isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+                  (t): t is Timeframe => isValidCanonicalTimeframe(t),
                 ),
               ),
             ),
@@ -1425,8 +1420,7 @@ export function mergeRemoteEntitiesIntoSnapshot(
             Array.from(
               new Set(
                 remoteObj.items.filter(
-                  (t): t is string =>
-                    isValidCanonicalTimeframe(t) && !isSecondsTimeframe(t) && !isTickTimeframe(t),
+                  (t): t is string => isValidCanonicalTimeframe(t),
                 ),
               ),
             ).slice(0, 12),

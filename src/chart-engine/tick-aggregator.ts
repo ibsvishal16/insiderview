@@ -35,6 +35,7 @@ interface ActiveTickSeries {
   currentTickCount: number;
   currentCandle: CanonicalCandle | null;
   history: CanonicalCandle[];
+  lastUpdatedAtMs: number;
 }
 
 export interface TickSeriesMeta {
@@ -82,6 +83,7 @@ export class TickAggregatorEngine {
         currentTickCount: 0,
         currentCandle: null,
         history: [],
+        lastUpdatedAtMs: Date.now(),
       };
       this.seriesMap.set(key, series);
     } else {
@@ -184,6 +186,8 @@ export class TickAggregatorEngine {
       series.currentCandle = null;
     }
 
+    series.lastUpdatedAtMs = Date.now();
+
     const progress: TickAggregationProgress = {
       currentTicks: series.currentTickCount,
       targetTicks: series.targetTicks,
@@ -232,6 +236,183 @@ export class TickAggregatorEngine {
   }
 
   /**
+   * Returns true when a cached tick series has not received live ticks or seeding within `maxAgeMs`,
+   * signalling callers to re-seed cleanly instead of showing stale frozen bars after switching away.
+   */
+  public isSeriesStale(symbol: string, timeframe: string, maxAgeMs = 30_000): boolean {
+    const series = this.seriesMap.get(this.getSeriesKey(symbol, timeframe));
+    if (!series) return true;
+    if (series.history.length === 0 && !series.currentCandle) return true;
+    return Date.now() - series.lastUpdatedAtMs > Math.max(1_000, maxAgeMs);
+  }
+
+  /**
+   * Seed tick history directly from genuine individual trade executions (e.g. Binance aggTrades)
+   * so low tick counts like 1T and 10T display real transaction-by-transaction OHLCV bars immediately.
+   * Anchors the rightmost bar to the real latest trade timestamp (never drifting into the future!)
+   * and enforces strictly increasing integer-second timestamps backward for tv-engine compatibility.
+   */
+  public seedFromTrades(
+    seriesIdentity: string,
+    timeframe: string,
+    trades: readonly RawTick[],
+    meta?: TickSeriesMeta,
+    options?: { forceReset?: boolean },
+  ): void {
+    if (options?.forceReset) {
+      this.reset(seriesIdentity, timeframe);
+    }
+    const series = this.getOrCreateSeries(seriesIdentity, timeframe, meta);
+    if (!series || trades.length === 0) return;
+    if (series.history.length > 0 || series.currentCandle) return;
+
+    const ordered = trades
+      .filter((t) => Number.isFinite(t.price) && t.price > 0)
+      .sort((a, b) => (a.timestampMs ?? 0) - (b.timestampMs ?? 0));
+    if (ordered.length === 0) return;
+
+    const targetTicks = series.targetTicks;
+    const rawBars: Array<{
+      openTimeMs: number;
+      open: number;
+      high: number;
+      low: number;
+      close: number;
+      volume: number;
+      buyVolume: number;
+      sellVolume: number;
+      tickCount: number;
+      isComplete: boolean;
+    }> = [];
+
+    let open = 0;
+    let high = -Infinity;
+    let low = Infinity;
+    let close = 0;
+    let vol = 0;
+    let buyVol = 0;
+    let sellVol = 0;
+    let barOpenMs = 0;
+    let countInBar = 0;
+
+    for (let i = 0; i < ordered.length; i += 1) {
+      const tr = ordered[i];
+      const px = tr.price;
+      const qty =
+        typeof tr.quantity === 'number' && Number.isFinite(tr.quantity) && tr.quantity > 0
+          ? tr.quantity
+          : 1;
+      const ts =
+        typeof tr.timestampMs === 'number' && Number.isFinite(tr.timestampMs) && tr.timestampMs > 0
+          ? tr.timestampMs
+          : Date.now();
+
+      if (countInBar === 0) {
+        open = px;
+        high = px;
+        low = px;
+        close = px;
+        vol = qty;
+        buyVol = tr.side === 'BUY' ? qty : 0;
+        sellVol = tr.side === 'SELL' ? qty : 0;
+        barOpenMs = ts;
+        countInBar = 1;
+      } else {
+        if (px > high) high = px;
+        if (px < low) low = px;
+        close = px;
+        vol += qty;
+        if (tr.side === 'BUY') buyVol += qty;
+        else if (tr.side === 'SELL') sellVol += qty;
+        countInBar += 1;
+      }
+
+      if (countInBar >= targetTicks) {
+        rawBars.push({
+          openTimeMs: barOpenMs,
+          open,
+          high,
+          low,
+          close,
+          volume: vol,
+          buyVolume: buyVol,
+          sellVolume: sellVol,
+          tickCount: countInBar,
+          isComplete: true,
+        });
+        countInBar = 0;
+      }
+    }
+
+    if (countInBar > 0) {
+      rawBars.push({
+        openTimeMs: barOpenMs,
+        open,
+        high,
+        low,
+        close,
+        volume: vol,
+        buyVolume: buyVol,
+        sellVolume: sellVol,
+        tickCount: countInBar,
+        isComplete: false,
+      });
+    }
+
+    const bounded = rawBars.slice(-(this.maxHistoryBars + 1));
+    if (bounded.length === 0) return;
+
+    // Anchor rightmost bar at real trade timestamp (clamped <= now) and walk backward enforcing
+    // strictly increasing integer seconds so 1T/10T charts NEVER drift into future clock times!
+    const nowSec = Math.floor(Date.now() / 1000);
+    const assignedSecs = new Array<number>(bounded.length);
+    assignedSecs[bounded.length - 1] = Math.min(
+      nowSec,
+      Math.floor(bounded[bounded.length - 1].openTimeMs / 1000),
+    );
+    for (let i = bounded.length - 2; i >= 0; i -= 1) {
+      const naturalSec = Math.floor(bounded[i].openTimeMs / 1000);
+      assignedSecs[i] = Math.min(naturalSec, assignedSecs[i + 1] - 1);
+    }
+
+    const completedHistory: CanonicalCandle[] = [];
+    for (let i = 0; i < bounded.length; i += 1) {
+      const b = bounded[i];
+      const safeOpenMs = assignedSecs[i] * 1000;
+      const candle: CanonicalCandle = {
+        ...(series.instrumentId ? { instrumentId: series.instrumentId } : {}),
+        symbol: series.symbol,
+        timeframe: timeframe as Timeframe,
+        openTimeMs: safeOpenMs,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: Number(b.volume.toFixed(6)),
+        ...(b.buyVolume > 0 || b.sellVolume > 0
+          ? {
+              buyVolume: Number(b.buyVolume.toFixed(6)),
+              sellVolume: Number(b.sellVolume.toFixed(6)),
+            }
+          : {}),
+        isComplete: b.isComplete,
+        source: 'TICK_AGGREGATOR_TRADES',
+        tickCount: b.tickCount,
+        ingestedAt: new Date(safeOpenMs).toISOString(),
+      };
+      if (b.isComplete) {
+        completedHistory.push(candle);
+      } else {
+        series.currentCandle = candle;
+        series.currentTickCount = b.tickCount;
+      }
+    }
+
+    series.history = completedHistory.slice(-this.maxHistoryBars);
+    series.lastUpdatedAtMs = Date.now();
+  }
+
+  /**
    * Seed tick history from base candles when first opening a tick timeframe
    * so the chart isn't empty before live ticks arrive.
    * Accurately groups source bars proportionally by targetTicks (e.g. 100T vs 1000T).
@@ -241,7 +422,11 @@ export class TickAggregatorEngine {
     timeframe: string,
     sourceCandles: readonly CanonicalCandle[],
     meta?: TickSeriesMeta,
+    options?: { forceReset?: boolean },
   ): void {
+    if (options?.forceReset) {
+      this.reset(seriesIdentity, timeframe);
+    }
     const series = this.getOrCreateSeries(seriesIdentity, timeframe, meta);
     if (!series || sourceCandles.length === 0) return;
     if (series.history.length > 0) return; // Already has history
@@ -338,6 +523,7 @@ export class TickAggregatorEngine {
     }
 
     series.history = seededHistory.slice(-this.maxHistoryBars);
+    series.lastUpdatedAtMs = Date.now();
   }
 
   /**
