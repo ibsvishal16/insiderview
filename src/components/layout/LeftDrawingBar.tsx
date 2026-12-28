@@ -37,7 +37,7 @@ import { ChevronLeft, ChevronRight, Star } from 'lucide-react';
 
 const LEFT_BAR_COLLAPSED_KEY = 'insiderview_left_bar_collapsed_v1';
 
-const ICON_SIZE = 24;
+const ICON_SIZE = 26;
 const STROKE_WIDTH = 1.25;
 
 const TRADING_STICKERS = [
@@ -134,6 +134,18 @@ export const LeftDrawingBar: React.FC = () => {
   const vdpSettings = useAppStore((s) => s.vdpSettings);
   const vdtProfileSettings = useAppStore((s) => s.vdtProfileSettings);
   const liquidityRadarSettings = useAppStore((s) => s.liquidityRadarSettings);
+  const fiftyTwoWeekSettings = useAppStore((s) => s.fiftyTwoWeekSettings);
+  const cprPivotsSettings = useAppStore((s) => s.cprPivotsSettings);
+  const prevHighLowSettings = useAppStore((s) => s.prevHighLowSettings);
+  const orbSettings = useAppStore((s) => s.orbSettings);
+  const bosChochSettings = useAppStore((s) => s.bosChochSettings);
+  const fvgSettings = useAppStore((s) => s.fvgSettings);
+  const obEqhlSettings = useAppStore((s) => s.obEqhlSettings);
+  const autoSrSettings = useAppStore((s) => s.autoSrSettings);
+  const autoFibSettings = useAppStore((s) => s.autoFibSettings);
+  const candlePatternsSettings = useAppStore((s) => s.candlePatternsSettings);
+  const linRegChannelSettings = useAppStore((s) => s.linRegChannelSettings);
+  const zigZagSettings = useAppStore((s) => s.zigZagSettings);
   const isMarketProfileActive = useAppStore((s) => s.isMarketProfileActive);
   const orderflowMarkersSettings = useAppStore((s) => s.orderflowMarkersSettings);
   const compareEnabled = useAppStore((s) => s.compareOverlayConfig.enabled);
@@ -173,6 +185,18 @@ export const LeftDrawingBar: React.FC = () => {
     vdpSettings.enabled ||
     vdtProfileSettings.enabled ||
     liquidityRadarSettings.enabled ||
+    fiftyTwoWeekSettings.enabled ||
+    cprPivotsSettings.enabled ||
+    prevHighLowSettings.enabled ||
+    orbSettings.enabled ||
+    bosChochSettings.enabled ||
+    fvgSettings.enabled ||
+    obEqhlSettings.enabled ||
+    autoSrSettings.enabled ||
+    autoFibSettings.enabled ||
+    candlePatternsSettings.enabled ||
+    linRegChannelSettings.enabled ||
+    zigZagSettings.enabled ||
     isMarketProfileActive ||
     showOiLevels ||
     showGexLevels ||
@@ -947,10 +971,11 @@ export const LeftDrawingBar: React.FC = () => {
           aria-label="Toggle Favorites"
         >
           <Star
-            size={15}
+            size={18}
             strokeWidth={1.5}
             fill={showFavoriteBar ? '#F59E0B' : 'none'}
             color={showFavoriteBar ? '#F59E0B' : 'currentColor'}
+            style={{ width: 18, height: 18 }}
           />
         </button>
         <button
@@ -960,9 +985,9 @@ export const LeftDrawingBar: React.FC = () => {
           onClick={toggleLeftBarCollapsed}
           title="Hide Drawing Toolbar (Alt+L)"
           aria-label="Hide Drawing Toolbar"
-          style={{ height: 22 }}
+          style={{ height: 24 }}
         >
-          <ChevronLeft size={14} strokeWidth={1.8} />
+          <ChevronLeft size={16} strokeWidth={1.8} style={{ width: 16, height: 16 }} />
         </button>
       </div>
     </aside>

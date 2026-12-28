@@ -617,6 +617,9 @@ export const PythonStudioModal: React.FC<{
 
   if (!isVisible) return null;
 
+  const panelFontFamily =
+    "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif";
+
   const palette = {
     overlay: isLight ? 'rgba(15, 23, 42, 0.45)' : 'rgba(2, 6, 23, 0.76)',
     bg: isLight ? '#FFFFFF' : '#111520',
@@ -625,9 +628,19 @@ export const PythonStudioModal: React.FC<{
     editorBg: isLight ? '#FFFFFF' : '#0B0E16',
     gutterBg: isLight ? '#F8FAFC' : '#0E121C',
     border: isLight ? '#E2E8F0' : 'rgba(148, 163, 184, 0.16)',
-    text: isLight ? '#0F172A' : '#E2E8F0',
-    subText: isLight ? '#64748B' : '#94A3B8',
+    heading: isLight ? '#0F0F0F' : '#F0F3FA',
+    text: isLight ? '#131722' : '#D1D4DC',
+    subText: isLight ? '#787B86' : '#787B86',
     accent: '#2962FF',
+  };
+
+  const basePanelTypography: React.CSSProperties = {
+    fontFamily: panelFontFamily,
+    fontSize: 13,
+    fontWeight: 400,
+    lineHeight: '18px',
+    WebkitFontSmoothing: 'antialiased',
+    MozOsxFontSmoothing: 'grayscale',
   };
 
   const bt = runResult?.backtest;
@@ -656,6 +669,7 @@ export const PythonStudioModal: React.FC<{
               overflow: 'hidden',
               color: palette.text,
               zIndex: 18,
+              ...basePanelTypography,
             }
           : embedded
             ? {
@@ -668,6 +682,7 @@ export const PythonStudioModal: React.FC<{
                 flexDirection: 'column',
                 overflow: 'hidden',
                 color: palette.text,
+                ...basePanelTypography,
               }
             : {
                 width: 'min(920px, 95vw)',
@@ -680,6 +695,7 @@ export const PythonStudioModal: React.FC<{
                 flexDirection: 'column',
                 overflow: 'hidden',
                 color: palette.text,
+                ...basePanelTypography,
               }
       }
     >
@@ -735,10 +751,13 @@ export const PythonStudioModal: React.FC<{
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
           <Code2 size={16} color={palette.accent} />
-          <span style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap' }}>Custom Script</span>
+          <span style={{ fontSize: 15, fontWeight: 600, lineHeight: '20px', letterSpacing: '-0.01em', color: palette.heading, whiteSpace: 'nowrap' }}>
+            Custom Script
+          </span>
           <span
             style={{
-              fontSize: 10.5,
+              fontSize: 11.5,
+              fontWeight: 400,
               color: palette.subText,
               whiteSpace: 'nowrap',
               overflow: 'hidden',
@@ -766,8 +785,8 @@ export const PythonStudioModal: React.FC<{
               border: `1px solid ${palette.border}`,
               backgroundColor: isLight ? '#F0F9FF' : 'rgba(56, 189, 248, 0.1)',
               color: '#38BDF8',
-              fontSize: 11,
-              fontWeight: 600,
+              fontSize: 12,
+              fontWeight: 400,
               cursor: 'pointer',
             }}
           >
@@ -788,7 +807,8 @@ export const PythonStudioModal: React.FC<{
               border: `1px solid ${palette.border}`,
               background: showDocs ? 'rgba(56, 189, 248, 0.16)' : 'transparent',
               color: palette.subText,
-              fontSize: 11,
+              fontSize: 12,
+              fontWeight: 400,
               cursor: 'pointer',
             }}
           >
@@ -868,9 +888,10 @@ export const PythonStudioModal: React.FC<{
               borderRadius: 6,
               border: `1px solid ${palette.border}`,
               background: palette.panel,
-              color: palette.text,
-              fontSize: 12.5,
-              fontWeight: 700,
+              color: palette.heading,
+              fontSize: 13,
+              fontWeight: 400,
+              lineHeight: '18px',
               minWidth: 110,
               flex: '1 1 130px',
               maxWidth: 210,
@@ -901,9 +922,9 @@ export const PythonStudioModal: React.FC<{
                 }}
                 style={{
                   border: 'none',
-                  padding: '4px 8px',
-                  fontSize: 11,
-                  fontWeight: 600,
+                  padding: '4px 9px',
+                  fontSize: 12.5,
+                  fontWeight: mode === m ? 600 : 400,
                   cursor: 'pointer',
                   background: mode === m ? palette.accent : palette.panel,
                   color: mode === m ? '#FFFFFF' : palette.subText,
@@ -952,7 +973,7 @@ export const PythonStudioModal: React.FC<{
               border: 'none',
               background: palette.accent,
               color: '#FFFFFF',
-              fontSize: 11.5,
+              fontSize: 12.5,
               fontWeight: 600,
               cursor: isRunning ? 'wait' : 'pointer',
               whiteSpace: 'nowrap',
@@ -976,8 +997,8 @@ export const PythonStudioModal: React.FC<{
               border: `1px solid ${palette.border}`,
               background: palette.card,
               color: palette.text,
-              fontSize: 11.5,
-              fontWeight: 600,
+              fontSize: 12.5,
+              fontWeight: 400,
               cursor: 'pointer',
             }}
           >
@@ -1288,8 +1309,10 @@ export const PythonStudioModal: React.FC<{
             borderRight: `1px solid ${palette.border}`,
             padding: '12px 6px 12px 0',
             textAlign: 'right',
-            fontFamily: 'ui-monospace, "JetBrains Mono", Consolas, monospace',
+            fontFamily: panelFontFamily,
+            fontVariantNumeric: 'tabular-nums',
             fontSize: 12,
+            fontWeight: 400,
             lineHeight: '20px',
             color: palette.subText,
             opacity: 0.65,
@@ -1342,9 +1365,11 @@ export const PythonStudioModal: React.FC<{
             padding: '12px 12px',
             background: palette.editorBg,
             color: palette.text,
-            fontFamily: 'ui-monospace, "JetBrains Mono", Consolas, monospace',
-            fontSize: 12.5,
+            fontFamily: panelFontFamily,
+            fontSize: 13,
+            fontWeight: 400,
             lineHeight: '20px',
+            letterSpacing: '0',
             boxSizing: 'border-box',
           }}
         />
@@ -1387,10 +1412,10 @@ export const PythonStudioModal: React.FC<{
                   onClick={() => setResultTab(t.id)}
                   style={{
                     border: 'none',
-                    padding: '3px 8px',
+                    padding: '4px 9px',
                     borderRadius: 5,
-                    fontSize: 11,
-                    fontWeight: 600,
+                    fontSize: 12.5,
+                    fontWeight: resultTab === t.id ? 600 : 400,
                     cursor: 'pointer',
                     background: resultTab === t.id ? palette.accent : 'transparent',
                     color: resultTab === t.id ? '#FFFFFF' : palette.subText,
@@ -1426,8 +1451,9 @@ export const PythonStudioModal: React.FC<{
                   background: 'rgba(242, 54, 69, 0.14)',
                   border: '1px solid rgba(242, 54, 69, 0.4)',
                   color: '#FB7185',
-                  fontSize: 11.5,
-                  fontFamily: 'ui-monospace, Consolas, monospace',
+                  fontSize: 12.5,
+                  fontWeight: 400,
+                  fontFamily: panelFontFamily,
                   marginBottom: 8,
                 }}
               >
@@ -1489,10 +1515,10 @@ export const PythonStudioModal: React.FC<{
                           background: palette.card,
                         }}
                       >
-                        <div style={{ fontSize: 10, color: palette.subText }}>{k.label}</div>
+                        <div style={{ fontSize: 11.5, fontWeight: 400, color: palette.subText }}>{k.label}</div>
                         <div
                           style={{
-                            fontSize: 12,
+                            fontSize: 13,
                             fontWeight: 600,
                             color: k.color,
                             marginTop: 2,
@@ -1516,8 +1542,9 @@ export const PythonStudioModal: React.FC<{
                       borderRadius: 6,
                       border: `1px solid ${palette.border}`,
                       background: palette.card,
-                      fontSize: 10.5,
-                      fontFamily: 'monospace',
+                      fontSize: 11.5,
+                      fontWeight: 400,
+                      fontFamily: panelFontFamily,
                     }}
                   >
                     <span>
@@ -1732,8 +1759,9 @@ export const PythonStudioModal: React.FC<{
                       background: palette.editorBg,
                       border: `1px solid ${palette.border}`,
                       color: '#38BDF8',
-                      fontFamily: 'ui-monospace, Consolas, monospace',
-                      fontSize: 11,
+                      fontFamily: panelFontFamily,
+                      fontSize: 12.5,
+                      fontWeight: 400,
                     }}
                   >
                     {safeLogs.join('\n')}
@@ -1759,7 +1787,8 @@ export const PythonStudioModal: React.FC<{
           padding: '0 12px',
           borderTop: `1px solid ${palette.border}`,
           background: palette.panel,
-          fontSize: 10.5,
+          fontSize: 11.5,
+          fontWeight: 400,
           color: palette.subText,
         }}
       >
@@ -1780,7 +1809,7 @@ export const PythonStudioModal: React.FC<{
                 }`
               : 'Press Ctrl+Enter or Add to chart to compile')}
         </span>
-        <span style={{ whiteSpace: 'nowrap', fontFamily: 'monospace' }}>
+        <span style={{ whiteSpace: 'nowrap', fontFamily: panelFontFamily, fontVariantNumeric: 'tabular-nums' }}>
           Line {cursorPos.line}, Col {cursorPos.col} · Custom Script
         </span>
       </div>

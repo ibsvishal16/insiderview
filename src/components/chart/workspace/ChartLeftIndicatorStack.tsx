@@ -168,6 +168,18 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
 
   const vdtProfileEnabled = useAppStore((s) => s.vdtProfileSettings.enabled);
   const liquidityRadarEnabled = useAppStore((s) => s.liquidityRadarSettings.enabled);
+  const fiftyTwoWeekEnabled = useAppStore((s) => s.fiftyTwoWeekSettings.enabled);
+  const cprEnabled = useAppStore((s) => s.cprPivotsSettings.enabled);
+  const prevHlcEnabled = useAppStore((s) => s.prevHighLowSettings.enabled);
+  const orbEnabled = useAppStore((s) => s.orbSettings.enabled);
+  const bosChochEnabled = useAppStore((s) => s.bosChochSettings.enabled);
+  const fvgEnabled = useAppStore((s) => s.fvgSettings.enabled);
+  const obEqhlEnabled = useAppStore((s) => s.obEqhlSettings.enabled);
+  const autoSrEnabled = useAppStore((s) => s.autoSrSettings.enabled);
+  const autoFibEnabled = useAppStore((s) => s.autoFibSettings.enabled);
+  const candlePatternsEnabled = useAppStore((s) => s.candlePatternsSettings.enabled);
+  const linRegChannelEnabled = useAppStore((s) => s.linRegChannelSettings.enabled);
+  const zigZagEnabled = useAppStore((s) => s.zigZagSettings.enabled);
   const openVdtProfileSettingsModal = useAppStore((s) => s.openVdtProfileSettingsModal);
   const updateDrawingObject = useAppStore((s) => s.updateDrawingObject);
 
@@ -219,6 +231,18 @@ export const ChartLeftIndicatorStack: React.FC<ChartLeftIndicatorStackProps> = (
     (vdpEnabled ? 1 : 0) +
     (vdtProfileEnabled ? 1 : 0) +
     (liquidityRadarEnabled ? 1 : 0) +
+    (fiftyTwoWeekEnabled ? 1 : 0) +
+    (cprEnabled ? 1 : 0) +
+    (prevHlcEnabled ? 1 : 0) +
+    (orbEnabled ? 1 : 0) +
+    (bosChochEnabled ? 1 : 0) +
+    (fvgEnabled ? 1 : 0) +
+    (obEqhlEnabled ? 1 : 0) +
+    (autoSrEnabled ? 1 : 0) +
+    (autoFibEnabled ? 1 : 0) +
+    (candlePatternsEnabled ? 1 : 0) +
+    (linRegChannelEnabled ? 1 : 0) +
+    (zigZagEnabled ? 1 : 0) +
     (isMarketProfileActive ? 1 : 0) +
     (divergenceMarkersEnabled ? 1 : 0) +
     (hvnProfileEnabled ? 1 : 0) +

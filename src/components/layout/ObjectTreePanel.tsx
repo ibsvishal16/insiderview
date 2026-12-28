@@ -63,6 +63,46 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
   const toggleLiquidityRadar = useAppStore((s) => s.toggleLiquidityRadar);
   const updateLiquidityRadarSettings = useAppStore((s) => s.updateLiquidityRadarSettings);
   const openLiquidityRadarSettingsModal = useAppStore((s) => s.openLiquidityRadarSettingsModal);
+  const fiftyTwoWeekSettings = useAppStore((s) => s.fiftyTwoWeekSettings);
+  const toggleFiftyTwoWeek = useAppStore((s) => s.toggleFiftyTwoWeek);
+  const updateFiftyTwoWeekSettings = useAppStore((s) => s.updateFiftyTwoWeekSettings);
+  const openFiftyTwoWeekSettingsModal = useAppStore((s) => s.openFiftyTwoWeekSettingsModal);
+  const cprPivotsSettings = useAppStore((s) => s.cprPivotsSettings);
+  const toggleCprPivots = useAppStore((s) => s.toggleCprPivots);
+  const updateCprPivotsSettings = useAppStore((s) => s.updateCprPivotsSettings);
+  const prevHighLowSettings = useAppStore((s) => s.prevHighLowSettings);
+  const togglePrevHighLow = useAppStore((s) => s.togglePrevHighLow);
+  const updatePrevHighLowSettings = useAppStore((s) => s.updatePrevHighLowSettings);
+  const orbSettings = useAppStore((s) => s.orbSettings);
+  const toggleOrb = useAppStore((s) => s.toggleOrb);
+  const updateOrbSettings = useAppStore((s) => s.updateOrbSettings);
+  const openTier1LevelsSettingsModal = useAppStore((s) => s.openTier1LevelsSettingsModal);
+  const bosChochSettings = useAppStore((s) => s.bosChochSettings);
+  const toggleBosChoch = useAppStore((s) => s.toggleBosChoch);
+  const updateBosChochSettings = useAppStore((s) => s.updateBosChochSettings);
+  const fvgSettings = useAppStore((s) => s.fvgSettings);
+  const toggleFvg = useAppStore((s) => s.toggleFvg);
+  const updateFvgSettings = useAppStore((s) => s.updateFvgSettings);
+  const obEqhlSettings = useAppStore((s) => s.obEqhlSettings);
+  const toggleObEqhl = useAppStore((s) => s.toggleObEqhl);
+  const updateObEqhlSettings = useAppStore((s) => s.updateObEqhlSettings);
+  const autoSrSettings = useAppStore((s) => s.autoSrSettings);
+  const toggleAutoSr = useAppStore((s) => s.toggleAutoSr);
+  const updateAutoSrSettings = useAppStore((s) => s.updateAutoSrSettings);
+  const openTier2SmcSettingsModal = useAppStore((s) => s.openTier2SmcSettingsModal);
+  const autoFibSettings = useAppStore((s) => s.autoFibSettings);
+  const toggleAutoFib = useAppStore((s) => s.toggleAutoFib);
+  const updateAutoFibSettings = useAppStore((s) => s.updateAutoFibSettings);
+  const candlePatternsSettings = useAppStore((s) => s.candlePatternsSettings);
+  const toggleCandlePatterns = useAppStore((s) => s.toggleCandlePatterns);
+  const updateCandlePatternsSettings = useAppStore((s) => s.updateCandlePatternsSettings);
+  const linRegChannelSettings = useAppStore((s) => s.linRegChannelSettings);
+  const toggleLinRegChannel = useAppStore((s) => s.toggleLinRegChannel);
+  const updateLinRegChannelSettings = useAppStore((s) => s.updateLinRegChannelSettings);
+  const zigZagSettings = useAppStore((s) => s.zigZagSettings);
+  const toggleZigZag = useAppStore((s) => s.toggleZigZag);
+  const updateZigZagSettings = useAppStore((s) => s.updateZigZagSettings);
+  const openTier4OverlaySettingsModal = useAppStore((s) => s.openTier4OverlaySettingsModal);
   const activePythonOverlays = useAppStore((s) => s.activePythonOverlays);
   const removeActivePythonOverlay = useAppStore((s) => s.removeActivePythonOverlay);
   const compareOverlayConfig = useAppStore((s) => s.compareOverlayConfig);
@@ -294,6 +334,138 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
         onRemove: () => toggleLiquidityRadar(),
       });
     }
+    if (fiftyTwoWeekSettings.enabled) {
+      list.push({
+        id: 'overlay-fifty-two-week-hl',
+        name: `${fiftyTwoWeekSettings.lookbackWeeks}-Week High / Low`,
+        color: fiftyTwoWeekSettings.highLine.color,
+        visible: !fiftyTwoWeekSettings.hidden,
+        onToggle: () => updateFiftyTwoWeekSettings({ hidden: !fiftyTwoWeekSettings.hidden }),
+        onSettings: () => openFiftyTwoWeekSettingsModal(),
+        onRemove: () => toggleFiftyTwoWeek(),
+      });
+    }
+    if (cprPivotsSettings.enabled) {
+      list.push({
+        id: 'overlay-cpr-pivots',
+        name: 'CPR & Pivot Points',
+        color: cprPivotsSettings.pivotLine.color,
+        visible: !cprPivotsSettings.hidden,
+        onToggle: () => updateCprPivotsSettings({ hidden: !cprPivotsSettings.hidden }),
+        onSettings: () => openTier1LevelsSettingsModal('cpr'),
+        onRemove: () => toggleCprPivots(),
+      });
+    }
+    if (prevHighLowSettings.enabled) {
+      list.push({
+        id: 'overlay-prev-hlc',
+        name: 'Previous Day / Week / Month H/L',
+        color: prevHighLowSettings.pdhLine.color,
+        visible: !prevHighLowSettings.hidden,
+        onToggle: () => updatePrevHighLowSettings({ hidden: !prevHighLowSettings.hidden }),
+        onSettings: () => openTier1LevelsSettingsModal('prev_hlc'),
+        onRemove: () => togglePrevHighLow(),
+      });
+    }
+    if (orbSettings.enabled) {
+      list.push({
+        id: 'overlay-orb',
+        name: `Opening Range Breakout (${orbSettings.durationMinutes}m)`,
+        color: orbSettings.highLine.color,
+        visible: !orbSettings.hidden,
+        onToggle: () => updateOrbSettings({ hidden: !orbSettings.hidden }),
+        onSettings: () => openTier1LevelsSettingsModal('orb'),
+        onRemove: () => toggleOrb(),
+      });
+    }
+    if (bosChochSettings.enabled) {
+      list.push({
+        id: 'overlay-bos-choch',
+        name: 'Market Structure (BOS & CHoCH)',
+        color: bosChochSettings.bullishLine.color,
+        visible: !bosChochSettings.hidden,
+        onToggle: () => updateBosChochSettings({ hidden: !bosChochSettings.hidden }),
+        onSettings: () => openTier2SmcSettingsModal('bos_choch'),
+        onRemove: () => toggleBosChoch(),
+      });
+    }
+    if (fvgSettings.enabled) {
+      list.push({
+        id: 'overlay-fvg',
+        name: 'Fair Value Gaps (FVG)',
+        color: fvgSettings.bullishZone.color,
+        visible: !fvgSettings.hidden,
+        onToggle: () => updateFvgSettings({ hidden: !fvgSettings.hidden }),
+        onSettings: () => openTier2SmcSettingsModal('fvg'),
+        onRemove: () => toggleFvg(),
+      });
+    }
+    if (obEqhlSettings.enabled) {
+      list.push({
+        id: 'overlay-ob-eqhl',
+        name: 'Order Blocks & EQH/EQL',
+        color: obEqhlSettings.bullObLine.color,
+        visible: !obEqhlSettings.hidden,
+        onToggle: () => updateObEqhlSettings({ hidden: !obEqhlSettings.hidden }),
+        onSettings: () => openTier2SmcSettingsModal('ob_eqhl'),
+        onRemove: () => toggleObEqhl(),
+      });
+    }
+    if (autoSrSettings.enabled) {
+      list.push({
+        id: 'overlay-auto-sr',
+        name: 'Auto Support & Resistance',
+        color: autoSrSettings.supportLine.color,
+        visible: !autoSrSettings.hidden,
+        onToggle: () => updateAutoSrSettings({ hidden: !autoSrSettings.hidden }),
+        onSettings: () => openTier2SmcSettingsModal('auto_sr'),
+        onRemove: () => toggleAutoSr(),
+      });
+    }
+    if (autoFibSettings.enabled) {
+      list.push({
+        id: 'overlay-auto-fib',
+        name: `Auto Fibonacci (${autoFibSettings.lookbackBars})`,
+        color: autoFibSettings.goldenLine.color,
+        visible: !autoFibSettings.hidden,
+        onToggle: () => updateAutoFibSettings({ hidden: !autoFibSettings.hidden }),
+        onSettings: () => openTier4OverlaySettingsModal('auto_fib'),
+        onRemove: () => toggleAutoFib(),
+      });
+    }
+    if (candlePatternsSettings.enabled) {
+      list.push({
+        id: 'overlay-candle-patterns',
+        name: 'Candlestick Patterns',
+        color: candlePatternsSettings.bullishStyle.color,
+        visible: !candlePatternsSettings.hidden,
+        onToggle: () => updateCandlePatternsSettings({ hidden: !candlePatternsSettings.hidden }),
+        onSettings: () => openTier4OverlaySettingsModal('candle_patterns'),
+        onRemove: () => toggleCandlePatterns(),
+      });
+    }
+    if (linRegChannelSettings.enabled) {
+      list.push({
+        id: 'overlay-linreg-channel',
+        name: `Linear Regression (${linRegChannelSettings.length})`,
+        color: linRegChannelSettings.midLine.color,
+        visible: !linRegChannelSettings.hidden,
+        onToggle: () => updateLinRegChannelSettings({ hidden: !linRegChannelSettings.hidden }),
+        onSettings: () => openTier4OverlaySettingsModal('linreg_channel'),
+        onRemove: () => toggleLinRegChannel(),
+      });
+    }
+    if (zigZagSettings.enabled) {
+      list.push({
+        id: 'overlay-zigzag',
+        name: `ZigZag (${zigZagSettings.mode === 'atr' ? `${zigZagSettings.atrMult}×ATR` : `${zigZagSettings.deviationPct}%`})`,
+        color: zigZagSettings.bullishLeg.color,
+        visible: !zigZagSettings.hidden,
+        onToggle: () => updateZigZagSettings({ hidden: !zigZagSettings.hidden }),
+        onSettings: () => openTier4OverlaySettingsModal('zigzag'),
+        onRemove: () => toggleZigZag(),
+      });
+    }
     if (compareOverlayConfig.enabled && compareOverlayConfig.benchmarkSymbol) {
       const hidden = Boolean(compareOverlayConfig.hidden);
       list.push({
@@ -344,6 +516,49 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     vdtProfileSettings.periodicPeriod,
     liquidityRadarSettings.enabled,
     liquidityRadarSettings.hidden,
+    fiftyTwoWeekSettings.enabled,
+    fiftyTwoWeekSettings.hidden,
+    fiftyTwoWeekSettings.lookbackWeeks,
+    fiftyTwoWeekSettings.highLine.color,
+    cprPivotsSettings.enabled,
+    cprPivotsSettings.hidden,
+    cprPivotsSettings.pivotLine.color,
+    prevHighLowSettings.enabled,
+    prevHighLowSettings.hidden,
+    prevHighLowSettings.pdhLine.color,
+    orbSettings.enabled,
+    orbSettings.hidden,
+    orbSettings.durationMinutes,
+    orbSettings.highLine.color,
+    bosChochSettings.enabled,
+    bosChochSettings.hidden,
+    bosChochSettings.bullishLine.color,
+    fvgSettings.enabled,
+    fvgSettings.hidden,
+    fvgSettings.bullishZone.color,
+    obEqhlSettings.enabled,
+    obEqhlSettings.hidden,
+    obEqhlSettings.bullObLine.color,
+    autoSrSettings.enabled,
+    autoSrSettings.hidden,
+    autoSrSettings.supportLine.color,
+    autoFibSettings.enabled,
+    autoFibSettings.hidden,
+    autoFibSettings.lookbackBars,
+    autoFibSettings.goldenLine.color,
+    candlePatternsSettings.enabled,
+    candlePatternsSettings.hidden,
+    candlePatternsSettings.bullishStyle.color,
+    linRegChannelSettings.enabled,
+    linRegChannelSettings.hidden,
+    linRegChannelSettings.length,
+    linRegChannelSettings.midLine.color,
+    zigZagSettings.enabled,
+    zigZagSettings.hidden,
+    zigZagSettings.mode,
+    zigZagSettings.atrMult,
+    zigZagSettings.deviationPct,
+    zigZagSettings.bullishLeg.color,
     compareOverlayConfig.enabled,
     compareOverlayConfig.hidden,
     compareOverlayConfig.benchmarkSymbol,
@@ -363,6 +578,34 @@ export const ObjectTreePanel: React.FC = React.memo(() => {
     toggleLiquidityRadar,
     updateLiquidityRadarSettings,
     openLiquidityRadarSettingsModal,
+    toggleFiftyTwoWeek,
+    updateFiftyTwoWeekSettings,
+    openFiftyTwoWeekSettingsModal,
+    toggleCprPivots,
+    updateCprPivotsSettings,
+    togglePrevHighLow,
+    updatePrevHighLowSettings,
+    toggleOrb,
+    updateOrbSettings,
+    openTier1LevelsSettingsModal,
+    toggleBosChoch,
+    updateBosChochSettings,
+    toggleFvg,
+    updateFvgSettings,
+    toggleObEqhl,
+    updateObEqhlSettings,
+    toggleAutoSr,
+    updateAutoSrSettings,
+    openTier2SmcSettingsModal,
+    toggleAutoFib,
+    updateAutoFibSettings,
+    toggleCandlePatterns,
+    updateCandlePatternsSettings,
+    toggleLinRegChannel,
+    updateLinRegChannelSettings,
+    toggleZigZag,
+    updateZigZagSettings,
+    openTier4OverlaySettingsModal,
     updateCompareOverlayConfig,
     setCompareModalOpen,
     openFRVPSettingsModal,

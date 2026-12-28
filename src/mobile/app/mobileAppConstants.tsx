@@ -212,12 +212,6 @@ export const MOBILE_UNSUPPORTED_INDICATOR_IDS = new Set<string>([
   'pace_of_tape',
   'bar_delta',
   'cvd',
-  'wma',
-  'hma',
-  'stoch',
-  'adx',
-  'ichimoku',
-  'obv',
   'pivot',
 ]);
 

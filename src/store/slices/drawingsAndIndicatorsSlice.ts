@@ -5,7 +5,7 @@ import {
 } from '../../services/cloudSyncClient';
 import type { OrderflowMarkersSettings, CompareOverlayConfig } from '../../types/market';
 import type { ChartDrawingObject } from '../../chart-engine/drawing-tools';
-import { getIndicatorMeta } from '../../chart-engine/indicators';
+import { formatIndicatorDisplayName, getIndicatorMeta } from '../../chart-engine/indicators';
 import type { AppState, StoreSet } from '../types';
 import {
   inferIndicatorTypeId,
@@ -506,11 +506,6 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         seq += 1;
         id = `${typeId}-${Date.now().toString(36)}-${seq}`;
       }
-      const periodText = meta.defaultParams.period
-        ? ` (${meta.defaultParams.period})`
-        : meta.defaultParams.lookback && typeId === 'pace_of_tape'
-          ? ` (${meta.defaultParams.lookback})`
-          : '';
       return {
         selectedIndicatorId: id,
         indicators: [
@@ -518,10 +513,12 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
           {
             id,
             typeId,
-            name: `${meta.shortLabel}${periodText}`,
+            name: formatIndicatorDisplayName(typeId, meta.defaultParams, meta.shortLabel),
             enabled: true,
             params: { ...meta.defaultParams },
             color: meta.defaultColor,
+            ...(typeId === 'psar' ? { lineStyle: 'dotted' as const } : {}),
+            ...(typeId === 'cci' ? { source: 'hlc3' as const } : {}),
           },
         ],
       };
@@ -638,6 +635,22 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         isVdtProfileSettingsOpen: false,
         liquidityRadarSettings: { ...prev.liquidityRadarSettings, enabled: false },
         isLiquidityRadarSettingsOpen: false,
+        fiftyTwoWeekSettings: { ...prev.fiftyTwoWeekSettings, enabled: false },
+        isFiftyTwoWeekSettingsOpen: false,
+        cprPivotsSettings: { ...prev.cprPivotsSettings, enabled: false },
+        prevHighLowSettings: { ...prev.prevHighLowSettings, enabled: false },
+        orbSettings: { ...prev.orbSettings, enabled: false },
+        tier1LevelsSettingsTarget: null,
+        bosChochSettings: { ...prev.bosChochSettings, enabled: false },
+        fvgSettings: { ...prev.fvgSettings, enabled: false },
+        obEqhlSettings: { ...prev.obEqhlSettings, enabled: false },
+        autoSrSettings: { ...prev.autoSrSettings, enabled: false },
+        tier2SmcSettingsTarget: null,
+        autoFibSettings: { ...prev.autoFibSettings, enabled: false },
+        candlePatternsSettings: { ...prev.candlePatternsSettings, enabled: false },
+        linRegChannelSettings: { ...prev.linRegChannelSettings, enabled: false },
+        zigZagSettings: { ...prev.zigZagSettings, enabled: false },
+        tier4OverlaySettingsTarget: null,
         chartSettings: {
           ...prev.chartSettings,
           showOiLevels: false,
@@ -677,15 +690,10 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         const nextParams = { ...ind.params, ...params };
         const typeId = ind.typeId ?? inferIndicatorTypeId(ind.id, ind.typeId);
         const meta = getIndicatorMeta(typeId);
-        const periodLabel = nextParams.period
-          ? ` (${nextParams.period})`
-          : nextParams.lookback && typeId === 'pace_of_tape'
-            ? ` (${nextParams.lookback})`
-            : '';
         return {
           ...ind,
           params: nextParams,
-          name: `${meta.shortLabel}${periodLabel}`,
+          name: formatIndicatorDisplayName(typeId, nextParams, meta.shortLabel),
         };
       }),
     })),
@@ -708,11 +716,7 @@ export const createDrawingsAndIndicatorsSlice = (set: StoreSet): DrawingsAndIndi
         if (updates.params && (!updates.name || updates.name === ind.name)) {
           const typeId = merged.typeId ?? inferIndicatorTypeId(merged.id, merged.typeId);
           const meta = getIndicatorMeta(typeId);
-          if (merged.params?.period && typeId !== 'vwap' && typeId !== 'cvd') {
-            merged.name = `${meta.shortLabel} (${merged.params.period})`;
-          } else if (typeId === 'pace_of_tape' && merged.params?.lookback) {
-            merged.name = `${meta.shortLabel} (${merged.params.lookback})`;
-          }
+          merged.name = formatIndicatorDisplayName(typeId, merged.params, meta.shortLabel);
         }
         return merged;
       }),

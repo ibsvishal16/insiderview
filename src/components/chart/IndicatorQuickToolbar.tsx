@@ -75,7 +75,54 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
   const chartSettings = useAppStore((s) => s.chartSettings);
   const updateChartSettings = useAppStore((s) => s.updateChartSettings);
   const isVolumeIndicator = indicator.typeId === 'volume';
-  const effectiveWidth = indicator.lineWidth ?? 2;
+  const isHistogramOnlyIndicator =
+    indicator.typeId === 'rvol' || indicator.typeId === 'ao' || indicator.typeId === 'ttm_squeeze';
+  const primarySubLineKey =
+    indicator.typeId === 'keltner' || indicator.typeId === 'donchian'
+      ? 'basis'
+      : indicator.typeId === 'chandelier'
+        ? 'main'
+        : indicator.typeId === 'obv'
+          ? 'obv'
+          : indicator.typeId === 'ad_line'
+            ? 'ad'
+            : indicator.typeId === 'rvol'
+              ? 'surge'
+              : indicator.typeId === 'ao'
+                ? 'up'
+                : indicator.typeId === 'ema_ribbon'
+            ? 'ema1'
+            : indicator.typeId === 'ichimoku'
+              ? 'tenkan'
+              : indicator.typeId === 'adx'
+                ? 'adx'
+                : indicator.typeId === 'stoch' || indicator.typeId === 'stoch_rsi'
+                  ? 'k'
+                  : null;
+  const effectiveColor =
+    (primarySubLineKey ? indicator.lineStyles?.[primarySubLineKey]?.color : undefined) ||
+    indicator.color ||
+    '#2962FF';
+  const effectiveWidth =
+    (primarySubLineKey ? indicator.lineStyles?.[primarySubLineKey]?.lineWidth : undefined) ??
+    indicator.lineWidth ??
+    2;
+  const applyPrimaryStylePatch = (patch: { color?: string; lineWidth?: 1 | 2 | 3 | 4 }) => {
+    if (primarySubLineKey && indicator.lineStyles?.[primarySubLineKey]) {
+      onUpdate({
+        ...patch,
+        lineStyles: {
+          ...indicator.lineStyles,
+          [primarySubLineKey]: {
+            ...indicator.lineStyles[primarySubLineKey],
+            ...patch,
+          },
+        },
+      });
+      return;
+    }
+    onUpdate(patch);
+  };
   const isHidden = indicator.enabled === false;
   const VOLUME_OPACITIES = [0.25, 0.35, 0.5, 0.65, 0.8] as const;
 
@@ -202,13 +249,14 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
         <>
           {/* Primary indicator color */}
           <TradingViewColorPicker
-            color={indicator.color || '#2962FF'}
+            color={effectiveColor}
             testId="indicator-quick-color"
             ariaLabel="Indicator color"
-            onApply={(color) => onUpdate({ color })}
+            onApply={(color) => applyPrimaryStylePatch({ color })}
           />
 
-          {/* Line width dropdown */}
+          {/* Line width dropdown (hidden for pure histogram oscillators like RVOL / AO / TTM Squeeze) */}
+          {!isHistogramOnlyIndicator && (
           <div ref={widthWrapRef} style={{ position: 'relative' }}>
             <button
               type="button"
@@ -258,7 +306,7 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
                       borderRadius: 3,
                     }}
                     onClick={() => {
-                      onUpdate({ lineWidth: w });
+                      applyPrimaryStylePatch({ lineWidth: w });
                       setWidthMenuOpen(false);
                     }}
                   >
@@ -269,6 +317,7 @@ export const IndicatorQuickToolbar: React.FC<IndicatorQuickToolbarProps> = ({
               </div>
             )}
           </div>
+          )}
         </>
       )}
 

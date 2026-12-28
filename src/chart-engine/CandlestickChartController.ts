@@ -144,14 +144,22 @@ export const TRADINGVIEW_DARK_THEME = Object.freeze({
 export const TRADINGVIEW_LIGHT_THEME = Object.freeze({
   backgroundColor: '#FFFFFF',
   panelColor: '#FFFFFF',
-  gridBaseHex: '#EBEBEB',
-  gridColor: 'rgba(235, 235, 235, 0.65)',
-  borderColor: '#EBEBEB',
+  gridBaseHex: '#DDE2EB',
+  gridColor: 'rgba(221, 226, 235, 0.72)',
+  borderColor: '#E0E3EB',
   textColor: '#0F0F0F',
   accentBlue: '#2962FF',
   crosshairColor: '#787B86',
   crosshairLabelBg: '#131722',
-  separatorColor: '#EBEBEB',
+  separatorColor: '#E0E3EB',
+  bullishColor: '#089981',
+  bullishBorderColor: '#067D69',
+  bullishWickColor: '#067D69',
+  bearishColor: '#E53946',
+  bearishBorderColor: '#C62839',
+  bearishWickColor: '#C62839',
+  volumeBullishColor: 'rgba(8, 153, 129, 0.28)',
+  volumeBearishColor: 'rgba(229, 57, 70, 0.28)',
 });
 
 export const TRADINGVIEW_MIDNIGHT_THEME = Object.freeze({
@@ -203,7 +211,8 @@ function isDefaultColorValue(actual: string | undefined, defaultVal: string): bo
  *   `#10B093` / `#EC4854` with ~24% softer wicks `#0D826D` / `#B63A43`) whenever the user has
  *   not explicitly customized a color in Chart Settings.
  * - On `'nebula'`, applies Mint-Teal (Up), Electric-Violet (Down), and Coral-Rose price-pill colors.
- * - On `'light'`, keeps classic crisp `#089981` / `#F23645` defaults untouched.
+ * - On `'light'`, applies HD high-contrast light-mode candles (`#089981` / `#E53946` bodies with
+ *   deeper crisp 1px borders & wicks `#067D69` / `#C62839`) so wicks and bodies never wash out on `#FFFFFF`.
  * Switching themes always restores cleanly without mutating user settings.
  */
 export function resolveEffectiveThemeCandleColors(
@@ -223,6 +232,7 @@ export function resolveEffectiveThemeCandleColors(
   pricePillTextColor: string;
 } {
   const isNebula = appTheme === 'nebula';
+  const isLight = appTheme === 'light';
   const isDarkStandard = appTheme === 'dark' || appTheme === 'midnight';
   const isDefaultBull = isDefaultColorValue(settings.bullishColor, DEFAULT_CHART_SETTINGS.bullishColor);
   const isDefaultBear = isDefaultColorValue(settings.bearishColor, DEFAULT_CHART_SETTINGS.bearishColor);
@@ -258,42 +268,58 @@ export function resolveEffectiveThemeCandleColors(
       ? TRADINGVIEW_NEBULA_THEME.bullishColor
       : isDarkStandard && isDefaultBull
         ? TRADINGVIEW_DARK_THEME.bullishColor
-        : settings.bullishColor,
+        : isLight && isDefaultBull
+          ? TRADINGVIEW_LIGHT_THEME.bullishColor
+          : settings.bullishColor,
     bearishColor: isNebula && isDefaultBear
       ? TRADINGVIEW_NEBULA_THEME.bearishColor
       : isDarkStandard && isDefaultBear
         ? TRADINGVIEW_DARK_THEME.bearishColor
-        : settings.bearishColor,
+        : isLight && isDefaultBear
+          ? TRADINGVIEW_LIGHT_THEME.bearishColor
+          : settings.bearishColor,
     bullishBorderColor: isNebula && isDefaultBullBorder
       ? TRADINGVIEW_NEBULA_THEME.bullishBorderColor
       : isDarkStandard && isDefaultBullBorder
         ? TRADINGVIEW_DARK_THEME.bullishBorderColor
-        : settings.bullishBorderColor,
+        : isLight && isDefaultBullBorder
+          ? TRADINGVIEW_LIGHT_THEME.bullishBorderColor
+          : settings.bullishBorderColor,
     bearishBorderColor: isNebula && isDefaultBearBorder
       ? TRADINGVIEW_NEBULA_THEME.bearishBorderColor
       : isDarkStandard && isDefaultBearBorder
         ? TRADINGVIEW_DARK_THEME.bearishBorderColor
-        : settings.bearishBorderColor,
+        : isLight && isDefaultBearBorder
+          ? TRADINGVIEW_LIGHT_THEME.bearishBorderColor
+          : settings.bearishBorderColor,
     bullishWickColor: isNebula && isDefaultBullWick
       ? TRADINGVIEW_NEBULA_THEME.bullishWickColor
       : isDarkStandard && isDefaultBullWick
         ? TRADINGVIEW_DARK_THEME.bullishWickColor
-        : settings.bullishWickColor,
+        : isLight && isDefaultBullWick
+          ? TRADINGVIEW_LIGHT_THEME.bullishWickColor
+          : settings.bullishWickColor,
     bearishWickColor: isNebula && isDefaultBearWick
       ? TRADINGVIEW_NEBULA_THEME.bearishWickColor
       : isDarkStandard && isDefaultBearWick
         ? TRADINGVIEW_DARK_THEME.bearishWickColor
-        : settings.bearishWickColor,
+        : isLight && isDefaultBearWick
+          ? TRADINGVIEW_LIGHT_THEME.bearishWickColor
+          : settings.bearishWickColor,
     renkoBullishColor: isNebula && isDefaultRenkoBull
       ? TRADINGVIEW_NEBULA_THEME.bullishColor
       : isDarkStandard && isDefaultRenkoBull
         ? TRADINGVIEW_DARK_THEME.bullishColor
-        : settings.renkoBullishColor,
+        : isLight && isDefaultRenkoBull
+          ? TRADINGVIEW_LIGHT_THEME.bullishColor
+          : settings.renkoBullishColor,
     renkoBearishColor: isNebula && isDefaultRenkoBear
       ? TRADINGVIEW_NEBULA_THEME.bearishColor
       : isDarkStandard && isDefaultRenkoBear
         ? TRADINGVIEW_DARK_THEME.bearishColor
-        : settings.renkoBearishColor,
+        : isLight && isDefaultRenkoBear
+          ? TRADINGVIEW_LIGHT_THEME.bearishColor
+          : settings.renkoBearishColor,
     lineColor: useNebulaLine ? TRADINGVIEW_NEBULA_THEME.lineColor : settings.lineColor || defaultLineColor,
     pricePillColor: isNebula && isDefaultBull && isDefaultBear ? TRADINGVIEW_NEBULA_THEME.pricePillColor : null,
     pricePillTextColor:
@@ -806,7 +832,7 @@ export class CandlestickChartController {
     const palette = this.resolveThemePalette();
     const effectiveGridOpacity =
       this.appTheme === 'light'
-        ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
+        ? Math.min(0.82, Math.max(0.55, this.currentSettings.gridOpacity * 1.45))
         : this.currentSettings.gridOpacity;
     const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
     const effectiveScaleTextColor = palette.textColor;
@@ -2360,7 +2386,7 @@ export class CandlestickChartController {
     const palette = this.resolveThemePalette();
     const effectiveGridOpacity =
       this.appTheme === 'light'
-        ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
+        ? Math.min(0.82, Math.max(0.55, this.currentSettings.gridOpacity * 1.45))
         : this.currentSettings.gridOpacity;
     const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
     const isDefaultCrosshair =
@@ -2743,6 +2769,11 @@ export class CandlestickChartController {
           sourceLen: number;
           priceScaleId?: string;
           forceFullOnLengthChange?: boolean;
+          lineVisible?: boolean;
+          pointMarkersVisible?: boolean;
+          pointMarkersRadius?: number;
+          excludeFromTimeScale?: boolean;
+          compactVolumeFormat?: boolean;
           data: Array<{ time: UTCTimestamp; value: number }>;
         }
       | {
@@ -2793,6 +2824,7 @@ export class CandlestickChartController {
           ind.resetTimezone ?? '',
           ind.plotType ?? '',
           ind.params ?? null,
+          ind.lineStyles ?? null,
           ind.bands
             ? [
                 ind.bands.band1Enabled,
@@ -2837,13 +2869,17 @@ export class CandlestickChartController {
           computed.typeId === 'cvd' ? 'CVD Candles' : computed.label;
         for (const hist of computed.histograms ?? []) {
           if (hist.data.length === 0) continue;
+          const isPrimaryHist =
+            computed.typeId === 'ttm_squeeze' ||
+            computed.typeId === 'rvol' ||
+            computed.typeId === 'ao';
           desiredOutputs.push({
             kind: 'histogram',
             seriesKey: `${computed.id}:${hist.key}`,
             paneIndex,
             color: hist.color,
-            title: '',
-            showLastValue: false,
+            title: isPrimaryHist && showName ? computed.label : '',
+            showLastValue: isPrimaryHist ? showLastValue : false,
             calcSig,
             sourceLen,
             data: hist.data,
@@ -2854,6 +2890,13 @@ export class CandlestickChartController {
           const isPrimary = Boolean(line.isPrimary ?? (line.key === 'main' || line.key === 'basis'));
           const resolvedStyle: 'solid' | 'dashed' | 'dotted' =
             line.lineStyle ?? (line.dashed ? 'dashed' : 'solid');
+          const isDotMarkers =
+            Boolean(line.pointMarkersOnly) ||
+            (computed.typeId === 'psar' && resolvedStyle === 'dotted');
+          const isFutureCloudLine =
+            computed.typeId === 'ichimoku' && (line.key === 'spanA' || line.key === 'spanB');
+          const isCompactVolumeScale =
+            computed.typeId === 'ad_line' || computed.typeId === 'obv';
           desiredOutputs.push({
             kind: 'line',
             seriesKey: `${computed.id}:${line.key}`,
@@ -2866,7 +2909,14 @@ export class CandlestickChartController {
             isPrimary,
             calcSig,
             sourceLen,
-            forceFullOnLengthChange: false,
+            forceFullOnLengthChange: Boolean(line.pointMarkersOnly),
+            lineVisible: !isDotMarkers,
+            pointMarkersVisible: isDotMarkers,
+            pointMarkersRadius: isDotMarkers
+              ? (line.pointMarkersRadius ?? Math.max(1.8, line.lineWidth * 0.95))
+              : undefined,
+            excludeFromTimeScale: isFutureCloudLine,
+            compactVolumeFormat: isCompactVolumeScale,
             data: line.data,
           });
         }
@@ -3038,7 +3088,14 @@ export class CandlestickChartController {
         existing = undefined;
       }
 
-      const isZeroBaseline = output.seriesKey.endsWith(':zero');
+      const isZeroBaseline =
+        output.seriesKey.endsWith(':zero') ||
+        output.seriesKey.endsWith(':baseline') ||
+        output.seriesKey.endsWith(':threshold') ||
+        output.seriesKey.endsWith(':mid') ||
+        output.seriesKey.endsWith(':sqzOn') ||
+        output.seriesKey.endsWith(':sqzOff') ||
+        output.seriesKey.endsWith(':sqzNo');
       const dataLen = output.data.length;
       const firstTime = dataLen > 0 ? (output.data[0].time as number) : -1;
       const lastTime = dataLen > 0 ? (output.data[dataLen - 1].time as number) : -1;
@@ -3112,7 +3169,7 @@ export class CandlestickChartController {
               color: output.color,
               base: 0,
               priceLineVisible: false,
-              lastValueVisible: output.showLastValue && output.title.length > 0,
+              lastValueVisible: output.showLastValue,
               title: output.title,
             },
             output.paneIndex,
@@ -3123,7 +3180,7 @@ export class CandlestickChartController {
           (existing.series as ISeriesApi<'Histogram', Time>).applyOptions({
             color: output.color,
             base: 0,
-            lastValueVisible: output.showLastValue && output.title.length > 0,
+            lastValueVisible: output.showLastValue,
             title: output.title,
           });
           existing.lastOptionsSig = optSig;
@@ -3155,7 +3212,7 @@ export class CandlestickChartController {
         }
       } else {
         const showLastVal = output.showLastValue && !isZeroBaseline && output.isPrimary;
-        const optSig = `l:${output.color}:${output.lineWidth}:${output.lineStyle}:${showLastVal}:${output.title}:${isZeroBaseline}:${output.priceScaleId ?? ''}`;
+        const optSig = `l:${output.color}:${output.lineWidth}:${output.lineStyle}:${showLastVal}:${output.title}:${isZeroBaseline}:${output.priceScaleId ?? ''}:${output.lineVisible !== false}:${Boolean(output.pointMarkersVisible)}:${output.pointMarkersRadius ?? ''}:${Boolean(output.excludeFromTimeScale)}:${Boolean(output.compactVolumeFormat)}`;
         if (!existing) {
           const series = this.chart.addSeries(
             LineSeries,
@@ -3163,6 +3220,12 @@ export class CandlestickChartController {
               color: output.color,
               lineWidth: output.lineWidth,
               lineStyle: toLwcLineStyle(output.lineStyle),
+              lineVisible: output.lineVisible !== false,
+              pointMarkersVisible: Boolean(output.pointMarkersVisible),
+              ...(output.pointMarkersRadius !== undefined
+                ? { pointMarkersRadius: output.pointMarkersRadius }
+                : {}),
+              ...(output.excludeFromTimeScale ? { excludeFromTimeScale: true } : {}),
               priceLineVisible: false,
               lastValueVisible: showLastVal,
               title: output.title,
@@ -3173,7 +3236,9 @@ export class CandlestickChartController {
                       ? { priceFormat: { type: 'percent' as const } }
                       : {}),
                   }
-                : {}),
+                : output.compactVolumeFormat
+                  ? { priceFormat: { type: 'volume' as const } }
+                  : {}),
               autoscaleInfoProvider: isZeroBaseline ? () => null : undefined,
             },
             output.paneIndex,
@@ -3191,6 +3256,12 @@ export class CandlestickChartController {
             color: output.color,
             lineWidth: output.lineWidth,
             lineStyle: toLwcLineStyle(output.lineStyle),
+            lineVisible: output.lineVisible !== false,
+            pointMarkersVisible: Boolean(output.pointMarkersVisible),
+            ...(output.pointMarkersRadius !== undefined
+              ? { pointMarkersRadius: output.pointMarkersRadius }
+              : {}),
+            excludeFromTimeScale: Boolean(output.excludeFromTimeScale),
             lastValueVisible: showLastVal,
             title: output.title,
             autoscaleInfoProvider: isZeroBaseline ? () => null : undefined,
@@ -3200,13 +3271,12 @@ export class CandlestickChartController {
         try {
           const prevSrcLen = existing.lastSourceLen ?? -10;
           const canIncremental =
+            !output.forceFullOnLengthChange &&
             existing.lastCalcSig === output.calcSig &&
             existing.lastLen !== undefined &&
             dataLen > 0 &&
             ((output.sourceLen === prevSrcLen && lastTime === existing.lastTime) ||
-              (!output.forceFullOnLengthChange &&
-                output.sourceLen === prevSrcLen + 1 &&
-                lastTime > (existing.lastTime ?? -1)));
+              (output.sourceLen === prevSrcLen + 1 && lastTime > (existing.lastTime ?? -1)));
           if (canIncremental) {
             (existing.series as ISeriesApi<'Line', Time>).update(output.data[dataLen - 1]);
           } else {
@@ -7086,7 +7156,7 @@ export class CandlestickChartController {
     const palette = this.resolveThemePalette();
     const effectiveGridOpacity =
       this.appTheme === 'light'
-        ? Math.min(0.55, this.currentSettings.gridOpacity * 0.65)
+        ? Math.min(0.82, Math.max(0.55, this.currentSettings.gridOpacity * 1.45))
         : this.currentSettings.gridOpacity;
     const gridColor = hexToRgba(palette.gridBaseHex, effectiveGridOpacity);
     const effectiveScaleTextColor = palette.textColor;

@@ -432,7 +432,7 @@ export class InsiderviewChart implements IChartApi {
     let primary: SeriesModel<SeriesType> | null = null;
     let nonEmptyCount = 0;
     for (const s of this.allSeries) {
-      if (s.store.length === 0) continue;
+      if (s.store.length === 0 || s.options().excludeFromTimeScale === true) continue;
       nonEmptyCount += 1;
       if (!primary || s.store.length > primary.store.length) {
         primary = s;
@@ -455,7 +455,7 @@ export class InsiderviewChart implements IChartApi {
     const pMin = pTimes[0];
     const pMax = pTimes[pLen - 1];
     for (const s of this.allSeries) {
-      if (s === primary || s.store.length === 0) continue;
+      if (s === primary || s.store.length === 0 || s.options().excludeFromTimeScale === true) continue;
       const st = s.store.times;
       const sl = s.store.length;
       if (st[0] < pMin || st[sl - 1] > pMax) {
@@ -477,6 +477,7 @@ export class InsiderviewChart implements IChartApi {
     // General multi-series timestamp union
     const unique = new Set<number>();
     for (const s of this.allSeries) {
+      if (s.options().excludeFromTimeScale === true) continue;
       const st = s.store.times;
       for (let i = 0; i < s.store.length; i += 1) {
         unique.add(st[i]);

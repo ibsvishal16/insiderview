@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, Maximize2, X } from 'lucide-react';
+import { formatIndicatorDisplayName } from '../../chart-engine/indicators';
 import { useAppStore } from '../../store/useAppStore';
-import type { IndicatorConfig } from '../../types/market';
+import type { IndicatorConfig, IndicatorTypeId } from '../../types/market';
 import { TradingViewColorPicker } from '../common/TradingViewColorPicker';
 
 export type IndicatorSettingsTabId = 'options' | 'appearance' | 'view';
@@ -257,6 +258,476 @@ export function getDefaultIndicatorConfig(typeId: string): Partial<IndicatorConf
       },
     };
   }
+  if (typeId === 'ema_ribbon') {
+    return {
+      color: '#22D3EE',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { ema1: 9, ema2: 20, ema3: 50, ema4: 200 },
+      lineStyles: {
+        ema1: { enabled: true, color: '#22D3EE', lineWidth: 2, lineStyle: 'solid' },
+        ema2: { enabled: true, color: '#F59E0B', lineWidth: 2, lineStyle: 'solid' },
+        ema3: { enabled: true, color: '#A855F7', lineWidth: 2, lineStyle: 'solid' },
+        ema4: { enabled: true, color: '#EF4444', lineWidth: 2, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'ichimoku') {
+    return {
+      color: '#2962FF',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { conversionPeriods: 9, basePeriods: 26, laggingSpan2Periods: 52, displacement: 26 },
+      lineStyles: {
+        tenkan: { enabled: true, color: '#2962FF', lineWidth: 2, lineStyle: 'solid' },
+        kijun: { enabled: true, color: '#EF4444', lineWidth: 2, lineStyle: 'solid' },
+        spanA: { enabled: true, color: '#10B981', lineWidth: 1, lineStyle: 'dashed' },
+        spanB: { enabled: true, color: '#F43F5E', lineWidth: 1, lineStyle: 'dashed' },
+        chikou: { enabled: true, color: '#A855F7', lineWidth: 1, lineStyle: 'dotted' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'psar') {
+    return {
+      color: '#22D3EE',
+      lineWidth: 2,
+      lineStyle: 'dotted',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { start: 0.02, increment: 0.02, maximum: 0.2 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'adx') {
+    return {
+      color: '#F59E0B',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { diLength: 14, adxSmoothing: 14, trendLevel: 25 },
+      lineStyles: {
+        adx: { enabled: true, color: '#F59E0B', lineWidth: 2, lineStyle: 'solid' },
+        plusDi: { enabled: true, color: '#10B981', lineWidth: 1, lineStyle: 'solid' },
+        minusDi: { enabled: true, color: '#EF4444', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'stoch') {
+    return {
+      color: '#2962FF',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { kPeriod: 14, smoothK: 3, dPeriod: 3, overbought: 80, oversold: 20 },
+      lineStyles: {
+        k: { enabled: true, color: '#2962FF', lineWidth: 2, lineStyle: 'solid' },
+        d: { enabled: true, color: '#F59E0B', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'stoch_rsi') {
+    return {
+      color: '#06B6D4',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { rsiPeriod: 14, stochPeriod: 14, smoothK: 3, smoothD: 3, overbought: 80, oversold: 20 },
+      lineStyles: {
+        k: { enabled: true, color: '#06B6D4', lineWidth: 2, lineStyle: 'solid' },
+        d: { enabled: true, color: '#F97316', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'keltner') {
+    return {
+      color: '#0EA5E9',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { period: 20, atrPeriod: 10, multiplier: 2, useEma: 1 },
+      lineStyles: {
+        upper: { enabled: true, color: '#38BDF8', lineWidth: 1, lineStyle: 'solid' },
+        basis: { enabled: true, color: '#0EA5E9', lineWidth: 2, lineStyle: 'solid' },
+        lower: { enabled: true, color: '#38BDF8', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'donchian') {
+    return {
+      color: '#3B82F6',
+      lineWidth: 1,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { period: 20 },
+      lineStyles: {
+        upper: { enabled: true, color: '#10B981', lineWidth: 1, lineStyle: 'solid' },
+        basis: { enabled: true, color: '#3B82F6', lineWidth: 1, lineStyle: 'dashed' },
+        lower: { enabled: true, color: '#EF4444', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'chandelier') {
+    return {
+      color: '#22D3EE',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { period: 22, multiplier: 3, useClose: 1 },
+      lineStyles: {
+        main: { enabled: true, color: '#22D3EE', lineWidth: 2, lineStyle: 'solid' },
+        longStop: { enabled: true, color: '#10B981', lineWidth: 1, lineStyle: 'dashed' },
+        shortStop: { enabled: true, color: '#EF4444', lineWidth: 1, lineStyle: 'dashed' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'ttm_squeeze') {
+    return {
+      color: '#26A69A',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { bbLength: 20, bbMult: 2, kcLength: 20, kcMult: 1.5 },
+      lineStyles: {
+        sqzOn: { enabled: true, color: '#EF4444', lineWidth: 2, lineStyle: 'dotted' },
+        sqzOff: { enabled: true, color: '#10B981', lineWidth: 2, lineStyle: 'dotted' },
+        sqzNo: { enabled: true, color: '#64748B', lineWidth: 2, lineStyle: 'dotted' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'mfi') {
+    return {
+      color: '#10B981',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { period: 14, overbought: 80, oversold: 20 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'obv') {
+    return {
+      color: '#3B82F6',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { smaPeriod: 20 },
+      lineStyles: {
+        obv: { enabled: true, color: '#3B82F6', lineWidth: 2, lineStyle: 'solid' },
+        signal: { enabled: true, color: '#F59E0B', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'cci') {
+    return {
+      color: '#F59E0B',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'hlc3',
+      showLastValue: true,
+      showName: true,
+      params: { period: 20, upperBand: 100, lowerBand: -100 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'williams_r') {
+    return {
+      color: '#A855F7',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { period: 14, overbought: -20, oversold: -80 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'hma' || typeId === 'wma' || typeId === 'dema') {
+    return {
+      color: typeId === 'hma' ? '#14B8A6' : typeId === 'wma' ? '#EC4899' : '#A855F7',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { period: typeId === 'hma' ? 9 : 20 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'rvol') {
+    return {
+      color: '#F59E0B',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { lookback: 20, threshold: 2, useTimeOfDay: 1 },
+      lineStyles: {
+        surge: { enabled: true, color: '#F59E0B', lineWidth: 2, lineStyle: 'solid' },
+        above: { enabled: true, color: '#089981', lineWidth: 2, lineStyle: 'solid' },
+        aboveBear: { enabled: true, color: '#F23645', lineWidth: 2, lineStyle: 'solid' },
+        below: { enabled: true, color: '#787B86', lineWidth: 2, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'cmf') {
+    return {
+      color: '#10B981',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { period: 20, upperBand: 0.1, lowerBand: -0.1 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'ad_line') {
+    return {
+      color: '#06B6D4',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { smaPeriod: 20 },
+      lineStyles: {
+        ad: { enabled: true, color: '#06B6D4', lineWidth: 2, lineStyle: 'solid' },
+        signal: { enabled: true, color: '#F59E0B', lineWidth: 1, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'ao') {
+    return {
+      color: '#089981',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      showLastValue: true,
+      showName: true,
+      params: { fastPeriod: 5, slowPeriod: 34 },
+      lineStyles: {
+        up: { enabled: true, color: '#089981', lineWidth: 2, lineStyle: 'solid' },
+        down: { enabled: true, color: '#F23645', lineWidth: 2, lineStyle: 'solid' },
+      },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'roc') {
+    return {
+      color: '#3B82F6',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { period: 9 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
+  if (typeId === 'bbw' || typeId === 'bb_pct_b') {
+    return {
+      color: typeId === 'bbw' ? '#8B5CF6' : '#EC4899',
+      lineWidth: 2,
+      lineStyle: 'solid',
+      plotType: 'line',
+      source: 'close',
+      showLastValue: true,
+      showName: true,
+      params: { period: 20, stdDev: 2 },
+      visibility: {
+        seconds: true,
+        minutes: { enabled: true, min: 1, max: 59 },
+        hours: { enabled: true, min: 1, max: 24 },
+        days: { enabled: true, min: 1, max: 366 },
+        weeks: { enabled: true, min: 1, max: 52 },
+        months: { enabled: true, min: 1, max: 12 },
+      },
+    };
+  }
   return {
     color: '#2962FF',
     lineWidth: 2,
@@ -324,7 +795,9 @@ export const IndicatorSettingsModal: React.FC = () => {
         plotType: indicator.plotType ?? 'line',
         upColor: indicator.upColor ?? '#089981',
         downColor: indicator.downColor ?? '#F23645',
-        source: indicator.source ?? (isVwapIndicator ? 'hlc3' : 'close'),
+        source:
+          indicator.source ??
+          (isVwapIndicator || indicator.typeId === 'cci' ? 'hlc3' : 'close'),
         period: indicator.period ?? 'Session',
         resetTimezone: indicator.resetTimezone ?? 'UTC',
         showLastValue: indicator.showLastValue ?? true,
@@ -413,6 +886,44 @@ export const IndicatorSettingsModal: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (
+          showSourceDropdown ||
+          showPeriodDropdown ||
+          showTimezoneDropdown ||
+          showLineWidthDropdown ||
+          showLineStyleDropdown ||
+          showTemplateDropdown
+        ) {
+          setShowSourceDropdown(false);
+          setShowPeriodDropdown(false);
+          setShowTimezoneDropdown(false);
+          setShowLineWidthDropdown(false);
+          setShowLineStyleDropdown(false);
+          setShowTemplateDropdown(false);
+          return;
+        }
+        closeIndicatorSettingsModal();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    isOpen,
+    closeIndicatorSettingsModal,
+    showSourceDropdown,
+    showPeriodDropdown,
+    showTimezoneDropdown,
+    showLineWidthDropdown,
+    showLineStyleDropdown,
+    showTemplateDropdown,
+  ]);
+
   if (!isOpen || !indicator || !draft) {
     return null;
   }
@@ -451,13 +962,14 @@ export const IndicatorSettingsModal: React.FC = () => {
 
   const handleResetDefaults = () => {
     if (!draft) return;
-    const defaults = getDefaultIndicatorConfig(draft.typeId || 'vwap');
+    const resolvedType = (draft.typeId || 'vwap') as IndicatorTypeId;
+    const defaults = getDefaultIndicatorConfig(resolvedType);
     const updated: IndicatorConfig = {
       ...draft,
       ...defaults,
       mtfTimeframe: 'chart',
       id: draft.id,
-      name: draft.name,
+      name: formatIndicatorDisplayName(resolvedType, defaults.params),
       enabled: draft.enabled,
     };
     setDraft(updated);
@@ -1134,6 +1646,947 @@ export const IndicatorSettingsModal: React.FC = () => {
                     <div style={{ padding: '8px 0', color: themeColors.subText, fontSize: 13 }}>
                       Volume Histogram plots traded candle volume along the lower margin of the main chart.
                     </div>
+                  ) : draft.typeId === 'ema_ribbon' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'ema1', label: 'EMA 1 Length', def: 9 },
+                          { key: 'ema2', label: 'EMA 2 Length', def: 20 },
+                          { key: 'ema3', label: 'EMA 3 Length', def: 50 },
+                          { key: 'ema4', label: 'EMA 4 Length', def: 200 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={500}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= 0 ? Math.min(500, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
+                        <select
+                          data-testid="indicator-param-source"
+                          value={draft.source ?? 'close'}
+                          onChange={(e) =>
+                            setDraft({ ...draft, source: e.target.value as IndicatorConfig['source'] })
+                          }
+                          style={{
+                            width: 180,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          {VWAP_SOURCES.map((src) => (
+                            <option key={src.id} value={src.id}>
+                              {src.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'ichimoku' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'conversionPeriods', label: 'Conversion Line (Tenkan)', def: 9 },
+                          { key: 'basePeriods', label: 'Base Line (Kijun)', def: 26 },
+                          { key: 'laggingSpan2Periods', label: 'Leading Span B Length', def: 52 },
+                          { key: 'displacement', label: 'Displacement', def: 26 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={300}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= 1 ? Math.min(300, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'psar' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'start', label: 'Start AF', def: 0.02, step: '0.01' },
+                          { key: 'increment', label: 'Increment', def: 0.02, step: '0.01' },
+                          { key: 'maximum', label: 'Max Value', def: 0.2, step: '0.05' },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            step={row.step}
+                            min={0.001}
+                            max={1}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseFloat(e.target.value);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed > 0 ? parsed : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'adx' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'diLength', label: 'DI Length', def: 14 },
+                          { key: 'adxSmoothing', label: 'ADX Smoothing', def: 14 },
+                          { key: 'trendLevel', label: 'Trend Threshold Line', def: 25 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={2}
+                            max={100}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= 2 ? Math.min(100, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'stoch' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'kPeriod', label: '%K Length', def: 14 },
+                          { key: 'smoothK', label: '%K Smoothing', def: 3 },
+                          { key: 'dPeriod', label: '%D Smoothing', def: 3 },
+                          { key: 'overbought', label: 'Overbought Level', def: 80 },
+                          { key: 'oversold', label: 'Oversold Level', def: 20 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= 1 ? Math.min(200, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'stoch_rsi' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'rsiPeriod', label: 'RSI Length', def: 14 },
+                          { key: 'stochPeriod', label: 'Stochastic Length', def: 14 },
+                          { key: 'smoothK', label: 'K Smoothing', def: 3 },
+                          { key: 'smoothD', label: 'D Smoothing', def: 3 },
+                          { key: 'overbought', label: 'Overbought Level', def: 80 },
+                          { key: 'oversold', label: 'Oversold Level', def: 20 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={200}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= 1 ? Math.min(200, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
+                        <select
+                          data-testid="indicator-param-source"
+                          value={draft.source ?? 'close'}
+                          onChange={(e) =>
+                            setDraft({ ...draft, source: e.target.value as IndicatorConfig['source'] })
+                          }
+                          style={{
+                            width: 180,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          {VWAP_SOURCES.map((src) => (
+                            <option key={src.id} value={src.id}>
+                              {src.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'keltner' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'period', label: 'Basis Length', def: 20, min: 1, max: 500, step: '1', isFloat: false },
+                          { key: 'atrPeriod', label: 'ATR Length', def: 10, min: 1, max: 200, step: '1', isFloat: false },
+                          { key: 'multiplier', label: 'ATR Multiplier', def: 2, min: 0.1, max: 20, step: '0.1', isFloat: true },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={row.min}
+                            max={row.max}
+                            step={row.step}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = row.isFloat ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= row.min ? Math.min(row.max, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Basis MA Type</label>
+                        <select
+                          data-testid="indicator-param-useEma"
+                          value={(draft.params?.useEma ?? 1) === 0 ? '0' : '1'}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              params: { ...draft.params, useEma: e.target.value === '0' ? 0 : 1 },
+                            })
+                          }
+                          style={{
+                            width: 180,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          <option value="1">EMA (Exponential)</option>
+                          <option value="0">SMA (Simple)</option>
+                        </select>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
+                        <select
+                          data-testid="indicator-param-source"
+                          value={draft.source ?? 'close'}
+                          onChange={(e) =>
+                            setDraft({ ...draft, source: e.target.value as IndicatorConfig['source'] })
+                          }
+                          style={{
+                            width: 180,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          {VWAP_SOURCES.map((src) => (
+                            <option key={src.id} value={src.id}>
+                              {src.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'chandelier' ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>ATR Period</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          data-testid="indicator-param-period"
+                          value={draft.params?.period ?? 22}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                period: Number.isFinite(parsed) && parsed >= 1 ? Math.min(200, parsed) : 22,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>ATR Multiplier</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={0.1}
+                          max={20}
+                          data-testid="indicator-param-multiplier"
+                          value={draft.params?.multiplier ?? 3}
+                          onChange={(e) => {
+                            const parsed = parseFloat(e.target.value);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                multiplier: Number.isFinite(parsed) && parsed >= 0.1 ? Math.min(20, parsed) : 3,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Extremum Source</label>
+                        <select
+                          data-testid="indicator-param-useClose"
+                          value={(draft.params?.useClose ?? 1) === 0 ? '0' : '1'}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              params: { ...draft.params, useClose: e.target.value === '0' ? 0 : 1 },
+                            })
+                          }
+                          style={{
+                            width: 180,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          <option value="1">Close Price (TV Default)</option>
+                          <option value="0">High / Low Wicks</option>
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'ttm_squeeze' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'bbLength', label: 'Bollinger Length', def: 20, min: 2, max: 200, step: '1', isFloat: false },
+                          { key: 'bbMult', label: 'Bollinger MultFactor', def: 2, min: 0.1, max: 10, step: '0.1', isFloat: true },
+                          { key: 'kcLength', label: 'Keltner Length', def: 20, min: 2, max: 200, step: '1', isFloat: false },
+                          { key: 'kcMult', label: 'Keltner MultFactor', def: 1.5, min: 0.1, max: 10, step: '0.1', isFloat: true },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={row.min}
+                            max={row.max}
+                            step={row.step}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = row.isFloat ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) && parsed >= row.min ? Math.min(row.max, parsed) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'mfi' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'period', label: 'MFI Length', def: 14, min: 2, max: 200 },
+                          { key: 'overbought', label: 'Overbought Level', def: 80, min: 50, max: 99 },
+                          { key: 'oversold', label: 'Oversold Level', def: 20, min: 1, max: 50 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={row.min}
+                            max={row.max}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) ? Math.max(row.min, Math.min(row.max, parsed)) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'obv' ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <label style={{ color: themeColors.text, fontWeight: 600 }}>Signal SMA Length (0 = Off)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={200}
+                        data-testid="indicator-param-smaPeriod"
+                        value={draft.params?.smaPeriod ?? 20}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          setDraft({
+                            ...draft,
+                            params: {
+                              ...draft.params,
+                              smaPeriod: Number.isFinite(parsed) && parsed >= 0 ? Math.min(200, parsed) : 20,
+                            },
+                          });
+                        }}
+                        style={{
+                          width: 120,
+                          padding: '6px 10px',
+                          background: themeColors.inputBg,
+                          border: `1px solid ${themeColors.inputBorder}`,
+                          borderRadius: 4,
+                          color: themeColors.inputText,
+                        }}
+                      />
+                    </div>
+                  ) : draft.typeId === 'cci' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'period', label: 'CCI Length', def: 20, min: 2, max: 500 },
+                          { key: 'upperBand', label: 'Upper Band', def: 100, min: 10, max: 500 },
+                          { key: 'lowerBand', label: 'Lower Band', def: -100, min: -500, max: -10 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={row.min}
+                            max={row.max}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) ? Math.max(row.min, Math.min(row.max, parsed)) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
+                        <select
+                          data-testid="indicator-param-source"
+                          value={draft.source ?? 'hlc3'}
+                          onChange={(e) =>
+                            setDraft({ ...draft, source: e.target.value as IndicatorConfig['source'] })
+                          }
+                          style={{
+                            width: 180,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          {VWAP_SOURCES.map((src) => (
+                            <option key={src.id} value={src.id}>
+                              {src.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'williams_r' ? (
+                    <>
+                      {(
+                        [
+                          { key: 'period', label: '%R Length', def: 14, min: 2, max: 500 },
+                          { key: 'overbought', label: 'Overbought Level', def: -20, min: -50, max: -1 },
+                          { key: 'oversold', label: 'Oversold Level', def: -80, min: -99, max: -50 },
+                        ] as const
+                      ).map((row) => (
+                        <div key={row.key} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                          <label style={{ color: themeColors.text, fontWeight: 600 }}>{row.label}</label>
+                          <input
+                            type="number"
+                            min={row.min}
+                            max={row.max}
+                            data-testid={`indicator-param-${row.key}`}
+                            value={draft.params?.[row.key] ?? row.def}
+                            onChange={(e) => {
+                              const parsed = parseInt(e.target.value, 10);
+                              setDraft({
+                                ...draft,
+                                params: {
+                                  ...draft.params,
+                                  [row.key]: Number.isFinite(parsed) ? Math.max(row.min, Math.min(row.max, parsed)) : row.def,
+                                },
+                              });
+                            }}
+                            style={{
+                              width: 120,
+                              padding: '6px 10px',
+                              background: themeColors.inputBg,
+                              border: `1px solid ${themeColors.inputBorder}`,
+                              borderRadius: 4,
+                              color: themeColors.inputText,
+                            }}
+                          />
+                        </div>
+                      ))}
+                    </>
+                  ) : draft.typeId === 'rvol' ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Lookback Sessions / Bars</label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={200}
+                          data-testid="indicator-param-lookback"
+                          value={draft.params?.lookback ?? 20}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                lookback: Number.isFinite(parsed) ? Math.max(2, Math.min(200, parsed)) : 20,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Surge Threshold (×)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min={1.1}
+                          max={10}
+                          data-testid="indicator-param-threshold"
+                          value={draft.params?.threshold ?? 2}
+                          onChange={(e) => {
+                            const parsed = parseFloat(e.target.value);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                threshold: Number.isFinite(parsed) ? Math.max(1.1, Math.min(10, parsed)) : 2,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Baseline Mode</label>
+                        <select
+                          data-testid="indicator-param-useTimeOfDay"
+                          value={(draft.params?.useTimeOfDay ?? 1) === 0 ? '0' : '1'}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              params: { ...draft.params, useTimeOfDay: e.target.value === '0' ? 0 : 1 },
+                            })
+                          }
+                          style={{
+                            width: 190,
+                            padding: '6px 10px',
+                            borderRadius: 4,
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            color: themeColors.inputText,
+                            fontSize: 13,
+                          }}
+                        >
+                          <option value="1">Same Time-of-Day Average</option>
+                          <option value="0">Rolling Window SMA</option>
+                        </select>
+                      </div>
+                    </>
+                  ) : draft.typeId === 'cmf' ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>CMF Length</label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={500}
+                          data-testid="indicator-param-period"
+                          value={draft.params?.period ?? 20}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                period: Number.isFinite(parsed) ? Math.max(2, Math.min(500, parsed)) : 20,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Bullish Threshold</label>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={0.01}
+                          max={0.95}
+                          data-testid="indicator-param-upperBand"
+                          value={draft.params?.upperBand ?? 0.1}
+                          onChange={(e) => {
+                            const parsed = parseFloat(e.target.value);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                upperBand: Number.isFinite(parsed) ? Math.max(0.01, Math.min(0.95, parsed)) : 0.1,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Bearish Threshold</label>
+                        <input
+                          type="number"
+                          step="0.05"
+                          min={-0.95}
+                          max={-0.01}
+                          data-testid="indicator-param-lowerBand"
+                          value={draft.params?.lowerBand ?? -0.1}
+                          onChange={(e) => {
+                            const parsed = parseFloat(e.target.value);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                lowerBand: Number.isFinite(parsed) ? Math.max(-0.95, Math.min(-0.01, parsed)) : -0.1,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                    </>
+                  ) : draft.typeId === 'ad_line' ? (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <label style={{ color: themeColors.text, fontWeight: 600 }}>Signal SMA Length (0 = Off)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={200}
+                        data-testid="indicator-param-smaPeriod"
+                        value={draft.params?.smaPeriod ?? 20}
+                        onChange={(e) => {
+                          const parsed = parseInt(e.target.value, 10);
+                          setDraft({
+                            ...draft,
+                            params: {
+                              ...draft.params,
+                              smaPeriod: Number.isFinite(parsed) && parsed >= 0 ? Math.min(200, parsed) : 20,
+                            },
+                          });
+                        }}
+                        style={{
+                          width: 120,
+                          padding: '6px 10px',
+                          background: themeColors.inputBg,
+                          border: `1px solid ${themeColors.inputBorder}`,
+                          borderRadius: 4,
+                          color: themeColors.inputText,
+                        }}
+                      />
+                    </div>
+                  ) : draft.typeId === 'ao' ? (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Fast SMA Length</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          data-testid="indicator-param-fastPeriod"
+                          value={draft.params?.fastPeriod ?? 5}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                fastPeriod: Number.isFinite(parsed) ? Math.max(1, Math.min(200, parsed)) : 5,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                        <label style={{ color: themeColors.text, fontWeight: 600 }}>Slow SMA Length</label>
+                        <input
+                          type="number"
+                          min={2}
+                          max={500}
+                          data-testid="indicator-param-slowPeriod"
+                          value={draft.params?.slowPeriod ?? 34}
+                          onChange={(e) => {
+                            const parsed = parseInt(e.target.value, 10);
+                            setDraft({
+                              ...draft,
+                              params: {
+                                ...draft.params,
+                                slowPeriod: Number.isFinite(parsed) ? Math.max(2, Math.min(500, parsed)) : 34,
+                              },
+                            });
+                          }}
+                          style={{
+                            width: 120,
+                            padding: '6px 10px',
+                            background: themeColors.inputBg,
+                            border: `1px solid ${themeColors.inputBorder}`,
+                            borderRadius: 4,
+                            color: themeColors.inputText,
+                          }}
+                        />
+                      </div>
+                    </>
                   ) : (
                     <>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -1145,12 +2598,20 @@ export const IndicatorSettingsModal: React.FC = () => {
                           data-testid="indicator-param-period"
                           value={
                             draft.params?.period ??
-                            (draft.typeId === 'rsi' || draft.typeId === 'atr' ? 14 : 20)
+                            (draft.typeId === 'rsi' || draft.typeId === 'atr'
+                              ? 14
+                              : draft.typeId === 'hma' || draft.typeId === 'roc'
+                                ? 9
+                                : 20)
                           }
                           onChange={(e) => {
                             const parsed = parseInt(e.target.value, 10);
                             const fallbackPeriod =
-                              draft.typeId === 'rsi' || draft.typeId === 'atr' ? 14 : 20;
+                              draft.typeId === 'rsi' || draft.typeId === 'atr'
+                                ? 14
+                                : draft.typeId === 'hma' || draft.typeId === 'roc'
+                                  ? 9
+                                  : 20;
                             setDraft({
                               ...draft,
                               params: {
@@ -1171,7 +2632,13 @@ export const IndicatorSettingsModal: React.FC = () => {
                       </div>
                       {(draft.typeId === 'sma' ||
                         draft.typeId === 'ema' ||
+                        draft.typeId === 'hma' ||
+                        draft.typeId === 'wma' ||
+                        draft.typeId === 'dema' ||
                         draft.typeId === 'bb' ||
+                        draft.typeId === 'bbw' ||
+                        draft.typeId === 'bb_pct_b' ||
+                        draft.typeId === 'roc' ||
                         draft.typeId === 'rsi') && (
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <label style={{ color: themeColors.text, fontWeight: 600 }}>Source</label>
@@ -1199,7 +2666,7 @@ export const IndicatorSettingsModal: React.FC = () => {
                           </select>
                         </div>
                       )}
-                      {draft.typeId === 'bb' && (
+                      {(draft.typeId === 'bb' || draft.typeId === 'bbw' || draft.typeId === 'bb_pct_b') && (
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                           <label style={{ color: themeColors.text, fontWeight: 600 }}>StdDev</label>
                           <input
@@ -1412,7 +2879,19 @@ export const IndicatorSettingsModal: React.FC = () => {
                     </div>
                   ))}
                 </div>
-              ) : (
+              ) : draft.typeId === 'ema_ribbon' ||
+                draft.typeId === 'ichimoku' ||
+                draft.typeId === 'adx' ||
+                draft.typeId === 'stoch' ||
+                draft.typeId === 'stoch_rsi' ||
+                draft.typeId === 'keltner' ||
+                draft.typeId === 'donchian' ||
+                draft.typeId === 'chandelier' ||
+                draft.typeId === 'obv' ||
+                draft.typeId === 'ad_line' ||
+                draft.typeId === 'rvol' ||
+                draft.typeId === 'ao' ||
+                draft.typeId === 'ttm_squeeze' ? null : (
               /* Main Line Appearance (Color, Width, Style) */
               <div
                 style={{
@@ -1582,6 +3061,201 @@ export const IndicatorSettingsModal: React.FC = () => {
                 </div>
               </div>
               )}
+
+              {/* Multi-Line Customization Rows (EMA Ribbon / Ichimoku / ADX / Stoch / Stoch RSI) */}
+              {(() => {
+                const subLines: Array<{
+                  key: string;
+                  label: string;
+                  defColor: string;
+                  defWidth: 1 | 2 | 3 | 4;
+                  defStyle: 'solid' | 'dashed' | 'dotted';
+                }> =
+                  draft.typeId === 'ema_ribbon'
+                    ? [
+                        { key: 'ema1', label: `EMA ${draft.params?.ema1 ?? 9}`, defColor: '#22D3EE', defWidth: 2, defStyle: 'solid' },
+                        { key: 'ema2', label: `EMA ${draft.params?.ema2 ?? 20}`, defColor: '#F59E0B', defWidth: 2, defStyle: 'solid' },
+                        { key: 'ema3', label: `EMA ${draft.params?.ema3 ?? 50}`, defColor: '#A855F7', defWidth: 2, defStyle: 'solid' },
+                        { key: 'ema4', label: `EMA ${draft.params?.ema4 ?? 200}`, defColor: '#EF4444', defWidth: 2, defStyle: 'solid' },
+                      ]
+                    : draft.typeId === 'ichimoku'
+                      ? [
+                          { key: 'tenkan', label: 'Conversion (Tenkan)', defColor: '#2962FF', defWidth: 2, defStyle: 'solid' },
+                          { key: 'kijun', label: 'Base (Kijun)', defColor: '#EF4444', defWidth: 2, defStyle: 'solid' },
+                          { key: 'spanA', label: 'Leading Span A', defColor: '#10B981', defWidth: 1, defStyle: 'dashed' },
+                          { key: 'spanB', label: 'Leading Span B', defColor: '#F43F5E', defWidth: 1, defStyle: 'dashed' },
+                          { key: 'chikou', label: 'Lagging (Chikou)', defColor: '#A855F7', defWidth: 1, defStyle: 'dotted' },
+                        ]
+                      : draft.typeId === 'adx'
+                        ? [
+                            { key: 'adx', label: 'ADX Line', defColor: '#F59E0B', defWidth: 2, defStyle: 'solid' },
+                            { key: 'plusDi', label: '+DI Line', defColor: '#10B981', defWidth: 1, defStyle: 'solid' },
+                            { key: 'minusDi', label: '-DI Line', defColor: '#EF4444', defWidth: 1, defStyle: 'solid' },
+                          ]
+                        : draft.typeId === 'stoch'
+                          ? [
+                              { key: 'k', label: '%K Line', defColor: '#2962FF', defWidth: 2, defStyle: 'solid' },
+                              { key: 'd', label: '%D Signal', defColor: '#F59E0B', defWidth: 1, defStyle: 'solid' },
+                            ]
+                          : draft.typeId === 'stoch_rsi'
+                            ? [
+                                { key: 'k', label: '%K Line', defColor: '#06B6D4', defWidth: 2, defStyle: 'solid' },
+                                { key: 'd', label: '%D Signal', defColor: '#F97316', defWidth: 1, defStyle: 'solid' },
+                              ]
+                            : draft.typeId === 'keltner'
+                              ? [
+                                  { key: 'upper', label: 'Upper Band', defColor: '#38BDF8', defWidth: 1, defStyle: 'solid' },
+                                  { key: 'basis', label: 'Basis Line', defColor: '#0EA5E9', defWidth: 2, defStyle: 'solid' },
+                                  { key: 'lower', label: 'Lower Band', defColor: '#38BDF8', defWidth: 1, defStyle: 'solid' },
+                                ]
+                              : draft.typeId === 'donchian'
+                                ? [
+                                    { key: 'upper', label: 'Upper Channel', defColor: '#10B981', defWidth: 1, defStyle: 'solid' },
+                                    { key: 'basis', label: 'Midline', defColor: '#3B82F6', defWidth: 1, defStyle: 'dashed' },
+                                    { key: 'lower', label: 'Lower Channel', defColor: '#EF4444', defWidth: 1, defStyle: 'solid' },
+                                  ]
+                                : draft.typeId === 'chandelier'
+                                  ? [
+                                      { key: 'main', label: 'Active Trailing Stop', defColor: '#22D3EE', defWidth: 2, defStyle: 'solid' },
+                                      { key: 'longStop', label: 'Long Exit Rail', defColor: '#10B981', defWidth: 1, defStyle: 'dashed' },
+                                      { key: 'shortStop', label: 'Short Exit Rail', defColor: '#EF4444', defWidth: 1, defStyle: 'dashed' },
+                                    ]
+                                  : draft.typeId === 'obv'
+                                    ? [
+                                        { key: 'obv', label: 'OBV Line', defColor: '#3B82F6', defWidth: 2, defStyle: 'solid' },
+                                        { key: 'signal', label: 'Signal SMA', defColor: '#F59E0B', defWidth: 1, defStyle: 'solid' },
+                                      ]
+                                    : draft.typeId === 'ad_line'
+                                      ? [
+                                          { key: 'ad', label: 'A/D Line', defColor: '#06B6D4', defWidth: 2, defStyle: 'solid' },
+                                          { key: 'signal', label: 'Signal SMA', defColor: '#F59E0B', defWidth: 1, defStyle: 'solid' },
+                                        ]
+                                      : draft.typeId === 'rvol'
+                                        ? [
+                                            { key: 'surge', label: 'Surge Bar (≥ Threshold)', defColor: '#F59E0B', defWidth: 2, defStyle: 'solid' },
+                                            { key: 'above', label: 'Above Avg (Bullish)', defColor: '#089981', defWidth: 2, defStyle: 'solid' },
+                                            { key: 'aboveBear', label: 'Above Avg (Bearish)', defColor: '#F23645', defWidth: 2, defStyle: 'solid' },
+                                            { key: 'below', label: 'Low Volume (< 1.0x)', defColor: '#787B86', defWidth: 2, defStyle: 'solid' },
+                                          ]
+                                        : draft.typeId === 'ao'
+                                          ? [
+                                              { key: 'up', label: 'Rising Momentum Bar', defColor: '#089981', defWidth: 2, defStyle: 'solid' },
+                                              { key: 'down', label: 'Falling Momentum Bar', defColor: '#F23645', defWidth: 2, defStyle: 'solid' },
+                                            ]
+                                          : draft.typeId === 'ttm_squeeze'
+                                      ? [
+                                          { key: 'sqzOn', label: 'Squeeze ON Dots', defColor: '#EF4444', defWidth: 2, defStyle: 'dotted' },
+                                          { key: 'sqzOff', label: 'Squeeze OFF Dots', defColor: '#10B981', defWidth: 2, defStyle: 'dotted' },
+                                          { key: 'sqzNo', label: 'Neutral Dots', defColor: '#64748B', defWidth: 2, defStyle: 'dotted' },
+                                        ]
+                                      : [];
+                if (subLines.length === 0) return null;
+                const isColorOnlySubLines =
+                  draft.typeId === 'ttm_squeeze' || draft.typeId === 'rvol' || draft.typeId === 'ao';
+                const hideEnableCheckbox = draft.typeId === 'rvol' || draft.typeId === 'ao';
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: 6, borderBottom: `1px solid ${themeColors.border}` }}>
+                    {subLines.map((sl) => {
+                      const cur = draft.lineStyles?.[sl.key];
+                      const enabled = hideEnableCheckbox ? true : cur?.enabled !== false;
+                      const col = cur?.color || sl.defColor;
+                      const lw = cur?.lineWidth ?? sl.defWidth;
+                      const ls = cur?.lineStyle ?? sl.defStyle;
+                      const patchSubLine = (patch: Partial<{ enabled: boolean; color: string; lineWidth: 1 | 2 | 3 | 4; lineStyle: 'solid' | 'dashed' | 'dotted' }>) => {
+                        const isPrimarySlot =
+                          sl.key === 'ema1' ||
+                          sl.key === 'tenkan' ||
+                          sl.key === 'adx' ||
+                          sl.key === 'k' ||
+                          sl.key === 'basis' ||
+                          sl.key === 'main' ||
+                          sl.key === 'obv' ||
+                          sl.key === 'ad' ||
+                          sl.key === 'surge' ||
+                          sl.key === 'up';
+                        setDraft({
+                          ...draft,
+                          ...(isPrimarySlot && patch.color ? { color: patch.color } : {}),
+                          lineStyles: {
+                            ...(draft.lineStyles ?? {}),
+                            [sl.key]: { enabled, color: col, lineWidth: lw, lineStyle: ls, ...patch },
+                          },
+                        });
+                      };
+                      return (
+                        <div
+                          key={sl.key}
+                          data-testid={`indicator-subline-${sl.key}`}
+                          style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}
+                        >
+                          <label style={{ display: 'flex', alignItems: 'center', gap: 7, cursor: hideEnableCheckbox ? 'default' : 'pointer', color: themeColors.text }}>
+                            {!hideEnableCheckbox && (
+                              <input
+                                type="checkbox"
+                                data-testid={`indicator-subline-enable-${sl.key}`}
+                                checked={enabled}
+                                onChange={(e) => patchSubLine({ enabled: e.target.checked })}
+                                style={{ width: 14, height: 14, accentColor: '#2962FF', cursor: 'pointer' }}
+                              />
+                            )}
+                            <span style={{ fontSize: 12.5 }}>{sl.label}</span>
+                          </label>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            {!isColorOnlySubLines && (
+                              <>
+                                <select
+                                  aria-label={`${sl.label} width`}
+                                  data-testid={`indicator-subline-width-${sl.key}`}
+                                  disabled={!enabled}
+                                  value={lw}
+                                  onChange={(e) => patchSubLine({ lineWidth: Number(e.target.value) as 1 | 2 | 3 | 4 })}
+                                  style={{
+                                    padding: '3px 6px',
+                                    borderRadius: 4,
+                                    background: themeColors.inputBg,
+                                    border: `1px solid ${themeColors.inputBorder}`,
+                                    color: themeColors.inputText,
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  {LINE_WIDTHS.map((w) => (
+                                    <option key={w} value={w}>{w}px</option>
+                                  ))}
+                                </select>
+                                <select
+                                  aria-label={`${sl.label} style`}
+                                  data-testid={`indicator-subline-style-${sl.key}`}
+                                  disabled={!enabled}
+                                  value={ls}
+                                  onChange={(e) => patchSubLine({ lineStyle: e.target.value as 'solid' | 'dashed' | 'dotted' })}
+                                  style={{
+                                    padding: '3px 6px',
+                                    borderRadius: 4,
+                                    background: themeColors.inputBg,
+                                    border: `1px solid ${themeColors.inputBorder}`,
+                                    color: themeColors.inputText,
+                                    fontSize: 12,
+                                  }}
+                                >
+                                  {LINE_STYLES.map((st) => (
+                                    <option key={st.id} value={st.id}>{st.label}</option>
+                                  ))}
+                                </select>
+                              </>
+                            )}
+                            <TradingViewColorPicker
+                              color={col}
+                              disabled={!enabled}
+                              testId={`indicator-subline-color-${sl.key}`}
+                              onApply={(nextCol) => patchSubLine({ color: nextCol })}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
 
               {/* Toggles: Last Value & Name */}
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>

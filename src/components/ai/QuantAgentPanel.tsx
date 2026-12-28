@@ -728,7 +728,9 @@ export const QuantAgentPanel: React.FC<QuantAgentPanelProps> = ({
     border: `1px solid ${palette.border}`,
     backgroundColor: palette.panel,
     color: palette.text,
-    fontSize: 11,
+    fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif",
+    fontSize: 12,
+    fontWeight: 400,
     outline: 'none',
     minWidth: 0,
   };
@@ -744,6 +746,12 @@ export const QuantAgentPanel: React.FC<QuantAgentPanelProps> = ({
         overflowY: 'auto',
         padding: '10px 12px 14px',
         gap: 10,
+        fontFamily: "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif",
+        fontSize: 13,
+        fontWeight: 400,
+        lineHeight: '18px',
+        WebkitFontSmoothing: 'antialiased',
+        MozOsxFontSmoothing: 'grayscale',
       }}
     >
       {/* Top Status Strip: Symbol · Bars · Plan/Loop Switcher · Deeper Bars */}
@@ -757,15 +765,15 @@ export const QuantAgentPanel: React.FC<QuantAgentPanelProps> = ({
           borderRadius: 8,
           backgroundColor: palette.panelAlt,
           border: `1px solid ${palette.border}`,
-          fontSize: 11,
+          fontSize: 12.5,
         }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
           <Cpu size={13} color="#38BDF8" style={{ flexShrink: 0 }} />
-          <span style={{ fontWeight: 700, color: palette.text, whiteSpace: 'nowrap' }}>
+          <span style={{ fontWeight: 600, color: palette.text, whiteSpace: 'nowrap' }}>
             {selectedSymbol} · {activeTimeframe}
           </span>
-          <span style={{ color: palette.subText, fontSize: 10.5 }}>({currentBarCount}b)</span>
+          <span style={{ color: palette.subText, fontSize: 11.5, fontWeight: 400 }}>({currentBarCount}b)</span>
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
@@ -789,8 +797,8 @@ export const QuantAgentPanel: React.FC<QuantAgentPanelProps> = ({
                     padding: '2px 7px',
                     borderRadius: 4,
                     border: 'none',
-                    fontSize: 10,
-                    fontWeight: 700,
+                    fontSize: 11.5,
+                    fontWeight: loopViewMode === m ? 600 : 400,
                     cursor: 'pointer',
                     backgroundColor: loopViewMode === m ? palette.accent : 'transparent',
                     color: loopViewMode === m ? '#FFFFFF' : palette.subText,
@@ -817,8 +825,8 @@ export const QuantAgentPanel: React.FC<QuantAgentPanelProps> = ({
               border: `1px solid ${palette.border}`,
               backgroundColor: palette.panel,
               color: '#38BDF8',
-              fontSize: 10,
-              fontWeight: 600,
+              fontSize: 11.5,
+              fontWeight: 400,
               cursor: hydratingHistory || isRunning ? 'wait' : 'pointer',
             }}
           >

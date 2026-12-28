@@ -69,6 +69,11 @@ import { FavoriteDrawingFloatingBar } from './FavoriteDrawingFloatingBar';
 import type { MarketProfileCanvasHandle } from './MarketProfileCanvasOverlay';
 import type { VdtTripleProfileCanvasHandle } from './VdtTripleProfileCanvasOverlay';
 import type { LiquidityRadarCanvasHandle } from './LiquidityRadarCanvasOverlay';
+import type { FiftyTwoWeekHighLowHandle } from './FiftyTwoWeekHighLowOverlay';
+import type { Tier1ComputedBundle, Tier1LevelsOverlayHandle } from './Tier1LevelsOverlay';
+import type { Tier2SmcComputedBundle, Tier2SmcOverlayHandle } from './Tier2SmcOverlay';
+import type { Tier4OverlayComputedBundle, Tier4ProOverlayHandle } from './Tier4ProOverlay';
+import type { FiftyTwoWeekComputedLevels } from '../../chart-engine';
 import type { FootprintCanvasHandle } from './FootprintCanvasOverlay';
 import {
   CandleCloseCountdownBadge,
@@ -185,6 +190,30 @@ const LiquidityRadarSettingsModal = React.lazy(() =>
 );
 const LiquidityRadarCanvasOverlay = React.lazy(() =>
   import('./LiquidityRadarCanvasOverlay').then((m) => ({ default: m.LiquidityRadarCanvasOverlay })),
+);
+const FiftyTwoWeekSettingsModal = React.lazy(() =>
+  import('./FiftyTwoWeekSettingsModal').then((m) => ({ default: m.FiftyTwoWeekSettingsModal })),
+);
+const FiftyTwoWeekHighLowOverlay = React.lazy(() =>
+  import('./FiftyTwoWeekHighLowOverlay').then((m) => ({ default: m.FiftyTwoWeekHighLowOverlay })),
+);
+const Tier1LevelsOverlay = React.lazy(() =>
+  import('./Tier1LevelsOverlay').then((m) => ({ default: m.Tier1LevelsOverlay })),
+);
+const Tier1LevelsSettingsModal = React.lazy(() =>
+  import('./Tier1LevelsSettingsModal').then((m) => ({ default: m.Tier1LevelsSettingsModal })),
+);
+const Tier2SmcOverlay = React.lazy(() =>
+  import('./Tier2SmcOverlay').then((m) => ({ default: m.Tier2SmcOverlay })),
+);
+const Tier2SmcSettingsModal = React.lazy(() =>
+  import('./Tier2SmcSettingsModal').then((m) => ({ default: m.Tier2SmcSettingsModal })),
+);
+const Tier4ProOverlay = React.lazy(() =>
+  import('./Tier4ProOverlay').then((m) => ({ default: m.Tier4ProOverlay })),
+);
+const Tier4ProSettingsModal = React.lazy(() =>
+  import('./Tier4ProSettingsModal').then((m) => ({ default: m.Tier4ProSettingsModal })),
 );
 const VolumeProfileCanvasOverlay = React.lazy(() =>
   import('./VolumeProfileCanvasOverlay').then((m) => ({ default: m.VolumeProfileCanvasOverlay })),
@@ -347,6 +376,15 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const marketProfileOverlayRef = useRef<MarketProfileCanvasHandle | null>(null);
   const vdtProfileOverlayRef = useRef<VdtTripleProfileCanvasHandle | null>(null);
   const liquidityRadarOverlayRef = useRef<LiquidityRadarCanvasHandle | null>(null);
+  const fiftyTwoWeekOverlayRef = useRef<FiftyTwoWeekHighLowHandle | null>(null);
+  const [fiftyTwoWeekComputedLevels, setFiftyTwoWeekComputedLevels] =
+    useState<FiftyTwoWeekComputedLevels | null>(null);
+  const tier1LevelsOverlayRef = useRef<Tier1LevelsOverlayHandle | null>(null);
+  const [tier1ComputedBundle, setTier1ComputedBundle] = useState<Tier1ComputedBundle | null>(null);
+  const tier2SmcOverlayRef = useRef<Tier2SmcOverlayHandle | null>(null);
+  const [tier2ComputedBundle, setTier2ComputedBundle] = useState<Tier2SmcComputedBundle | null>(null);
+  const tier4ProOverlayRef = useRef<Tier4ProOverlayHandle | null>(null);
+  const [tier4ComputedBundle, setTier4ComputedBundle] = useState<Tier4OverlayComputedBundle | null>(null);
   const avpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const frvpProfileCacheRef = useRef<Map<string, { key: string; result: VolumeProfileResult; pHigh: number; pLow: number }>>(new Map());
   const adpProfileCacheRef = useRef<Map<string, { key: string; result: DeltaProfileResult; pHigh: number; pLow: number }>>(new Map());
@@ -463,6 +501,66 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
   const toggleLiquidityRadar = useAppStore((s) => s.toggleLiquidityRadar);
   const openLiquidityRadarSettingsModal = useAppStore((s) => s.openLiquidityRadarSettingsModal);
   const closeLiquidityRadarSettingsModal = useAppStore((s) => s.closeLiquidityRadarSettingsModal);
+  const fiftyTwoWeekSettings = useAppStore((s) => s.fiftyTwoWeekSettings);
+  const isFiftyTwoWeekSettingsOpen = useAppStore((s) => s.isFiftyTwoWeekSettingsOpen);
+  const updateFiftyTwoWeekSettings = useAppStore((s) => s.updateFiftyTwoWeekSettings);
+  const resetFiftyTwoWeekSettings = useAppStore((s) => s.resetFiftyTwoWeekSettings);
+  const toggleFiftyTwoWeek = useAppStore((s) => s.toggleFiftyTwoWeek);
+  const openFiftyTwoWeekSettingsModal = useAppStore((s) => s.openFiftyTwoWeekSettingsModal);
+  const closeFiftyTwoWeekSettingsModal = useAppStore((s) => s.closeFiftyTwoWeekSettingsModal);
+  const cprPivotsSettings = useAppStore((s) => s.cprPivotsSettings);
+  const prevHighLowSettings = useAppStore((s) => s.prevHighLowSettings);
+  const orbSettings = useAppStore((s) => s.orbSettings);
+  const tier1LevelsSettingsTarget = useAppStore((s) => s.tier1LevelsSettingsTarget);
+  const updateCprPivotsSettings = useAppStore((s) => s.updateCprPivotsSettings);
+  const resetCprPivotsSettings = useAppStore((s) => s.resetCprPivotsSettings);
+  const toggleCprPivots = useAppStore((s) => s.toggleCprPivots);
+  const updatePrevHighLowSettings = useAppStore((s) => s.updatePrevHighLowSettings);
+  const resetPrevHighLowSettings = useAppStore((s) => s.resetPrevHighLowSettings);
+  const togglePrevHighLow = useAppStore((s) => s.togglePrevHighLow);
+  const updateOrbSettings = useAppStore((s) => s.updateOrbSettings);
+  const resetOrbSettings = useAppStore((s) => s.resetOrbSettings);
+  const toggleOrb = useAppStore((s) => s.toggleOrb);
+  const openTier1LevelsSettingsModal = useAppStore((s) => s.openTier1LevelsSettingsModal);
+  const closeTier1LevelsSettingsModal = useAppStore((s) => s.closeTier1LevelsSettingsModal);
+  const bosChochSettings = useAppStore((s) => s.bosChochSettings);
+  const fvgSettings = useAppStore((s) => s.fvgSettings);
+  const obEqhlSettings = useAppStore((s) => s.obEqhlSettings);
+  const autoSrSettings = useAppStore((s) => s.autoSrSettings);
+  const tier2SmcSettingsTarget = useAppStore((s) => s.tier2SmcSettingsTarget);
+  const updateBosChochSettings = useAppStore((s) => s.updateBosChochSettings);
+  const resetBosChochSettings = useAppStore((s) => s.resetBosChochSettings);
+  const toggleBosChoch = useAppStore((s) => s.toggleBosChoch);
+  const updateFvgSettings = useAppStore((s) => s.updateFvgSettings);
+  const resetFvgSettings = useAppStore((s) => s.resetFvgSettings);
+  const toggleFvg = useAppStore((s) => s.toggleFvg);
+  const updateObEqhlSettings = useAppStore((s) => s.updateObEqhlSettings);
+  const resetObEqhlSettings = useAppStore((s) => s.resetObEqhlSettings);
+  const toggleObEqhl = useAppStore((s) => s.toggleObEqhl);
+  const updateAutoSrSettings = useAppStore((s) => s.updateAutoSrSettings);
+  const resetAutoSrSettings = useAppStore((s) => s.resetAutoSrSettings);
+  const toggleAutoSr = useAppStore((s) => s.toggleAutoSr);
+  const openTier2SmcSettingsModal = useAppStore((s) => s.openTier2SmcSettingsModal);
+  const closeTier2SmcSettingsModal = useAppStore((s) => s.closeTier2SmcSettingsModal);
+  const autoFibSettings = useAppStore((s) => s.autoFibSettings);
+  const candlePatternsSettings = useAppStore((s) => s.candlePatternsSettings);
+  const linRegChannelSettings = useAppStore((s) => s.linRegChannelSettings);
+  const zigZagSettings = useAppStore((s) => s.zigZagSettings);
+  const tier4OverlaySettingsTarget = useAppStore((s) => s.tier4OverlaySettingsTarget);
+  const updateAutoFibSettings = useAppStore((s) => s.updateAutoFibSettings);
+  const resetAutoFibSettings = useAppStore((s) => s.resetAutoFibSettings);
+  const toggleAutoFib = useAppStore((s) => s.toggleAutoFib);
+  const updateCandlePatternsSettings = useAppStore((s) => s.updateCandlePatternsSettings);
+  const resetCandlePatternsSettings = useAppStore((s) => s.resetCandlePatternsSettings);
+  const toggleCandlePatterns = useAppStore((s) => s.toggleCandlePatterns);
+  const updateLinRegChannelSettings = useAppStore((s) => s.updateLinRegChannelSettings);
+  const resetLinRegChannelSettings = useAppStore((s) => s.resetLinRegChannelSettings);
+  const toggleLinRegChannel = useAppStore((s) => s.toggleLinRegChannel);
+  const updateZigZagSettings = useAppStore((s) => s.updateZigZagSettings);
+  const resetZigZagSettings = useAppStore((s) => s.resetZigZagSettings);
+  const toggleZigZag = useAppStore((s) => s.toggleZigZag);
+  const openTier4OverlaySettingsModal = useAppStore((s) => s.openTier4OverlaySettingsModal);
+  const closeTier4OverlaySettingsModal = useAppStore((s) => s.closeTier4OverlaySettingsModal);
   const placeChartRoutedOrder = useAppStore((s) => s.placeChartRoutedOrder);
   const paperDefaultQty = useAppStore((s) => s.paperDefaultQty);
 
@@ -1133,6 +1231,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       marketProfileOverlayRef.current?.requestDraw();
       vdtProfileOverlayRef.current?.requestDraw();
       liquidityRadarOverlayRef.current?.requestDraw();
+      fiftyTwoWeekOverlayRef.current?.requestDraw();
+      tier1LevelsOverlayRef.current?.requestDraw();
+      tier2SmcOverlayRef.current?.requestDraw();
+      tier4ProOverlayRef.current?.requestDraw();
       svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
     };
@@ -1156,6 +1258,10 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         marketProfileOverlayRef.current?.requestDraw();
       vdtProfileOverlayRef.current?.requestDraw();
       liquidityRadarOverlayRef.current?.requestDraw();
+      fiftyTwoWeekOverlayRef.current?.requestDraw();
+      tier1LevelsOverlayRef.current?.requestDraw();
+      tier2SmcOverlayRef.current?.requestDraw();
+      tier4ProOverlayRef.current?.requestDraw();
         svgViewportHostRef.current?.syncNow(useFlushSync && pointerDownOnChart);
         tradingSessionsOverlayRef.current?.syncNow(useFlushSync && pointerDownOnChart);
       }
@@ -1371,6 +1477,37 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       const plotY = bounds && bounds.height > 0 ? relY - bounds.top : relY;
       const latestCandles = state.candles.length > 0 ? state.candles : controller.getValidCandles();
 
+      // Pass 1: Tier 1 session-level LINES & PILLS (CPR / Prev H-L-C / ORB) — never steals from 52W lines via box fills
+      const tier1LineHit = tier1LevelsOverlayRef.current?.hitTestPoint(plotX, plotY, false);
+      if (tier1LineHit) {
+        state.openTier1LevelsSettingsModal(tier1LineHit);
+        return;
+      }
+
+      // Pass 1B: Tier 2 SMC LINES, BADGES & PILLS (BOS/CHoCH, EQH/EQL, Auto S/R lines, FVG/OB badges)
+      const tier2LineHit = tier2SmcOverlayRef.current?.hitTestPoint(plotX, plotY, false);
+      if (tier2LineHit) {
+        state.openTier2SmcSettingsModal(tier2LineHit);
+        return;
+      }
+
+      // Pass 1C: Tier 4 PRO OVERLAY LINES, SEGMENTS & BADGES (Auto Fib rays, Pattern badges, LinReg lines, ZigZag legs)
+      const tier4LineHit = tier4ProOverlayRef.current?.hitTestPoint(plotX, plotY, false);
+      if (tier4LineHit) {
+        state.openTier4OverlaySettingsModal(tier4LineHit);
+        return;
+      }
+
+      // Check 52-Week High/Low line or label pill double-click hit test
+      if (
+        state.fiftyTwoWeekSettings?.enabled &&
+        !state.fiftyTwoWeekSettings.hidden &&
+        fiftyTwoWeekOverlayRef.current?.hitTestPoint(plotX, plotY)
+      ) {
+        state.openFiftyTwoWeekSettingsModal();
+        return;
+      }
+
       // Check Institutional Volume Bubble double-click hit test
       if (
         state.volumeBubbleSettings?.enabled &&
@@ -1394,6 +1531,27 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
       // Check ATAS Orderflow Trio (HVN Profile · Imbalance Levels · Heavy Absorption) & Divergence double-click hit test
       if (orderflowMarkersOverlayRef.current?.hitTestPoint(plotX, plotY)) {
         state.setOrderflowMarkersSettingsModalOpen(true);
+        return;
+      }
+
+      // Pass 2 (fallback): Tier 1 shaded boxes (ORB range box & CPR cloud) after all higher-priority lines/bubbles
+      const tier1BoxHit = tier1LevelsOverlayRef.current?.hitTestPoint(plotX, plotY, true);
+      if (tier1BoxHit) {
+        state.openTier1LevelsSettingsModal(tier1BoxHit);
+        return;
+      }
+
+      // Pass 2B (fallback): Tier 2 shaded SMC boxes (FVG, Order Blocks, Auto S/R bands)
+      const tier2BoxHit = tier2SmcOverlayRef.current?.hitTestPoint(plotX, plotY, true);
+      if (tier2BoxHit) {
+        state.openTier2SmcSettingsModal(tier2BoxHit);
+        return;
+      }
+
+      // Pass 2C (fallback): Tier 4 shaded fills (Auto Fib Golden Pocket & Linear Regression Channel)
+      const tier4BoxHit = tier4ProOverlayRef.current?.hitTestPoint(plotX, plotY, true);
+      if (tier4BoxHit) {
+        state.openTier4OverlaySettingsModal(tier4BoxHit);
         return;
       }
 
@@ -4545,11 +4703,13 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
     const validBars = typeof ctrl.getValidCandles === 'function' ? ctrl.getValidCandles() : candles;
     let visMinSec = -Infinity;
     let visMaxSec = Infinity;
+    let atRightEdge = true;
     if (visRange && validBars.length > 0) {
       const fromIdx = Math.max(0, Math.min(validBars.length - 1, Math.floor(visRange.from) - 6));
       const toIdx = Math.max(0, Math.min(validBars.length - 1, Math.ceil(visRange.to) + 6));
       visMinSec = Math.floor(validBars[fromIdx].openTimeMs / 1000);
       visMaxSec = Math.floor(validBars[toIdx].openTimeMs / 1000);
+      atRightEdge = toIdx >= validBars.length - 1;
     }
 
     return enabled.flatMap((ind) => {
@@ -4561,6 +4721,9 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           const pts = line.data;
           const n = pts.length;
           if (n < 2) return null;
+
+          const isFutureCloudLine =
+            ind.typeId === 'ichimoku' && (line.key === 'spanA' || line.key === 'spanB');
 
           let startIdx = 0;
           let endIdx = n - 1;
@@ -4574,15 +4737,19 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               else hi = mid;
             }
             startIdx = Math.max(0, lo - 2);
-            // Binary search last index with time <= visMaxSec
-            lo = startIdx;
-            hi = n - 1;
-            while (lo < hi) {
-              const mid = (lo + hi + 1) >> 1;
-              if (pts[mid].time > visMaxSec) hi = mid - 1;
-              else lo = mid;
+            if (isFutureCloudLine && atRightEdge) {
+              endIdx = n - 1;
+            } else {
+              // Binary search last index with time <= visMaxSec
+              lo = startIdx;
+              hi = n - 1;
+              while (lo < hi) {
+                const mid = (lo + hi + 1) >> 1;
+                if (pts[mid].time > visMaxSec) hi = mid - 1;
+                else lo = mid;
+              }
+              endIdx = Math.min(n - 1, lo + 2);
             }
-            endIdx = Math.min(n - 1, lo + 2);
           }
 
           const segments: string[] = [];
@@ -4596,6 +4763,7 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
           }
           if (segments.length < 2) return null;
 
+          const resolvedLineStyle = line.lineStyle ?? (line.dashed ? 'dashed' : 'solid');
           return {
             id: `${ind.id}-${line.key}`,
             indicatorId: ind.id,
@@ -4604,11 +4772,187 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             color: line.color,
             lineWidth: line.lineWidth ?? 2,
             dashed: line.dashed,
+            isDotOnly:
+              Boolean(line.pointMarkersOnly) ||
+              (ind.typeId === 'psar' && resolvedLineStyle === 'dotted'),
             pathD: segments.join(' '),
           };
         })
         .filter((l): l is NonNullable<typeof l> => Boolean(l));
     });
+  };
+
+  const computeIchimokuCloudPolygons = () => {
+    const ctrl = controllerRef.current;
+    if (!ctrl || !plotBounds || plotBounds.width <= 0) return [];
+    const ichiIndicators = indicators.filter((ind) => ind.enabled && ind.typeId === 'ichimoku');
+    if (ichiIndicators.length === 0) return [];
+    const minVisibleX = -60;
+    const maxVisibleX = plotBounds.width + 60;
+    const out: Array<{
+      id: string;
+      indicatorId: string;
+      points: string;
+      fill: string;
+    }> = [];
+
+    for (const ind of ichiIndicators) {
+      const computed = precomputedIndicatorMap.get(ind.id);
+      if (!computed) continue;
+      const spanA = computed.lines.find((l) => l.key === 'spanA');
+      const spanB = computed.lines.find((l) => l.key === 'spanB');
+      if (!spanA || !spanB || spanA.data.length < 2 || spanB.data.length < 2) continue;
+
+      const bByTime = new Map<number, number>();
+      for (const p of spanB.data) bByTime.set(Number(p.time), p.value);
+
+      const aligned: Array<{ x: number; yA: number; yB: number; bullish: boolean }> = [];
+      for (const pa of spanA.data) {
+        const vb = bByTime.get(Number(pa.time));
+        if (vb === undefined) continue;
+        const x = ctrl.timeToCoordinate(pa.time);
+        if (x === null || !Number.isFinite(x) || x < minVisibleX || x > maxVisibleX) continue;
+        const yA = ctrl.priceToCoordinate(pa.value);
+        const yB = ctrl.priceToCoordinate(vb);
+        if (yA === null || yB === null || !Number.isFinite(yA) || !Number.isFinite(yB)) continue;
+        aligned.push({ x, yA, yB, bullish: pa.value >= vb });
+      }
+      if (aligned.length < 2) continue;
+
+      const bullFill = spanA.color || '#10B981';
+      const bearFill = spanB.color || '#F43F5E';
+
+      // Split into contiguous bullish / bearish Kumo segments with exact crossover interpolation
+      let segStart = 0;
+      let segIdx = 0;
+      const flushSeg = (pts: Array<{ x: number; yA: number; yB: number }>, bullish: boolean) => {
+        if (pts.length < 2) return;
+        const top = pts.map((p) => `${p.x.toFixed(1)},${p.yA.toFixed(1)}`);
+        const bot: string[] = [];
+        for (let k = pts.length - 1; k >= 0; k -= 1) {
+          bot.push(`${pts[k].x.toFixed(1)},${pts[k].yB.toFixed(1)}`);
+        }
+        out.push({
+          id: `${ind.id}-kumo-${segIdx++}`,
+          indicatorId: ind.id,
+          points: `${top.join(' ')} ${bot.join(' ')}`,
+          fill: bullish ? bullFill : bearFill,
+        });
+      };
+
+      for (let i = 1; i < aligned.length; i += 1) {
+        if (aligned[i].bullish !== aligned[i - 1].bullish) {
+          const p0 = aligned[i - 1];
+          const p1 = aligned[i];
+          const d0 = p0.yA - p0.yB;
+          const d1 = p1.yA - p1.yB;
+          const denom = d0 - d1;
+          const tCross = Math.abs(denom) > 1e-6 ? Math.max(0, Math.min(1, d0 / denom)) : 0.5;
+          const crossPt = {
+            x: p0.x + (p1.x - p0.x) * tCross,
+            yA: p0.yA + (p1.yA - p0.yA) * tCross,
+            yB: p0.yB + (p1.yB - p0.yB) * tCross,
+          };
+          flushSeg([...aligned.slice(segStart, i), crossPt], p0.bullish);
+          segStart = i;
+        }
+      }
+      flushSeg(aligned.slice(segStart), aligned[segStart].bullish);
+    }
+    return out;
+  };
+
+  const computeChannelBandPolygons = () => {
+    const ctrl = controllerRef.current;
+    if (!ctrl || !plotBounds || plotBounds.width <= 0) return [];
+    const chanIndicators = indicators.filter(
+      (ind) => ind.enabled && (ind.typeId === 'keltner' || ind.typeId === 'donchian'),
+    );
+    if (chanIndicators.length === 0) return [];
+    const minVisibleX = -60;
+    const maxVisibleX = plotBounds.width + 60;
+
+    // Restrict scan to visible logical bar window (O(visible) instead of O(10k) per pan/zoom frame)
+    const visRange = ctrl.getVisibleLogicalRange?.();
+    const validBars = candles;
+    let visMinSec = -Infinity;
+    let visMaxSec = Infinity;
+    if (visRange && validBars.length > 0) {
+      const fromIdx = Math.max(0, Math.min(validBars.length - 1, Math.floor(visRange.from) - 6));
+      const toIdx = Math.max(0, Math.min(validBars.length - 1, Math.ceil(visRange.to) + 6));
+      visMinSec = Math.floor(validBars[fromIdx].openTimeMs / 1000);
+      visMaxSec = Math.floor(validBars[toIdx].openTimeMs / 1000);
+    }
+
+    const out: Array<{
+      id: string;
+      indicatorId: string;
+      typeId: string;
+      points: string;
+      fill: string;
+    }> = [];
+
+    for (const ind of chanIndicators) {
+      const computed = precomputedIndicatorMap.get(ind.id);
+      if (!computed) continue;
+      const upper = computed.lines.find((l) => l.key === 'upper');
+      const lower = computed.lines.find((l) => l.key === 'lower');
+      const basis = computed.lines.find((l) => l.key === 'basis');
+      if (!upper || !lower || upper.data.length < 2 || lower.data.length < 2) continue;
+
+      const uPts = upper.data;
+      const lPts = lower.data;
+      const n = uPts.length;
+      let startIdx = 0;
+      let endIdx = n - 1;
+      if (Number.isFinite(visMinSec) && Number.isFinite(visMaxSec) && n > 64) {
+        let lo = 0;
+        let hi = n - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (Number(uPts[mid].time) < visMinSec) lo = mid + 1;
+          else hi = mid;
+        }
+        startIdx = Math.max(0, lo - 2);
+        lo = startIdx;
+        hi = n - 1;
+        while (lo < hi) {
+          const mid = (lo + hi + 1) >> 1;
+          if (Number(uPts[mid].time) > visMaxSec) hi = mid - 1;
+          else lo = mid;
+        }
+        endIdx = Math.min(n - 1, lo + 2);
+      }
+
+      const topPts: string[] = [];
+      const botPts: string[] = [];
+      let lPtr = Math.min(startIdx, lPts.length - 1);
+      while (lPtr > 0 && Number(lPts[lPtr].time) > Number(uPts[startIdx].time)) lPtr -= 1;
+
+      for (let i = startIdx; i <= endIdx; i += 1) {
+        const pu = uPts[i];
+        const tSec = Number(pu.time);
+        while (lPtr < lPts.length && Number(lPts[lPtr].time) < tSec) lPtr += 1;
+        if (lPtr >= lPts.length || Number(lPts[lPtr].time) !== tSec) continue;
+        const x = ctrl.timeToCoordinate(pu.time);
+        if (x === null || !Number.isFinite(x) || x < minVisibleX || x > maxVisibleX) continue;
+        const yU = ctrl.priceToCoordinate(pu.value);
+        const yL = ctrl.priceToCoordinate(lPts[lPtr].value);
+        if (yU === null || yL === null || !Number.isFinite(yU) || !Number.isFinite(yL)) continue;
+        topPts.push(`${x.toFixed(1)},${yU.toFixed(1)}`);
+        botPts.push(`${x.toFixed(1)},${yL.toFixed(1)}`);
+      }
+      if (topPts.length < 2) continue;
+      botPts.reverse();
+      out.push({
+        id: `${ind.id}-channel-band`,
+        indicatorId: ind.id,
+        typeId: ind.typeId ?? 'channel',
+        points: `${topPts.join(' ')} ${botPts.join(' ')}`,
+        fill: basis?.color || upper.color || ind.color || (ind.typeId === 'keltner' ? '#0EA5E9' : '#3B82F6'),
+      });
+    }
+    return out;
   };
 
   const computeSessionBreakXs = () => {
@@ -5198,6 +5542,128 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             />
           )}
 
+          {fiftyTwoWeekSettings.enabled && (
+            <FiftyTwoWeekHighLowOverlay
+              ref={fiftyTwoWeekOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              instrument={activeInstrument ?? null}
+              selectedSymbol={selectedSymbol}
+              activeTimeframe={activeTimeframe}
+              effectivePrecision={effectivePrecision}
+              connectionState={connectionState}
+              providerConfigVersion={providerConfigVersion}
+              isReplayActive={isReplayActive}
+              livePrice={candles.length > 0 ? candles[candles.length - 1].close : null}
+              settings={fiftyTwoWeekSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateSettings={updateFiftyTwoWeekSettings}
+              onToggleOff={toggleFiftyTwoWeek}
+              onOpenSettings={openFiftyTwoWeekSettingsModal}
+              onLevelsComputed={setFiftyTwoWeekComputedLevels}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
+          {(cprPivotsSettings.enabled || prevHighLowSettings.enabled || orbSettings.enabled) && (
+            <Tier1LevelsOverlay
+              ref={tier1LevelsOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              instrument={activeInstrument ?? null}
+              selectedSymbol={selectedSymbol}
+              activeTimeframe={activeTimeframe}
+              effectivePrecision={effectivePrecision}
+              connectionState={connectionState}
+              providerConfigVersion={providerConfigVersion}
+              isReplayActive={isReplayActive}
+              livePrice={candles.length > 0 ? candles[candles.length - 1].close : null}
+              cprSettings={cprPivotsSettings}
+              prevHlcSettings={prevHighLowSettings}
+              orbSettings={orbSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateCpr={updateCprPivotsSettings}
+              onToggleCprOff={toggleCprPivots}
+              onUpdatePrevHlc={updatePrevHighLowSettings}
+              onTogglePrevHlcOff={togglePrevHighLow}
+              onUpdateOrb={updateOrbSettings}
+              onToggleOrbOff={toggleOrb}
+              onOpenSettings={openTier1LevelsSettingsModal}
+              onLevelsComputed={setTier1ComputedBundle}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
+          {(bosChochSettings.enabled ||
+            fvgSettings.enabled ||
+            obEqhlSettings.enabled ||
+            autoSrSettings.enabled) && (
+            <Tier2SmcOverlay
+              ref={tier2SmcOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              selectedSymbol={selectedSymbol}
+              activeTimeframe={activeTimeframe}
+              effectivePrecision={effectivePrecision}
+              isReplayActive={isReplayActive}
+              livePrice={candles.length > 0 ? candles[candles.length - 1].close : null}
+              bosChochSettings={bosChochSettings}
+              fvgSettings={fvgSettings}
+              obEqhlSettings={obEqhlSettings}
+              autoSrSettings={autoSrSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateBosChoch={updateBosChochSettings}
+              onToggleBosChochOff={toggleBosChoch}
+              onUpdateFvg={updateFvgSettings}
+              onToggleFvgOff={toggleFvg}
+              onUpdateObEqhl={updateObEqhlSettings}
+              onToggleObEqhlOff={toggleObEqhl}
+              onUpdateAutoSr={updateAutoSrSettings}
+              onToggleAutoSrOff={toggleAutoSr}
+              onOpenSettings={openTier2SmcSettingsModal}
+              onComputedBundle={setTier2ComputedBundle}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
+          {(autoFibSettings.enabled ||
+            candlePatternsSettings.enabled ||
+            linRegChannelSettings.enabled ||
+            zigZagSettings.enabled) && (
+            <Tier4ProOverlay
+              ref={tier4ProOverlayRef}
+              controllerRef={controllerRef}
+              plotBounds={plotBounds}
+              candles={candles}
+              selectedSymbol={selectedSymbol}
+              activeTimeframe={activeTimeframe}
+              effectivePrecision={effectivePrecision}
+              autoFibSettings={autoFibSettings}
+              candlePatternsSettings={candlePatternsSettings}
+              linRegChannelSettings={linRegChannelSettings}
+              zigZagSettings={zigZagSettings}
+              appTheme={appTheme}
+              svgTick={svgTick}
+              onUpdateAutoFib={updateAutoFibSettings}
+              onToggleAutoFibOff={toggleAutoFib}
+              onUpdateCandlePatterns={updateCandlePatternsSettings}
+              onToggleCandlePatternsOff={toggleCandlePatterns}
+              onUpdateLinRegChannel={updateLinRegChannelSettings}
+              onToggleLinRegChannelOff={toggleLinRegChannel}
+              onUpdateZigZag={updateZigZagSettings}
+              onToggleZigZagOff={toggleZigZag}
+              onOpenSettings={openTier4OverlaySettingsModal}
+              onComputedBundle={setTier4ComputedBundle}
+              hudPortalContainer={leftIndicatorStackEl}
+            />
+          )}
+
           {svpSettings.enabled && (
             <MultiSessionVolumeProfileOverlay
               ref={multiSessionProfileOverlayRef}
@@ -5498,6 +5964,56 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
               activeInstrument={activeInstrument}
             />
 
+            {computeIchimokuCloudPolygons().map((poly) => (
+              <polygon
+                key={poly.id}
+                data-testid="ichimoku-kumo-cloud"
+                points={poly.points}
+                fill={poly.fill}
+                fillOpacity={0.14}
+                stroke="none"
+                style={{ pointerEvents: 'all', cursor: 'pointer' }}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setSelectedIndicatorId(poly.indicatorId);
+                  setSelectedDrawingId(null);
+                  setSelectedVolumeProfileId(null);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedIndicatorId(poly.indicatorId);
+                  setSelectedDrawingId(null);
+                  setSelectedVolumeProfileId(null);
+                  openIndicatorSettingsModal(poly.indicatorId);
+                }}
+              />
+            ))}
+
+            {computeChannelBandPolygons().map((poly) => (
+              <polygon
+                key={poly.id}
+                data-testid={`channel-band-${poly.typeId}`}
+                points={poly.points}
+                fill={poly.fill}
+                fillOpacity={0.07}
+                stroke="none"
+                style={{ pointerEvents: 'all', cursor: 'pointer' }}
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  setSelectedIndicatorId(poly.indicatorId);
+                  setSelectedDrawingId(null);
+                  setSelectedVolumeProfileId(null);
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  setSelectedIndicatorId(poly.indicatorId);
+                  setSelectedDrawingId(null);
+                  setSelectedVolumeProfileId(null);
+                  openIndicatorSettingsModal(poly.indicatorId);
+                }}
+              />
+            ))}
+
             {renderedIndicatorLines.map((line) => {
               const isIndicatorSelected = selectedIndicatorId === line.indicatorId;
               return (
@@ -5532,24 +6048,26 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
                       openIndicatorSettingsModal(line.indicatorId);
                     }}
                   />
-                  {isIndicatorSelected && (
+                  {isIndicatorSelected && !line.isDotOnly && (
                     <path
                       d={line.pathD}
                       fill="none"
-                      stroke={appTheme === 'dark' ? '#2962FF' : '#2962FF'}
+                      stroke="#2962FF"
                       strokeWidth={line.lineWidth + 5}
                       strokeOpacity={0.45}
                       style={{ pointerEvents: 'none' }}
                     />
                   )}
-                  <path
-                    d={line.pathD}
-                    fill="none"
-                    stroke={line.color}
-                    strokeWidth={line.lineWidth}
-                    strokeDasharray={line.dashed ? '4 4' : undefined}
-                    style={{ pointerEvents: 'none' }}
-                  />
+                  {!line.isDotOnly && (
+                    <path
+                      d={line.pathD}
+                      fill="none"
+                      stroke={line.color}
+                      strokeWidth={line.lineWidth}
+                      strokeDasharray={line.dashed ? '4 4' : undefined}
+                      style={{ pointerEvents: 'none' }}
+                    />
+                  )}
                 </g>
               );
             })}
@@ -5972,6 +6490,83 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
             onClose={closeLiquidityRadarSettingsModal}
           />
         )}
+        {isFiftyTwoWeekSettingsOpen && (
+          <FiftyTwoWeekSettingsModal
+            open={isFiftyTwoWeekSettingsOpen}
+            settings={fiftyTwoWeekSettings}
+            computedLevels={fiftyTwoWeekComputedLevels}
+            candles={candles}
+            activeTimeframe={activeTimeframe}
+            effectivePrecision={effectivePrecision}
+            appTheme={appTheme}
+            onUpdate={updateFiftyTwoWeekSettings}
+            onReset={resetFiftyTwoWeekSettings}
+            onClose={closeFiftyTwoWeekSettingsModal}
+          />
+        )}
+        {tier1LevelsSettingsTarget !== null && (
+          <Tier1LevelsSettingsModal
+            target={tier1LevelsSettingsTarget}
+            cprSettings={cprPivotsSettings}
+            prevHlcSettings={prevHighLowSettings}
+            orbSettings={orbSettings}
+            computedLevels={tier1ComputedBundle}
+            activeTimeframe={activeTimeframe}
+            effectivePrecision={effectivePrecision}
+            appTheme={appTheme}
+            onUpdateCpr={updateCprPivotsSettings}
+            onResetCpr={resetCprPivotsSettings}
+            onUpdatePrevHlc={updatePrevHighLowSettings}
+            onResetPrevHlc={resetPrevHighLowSettings}
+            onUpdateOrb={updateOrbSettings}
+            onResetOrb={resetOrbSettings}
+            onClose={closeTier1LevelsSettingsModal}
+          />
+        )}
+        {tier2SmcSettingsTarget !== null && (
+          <Tier2SmcSettingsModal
+            target={tier2SmcSettingsTarget}
+            bosChochSettings={bosChochSettings}
+            fvgSettings={fvgSettings}
+            obEqhlSettings={obEqhlSettings}
+            autoSrSettings={autoSrSettings}
+            computedBundle={tier2ComputedBundle}
+            activeTimeframe={activeTimeframe}
+            effectivePrecision={effectivePrecision}
+            appTheme={appTheme}
+            onUpdateBosChoch={updateBosChochSettings}
+            onResetBosChoch={resetBosChochSettings}
+            onUpdateFvg={updateFvgSettings}
+            onResetFvg={resetFvgSettings}
+            onUpdateObEqhl={updateObEqhlSettings}
+            onResetObEqhl={resetObEqhlSettings}
+            onUpdateAutoSr={updateAutoSrSettings}
+            onResetAutoSr={resetAutoSrSettings}
+            onClose={closeTier2SmcSettingsModal}
+          />
+        )}
+        {tier4OverlaySettingsTarget !== null && (
+          <Tier4ProSettingsModal
+            target={tier4OverlaySettingsTarget}
+            autoFibSettings={autoFibSettings}
+            candlePatternsSettings={candlePatternsSettings}
+            linRegChannelSettings={linRegChannelSettings}
+            zigZagSettings={zigZagSettings}
+            computedBundle={tier4ComputedBundle}
+            activeTimeframe={activeTimeframe}
+            effectivePrecision={effectivePrecision}
+            appTheme={appTheme}
+            onUpdateAutoFib={updateAutoFibSettings}
+            onResetAutoFib={resetAutoFibSettings}
+            onUpdateCandlePatterns={updateCandlePatternsSettings}
+            onResetCandlePatterns={resetCandlePatternsSettings}
+            onUpdateLinRegChannel={updateLinRegChannelSettings}
+            onResetLinRegChannel={resetLinRegChannelSettings}
+            onUpdateZigZag={updateZigZagSettings}
+            onResetZigZag={resetZigZagSettings}
+            onClose={closeTier4OverlaySettingsModal}
+          />
+        )}
       </React.Suspense>
 
 
@@ -6017,6 +6612,20 @@ const CandlestickChartWorkspaceComponent: React.FC = () => {
         isMarketProfileActive={isMarketProfileActive}
         vdtProfileEnabled={vdtProfileSettings.enabled}
         liquidityRadarEnabled={liquidityRadarSettings.enabled}
+        fiftyTwoWeekEnabled={fiftyTwoWeekSettings.enabled}
+        tier1LevelsEnabled={cprPivotsSettings.enabled || prevHighLowSettings.enabled || orbSettings.enabled}
+        tier2SmcEnabled={
+          bosChochSettings.enabled ||
+          fvgSettings.enabled ||
+          obEqhlSettings.enabled ||
+          autoSrSettings.enabled
+        }
+        tier4ProEnabled={
+          autoFibSettings.enabled ||
+          candlePatternsSettings.enabled ||
+          linRegChannelSettings.enabled ||
+          zigZagSettings.enabled
+        }
         indicators={indicators}
         selectedIndicatorId={selectedIndicatorId}
         removeIndicator={removeIndicator}

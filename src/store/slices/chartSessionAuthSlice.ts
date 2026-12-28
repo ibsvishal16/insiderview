@@ -36,6 +36,18 @@ import {
   DEFAULT_MARKET_PROFILE_SETTINGS,
   DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS,
   DEFAULT_LIQUIDITY_RADAR_SETTINGS,
+  DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS,
+  DEFAULT_CPR_PIVOTS_SETTINGS,
+  DEFAULT_PREV_HLC_SETTINGS,
+  DEFAULT_ORB_SETTINGS,
+  DEFAULT_BOS_CHOCH_SETTINGS,
+  DEFAULT_FVG_SETTINGS,
+  DEFAULT_OB_EQHL_SETTINGS,
+  DEFAULT_AUTO_SR_SETTINGS,
+  DEFAULT_AUTO_FIB_SETTINGS,
+  DEFAULT_CANDLE_PATTERNS_SETTINGS,
+  DEFAULT_LINREG_CHANNEL_SETTINGS,
+  DEFAULT_ZIGZAG_SETTINGS,
 } from '../../types/market';
 import {
   buildIntraBarTicks,
@@ -99,6 +111,18 @@ import {
   normalizeVolumeProfilePocColor,
   sanitizeVdtTripleProfileSettings,
   sanitizeLiquidityRadarSettings,
+  sanitizeFiftyTwoWeekHighLowSettings,
+  sanitizeCprPivotsSettings,
+  sanitizePrevHighLowSettings,
+  sanitizeOrbSettings,
+  sanitizeBosChochSettings,
+  sanitizeFvgSettings,
+  sanitizeObEqhlSettings,
+  sanitizeAutoSrSettings,
+  sanitizeAutoFibSettings,
+  sanitizeCandlePatternsSettings,
+  sanitizeLinRegChannelSettings,
+  sanitizeZigZagSettings,
   sanitizeVolumeBubbleSettings,
   sanitizeUserWorkspacePreferences,
   sanitizeWorkspaceLayout,
@@ -177,6 +201,50 @@ export type ChartSessionAuthSlice = Pick<
   | 'toggleLiquidityRadar'
   | 'openLiquidityRadarSettingsModal'
   | 'closeLiquidityRadarSettingsModal'
+  | 'updateFiftyTwoWeekSettings'
+  | 'resetFiftyTwoWeekSettings'
+  | 'toggleFiftyTwoWeek'
+  | 'openFiftyTwoWeekSettingsModal'
+  | 'closeFiftyTwoWeekSettingsModal'
+  | 'updateCprPivotsSettings'
+  | 'resetCprPivotsSettings'
+  | 'toggleCprPivots'
+  | 'updatePrevHighLowSettings'
+  | 'resetPrevHighLowSettings'
+  | 'togglePrevHighLow'
+  | 'updateOrbSettings'
+  | 'resetOrbSettings'
+  | 'toggleOrb'
+  | 'openTier1LevelsSettingsModal'
+  | 'closeTier1LevelsSettingsModal'
+  | 'updateBosChochSettings'
+  | 'resetBosChochSettings'
+  | 'toggleBosChoch'
+  | 'updateFvgSettings'
+  | 'resetFvgSettings'
+  | 'toggleFvg'
+  | 'updateObEqhlSettings'
+  | 'resetObEqhlSettings'
+  | 'toggleObEqhl'
+  | 'updateAutoSrSettings'
+  | 'resetAutoSrSettings'
+  | 'toggleAutoSr'
+  | 'openTier2SmcSettingsModal'
+  | 'closeTier2SmcSettingsModal'
+  | 'updateAutoFibSettings'
+  | 'resetAutoFibSettings'
+  | 'toggleAutoFib'
+  | 'updateCandlePatternsSettings'
+  | 'resetCandlePatternsSettings'
+  | 'toggleCandlePatterns'
+  | 'updateLinRegChannelSettings'
+  | 'resetLinRegChannelSettings'
+  | 'toggleLinRegChannel'
+  | 'updateZigZagSettings'
+  | 'resetZigZagSettings'
+  | 'toggleZigZag'
+  | 'openTier4OverlaySettingsModal'
+  | 'closeTier4OverlaySettingsModal'
   | 'updateFootprintSettings'
   | 'resetFootprintSettings'
   | 'toggleFootprintMode'
@@ -1597,6 +1665,441 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
     })),
   openLiquidityRadarSettingsModal: () => set({ isLiquidityRadarSettingsOpen: true }),
   closeLiquidityRadarSettingsModal: () => set({ isLiquidityRadarSettingsOpen: false }),
+  updateFiftyTwoWeekSettings: (partial) =>
+    set((prev) => ({
+      fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings(
+        {
+          ...prev.fiftyTwoWeekSettings,
+          ...partial,
+          highLine: partial.highLine
+            ? { ...prev.fiftyTwoWeekSettings.highLine, ...partial.highLine }
+            : prev.fiftyTwoWeekSettings.highLine,
+          lowLine: partial.lowLine
+            ? { ...prev.fiftyTwoWeekSettings.lowLine, ...partial.lowLine }
+            : prev.fiftyTwoWeekSettings.lowLine,
+          midLine: partial.midLine
+            ? { ...prev.fiftyTwoWeekSettings.midLine, ...partial.midLine }
+            : prev.fiftyTwoWeekSettings.midLine,
+          visibility: partial.visibility
+            ? { ...prev.fiftyTwoWeekSettings.visibility, ...partial.visibility }
+            : prev.fiftyTwoWeekSettings.visibility,
+        },
+        prev.fiftyTwoWeekSettings,
+      ),
+    })),
+  resetFiftyTwoWeekSettings: () =>
+    set((prev) => ({
+      fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings({
+        ...DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS,
+        enabled: prev.fiftyTwoWeekSettings.enabled,
+      }),
+    })),
+  toggleFiftyTwoWeek: () =>
+    set((prev) => ({
+      fiftyTwoWeekSettings: {
+        ...prev.fiftyTwoWeekSettings,
+        enabled: !prev.fiftyTwoWeekSettings.enabled,
+        hidden: false,
+      },
+    })),
+  openFiftyTwoWeekSettingsModal: () => set({ isFiftyTwoWeekSettingsOpen: true }),
+  closeFiftyTwoWeekSettingsModal: () => set({ isFiftyTwoWeekSettingsOpen: false }),
+  updateCprPivotsSettings: (partial) =>
+    set((prev) => ({
+      cprPivotsSettings: sanitizeCprPivotsSettings(
+        {
+          ...prev.cprPivotsSettings,
+          ...partial,
+          cprLine: partial.cprLine ? { ...prev.cprPivotsSettings.cprLine, ...partial.cprLine } : prev.cprPivotsSettings.cprLine,
+          pivotLine: partial.pivotLine ? { ...prev.cprPivotsSettings.pivotLine, ...partial.pivotLine } : prev.cprPivotsSettings.pivotLine,
+          resistanceLine: partial.resistanceLine ? { ...prev.cprPivotsSettings.resistanceLine, ...partial.resistanceLine } : prev.cprPivotsSettings.resistanceLine,
+          supportLine: partial.supportLine ? { ...prev.cprPivotsSettings.supportLine, ...partial.supportLine } : prev.cprPivotsSettings.supportLine,
+          virginCprLine: partial.virginCprLine ? { ...prev.cprPivotsSettings.virginCprLine, ...partial.virginCprLine } : prev.cprPivotsSettings.virginCprLine,
+          visibility: partial.visibility ? { ...prev.cprPivotsSettings.visibility, ...partial.visibility } : prev.cprPivotsSettings.visibility,
+        },
+        prev.cprPivotsSettings,
+      ),
+    })),
+  resetCprPivotsSettings: () =>
+    set((prev) => ({
+      cprPivotsSettings: sanitizeCprPivotsSettings({
+        ...DEFAULT_CPR_PIVOTS_SETTINGS,
+        enabled: prev.cprPivotsSettings.enabled,
+      }),
+    })),
+  toggleCprPivots: () =>
+    set((prev) => ({
+      cprPivotsSettings: {
+        ...prev.cprPivotsSettings,
+        enabled: !prev.cprPivotsSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updatePrevHighLowSettings: (partial) =>
+    set((prev) => ({
+      prevHighLowSettings: sanitizePrevHighLowSettings(
+        {
+          ...prev.prevHighLowSettings,
+          ...partial,
+          pdhLine: partial.pdhLine ? { ...prev.prevHighLowSettings.pdhLine, ...partial.pdhLine } : prev.prevHighLowSettings.pdhLine,
+          pdlLine: partial.pdlLine ? { ...prev.prevHighLowSettings.pdlLine, ...partial.pdlLine } : prev.prevHighLowSettings.pdlLine,
+          pdcLine: partial.pdcLine ? { ...prev.prevHighLowSettings.pdcLine, ...partial.pdcLine } : prev.prevHighLowSettings.pdcLine,
+          pwhLine: partial.pwhLine ? { ...prev.prevHighLowSettings.pwhLine, ...partial.pwhLine } : prev.prevHighLowSettings.pwhLine,
+          pwlLine: partial.pwlLine ? { ...prev.prevHighLowSettings.pwlLine, ...partial.pwlLine } : prev.prevHighLowSettings.pwlLine,
+          pmhLine: partial.pmhLine ? { ...prev.prevHighLowSettings.pmhLine, ...partial.pmhLine } : prev.prevHighLowSettings.pmhLine,
+          pmlLine: partial.pmlLine ? { ...prev.prevHighLowSettings.pmlLine, ...partial.pmlLine } : prev.prevHighLowSettings.pmlLine,
+          visibility: partial.visibility ? { ...prev.prevHighLowSettings.visibility, ...partial.visibility } : prev.prevHighLowSettings.visibility,
+        },
+        prev.prevHighLowSettings,
+      ),
+    })),
+  resetPrevHighLowSettings: () =>
+    set((prev) => ({
+      prevHighLowSettings: sanitizePrevHighLowSettings({
+        ...DEFAULT_PREV_HLC_SETTINGS,
+        enabled: prev.prevHighLowSettings.enabled,
+      }),
+    })),
+  togglePrevHighLow: () =>
+    set((prev) => ({
+      prevHighLowSettings: {
+        ...prev.prevHighLowSettings,
+        enabled: !prev.prevHighLowSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateOrbSettings: (partial) =>
+    set((prev) => ({
+      orbSettings: sanitizeOrbSettings(
+        {
+          ...prev.orbSettings,
+          ...partial,
+          highLine: partial.highLine ? { ...prev.orbSettings.highLine, ...partial.highLine } : prev.orbSettings.highLine,
+          lowLine: partial.lowLine ? { ...prev.orbSettings.lowLine, ...partial.lowLine } : prev.orbSettings.lowLine,
+          midLine: partial.midLine ? { ...prev.orbSettings.midLine, ...partial.midLine } : prev.orbSettings.midLine,
+          targetLine: partial.targetLine ? { ...prev.orbSettings.targetLine, ...partial.targetLine } : prev.orbSettings.targetLine,
+          visibility: partial.visibility ? { ...prev.orbSettings.visibility, ...partial.visibility } : prev.orbSettings.visibility,
+        },
+        prev.orbSettings,
+      ),
+    })),
+  resetOrbSettings: () =>
+    set((prev) => ({
+      orbSettings: sanitizeOrbSettings({
+        ...DEFAULT_ORB_SETTINGS,
+        enabled: prev.orbSettings.enabled,
+      }),
+    })),
+  toggleOrb: () =>
+    set((prev) => ({
+      orbSettings: {
+        ...prev.orbSettings,
+        enabled: !prev.orbSettings.enabled,
+        hidden: false,
+      },
+    })),
+  openTier1LevelsSettingsModal: (target) => set({ tier1LevelsSettingsTarget: target }),
+  closeTier1LevelsSettingsModal: () => set({ tier1LevelsSettingsTarget: null }),
+  updateBosChochSettings: (partial) =>
+    set((prev) => ({
+      bosChochSettings: sanitizeBosChochSettings(
+        {
+          ...prev.bosChochSettings,
+          ...partial,
+          bullishLine: partial.bullishLine
+            ? { ...prev.bosChochSettings.bullishLine, ...partial.bullishLine }
+            : prev.bosChochSettings.bullishLine,
+          bearishLine: partial.bearishLine
+            ? { ...prev.bosChochSettings.bearishLine, ...partial.bearishLine }
+            : prev.bosChochSettings.bearishLine,
+          chochLine: partial.chochLine
+            ? { ...prev.bosChochSettings.chochLine, ...partial.chochLine }
+            : prev.bosChochSettings.chochLine,
+          visibility: partial.visibility
+            ? { ...prev.bosChochSettings.visibility, ...partial.visibility }
+            : prev.bosChochSettings.visibility,
+        },
+        prev.bosChochSettings,
+      ),
+    })),
+  resetBosChochSettings: () =>
+    set((prev) => ({
+      bosChochSettings: sanitizeBosChochSettings({
+        ...DEFAULT_BOS_CHOCH_SETTINGS,
+        enabled: prev.bosChochSettings.enabled,
+      }),
+    })),
+  toggleBosChoch: () =>
+    set((prev) => ({
+      bosChochSettings: {
+        ...prev.bosChochSettings,
+        enabled: !prev.bosChochSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateFvgSettings: (partial) =>
+    set((prev) => ({
+      fvgSettings: sanitizeFvgSettings(
+        {
+          ...prev.fvgSettings,
+          ...partial,
+          bullishZone: partial.bullishZone
+            ? { ...prev.fvgSettings.bullishZone, ...partial.bullishZone }
+            : prev.fvgSettings.bullishZone,
+          bearishZone: partial.bearishZone
+            ? { ...prev.fvgSettings.bearishZone, ...partial.bearishZone }
+            : prev.fvgSettings.bearishZone,
+          visibility: partial.visibility
+            ? { ...prev.fvgSettings.visibility, ...partial.visibility }
+            : prev.fvgSettings.visibility,
+        },
+        prev.fvgSettings,
+      ),
+    })),
+  resetFvgSettings: () =>
+    set((prev) => ({
+      fvgSettings: sanitizeFvgSettings({
+        ...DEFAULT_FVG_SETTINGS,
+        enabled: prev.fvgSettings.enabled,
+      }),
+    })),
+  toggleFvg: () =>
+    set((prev) => ({
+      fvgSettings: {
+        ...prev.fvgSettings,
+        enabled: !prev.fvgSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateObEqhlSettings: (partial) =>
+    set((prev) => ({
+      obEqhlSettings: sanitizeObEqhlSettings(
+        {
+          ...prev.obEqhlSettings,
+          ...partial,
+          bullObLine: partial.bullObLine
+            ? { ...prev.obEqhlSettings.bullObLine, ...partial.bullObLine }
+            : prev.obEqhlSettings.bullObLine,
+          bearObLine: partial.bearObLine
+            ? { ...prev.obEqhlSettings.bearObLine, ...partial.bearObLine }
+            : prev.obEqhlSettings.bearObLine,
+          eqhLine: partial.eqhLine
+            ? { ...prev.obEqhlSettings.eqhLine, ...partial.eqhLine }
+            : prev.obEqhlSettings.eqhLine,
+          eqlLine: partial.eqlLine
+            ? { ...prev.obEqhlSettings.eqlLine, ...partial.eqlLine }
+            : prev.obEqhlSettings.eqlLine,
+          visibility: partial.visibility
+            ? { ...prev.obEqhlSettings.visibility, ...partial.visibility }
+            : prev.obEqhlSettings.visibility,
+        },
+        prev.obEqhlSettings,
+      ),
+    })),
+  resetObEqhlSettings: () =>
+    set((prev) => ({
+      obEqhlSettings: sanitizeObEqhlSettings({
+        ...DEFAULT_OB_EQHL_SETTINGS,
+        enabled: prev.obEqhlSettings.enabled,
+      }),
+    })),
+  toggleObEqhl: () =>
+    set((prev) => ({
+      obEqhlSettings: {
+        ...prev.obEqhlSettings,
+        enabled: !prev.obEqhlSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateAutoSrSettings: (partial) =>
+    set((prev) => ({
+      autoSrSettings: sanitizeAutoSrSettings(
+        {
+          ...prev.autoSrSettings,
+          ...partial,
+          supportLine: partial.supportLine
+            ? { ...prev.autoSrSettings.supportLine, ...partial.supportLine }
+            : prev.autoSrSettings.supportLine,
+          resistanceLine: partial.resistanceLine
+            ? { ...prev.autoSrSettings.resistanceLine, ...partial.resistanceLine }
+            : prev.autoSrSettings.resistanceLine,
+          flipLine: partial.flipLine
+            ? { ...prev.autoSrSettings.flipLine, ...partial.flipLine }
+            : prev.autoSrSettings.flipLine,
+          visibility: partial.visibility
+            ? { ...prev.autoSrSettings.visibility, ...partial.visibility }
+            : prev.autoSrSettings.visibility,
+        },
+        prev.autoSrSettings,
+      ),
+    })),
+  resetAutoSrSettings: () =>
+    set((prev) => ({
+      autoSrSettings: sanitizeAutoSrSettings({
+        ...DEFAULT_AUTO_SR_SETTINGS,
+        enabled: prev.autoSrSettings.enabled,
+      }),
+    })),
+  toggleAutoSr: () =>
+    set((prev) => ({
+      autoSrSettings: {
+        ...prev.autoSrSettings,
+        enabled: !prev.autoSrSettings.enabled,
+        hidden: false,
+      },
+    })),
+  openTier2SmcSettingsModal: (target) => set({ tier2SmcSettingsTarget: target }),
+  closeTier2SmcSettingsModal: () => set({ tier2SmcSettingsTarget: null }),
+  updateAutoFibSettings: (partial) =>
+    set((prev) => ({
+      autoFibSettings: sanitizeAutoFibSettings(
+        {
+          ...prev.autoFibSettings,
+          ...partial,
+          anchorLine: partial.anchorLine
+            ? { ...prev.autoFibSettings.anchorLine, ...partial.anchorLine }
+            : prev.autoFibSettings.anchorLine,
+          goldenLine: partial.goldenLine
+            ? { ...prev.autoFibSettings.goldenLine, ...partial.goldenLine }
+            : prev.autoFibSettings.goldenLine,
+          retracementLine: partial.retracementLine
+            ? { ...prev.autoFibSettings.retracementLine, ...partial.retracementLine }
+            : prev.autoFibSettings.retracementLine,
+          extensionLine: partial.extensionLine
+            ? { ...prev.autoFibSettings.extensionLine, ...partial.extensionLine }
+            : prev.autoFibSettings.extensionLine,
+          visibility: partial.visibility
+            ? { ...prev.autoFibSettings.visibility, ...partial.visibility }
+            : prev.autoFibSettings.visibility,
+        },
+        prev.autoFibSettings,
+      ),
+    })),
+  resetAutoFibSettings: () =>
+    set((prev) => ({
+      autoFibSettings: sanitizeAutoFibSettings({
+        ...DEFAULT_AUTO_FIB_SETTINGS,
+        enabled: prev.autoFibSettings.enabled,
+      }),
+    })),
+  toggleAutoFib: () =>
+    set((prev) => ({
+      autoFibSettings: {
+        ...prev.autoFibSettings,
+        enabled: !prev.autoFibSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateCandlePatternsSettings: (partial) =>
+    set((prev) => ({
+      candlePatternsSettings: sanitizeCandlePatternsSettings(
+        {
+          ...prev.candlePatternsSettings,
+          ...partial,
+          bullishStyle: partial.bullishStyle
+            ? { ...prev.candlePatternsSettings.bullishStyle, ...partial.bullishStyle }
+            : prev.candlePatternsSettings.bullishStyle,
+          bearishStyle: partial.bearishStyle
+            ? { ...prev.candlePatternsSettings.bearishStyle, ...partial.bearishStyle }
+            : prev.candlePatternsSettings.bearishStyle,
+          neutralStyle: partial.neutralStyle
+            ? { ...prev.candlePatternsSettings.neutralStyle, ...partial.neutralStyle }
+            : prev.candlePatternsSettings.neutralStyle,
+          visibility: partial.visibility
+            ? { ...prev.candlePatternsSettings.visibility, ...partial.visibility }
+            : prev.candlePatternsSettings.visibility,
+        },
+        prev.candlePatternsSettings,
+      ),
+    })),
+  resetCandlePatternsSettings: () =>
+    set((prev) => ({
+      candlePatternsSettings: sanitizeCandlePatternsSettings({
+        ...DEFAULT_CANDLE_PATTERNS_SETTINGS,
+        enabled: prev.candlePatternsSettings.enabled,
+      }),
+    })),
+  toggleCandlePatterns: () =>
+    set((prev) => ({
+      candlePatternsSettings: {
+        ...prev.candlePatternsSettings,
+        enabled: !prev.candlePatternsSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateLinRegChannelSettings: (partial) =>
+    set((prev) => ({
+      linRegChannelSettings: sanitizeLinRegChannelSettings(
+        {
+          ...prev.linRegChannelSettings,
+          ...partial,
+          midLine: partial.midLine
+            ? { ...prev.linRegChannelSettings.midLine, ...partial.midLine }
+            : prev.linRegChannelSettings.midLine,
+          upperLine: partial.upperLine
+            ? { ...prev.linRegChannelSettings.upperLine, ...partial.upperLine }
+            : prev.linRegChannelSettings.upperLine,
+          lowerLine: partial.lowerLine
+            ? { ...prev.linRegChannelSettings.lowerLine, ...partial.lowerLine }
+            : prev.linRegChannelSettings.lowerLine,
+          visibility: partial.visibility
+            ? { ...prev.linRegChannelSettings.visibility, ...partial.visibility }
+            : prev.linRegChannelSettings.visibility,
+        },
+        prev.linRegChannelSettings,
+      ),
+    })),
+  resetLinRegChannelSettings: () =>
+    set((prev) => ({
+      linRegChannelSettings: sanitizeLinRegChannelSettings({
+        ...DEFAULT_LINREG_CHANNEL_SETTINGS,
+        enabled: prev.linRegChannelSettings.enabled,
+      }),
+    })),
+  toggleLinRegChannel: () =>
+    set((prev) => ({
+      linRegChannelSettings: {
+        ...prev.linRegChannelSettings,
+        enabled: !prev.linRegChannelSettings.enabled,
+        hidden: false,
+      },
+    })),
+  updateZigZagSettings: (partial) =>
+    set((prev) => ({
+      zigZagSettings: sanitizeZigZagSettings(
+        {
+          ...prev.zigZagSettings,
+          ...partial,
+          bullishLeg: partial.bullishLeg
+            ? { ...prev.zigZagSettings.bullishLeg, ...partial.bullishLeg }
+            : prev.zigZagSettings.bullishLeg,
+          bearishLeg: partial.bearishLeg
+            ? { ...prev.zigZagSettings.bearishLeg, ...partial.bearishLeg }
+            : prev.zigZagSettings.bearishLeg,
+          visibility: partial.visibility
+            ? { ...prev.zigZagSettings.visibility, ...partial.visibility }
+            : prev.zigZagSettings.visibility,
+        },
+        prev.zigZagSettings,
+      ),
+    })),
+  resetZigZagSettings: () =>
+    set((prev) => ({
+      zigZagSettings: sanitizeZigZagSettings({
+        ...DEFAULT_ZIGZAG_SETTINGS,
+        enabled: prev.zigZagSettings.enabled,
+      }),
+    })),
+  toggleZigZag: () =>
+    set((prev) => ({
+      zigZagSettings: {
+        ...prev.zigZagSettings,
+        enabled: !prev.zigZagSettings.enabled,
+        hidden: false,
+      },
+    })),
+  openTier4OverlaySettingsModal: (target) => set({ tier4OverlaySettingsTarget: target }),
+  closeTier4OverlaySettingsModal: () => set({ tier4OverlaySettingsTarget: null }),
   updateFootprintSettings: (partial) =>
     set((prev) => ({
       footprintSettings: sanitizeFootprintSettings(partial, prev.footprintSettings),
@@ -1860,10 +2363,29 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         imbalanceLevelsEnabled: Boolean(prev.orderflowMarkersSettings.imbalanceLevelsEnabled),
         heavyAbsorptionEnabled: Boolean(prev.orderflowMarkersSettings.heavyAbsorptionEnabled),
         divergenceMarkersEnabled: Boolean(prev.orderflowMarkersSettings.divergenceMarkersEnabled),
+        fiftyTwoWeekEnabled: Boolean(prev.fiftyTwoWeekSettings.enabled),
+        cprPivotsEnabled: Boolean(prev.cprPivotsSettings.enabled),
+        prevHighLowEnabled: Boolean(prev.prevHighLowSettings.enabled),
+        orbEnabled: Boolean(prev.orbSettings.enabled),
+        bosChochEnabled: Boolean(prev.bosChochSettings.enabled),
+        fvgEnabled: Boolean(prev.fvgSettings.enabled),
+        obEqhlEnabled: Boolean(prev.obEqhlSettings.enabled),
+        autoSrEnabled: Boolean(prev.autoSrSettings.enabled),
+        autoFibEnabled: Boolean(prev.autoFibSettings.enabled),
+        candlePatternsEnabled: Boolean(prev.candlePatternsSettings.enabled),
+        linRegChannelEnabled: Boolean(prev.linRegChannelSettings.enabled),
+        zigZagEnabled: Boolean(prev.zigZagSettings.enabled),
       };
       const clonedIndicators = prev.indicators.map((ind) => ({
         ...ind,
         params: { ...(ind.params ?? {}) },
+        ...(ind.lineStyles
+          ? {
+              lineStyles: Object.fromEntries(
+                Object.entries(ind.lineStyles).map(([k, v]) => [k, { ...v }]),
+              ),
+            }
+          : {}),
       }));
       const existing = prev.indicatorTemplates.find(
         (t) => t.name.toLowerCase() === clean.toLowerCase(),
@@ -1956,6 +2478,13 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       const restoredIndicators = found.indicators.map((ind) => ({
         ...ind,
         params: { ...(ind.params ?? {}) },
+        ...(ind.lineStyles
+          ? {
+              lineStyles: Object.fromEntries(
+                Object.entries(ind.lineStyles).map(([k, v]) => [k, { ...v }]),
+              ),
+            }
+          : {}),
         updatedAtMs: nowMs,
       }));
       if (sharedCloudSyncClient.hasActiveSession()) {
@@ -2011,6 +2540,114 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
           hidden: false,
           ...(ov.volumeBubbleMode ? { mode: ov.volumeBubbleMode } : {}),
         },
+        ...(typeof ov.fiftyTwoWeekEnabled === 'boolean'
+          ? {
+              fiftyTwoWeekSettings: {
+                ...prev.fiftyTwoWeekSettings,
+                enabled: ov.fiftyTwoWeekEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.cprPivotsEnabled === 'boolean'
+          ? {
+              cprPivotsSettings: {
+                ...prev.cprPivotsSettings,
+                enabled: ov.cprPivotsEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.prevHighLowEnabled === 'boolean'
+          ? {
+              prevHighLowSettings: {
+                ...prev.prevHighLowSettings,
+                enabled: ov.prevHighLowEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.orbEnabled === 'boolean'
+          ? {
+              orbSettings: {
+                ...prev.orbSettings,
+                enabled: ov.orbEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.bosChochEnabled === 'boolean'
+          ? {
+              bosChochSettings: {
+                ...prev.bosChochSettings,
+                enabled: ov.bosChochEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.fvgEnabled === 'boolean'
+          ? {
+              fvgSettings: {
+                ...prev.fvgSettings,
+                enabled: ov.fvgEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.obEqhlEnabled === 'boolean'
+          ? {
+              obEqhlSettings: {
+                ...prev.obEqhlSettings,
+                enabled: ov.obEqhlEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.autoSrEnabled === 'boolean'
+          ? {
+              autoSrSettings: {
+                ...prev.autoSrSettings,
+                enabled: ov.autoSrEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.autoFibEnabled === 'boolean'
+          ? {
+              autoFibSettings: {
+                ...prev.autoFibSettings,
+                enabled: ov.autoFibEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.candlePatternsEnabled === 'boolean'
+          ? {
+              candlePatternsSettings: {
+                ...prev.candlePatternsSettings,
+                enabled: ov.candlePatternsEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.linRegChannelEnabled === 'boolean'
+          ? {
+              linRegChannelSettings: {
+                ...prev.linRegChannelSettings,
+                enabled: ov.linRegChannelEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
+        ...(typeof ov.zigZagEnabled === 'boolean'
+          ? {
+              zigZagSettings: {
+                ...prev.zigZagSettings,
+                enabled: ov.zigZagEnabled,
+                hidden: false,
+              },
+            }
+          : {}),
         orderflowMarkersSettings: (() => {
           const nextOfm = {
             ...prev.orderflowMarkersSettings,
@@ -2125,6 +2762,22 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
       isMarketProfileActive: false,
       vdtProfileSettings: { ...prev.vdtProfileSettings, enabled: false },
       liquidityRadarSettings: { ...prev.liquidityRadarSettings, enabled: false },
+      fiftyTwoWeekSettings: { ...prev.fiftyTwoWeekSettings, enabled: false },
+      isFiftyTwoWeekSettingsOpen: false,
+      cprPivotsSettings: { ...prev.cprPivotsSettings, enabled: false },
+      prevHighLowSettings: { ...prev.prevHighLowSettings, enabled: false },
+      orbSettings: { ...prev.orbSettings, enabled: false },
+      tier1LevelsSettingsTarget: null,
+      bosChochSettings: { ...prev.bosChochSettings, enabled: false },
+      fvgSettings: { ...prev.fvgSettings, enabled: false },
+      obEqhlSettings: { ...prev.obEqhlSettings, enabled: false },
+      autoSrSettings: { ...prev.autoSrSettings, enabled: false },
+      tier2SmcSettingsTarget: null,
+      autoFibSettings: { ...prev.autoFibSettings, enabled: false },
+      candlePatternsSettings: { ...prev.candlePatternsSettings, enabled: false },
+      linRegChannelSettings: { ...prev.linRegChannelSettings, enabled: false },
+      zigZagSettings: { ...prev.zigZagSettings, enabled: false },
+      tier4OverlaySettingsTarget: null,
       volumeBubbleSettings: { ...prev.volumeBubbleSettings, enabled: false },
       orderflowMarkersSettings: (() => {
         const nextOfm = {
@@ -2819,6 +3472,22 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         isVdtProfileSettingsOpen: false,
         liquidityRadarSettings: sanitizeLiquidityRadarSettings(profile.liquidityRadarSettings),
         isLiquidityRadarSettingsOpen: false,
+        fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings(profile.fiftyTwoWeekSettings),
+        isFiftyTwoWeekSettingsOpen: false,
+        cprPivotsSettings: sanitizeCprPivotsSettings(profile.cprPivotsSettings),
+        prevHighLowSettings: sanitizePrevHighLowSettings(profile.prevHighLowSettings),
+        orbSettings: sanitizeOrbSettings(profile.orbSettings),
+        tier1LevelsSettingsTarget: null,
+        bosChochSettings: sanitizeBosChochSettings(profile.bosChochSettings),
+        fvgSettings: sanitizeFvgSettings(profile.fvgSettings),
+        obEqhlSettings: sanitizeObEqhlSettings(profile.obEqhlSettings),
+        autoSrSettings: sanitizeAutoSrSettings(profile.autoSrSettings),
+        tier2SmcSettingsTarget: null,
+        autoFibSettings: sanitizeAutoFibSettings(profile.autoFibSettings),
+        candlePatternsSettings: sanitizeCandlePatternsSettings(profile.candlePatternsSettings),
+        linRegChannelSettings: sanitizeLinRegChannelSettings(profile.linRegChannelSettings),
+        zigZagSettings: sanitizeZigZagSettings(profile.zigZagSettings),
+        tier4OverlaySettingsTarget: null,
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
@@ -2982,6 +3651,22 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
         isVdtProfileSettingsOpen: false,
         liquidityRadarSettings: sanitizeLiquidityRadarSettings(profile.liquidityRadarSettings),
         isLiquidityRadarSettingsOpen: false,
+        fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings(profile.fiftyTwoWeekSettings),
+        isFiftyTwoWeekSettingsOpen: false,
+        cprPivotsSettings: sanitizeCprPivotsSettings(profile.cprPivotsSettings),
+        prevHighLowSettings: sanitizePrevHighLowSettings(profile.prevHighLowSettings),
+        orbSettings: sanitizeOrbSettings(profile.orbSettings),
+        tier1LevelsSettingsTarget: null,
+        bosChochSettings: sanitizeBosChochSettings(profile.bosChochSettings),
+        fvgSettings: sanitizeFvgSettings(profile.fvgSettings),
+        obEqhlSettings: sanitizeObEqhlSettings(profile.obEqhlSettings),
+        autoSrSettings: sanitizeAutoSrSettings(profile.autoSrSettings),
+        tier2SmcSettingsTarget: null,
+        autoFibSettings: sanitizeAutoFibSettings(profile.autoFibSettings),
+        candlePatternsSettings: sanitizeCandlePatternsSettings(profile.candlePatternsSettings),
+        linRegChannelSettings: sanitizeLinRegChannelSettings(profile.linRegChannelSettings),
+        zigZagSettings: sanitizeZigZagSettings(profile.zigZagSettings),
+        tier4OverlaySettingsTarget: null,
         volumeProfileSettings: normalizeVolumeProfilePocColor(profile.volumeProfileSettings, DEFAULT_VOLUME_PROFILE_SETTINGS),
         frvpSettings: normalizeVolumeProfilePocColor(profile.frvpSettings, DEFAULT_FRVP_SETTINGS),
         svpSettings: normalizeVolumeProfilePocColor(profile.svpSettings, DEFAULT_SVP_SETTINGS),
@@ -3157,6 +3842,22 @@ export const createChartSessionAuthSlice = (set: StoreSet, get: StoreGet): Chart
   isVdtProfileSettingsOpen: false,
   liquidityRadarSettings: { ...DEFAULT_LIQUIDITY_RADAR_SETTINGS },
   isLiquidityRadarSettingsOpen: false,
+  fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings(DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS),
+  isFiftyTwoWeekSettingsOpen: false,
+  cprPivotsSettings: sanitizeCprPivotsSettings(DEFAULT_CPR_PIVOTS_SETTINGS),
+  prevHighLowSettings: sanitizePrevHighLowSettings(DEFAULT_PREV_HLC_SETTINGS),
+  orbSettings: sanitizeOrbSettings(DEFAULT_ORB_SETTINGS),
+  tier1LevelsSettingsTarget: null,
+  bosChochSettings: sanitizeBosChochSettings(DEFAULT_BOS_CHOCH_SETTINGS),
+  fvgSettings: sanitizeFvgSettings(DEFAULT_FVG_SETTINGS),
+  obEqhlSettings: sanitizeObEqhlSettings(DEFAULT_OB_EQHL_SETTINGS),
+  autoSrSettings: sanitizeAutoSrSettings(DEFAULT_AUTO_SR_SETTINGS),
+  tier2SmcSettingsTarget: null,
+  autoFibSettings: sanitizeAutoFibSettings(DEFAULT_AUTO_FIB_SETTINGS),
+  candlePatternsSettings: sanitizeCandlePatternsSettings(DEFAULT_CANDLE_PATTERNS_SETTINGS),
+  linRegChannelSettings: sanitizeLinRegChannelSettings(DEFAULT_LINREG_CHANNEL_SETTINGS),
+  zigZagSettings: sanitizeZigZagSettings(DEFAULT_ZIGZAG_SETTINGS),
+  tier4OverlaySettingsTarget: null,
   isFRVPSettingsModalOpen: false,
   frvpSettingsModalTarget: 'frvp',
   isDeltaProfileSettingsModalOpen: false,

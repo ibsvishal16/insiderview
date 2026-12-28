@@ -60,7 +60,7 @@ describe('Orderflow Indicators 100% Parity Upgrades', () => {
       expect(IMPLEMENTED_INDICATORS_CATALOG.some((item) => String(item.typeId) === 'bar_delta')).toBe(false);
       useAppStore.setState({ isIndicatorsModalOpen: true });
       render(<IndicatorsModal />);
-      fireEvent.click(screen.getByRole('button', { name: /Indicators/i }));
+      fireEvent.click(screen.getByTestId('indicators-pill-indicators'));
       expect(screen.queryByTestId('script-row-bar_delta')).toBeNull();
       expect(screen.queryByText(/Per-Bar Delta Oscillator/i)).toBeNull();
     });

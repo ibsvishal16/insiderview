@@ -36,12 +36,6 @@ describe('Removed Overlays & Streamlined Indicators Verification', () => {
       'pvp',
       'fixed_range_dp',
       'anchored_delta_profile',
-      'wma',
-      'hma',
-      'stoch',
-      'adx',
-      'ichimoku',
-      'obv',
       'pivot',
       'bar_delta',
     ];

@@ -231,12 +231,6 @@ export function applyMergedCloudSnapshotToDesktopStore(merged: CloudSyncLocalSna
       merged.drawings.length > 0 || prev.drawings.length > 0 ? merged.drawings : prev.drawings;
     const REMOVED_LEGACY_IND_TYPES = new Set([
       'bar_delta',
-      'wma',
-      'hma',
-      'stoch',
-      'adx',
-      'ichimoku',
-      'obv',
       'pivot',
       'bar_statistics',
     ]);

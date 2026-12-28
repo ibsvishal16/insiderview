@@ -172,6 +172,14 @@ export interface SeriesOptionsCommon {
   lineWidth?: number;
   lineStyle?: LineStyle;
   lineType?: number;
+  /** When false, suppresses the connecting stroke (useful for dot-only plots like Parabolic SAR). */
+  lineVisible?: boolean;
+  /** Renders circular data-point markers at each visible bar (e.g. Parabolic SAR dots). */
+  pointMarkersVisible?: boolean;
+  /** Radius in CSS pixels for `pointMarkersVisible` dots (default ~2.2px). */
+  pointMarkersRadius?: number;
+  /** Excludes forward-projected series (e.g. Ichimoku Leading Spans) from distorting the master candle time axis. */
+  excludeFromTimeScale?: boolean;
   topColor?: string;
   bottomColor?: string;
   topLineColor?: string;

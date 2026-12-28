@@ -442,7 +442,7 @@ function renderInlineMarkdown(text: string, isLight: boolean): React.ReactNode {
   return parts.map((part, idx) => {
     if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
       return (
-        <strong key={idx} style={{ fontWeight: 700, color: isLight ? '#0F172A' : '#F4F4F5' }}>
+        <strong key={idx} style={{ fontWeight: 600, color: isLight ? '#0F0F0F' : '#F0F3FA' }}>
           {part.slice(2, -2)}
         </strong>
       );
@@ -504,9 +504,9 @@ function renderAntigravityMarkdown(text = '', isLight = false): React.ReactNode 
         <div
           key={`h-${i}`}
           style={{
-            fontSize: 13.5,
-            fontWeight: 700,
-            color: isLight ? '#0F172A' : '#F4F4F5',
+            fontSize: 14,
+            fontWeight: 600,
+            color: isLight ? '#0F0F0F' : '#F0F3FA',
             marginTop: i === 0 ? 0 : 10,
             marginBottom: 4,
             lineHeight: 1.4,
@@ -2371,6 +2371,17 @@ export const AiAssistantModal: React.FC<{
 
   if (!isVisible) return null;
 
+  const aiFontFamily =
+    "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif";
+  const aiBaseTypography: React.CSSProperties = {
+    fontFamily: aiFontFamily,
+    fontSize: 13,
+    fontWeight: 400,
+    lineHeight: '18px',
+    WebkitFontSmoothing: 'antialiased',
+    MozOsxFontSmoothing: 'grayscale',
+  };
+
   const panelBody = (
     <div
       data-testid={isRightDocked || embedded ? 'ai-assistant-modal' : undefined}
@@ -2391,6 +2402,7 @@ export const AiAssistantModal: React.FC<{
               overflow: 'hidden',
               color: palette.text,
               zIndex: 18,
+              ...aiBaseTypography,
             }
           : embedded
             ? {
@@ -2403,6 +2415,7 @@ export const AiAssistantModal: React.FC<{
                 flexDirection: 'column',
                 overflow: 'hidden',
                 color: palette.text,
+                ...aiBaseTypography,
               }
             : {
                 width: 'min(480px, 95vw)',
@@ -2415,6 +2428,7 @@ export const AiAssistantModal: React.FC<{
                 flexDirection: 'column',
                 overflow: 'hidden',
                 color: palette.text,
+                ...aiBaseTypography,
               }
       }
     >
@@ -2496,9 +2510,10 @@ export const AiAssistantModal: React.FC<{
           )}
           <span
             style={{
-              fontSize: 12.5,
+              fontSize: 15,
               fontWeight: 600,
-              color: isLight ? '#0F172A' : '#F4F4F5',
+              lineHeight: '20px',
+              color: isLight ? '#0F0F0F' : '#F0F3FA',
               letterSpacing: '-0.01em',
               whiteSpace: 'nowrap',
             }}
@@ -2609,9 +2624,10 @@ export const AiAssistantModal: React.FC<{
                 borderRadius: 6,
                 border: 'none',
                 background: chatMenuOpen ? palette.pillBg : 'transparent',
-                color: isLight ? '#0F172A' : '#E4E4E7',
-                fontSize: 12.5,
-                fontWeight: 600,
+                color: isLight ? '#131722' : '#D1D4DC',
+                fontSize: 13,
+                fontWeight: 400,
+                lineHeight: '18px',
                 cursor: 'pointer',
                 maxWidth: 185,
               }}
@@ -2660,9 +2676,10 @@ export const AiAssistantModal: React.FC<{
                     borderRadius: 7,
                     border: `1px solid ${palette.border}`,
                     background: palette.pillBg,
-                    color: isLight ? '#0F172A' : '#F4F4F5',
-                    fontSize: 12,
-                    fontWeight: 600,
+                    color: isLight ? '#0F0F0F' : '#F0F3FA',
+                    fontSize: 13,
+                    fontWeight: 400,
+                    lineHeight: '18px',
                     cursor: 'pointer',
                     textAlign: 'left',
                   }}
@@ -2713,11 +2730,10 @@ export const AiAssistantModal: React.FC<{
                 >
                   <span
                     style={{
-                      fontSize: 10,
-                      fontWeight: 700,
+                      fontSize: 11.5,
+                      fontWeight: 400,
+                      lineHeight: '16px',
                       color: palette.subText,
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.04em',
                     }}
                   >
                     Previous Chats ({sessions.length})
@@ -3183,10 +3199,10 @@ export const AiAssistantModal: React.FC<{
           >
             <div
               style={{
-                fontSize: 15,
+                fontSize: 16,
                 fontWeight: 600,
-                lineHeight: 1.4,
-                color: isLight ? '#0F172A' : '#E4E4E7',
+                lineHeight: '22px',
+                color: isLight ? '#0F0F0F' : '#F0F3FA',
                 letterSpacing: '-0.01em',
               }}
             >
@@ -3194,8 +3210,9 @@ export const AiAssistantModal: React.FC<{
             </div>
             <div
               style={{
-                fontSize: 12,
-                lineHeight: 1.55,
+                fontSize: 13,
+                fontWeight: 400,
+                lineHeight: '18px',
                 color: palette.subText,
                 maxWidth: 270,
               }}
@@ -3210,7 +3227,8 @@ export const AiAssistantModal: React.FC<{
                 flexWrap: 'wrap',
                 gap: 6,
                 marginTop: 6,
-                fontSize: 11.5,
+                fontSize: 12.5,
+                fontWeight: 400,
                 color: palette.subText,
               }}
             >
@@ -3226,8 +3244,8 @@ export const AiAssistantModal: React.FC<{
                   border: 'none',
                   background: 'transparent',
                   color: '#38BDF8',
-                  fontSize: 11.5,
-                  fontWeight: 500,
+                  fontSize: 12.5,
+                  fontWeight: 400,
                   cursor: 'pointer',
                   padding: '2px 4px',
                 }}
@@ -3243,8 +3261,8 @@ export const AiAssistantModal: React.FC<{
                   border: 'none',
                   background: 'transparent',
                   color: palette.subText,
-                  fontSize: 11.5,
-                  fontWeight: 500,
+                  fontSize: 12.5,
+                  fontWeight: 400,
                   cursor: 'pointer',
                   padding: '2px 4px',
                 }}
@@ -3259,8 +3277,8 @@ export const AiAssistantModal: React.FC<{
                   border: 'none',
                   background: 'transparent',
                   color: palette.subText,
-                  fontSize: 11.5,
-                  fontWeight: 500,
+                  fontSize: 12.5,
+                  fontWeight: 400,
                   cursor: 'pointer',
                   padding: '2px 4px',
                 }}
@@ -3867,8 +3885,8 @@ export const AiAssistantModal: React.FC<{
             border: 'none',
             background: 'transparent',
             color: palette.subText,
-            fontSize: 11,
-            fontWeight: 500,
+            fontSize: 12,
+            fontWeight: 400,
             cursor: 'pointer',
             padding: '2px 4px',
           }}
@@ -3887,8 +3905,8 @@ export const AiAssistantModal: React.FC<{
             border: 'none',
             background: 'transparent',
             color: palette.subText,
-            fontSize: 11,
-            fontWeight: 500,
+            fontSize: 12,
+            fontWeight: 400,
             cursor: 'pointer',
             padding: '2px 4px',
           }}
@@ -4014,8 +4032,9 @@ export const AiAssistantModal: React.FC<{
                         border: 'none',
                         background: 'transparent',
                         color: palette.text,
-                        fontSize: 12,
-                        fontWeight: 600,
+                        fontSize: 13,
+                        fontWeight: 400,
+                        lineHeight: '18px',
                         cursor: 'pointer',
                         textAlign: 'left',
                       }}
@@ -4038,7 +4057,9 @@ export const AiAssistantModal: React.FC<{
                         border: 'none',
                         background: 'transparent',
                         color: palette.text,
-                        fontSize: 12,
+                        fontSize: 13,
+                        fontWeight: 400,
+                        lineHeight: '18px',
                         cursor: 'pointer',
                         textAlign: 'left',
                       }}
@@ -4061,7 +4082,9 @@ export const AiAssistantModal: React.FC<{
                         border: 'none',
                         background: 'transparent',
                         color: palette.text,
-                        fontSize: 12,
+                        fontSize: 13,
+                        fontWeight: 400,
+                        lineHeight: '18px',
                         cursor: 'pointer',
                         textAlign: 'left',
                       }}
@@ -4084,7 +4107,9 @@ export const AiAssistantModal: React.FC<{
                         border: 'none',
                         background: 'transparent',
                         color: palette.text,
-                        fontSize: 12,
+                        fontSize: 13,
+                        fontWeight: 400,
+                        lineHeight: '18px',
                         cursor: 'pointer',
                         textAlign: 'left',
                       }}
@@ -4107,7 +4132,9 @@ export const AiAssistantModal: React.FC<{
                         border: 'none',
                         background: 'transparent',
                         color: palette.text,
-                        fontSize: 12,
+                        fontSize: 13,
+                        fontWeight: 400,
+                        lineHeight: '18px',
                         cursor: 'pointer',
                         textAlign: 'left',
                       }}
@@ -4134,8 +4161,8 @@ export const AiAssistantModal: React.FC<{
                   border: 'none',
                   backgroundColor: 'transparent',
                   color: palette.subText,
-                  fontSize: 11.5,
-                  fontWeight: 500,
+                  fontSize: 12,
+                  fontWeight: 400,
                   cursor: sending || capturingVision ? 'wait' : 'pointer',
                 }}
               >
@@ -4164,8 +4191,8 @@ export const AiAssistantModal: React.FC<{
                   border: isRecordingVoice ? '1px solid rgba(244, 63, 94, 0.55)' : 'none',
                   backgroundColor: isRecordingVoice ? 'rgba(244, 63, 94, 0.14)' : 'transparent',
                   color: isRecordingVoice ? '#FB7185' : transcribingVoice ? '#38BDF8' : palette.subText,
-                  fontSize: 11.5,
-                  fontWeight: isRecordingVoice ? 600 : 500,
+                  fontSize: 12,
+                  fontWeight: isRecordingVoice ? 600 : 400,
                   cursor: sending || transcribingVoice ? 'wait' : 'pointer',
                 }}
               >

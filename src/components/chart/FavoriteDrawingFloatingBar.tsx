@@ -98,15 +98,15 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
           setIsDragging(true);
         }}
       >
-        <svg width="10" height="18" viewBox="0 0 10 18" fill="currentColor" aria-hidden="true">
-          <circle cx="3" cy="3" r="0.95" />
-          <circle cx="7" cy="3" r="0.95" />
-          <circle cx="3" cy="7" r="0.95" />
-          <circle cx="7" cy="7" r="0.95" />
-          <circle cx="3" cy="11" r="0.95" />
-          <circle cx="7" cy="11" r="0.95" />
-          <circle cx="3" cy="15" r="0.95" />
-          <circle cx="7" cy="15" r="0.95" />
+        <svg width="12" height="22" viewBox="0 0 10 18" fill="currentColor" aria-hidden="true">
+          <circle cx="3" cy="3" r="1.05" />
+          <circle cx="7" cy="3" r="1.05" />
+          <circle cx="3" cy="7" r="1.05" />
+          <circle cx="7" cy="7" r="1.05" />
+          <circle cx="3" cy="11" r="1.05" />
+          <circle cx="7" cy="11" r="1.05" />
+          <circle cx="3" cy="15" r="1.05" />
+          <circle cx="7" cy="15" r="1.05" />
         </svg>
       </button>
 
@@ -122,7 +122,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
             aria-label={label}
             onClick={() => setActiveDrawingTool(id)}
           >
-            <Icon size={16} strokeWidth={1.35} />
+            <Icon size={22} strokeWidth={1.35} />
           </button>
         );
       })}
@@ -137,7 +137,7 @@ export const FavoriteDrawingFloatingBar: React.FC = () => {
         aria-label="Hide Favorites Toolbar"
         onClick={() => setShowFavoriteBar(false)}
       >
-        <X size={11} strokeWidth={1.5} />
+        <X size={14} strokeWidth={1.6} />
       </button>
     </div>
   );

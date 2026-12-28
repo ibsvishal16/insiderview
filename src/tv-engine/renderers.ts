@@ -227,7 +227,7 @@ export function computeCandleGeometryPx(
   barSpacing: number,
   dpr: number,
 ): { bodyWidthPx: number; wickWidthPx: number } {
-  const wickWidthPx = Math.max(1, Math.floor(dpr));
+  const wickWidthPx = Math.max(1, Math.round(dpr));
   let bodyWidthPx = computeOptimalCandleBodyWidthPx(barSpacing, dpr);
   if (bodyWidthPx >= 2 && bodyWidthPx % 2 !== wickWidthPx % 2) {
     bodyWidthPx -= 1;
@@ -1147,17 +1147,22 @@ function renderSeries(params: {
   const endTimeSec = timeScale.getTimeAt(endLogical);
   if (startTimeSec === null || endTimeSec === null) return 0;
 
+  const opts = series.options();
+  const isExtrapolated = opts.excludeFromTimeScale === true;
   const sStart = Math.max(0, store.lowerBound(startTimeSec) - 1);
-  const sEnd = Math.min(n - 1, store.upperBoundInclusive(endTimeSec) + 1);
+  const sEnd =
+    isExtrapolated && endLogical >= timeScale.barCount() - 1
+      ? n - 1
+      : Math.min(n - 1, store.upperBoundInclusive(endTimeSec) + 1);
   if (sStart > sEnd) return 0;
 
-  const opts = series.options();
   const times = store.times;
   const closes = store.closes;
 
   // Fast check: when series shares identical timestamp array length with master axis, index === logical!
   const masterTimes = timeScale.getMasterTimes();
   const directMapped =
+    !isExtrapolated &&
     masterTimes.length === n &&
     masterTimes[sStart] === times[sStart] &&
     masterTimes[sEnd] === times[sEnd];
@@ -1171,9 +1176,15 @@ function renderSeries(params: {
       return directOriginX + idx * barSpacing;
     }
     const logical = timeScale.indexOfTime(times[idx]);
-    if (logical < 0) return null;
-    const x = timeScale.logicalToCoordinate(logical);
-    return x !== null ? plotLeft + x : null;
+    if (logical >= 0) {
+      const x = timeScale.logicalToCoordinate(logical);
+      return x !== null ? plotLeft + x : null;
+    }
+    if (isExtrapolated) {
+      const x = timeScale.timeToCoordinateExtrapolated(times[idx] as import('./types').Time);
+      return x !== null ? plotLeft + x : null;
+    }
+    return null;
   };
 
   let loopStart = sStart;
@@ -1310,7 +1321,7 @@ function renderSeries(params: {
 
           const topPx = Math.min(openPx, closePx);
           const botPx = Math.max(openPx, closePx);
-          const bodyHeightPx = Math.max(Math.max(1, Math.floor(dpr)), botPx - topPx);
+          const bodyHeightPx = Math.max(Math.max(1, Math.round(dpr)), botPx - topPx);
 
           // 1. Centered hairline wicks (strictly above and below body so transparent/hollow bodies stay clean)
           if (wickVisible && wickCol !== 'rgba(0, 0, 0, 0)') {
@@ -1711,24 +1722,41 @@ function renderSeries(params: {
           ctx.stroke();
           ctx.restore();
         } else {
-          ctx.save();
-          ctx.strokeStyle = opts.lineColor ?? opts.color ?? '#2962FF';
-          ctx.lineWidth = lineWidthPx;
-          ctx.lineJoin = 'round';
-          ctx.lineCap = 'round';
-          setCanvasDash(ctx, opts.lineStyle, dpr);
-          ctx.beginPath();
-          ctx.moveTo(points[0].x, points[0].y);
-          if (opts.lineType === 1) {
-            for (let i = 1; i < points.length; i += 1) {
-              ctx.lineTo(points[i].x, points[i - 1].y);
-              ctx.lineTo(points[i].x, points[i].y);
+          const lineCol = opts.lineColor ?? opts.color ?? '#2962FF';
+          if (opts.lineVisible !== false) {
+            ctx.save();
+            ctx.strokeStyle = lineCol;
+            ctx.lineWidth = lineWidthPx;
+            ctx.lineJoin = 'round';
+            ctx.lineCap = 'round';
+            setCanvasDash(ctx, opts.lineStyle, dpr);
+            ctx.beginPath();
+            ctx.moveTo(points[0].x, points[0].y);
+            if (opts.lineType === 1) {
+              for (let i = 1; i < points.length; i += 1) {
+                ctx.lineTo(points[i].x, points[i - 1].y);
+                ctx.lineTo(points[i].x, points[i].y);
+              }
+            } else {
+              for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
             }
-          } else {
-            for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i].x, points[i].y);
+            ctx.stroke();
+            ctx.restore();
           }
-          ctx.stroke();
-          ctx.restore();
+          if (opts.pointMarkersVisible) {
+            const dotR = Math.max(1.2, (opts.pointMarkersRadius ?? Math.max(1.8, (opts.lineWidth ?? 2) * 0.95)) * dpr);
+            ctx.save();
+            ctx.fillStyle = lineCol;
+            ctx.beginPath();
+            for (let i = 0; i < points.length; i += 1) {
+              const px = points[i].x;
+              const py = points[i].y;
+              ctx.moveTo(px + dotR, py);
+              ctx.arc(px, py, dotR, 0, Math.PI * 2);
+            }
+            ctx.fill();
+            ctx.restore();
+          }
         }
       }
     }

@@ -29,6 +29,13 @@ describe('Native tv-engine Candle Wick Rendering & Slim Parity Geometry', () => 
       expect(bodyWidthPx % 2).toBe(0);
     }
 
+    // 1.5x Windows HiDPI scaling: crisp 2 device px wick (not sub-1px 0.67 CSS px hairline) & even parity body
+    for (const spacing of [6, 10, 20]) {
+      const { bodyWidthPx, wickWidthPx } = computeCandleGeometryPx(spacing, 1.5);
+      expect(wickWidthPx).toBe(2);
+      expect(bodyWidthPx % 2).toBe(0);
+    }
+
     // Sub-1x zoom never collapses wick width to 0
     expect(computeCandleGeometryPx(4, 0.8).wickWidthPx).toBe(1);
   });

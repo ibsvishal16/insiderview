@@ -19,32 +19,59 @@ describe('Indicators, metrics, and strategies Modal', () => {
     useAppStore.getState().setIndicatorsModalOpen(true);
     render(<IndicatorsModal />);
 
-    // Title
-    expect(screen.getByTestId('indicators-modal-title')).toHaveTextContent(
-      'Indicators, metrics, and strategies',
-    );
+    // Title (clean concise "Indicators" matching redesigned panel)
+    expect(screen.getByTestId('indicators-modal-title')).toHaveTextContent('Indicators');
 
     // Search input
     expect(screen.getByTestId('indicators-search-input')).toBeInTheDocument();
 
-    // Verify only Indicators and Profiles category pills exist (strategies, patterns, options removed)
+    // All Indicators is at the very top, followed immediately by Favorites; no Paid/Community sections
+    const sidebarButtons = Array.from(
+      screen.getByTestId('indicators-pill-row').querySelectorAll('button[data-testid^="indicators-pill-"]'),
+    );
+    expect(sidebarButtons[0]?.getAttribute('data-testid')).toBe('indicators-pill-all');
+    expect(sidebarButtons[0]).toHaveTextContent('All Indicators');
+    expect(sidebarButtons[1]?.getAttribute('data-testid')).toBe('indicators-pill-favorites');
+    expect(sidebarButtons[1]).toHaveTextContent('Favorites');
+    expect(screen.queryByText(/Premium/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Community/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Purchased/i)).not.toBeInTheDocument();
+
+    // Sub-tabs: All | Overlays | Oscillators + Script name header
+    expect(screen.getByTestId('indicators-subtab-all')).toHaveTextContent('All');
+    expect(screen.getByTestId('indicators-subtab-overlays')).toHaveTextContent('Overlays');
+    expect(screen.getByTestId('indicators-subtab-oscillators')).toHaveTextContent('Oscillators');
+    expect(screen.getByText('Script name')).toBeInTheDocument();
+
+    // Verify built-in category pills exist (strategies, patterns, options removed)
     expect(screen.getByTestId('indicators-pill-indicators')).toBeInTheDocument();
     expect(screen.getByTestId('indicators-pill-profiles')).toBeInTheDocument();
     expect(screen.queryByTestId('indicators-pill-strategies')).not.toBeInTheDocument();
     expect(screen.queryByTestId('indicators-pill-patterns')).not.toBeInTheDocument();
     expect(screen.queryByTestId('indicators-pill-options')).not.toBeInTheDocument();
 
-    // Default category is Profiles: only genuinely developed profiles exist
+    // Default category is All Indicators: genuinely developed profiles & indicators exist immediately
     expect(screen.getByTestId('script-row-visible_range_vp')).toHaveTextContent(
       'Visible range volume profile',
     );
     expect(screen.getByTestId('script-row-fixed_range_vp')).toHaveTextContent(
       'Fixed range volume profile',
     );
+    expect(screen.getByTestId('script-row-fifty_two_week_hl')).toHaveTextContent(
+      '52-Week High / Low',
+    );
     // Undeveloped profiles must NOT be in document
     expect(screen.queryByTestId('script-row-tpo')).not.toBeInTheDocument();
     expect(screen.queryByTestId('script-row-periodic_vp')).not.toBeInTheDocument();
     expect(screen.queryByTestId('script-row-session_vp')).not.toBeInTheDocument();
+
+    // Sub-tab filtering: Oscillators shows RSI & hides SMA; Overlays shows SMA & hides RSI
+    fireEvent.click(screen.getByTestId('indicators-subtab-oscillators'));
+    expect(screen.getByTestId('script-row-rsi')).toBeInTheDocument();
+    expect(screen.queryByTestId('script-row-sma')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('indicators-subtab-overlays'));
+    expect(screen.getByTestId('script-row-sma')).toBeInTheDocument();
+    expect(screen.queryByTestId('script-row-rsi')).not.toBeInTheDocument();
   });
 
   it('clicking Fixed range volume profile arms drawing tool and closes modal', () => {

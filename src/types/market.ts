@@ -950,6 +950,994 @@ export const DEFAULT_LIQUIDITY_RADAR_SETTINGS: LiquidityRadarSettings = {
   maxRailsPerSide: 6,
 };
 
+export type FiftyTwoWeekLineStyle = 'solid' | 'dashed' | 'dotted';
+export type FiftyTwoWeekSource = 'hl' | 'close';
+export type FiftyTwoWeekLabelPosition = 'right' | 'left';
+export type FiftyTwoWeekLineExtend = 'full' | 'from_level' | 'right_half';
+
+export interface FiftyTwoWeekTimeframeBand {
+  enabled: boolean;
+  min: number;
+  max: number;
+}
+
+export interface FiftyTwoWeekTimeframeVisibility {
+  seconds: FiftyTwoWeekTimeframeBand;
+  minutes: FiftyTwoWeekTimeframeBand;
+  hours: FiftyTwoWeekTimeframeBand;
+  days: FiftyTwoWeekTimeframeBand;
+  weeks: FiftyTwoWeekTimeframeBand;
+  months: FiftyTwoWeekTimeframeBand;
+}
+
+export interface FiftyTwoWeekLineConfig {
+  enabled: boolean;
+  color: string;
+  lineWidth: number;
+  lineStyle: FiftyTwoWeekLineStyle;
+  opacity: number;
+  labelText: string;
+}
+
+export interface FiftyTwoWeekHighLowSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  /** Lookback window in weeks (default 52) */
+  lookbackWeeks: number;
+  /** Calculation source: High/Low wicks or Close */
+  source: FiftyTwoWeekSource;
+  /** Horizontal span: full chart, from exact 52W bar to right, or right-half */
+  extendMode: FiftyTwoWeekLineExtend;
+  /** Label alignment on chart */
+  labelPosition: FiftyTwoWeekLabelPosition;
+  showLabels: boolean;
+  showPriceInLabel: boolean;
+  showDistancePct: boolean;
+  showDateInLabel: boolean;
+  showShadedZone: boolean;
+  shadedZoneOpacity: number;
+  highLine: FiftyTwoWeekLineConfig;
+  lowLine: FiftyTwoWeekLineConfig;
+  midLine: FiftyTwoWeekLineConfig;
+  /** Coordinate mode: live auto-computed 52W levels or manually pinned custom coordinates */
+  coordinateMode: 'auto' | 'custom';
+  customHighPrice: number | null;
+  customHighTimeSec: number | null;
+  customLowPrice: number | null;
+  customLowTimeSec: number | null;
+  /** Timeframe visibility matrix (Seconds / Minutes / Hours / Days / Weeks / Months) */
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS: FiftyTwoWeekHighLowSettings = {
+  enabled: false,
+  hidden: false,
+  lookbackWeeks: 52,
+  source: 'hl',
+  extendMode: 'full',
+  labelPosition: 'right',
+  showLabels: true,
+  showPriceInLabel: true,
+  showDistancePct: true,
+  showDateInLabel: true,
+  showShadedZone: false,
+  shadedZoneOpacity: 0.06,
+  highLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 2,
+    lineStyle: 'dashed',
+    opacity: 0.92,
+    labelText: '52W H',
+  },
+  lowLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 2,
+    lineStyle: 'dashed',
+    opacity: 0.92,
+    labelText: '52W L',
+  },
+  midLine: {
+    enabled: false,
+    color: '#64748B',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.72,
+    labelText: '52W 50%',
+  },
+  coordinateMode: 'auto',
+  customHighPrice: null,
+  customHighTimeSec: null,
+  customLowPrice: null,
+  customLowTimeSec: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Tier 1 Institutional Session-Level Indicators: CPR Pivots, Prev H/L/C, ORB
+// ---------------------------------------------------------------------------
+
+export type CprPivotMethod = 'cpr_standard' | 'cpr_only' | 'camarilla' | 'fibonacci';
+export type CprPivotPeriod = 'daily' | 'weekly' | 'monthly';
+export type SessionTimezoneMode = 'auto' | 'ist' | 'utc' | 'ny' | 'london';
+
+export interface CprPivotsSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  pivotMethod: CprPivotMethod;
+  period: CprPivotPeriod;
+  sessionTimezone: SessionTimezoneMode;
+  extendMode: FiftyTwoWeekLineExtend;
+  labelPosition: FiftyTwoWeekLabelPosition;
+  showLabels: boolean;
+  showPriceInLabel: boolean;
+  showCprCloud: boolean;
+  cprCloudOpacity: number;
+  showVirginCpr: boolean;
+  showS3R3: boolean;
+  cprLine: FiftyTwoWeekLineConfig;
+  pivotLine: FiftyTwoWeekLineConfig;
+  resistanceLine: FiftyTwoWeekLineConfig;
+  supportLine: FiftyTwoWeekLineConfig;
+  virginCprLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customPrevHigh: number | null;
+  customPrevLow: number | null;
+  customPrevClose: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_CPR_PIVOTS_SETTINGS: CprPivotsSettings = {
+  enabled: false,
+  hidden: false,
+  pivotMethod: 'cpr_standard',
+  period: 'daily',
+  sessionTimezone: 'auto',
+  extendMode: 'from_level',
+  labelPosition: 'right',
+  showLabels: true,
+  showPriceInLabel: true,
+  showCprCloud: true,
+  cprCloudOpacity: 0.12,
+  showVirginCpr: true,
+  showS3R3: true,
+  cprLine: {
+    enabled: true,
+    color: '#3B82F6',
+    lineWidth: 2,
+    lineStyle: 'dashed',
+    opacity: 0.9,
+    labelText: 'CPR',
+  },
+  pivotLine: {
+    enabled: true,
+    color: '#F59E0B',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.95,
+    labelText: 'PP',
+  },
+  resistanceLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 1,
+    lineStyle: 'dashed',
+    opacity: 0.85,
+    labelText: 'R',
+  },
+  supportLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 1,
+    lineStyle: 'dashed',
+    opacity: 0.85,
+    labelText: 'S',
+  },
+  virginCprLine: {
+    enabled: true,
+    color: '#A855F7',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.85,
+    labelText: 'Virgin CPR',
+  },
+  coordinateMode: 'auto',
+  customPrevHigh: null,
+  customPrevLow: null,
+  customPrevClose: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 4 },
+    days: { enabled: false, min: 1, max: 366 },
+    weeks: { enabled: false, min: 1, max: 52 },
+    months: { enabled: false, min: 1, max: 12 },
+  },
+};
+
+export interface PrevHighLowSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  sessionTimezone: SessionTimezoneMode;
+  extendMode: FiftyTwoWeekLineExtend;
+  labelPosition: FiftyTwoWeekLabelPosition;
+  showLabels: boolean;
+  showPriceInLabel: boolean;
+  showDistancePct: boolean;
+  pdhLine: FiftyTwoWeekLineConfig;
+  pdlLine: FiftyTwoWeekLineConfig;
+  pdcLine: FiftyTwoWeekLineConfig;
+  pwhLine: FiftyTwoWeekLineConfig;
+  pwlLine: FiftyTwoWeekLineConfig;
+  pmhLine: FiftyTwoWeekLineConfig;
+  pmlLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customPdh: number | null;
+  customPdl: number | null;
+  customPdc: number | null;
+  customPwh: number | null;
+  customPwl: number | null;
+  customPmh: number | null;
+  customPml: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_PREV_HLC_SETTINGS: PrevHighLowSettings = {
+  enabled: false,
+  hidden: false,
+  sessionTimezone: 'auto',
+  extendMode: 'full',
+  labelPosition: 'right',
+  showLabels: true,
+  showPriceInLabel: true,
+  showDistancePct: true,
+  pdhLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 2,
+    lineStyle: 'dashed',
+    opacity: 0.92,
+    labelText: 'PDH',
+  },
+  pdlLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 2,
+    lineStyle: 'dashed',
+    opacity: 0.92,
+    labelText: 'PDL',
+  },
+  pdcLine: {
+    enabled: true,
+    color: '#94A3B8',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.8,
+    labelText: 'PDC',
+  },
+  pwhLine: {
+    enabled: true,
+    color: '#38BDF8',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.88,
+    labelText: 'PWH',
+  },
+  pwlLine: {
+    enabled: true,
+    color: '#F97316',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.88,
+    labelText: 'PWL',
+  },
+  pmhLine: {
+    enabled: false,
+    color: '#A855F7',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.88,
+    labelText: 'PMH',
+  },
+  pmlLine: {
+    enabled: false,
+    color: '#EC4899',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.88,
+    labelText: 'PML',
+  },
+  coordinateMode: 'auto',
+  customPdh: null,
+  customPdl: null,
+  customPdc: null,
+  customPwh: null,
+  customPwl: null,
+  customPmh: null,
+  customPml: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: false, min: 1, max: 52 },
+    months: { enabled: false, min: 1, max: 12 },
+  },
+};
+
+export type OrbDurationMinutes = 5 | 15 | 30 | 60;
+
+export interface OrbSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  durationMinutes: OrbDurationMinutes;
+  sessionTimezone: SessionTimezoneMode;
+  extendMode: FiftyTwoWeekLineExtend;
+  labelPosition: FiftyTwoWeekLabelPosition;
+  showLabels: boolean;
+  showPriceInLabel: boolean;
+  showOrbBox: boolean;
+  orbBoxOpacity: number;
+  showTargets: boolean;
+  targetMultiplier1: number;
+  targetMultiplier2: number;
+  highLine: FiftyTwoWeekLineConfig;
+  lowLine: FiftyTwoWeekLineConfig;
+  midLine: FiftyTwoWeekLineConfig;
+  targetLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customOrh: number | null;
+  customOrl: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_ORB_SETTINGS: OrbSettings = {
+  enabled: false,
+  hidden: false,
+  durationMinutes: 15,
+  sessionTimezone: 'auto',
+  extendMode: 'from_level',
+  labelPosition: 'right',
+  showLabels: true,
+  showPriceInLabel: true,
+  showOrbBox: true,
+  orbBoxOpacity: 0.1,
+  showTargets: true,
+  targetMultiplier1: 1,
+  targetMultiplier2: 2,
+  highLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.94,
+    labelText: 'ORH',
+  },
+  lowLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.94,
+    labelText: 'ORL',
+  },
+  midLine: {
+    enabled: true,
+    color: '#F59E0B',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.78,
+    labelText: 'ORM',
+  },
+  targetLine: {
+    enabled: true,
+    color: '#38BDF8',
+    lineWidth: 1,
+    lineStyle: 'dashed',
+    opacity: 0.75,
+    labelText: 'ORB',
+  },
+  coordinateMode: 'auto',
+  customOrh: null,
+  customOrl: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 1 },
+    days: { enabled: false, min: 1, max: 366 },
+    weeks: { enabled: false, min: 1, max: 52 },
+    months: { enabled: false, min: 1, max: 12 },
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Tier 2 Smart Money & Price Action Indicators
+//   1. Market Structure (BOS & CHoCH + HH/HL/LH/LL)
+//   2. Fair Value Gaps (FVG + 50% CE + Auto-Mitigation)
+//   3. Order Blocks & Equal Highs/Lows (OB + EQH/EQL + Liquidity Sweeps)
+//   4. Auto Support & Resistance (Multi-Touch Pivot Zones + Role Reversal)
+// ---------------------------------------------------------------------------
+
+export type Tier2SmcTarget = 'bos_choch' | 'fvg' | 'ob_eqhl' | 'auto_sr';
+
+export type SmcBreakConfirmMode = 'close' | 'wick';
+export type SmcMitigationMode = 'wick' | 'midpoint' | 'full';
+export type OrderBlockSourceMode = 'wick' | 'body';
+
+export interface BosChochSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  swingLength: number; // 3 | 5 | 8 | 10 | 15
+  confirmMode: SmcBreakConfirmMode; // 'close' | 'wick'
+  showBos: boolean;
+  showChoch: boolean;
+  showSwingLabels: boolean; // HH / HL / LH / LL
+  maxEvents: number; // 8 | 15 | 25 | 40
+  bullishLine: FiftyTwoWeekLineConfig;
+  bearishLine: FiftyTwoWeekLineConfig;
+  chochLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customLookbackBars: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_BOS_CHOCH_SETTINGS: BosChochSettings = {
+  enabled: false,
+  hidden: false,
+  swingLength: 5,
+  confirmMode: 'close',
+  showBos: true,
+  showChoch: true,
+  showSwingLabels: true,
+  maxEvents: 15,
+  bullishLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'BOS',
+  },
+  bearishLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'BOS',
+  },
+  chochLine: {
+    enabled: true,
+    color: '#F59E0B',
+    lineWidth: 2,
+    lineStyle: 'dashed',
+    opacity: 0.94,
+    labelText: 'CHoCH',
+  },
+  coordinateMode: 'auto',
+  customLookbackBars: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+export interface FvgSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  minGapAtrMult: number; // 0 | 0.1 | 0.25 | 0.5
+  mitigationMode: SmcMitigationMode; // 'wick' | 'midpoint' | 'full'
+  showMitigated: boolean;
+  showMidline: boolean; // 50% Consequent Encroachment (CE)
+  showLabels: boolean;
+  maxBoxes: number; // 5 | 10 | 15 | 25
+  fillOpacity: number; // 0.05..0.45
+  bullishZone: FiftyTwoWeekLineConfig;
+  bearishZone: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customLookbackBars: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_FVG_SETTINGS: FvgSettings = {
+  enabled: false,
+  hidden: false,
+  minGapAtrMult: 0.1,
+  mitigationMode: 'midpoint',
+  showMitigated: false,
+  showMidline: true,
+  showLabels: true,
+  maxBoxes: 12,
+  fillOpacity: 0.16,
+  bullishZone: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.85,
+    labelText: 'Bull FVG',
+  },
+  bearishZone: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.85,
+    labelText: 'Bear FVG',
+  },
+  coordinateMode: 'auto',
+  customLookbackBars: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+export interface ObEqhlSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  swingLength: number; // 3 | 5 | 8 | 10
+  obSourceMode: OrderBlockSourceMode; // 'wick' | 'body'
+  mitigationMode: SmcMitigationMode; // 'wick' | 'midpoint' | 'full'
+  showOrderBlocks: boolean;
+  showMitigatedOb: boolean;
+  showObMidline: boolean;
+  maxOrderBlocks: number; // 3 | 5 | 8 | 12
+  obFillOpacity: number; // 0.06..0.45
+  showEqhl: boolean;
+  eqhlToleranceAtr: number; // 0.1 | 0.15 | 0.25 | 0.4
+  showSweeps: boolean;
+  maxEqhl: number; // 4 | 6 | 10
+  showLabels: boolean;
+  bullObLine: FiftyTwoWeekLineConfig;
+  bearObLine: FiftyTwoWeekLineConfig;
+  eqhLine: FiftyTwoWeekLineConfig;
+  eqlLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customLookbackBars: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_OB_EQHL_SETTINGS: ObEqhlSettings = {
+  enabled: false,
+  hidden: false,
+  swingLength: 5,
+  obSourceMode: 'wick',
+  mitigationMode: 'wick',
+  showOrderBlocks: true,
+  showMitigatedOb: false,
+  showObMidline: true,
+  maxOrderBlocks: 6,
+  obFillOpacity: 0.16,
+  showEqhl: true,
+  eqhlToleranceAtr: 0.2,
+  showSweeps: true,
+  maxEqhl: 6,
+  showLabels: true,
+  bullObLine: {
+    enabled: true,
+    color: '#06B6D4',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'Bull OB',
+  },
+  bearObLine: {
+    enabled: true,
+    color: '#F43F5E',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'Bear OB',
+  },
+  eqhLine: {
+    enabled: true,
+    color: '#F59E0B',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.92,
+    labelText: 'EQH',
+  },
+  eqlLine: {
+    enabled: true,
+    color: '#38BDF8',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.92,
+    labelText: 'EQL',
+  },
+  coordinateMode: 'auto',
+  customLookbackBars: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+export interface AutoSrSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  pivotStrength: number; // 5 | 8 | 10 | 15 | 20
+  lookbackBars: number; // 150 | 300 | 500 | 1000
+  zoneWidthAtr: number; // 0.3 | 0.5 | 0.75 | 1.0
+  minTouches: number; // 1 | 2 | 3
+  maxZones: number; // 4 | 6 | 8 | 10
+  extendMode: FiftyTwoWeekLineExtend;
+  labelPosition: FiftyTwoWeekLabelPosition;
+  showZones: boolean;
+  zoneOpacity: number; // 0.05..0.35
+  showLabels: boolean;
+  showTouchCount: boolean;
+  showPriceInLabel: boolean;
+  showRoleReversal: boolean;
+  supportLine: FiftyTwoWeekLineConfig;
+  resistanceLine: FiftyTwoWeekLineConfig;
+  flipLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customResistancePrice: number | null;
+  customSupportPrice: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_AUTO_SR_SETTINGS: AutoSrSettings = {
+  enabled: false,
+  hidden: false,
+  pivotStrength: 8,
+  lookbackBars: 300,
+  zoneWidthAtr: 0.5,
+  minTouches: 2,
+  maxZones: 6,
+  extendMode: 'from_level',
+  labelPosition: 'right',
+  showZones: true,
+  zoneOpacity: 0.12,
+  showLabels: true,
+  showTouchCount: true,
+  showPriceInLabel: true,
+  showRoleReversal: true,
+  supportLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'S',
+  },
+  resistanceLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'R',
+  },
+  flipLine: {
+    enabled: true,
+    color: '#A855F7',
+    lineWidth: 1,
+    lineStyle: 'dashed',
+    opacity: 0.9,
+    labelText: 'S/R Flip',
+  },
+  coordinateMode: 'auto',
+  customResistancePrice: null,
+  customSupportPrice: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Tier 4 Pro Geometric & Price-Action Overlays
+//   1. Auto Fibonacci Retracement & Extensions (`auto_fib`)
+//   2. Candlestick Pattern Recognition (`candle_patterns`)
+//   3. Linear Regression Channel (`linreg_channel`)
+//   4. ZigZag with % Move & Price Tags (`zigzag`)
+// ---------------------------------------------------------------------------
+
+export type Tier4OverlayTarget = 'auto_fib' | 'candle_patterns' | 'linreg_channel' | 'zigzag';
+
+export type LinRegSourceMode = 'close' | 'hlc3' | 'hl2' | 'ohlc4';
+export type ZigZagMode = 'percent' | 'atr';
+export type CandlePatternDirectionFilter = 'all' | 'bullish' | 'bearish';
+
+export interface AutoFibSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  lookbackBars: number; // 50 | 100 | 120 | 200 | 300
+  reverseDirection: boolean;
+  extendRight: boolean;
+  showGoldenPocket: boolean;
+  showExtensions: boolean; // 1.272 & 1.618
+  showDiagonalLeg: boolean;
+  showPrices: boolean;
+  showLabels: boolean;
+  labelPosition: FiftyTwoWeekLabelPosition;
+  goldenPocketOpacity: number; // 0.04..0.35
+  anchorLine: FiftyTwoWeekLineConfig;
+  goldenLine: FiftyTwoWeekLineConfig;
+  retracementLine: FiftyTwoWeekLineConfig;
+  extensionLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customHighPrice: number | null;
+  customLowPrice: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_AUTO_FIB_SETTINGS: AutoFibSettings = {
+  enabled: false,
+  hidden: false,
+  lookbackBars: 120,
+  reverseDirection: false,
+  extendRight: true,
+  showGoldenPocket: true,
+  showExtensions: true,
+  showDiagonalLeg: true,
+  showPrices: true,
+  showLabels: true,
+  labelPosition: 'right',
+  goldenPocketOpacity: 0.14,
+  anchorLine: {
+    enabled: true,
+    color: '#94A3B8',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.85,
+    labelText: '0 / 1',
+  },
+  goldenLine: {
+    enabled: true,
+    color: '#F59E0B',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.95,
+    labelText: '0.618',
+  },
+  retracementLine: {
+    enabled: true,
+    color: '#38BDF8',
+    lineWidth: 1,
+    lineStyle: 'dashed',
+    opacity: 0.85,
+    labelText: 'Fib',
+  },
+  extensionLine: {
+    enabled: true,
+    color: '#A855F7',
+    lineWidth: 1,
+    lineStyle: 'dotted',
+    opacity: 0.85,
+    labelText: 'Ext',
+  },
+  coordinateMode: 'auto',
+  customHighPrice: null,
+  customLowPrice: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+export interface CandlePatternsSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  directionFilter: CandlePatternDirectionFilter;
+  showEngulfing: boolean;
+  showHammerStar: boolean;
+  showDoji: boolean;
+  showMorningEveningStar: boolean;
+  showInsideBar: boolean;
+  trendFilter: boolean;
+  maxLabels: number; // 10 | 25 | 40 | 60
+  bullishStyle: FiftyTwoWeekLineConfig;
+  bearishStyle: FiftyTwoWeekLineConfig;
+  neutralStyle: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customLookbackBars: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_CANDLE_PATTERNS_SETTINGS: CandlePatternsSettings = {
+  enabled: false,
+  hidden: false,
+  directionFilter: 'all',
+  showEngulfing: true,
+  showHammerStar: true,
+  showDoji: true,
+  showMorningEveningStar: true,
+  showInsideBar: true,
+  trendFilter: true,
+  maxLabels: 25,
+  bullishStyle: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.95,
+    labelText: 'Bull',
+  },
+  bearishStyle: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.95,
+    labelText: 'Bear',
+  },
+  neutralStyle: {
+    enabled: true,
+    color: '#F59E0B',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'Neutral',
+  },
+  coordinateMode: 'auto',
+  customLookbackBars: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+export interface LinRegChannelSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  length: number; // 30 | 50 | 100 | 150 | 200 | 300
+  source: LinRegSourceMode;
+  upperMult: number; // 1.0..4.0
+  lowerMult: number; // 1.0..4.0
+  showInnerBands: boolean; // ±1σ inner dotted rails
+  extendRight: boolean;
+  showFill: boolean;
+  fillOpacity: number; // 0.03..0.35
+  showRSquared: boolean;
+  midLine: FiftyTwoWeekLineConfig;
+  upperLine: FiftyTwoWeekLineConfig;
+  lowerLine: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customLength: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_LINREG_CHANNEL_SETTINGS: LinRegChannelSettings = {
+  enabled: false,
+  hidden: false,
+  length: 100,
+  source: 'close',
+  upperMult: 2.0,
+  lowerMult: 2.0,
+  showInnerBands: true,
+  extendRight: true,
+  showFill: true,
+  fillOpacity: 0.09,
+  showRSquared: true,
+  midLine: {
+    enabled: true,
+    color: '#3B82F6',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.95,
+    labelText: 'Reg Mid',
+  },
+  upperLine: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'Reg Upper',
+  },
+  lowerLine: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 1,
+    lineStyle: 'solid',
+    opacity: 0.9,
+    labelText: 'Reg Lower',
+  },
+  coordinateMode: 'auto',
+  customLength: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
+export interface ZigZagSettings {
+  enabled: boolean;
+  hidden?: boolean;
+  mode: ZigZagMode; // 'percent' | 'atr'
+  deviationPct: number; // 0.25..20
+  atrMult: number; // 0.5..10
+  depth: number; // 2..20
+  showPercentLabels: boolean;
+  showPriceLabels: boolean;
+  showPointsDelta: boolean;
+  showUnconfirmedLeg: boolean;
+  bullishLeg: FiftyTwoWeekLineConfig;
+  bearishLeg: FiftyTwoWeekLineConfig;
+  coordinateMode: 'auto' | 'custom';
+  customLookbackBars: number | null;
+  visibility: FiftyTwoWeekTimeframeVisibility;
+}
+
+export const DEFAULT_ZIGZAG_SETTINGS: ZigZagSettings = {
+  enabled: false,
+  hidden: false,
+  mode: 'percent',
+  deviationPct: 3.0,
+  atrMult: 2.5,
+  depth: 5,
+  showPercentLabels: true,
+  showPriceLabels: true,
+  showPointsDelta: false,
+  showUnconfirmedLeg: true,
+  bullishLeg: {
+    enabled: true,
+    color: '#10B981',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.92,
+    labelText: 'Up Leg',
+  },
+  bearishLeg: {
+    enabled: true,
+    color: '#EF4444',
+    lineWidth: 2,
+    lineStyle: 'solid',
+    opacity: 0.92,
+    labelText: 'Down Leg',
+  },
+  coordinateMode: 'auto',
+  customLookbackBars: null,
+  visibility: {
+    seconds: { enabled: true, min: 1, max: 59 },
+    minutes: { enabled: true, min: 1, max: 59 },
+    hours: { enabled: true, min: 1, max: 24 },
+    days: { enabled: true, min: 1, max: 366 },
+    weeks: { enabled: true, min: 1, max: 52 },
+    months: { enabled: true, min: 1, max: 12 },
+  },
+};
+
 export type DeltaProfileCalculationMode = 'real_volume' | 'intrabar_1m' | 'auto';
 export type DeltaProfileScopeMode = 'visible' | 'session' | 'periodic';
 export type DeltaProfileDisplayMode =
@@ -1598,6 +2586,18 @@ export interface IndicatorTemplateOverlaySnapshot {
   heavyAbsorptionEnabled?: boolean;
   divergenceMarkersEnabled?: boolean;
   footprintEnabled?: boolean;
+  fiftyTwoWeekEnabled?: boolean;
+  cprPivotsEnabled?: boolean;
+  prevHighLowEnabled?: boolean;
+  orbEnabled?: boolean;
+  bosChochEnabled?: boolean;
+  fvgEnabled?: boolean;
+  obEqhlEnabled?: boolean;
+  autoSrEnabled?: boolean;
+  autoFibEnabled?: boolean;
+  candlePatternsEnabled?: boolean;
+  linRegChannelEnabled?: boolean;
+  zigZagEnabled?: boolean;
 }
 
 export interface IndicatorTemplate {
@@ -1954,15 +2954,46 @@ export type ExchangeFilter = 'ALL' | 'BINANCE' | 'COINDCX' | 'EXNESS_API' | 'FYE
 export type IndicatorTypeId =
   | 'sma'
   | 'ema'
+  | 'ema_ribbon'
+  | 'hma'
+  | 'wma'
+  | 'dema'
   | 'bb'
+  | 'keltner'
+  | 'donchian'
+  | 'chandelier'
   | 'vwap'
+  | 'ichimoku'
+  | 'psar'
   | 'rsi'
   | 'macd'
   | 'atr'
+  | 'adx'
+  | 'stoch'
+  | 'stoch_rsi'
+  | 'ttm_squeeze'
+  | 'mfi'
+  | 'obv'
+  | 'cci'
+  | 'williams_r'
+  | 'rvol'
+  | 'cmf'
+  | 'ad_line'
+  | 'ao'
+  | 'roc'
+  | 'bbw'
+  | 'bb_pct_b'
   | 'supertrend'
   | 'volume'
   | 'cvd'
   | 'pace_of_tape';
+
+export interface IndicatorSubLineStyle {
+  enabled?: boolean;
+  color?: string;
+  lineWidth?: 1 | 2 | 3 | 4;
+  lineStyle?: 'solid' | 'dashed' | 'dotted';
+}
 
 export interface UserWatchlistCollection {
   id: string;
@@ -2100,6 +3131,7 @@ export interface IndicatorConfig {
   showName?: boolean;
   bands?: VwapBandsConfig;
   visibility?: IndicatorVisibilityConfig;
+  lineStyles?: Record<string, IndicatorSubLineStyle>;
   params: Record<string, number>;
 }
 
@@ -2164,6 +3196,18 @@ export interface UserWorkspacePreferences {
   marketProfileSettings?: MarketProfileSettings;
   vdtProfileSettings?: VdtTripleProfileSettings;
   liquidityRadarSettings?: LiquidityRadarSettings;
+  fiftyTwoWeekSettings?: FiftyTwoWeekHighLowSettings;
+  cprPivotsSettings?: CprPivotsSettings;
+  prevHighLowSettings?: PrevHighLowSettings;
+  orbSettings?: OrbSettings;
+  bosChochSettings?: BosChochSettings;
+  fvgSettings?: FvgSettings;
+  obEqhlSettings?: ObEqhlSettings;
+  autoSrSettings?: AutoSrSettings;
+  autoFibSettings?: AutoFibSettings;
+  candlePatternsSettings?: CandlePatternsSettings;
+  linRegChannelSettings?: LinRegChannelSettings;
+  zigZagSettings?: ZigZagSettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
   svpSettings?: VolumeProfileSettings;

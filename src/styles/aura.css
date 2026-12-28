@@ -796,15 +796,15 @@ body,
 
 /* Left Docked Tool Bar (Flush Left & Bottom, Subtle Top-Right Curve like TradingView) */
 .left-toolbar {
-  width: var(--left-toolbar-width, 40px);
+  width: var(--left-toolbar-width, 46px);
   height: 100%;
   max-height: 100%;
   min-height: 0;
   background-color: var(--bg-panel);
   border: none;
   border-radius: 0 var(--panel-radius, 6px) 0 0;
-  padding: 4px 0;
-  gap: clamp(1px, 0.3vh, 2px);
+  padding: 5px 0;
+  gap: clamp(1px, 0.35vh, 3px);
   box-shadow: none;
 }
 
@@ -814,28 +814,23 @@ body,
 }
 
 .tool-icon-btn {
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   border-radius: 6px;
   border: 1px solid transparent;
   color: var(--text-primary);
   transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
-.app-shell .left-toolbar .tool-icon-btn > svg {
-  width: 20px;
-  height: 20px;
-}
-
-/* Viewport-adaptive vertical fit so all drawing tools stay crisp inside slim 40px bar */
+/* Viewport-adaptive vertical fit so all drawing tools stay crisp inside 46px bar */
 .app-shell .left-toolbar .tool-icon-btn {
-  width: clamp(28px, 4.5vh, 32px);
-  height: clamp(20px, calc((100vh - 122px) / 18), 32px);
+  width: clamp(32px, 4.8vh, 36px);
+  height: clamp(24px, calc((100vh - 122px) / 17.5), 36px);
 }
 
 .app-shell .left-toolbar .tool-icon-btn > svg {
-  width: clamp(16px, calc((100vh - 122px) / 24), 21px);
-  height: clamp(16px, calc((100vh - 122px) / 24), 21px);
+  width: clamp(19px, calc((100vh - 122px) / 20), 26px);
+  height: clamp(19px, calc((100vh - 122px) / 20), 26px);
 }
 
 .app-shell .left-toolbar .tool-sep {
@@ -843,7 +838,7 @@ body,
 }
 
 .app-shell .left-toolbar .tool-corner-arrow {
-  height: clamp(18px, calc((100vh - 146px) / 19), 30px);
+  height: clamp(22px, calc((100vh - 140px) / 18), 34px);
 }
 
 .tool-icon-btn:hover {
@@ -877,7 +872,7 @@ body,
 }
 
 .tool-sep {
-  width: 28px;
+  width: 32px;
   height: 1px;
   background-color: var(--border-subtle);
   margin: 4px 0;
@@ -1015,12 +1010,12 @@ body,
   bottom: 34px;
   left: 50%;
   transform: translateX(-50%);
-  height: 38px;
-  padding: 3px 6px;
-  gap: 2px;
+  height: 44px;
+  padding: 4px 8px;
+  gap: 3px;
   background: var(--bg-panel-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: 6px;
+  border-radius: 8px;
   box-shadow: var(--shadow-hud);
   opacity: 1;
   transition: opacity 0.16s ease, background-color 0.15s ease;
@@ -1032,8 +1027,8 @@ body,
 }
 
 .chart-favorites-floating-bar .dqt-drag-grip {
-  width: 16px;
-  height: 30px;
+  width: 18px;
+  height: 36px;
   color: var(--text-muted);
   display: inline-flex;
   align-items: center;
@@ -1050,9 +1045,9 @@ body,
 }
 
 .fav-float-btn {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
   border-radius: 6px;
   color: var(--text-primary);
 }
@@ -2277,7 +2272,7 @@ body,
 .app-shell[data-theme='light'] .chart-favorites-floating-bar {
   background: #ffffff;
   border: 1px solid #ebebeb;
-  border-radius: 6px;
+  border-radius: 8px;
   box-shadow: 0 2px 10px rgba(15, 15, 15, 0.14);
   opacity: 1;
 }
@@ -2537,17 +2532,54 @@ body,
   box-shadow: var(--shadow-aura) !important;
 }
 
+.app-shell[data-ui-style] .chart-context-menu .context-menu-item {
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  letter-spacing: 0;
+}
+
+.app-shell[data-ui-style] [data-testid='python-studio-modal'],
+.app-shell[data-ui-style] [data-testid='ai-assistant-modal'] {
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 18px;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.app-shell[data-ui-style] [data-testid='python-studio-modal'] button,
+.app-shell[data-ui-style] [data-testid='python-studio-modal'] input,
+.app-shell[data-ui-style] [data-testid='python-studio-modal'] select,
+.app-shell[data-ui-style] [data-testid='python-studio-modal'] textarea,
+.app-shell[data-ui-style] [data-testid='ai-assistant-modal'] button,
+.app-shell[data-ui-style] [data-testid='ai-assistant-modal'] input,
+.app-shell[data-ui-style] [data-testid='ai-assistant-modal'] select,
+.app-shell[data-ui-style] [data-testid='ai-assistant-modal'] textarea {
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif;
+  font-weight: 400;
+}
+
+.app-shell[data-ui-style] [data-testid='py-code-editor'] {
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, Ubuntu, sans-serif;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+}
+
 .app-shell[data-theme='dark'] .context-menu-item,
 .app-shell[data-theme='midnight'] .context-menu-item,
 .app-shell[data-theme='nebula'] .context-menu-item {
-  color: var(--text-primary);
+  color: #d1d4dc;
 }
 
 .app-shell[data-theme='dark'] .context-menu-item:hover:not(:disabled),
 .app-shell[data-theme='midnight'] .context-menu-item:hover:not(:disabled),
 .app-shell[data-theme='nebula'] .context-menu-item:hover:not(:disabled) {
   background-color: var(--bg-hover);
-  color: #ffffff;
+  color: #f0f3fa;
 }
 
 .app-shell[data-theme='dark'] .statusbar,

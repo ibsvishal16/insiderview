@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
   TRADINGVIEW_DARK_THEME,
+  TRADINGVIEW_LIGHT_THEME,
   TRADINGVIEW_NEBULA_THEME,
   resolveEffectiveThemeCandleColors,
 } from '../chart-engine';
@@ -42,16 +43,18 @@ describe('Nebula Theme (Deep Cosmic Indigo + Mint-Teal / Electric-Violet Candles
     expect(midnightColors.bearishColor).toBe('#EC4854');
     expect(midnightColors.bearishWickColor).toBe('#B63A43');
 
-    // Light theme keeps classic high-contrast TradingView colors untouched
+    // Light theme applies HD high-contrast TradingView Light palette (rich bodies + deeper crisp borders & wicks)
     const lightColors = resolveEffectiveThemeCandleColors(DEFAULT_CHART_SETTINGS, 'light');
-    expect(lightColors.bullishColor).toBe(DEFAULT_CHART_SETTINGS.bullishColor);
-    expect(lightColors.bearishColor).toBe(DEFAULT_CHART_SETTINGS.bearishColor);
-    expect(lightColors.bullishWickColor).toBe(DEFAULT_CHART_SETTINGS.bullishWickColor);
-    expect(lightColors.bearishWickColor).toBe(DEFAULT_CHART_SETTINGS.bearishWickColor);
+    expect(lightColors.bullishColor).toBe(TRADINGVIEW_LIGHT_THEME.bullishColor);
+    expect(lightColors.bearishColor).toBe(TRADINGVIEW_LIGHT_THEME.bearishColor);
+    expect(lightColors.bullishBorderColor).toBe(TRADINGVIEW_LIGHT_THEME.bullishBorderColor);
+    expect(lightColors.bearishBorderColor).toBe(TRADINGVIEW_LIGHT_THEME.bearishBorderColor);
+    expect(lightColors.bullishWickColor).toBe(TRADINGVIEW_LIGHT_THEME.bullishWickColor);
+    expect(lightColors.bearishWickColor).toBe(TRADINGVIEW_LIGHT_THEME.bearishWickColor);
     expect(lightColors.pricePillColor).toBeNull();
   });
 
-  it('respects user custom candle and wick colors across Dark and Nebula themes', () => {
+  it('respects user custom candle and wick colors across Dark, Light and Nebula themes', () => {
     const customSettings = {
       ...DEFAULT_CHART_SETTINGS,
       bullishColor: '#FACC15',
@@ -59,7 +62,7 @@ describe('Nebula Theme (Deep Cosmic Indigo + Mint-Teal / Electric-Violet Candles
       bullishWickColor: '#38BDF8',
       bearishWickColor: '#FB923C',
     };
-    for (const theme of ['dark', 'midnight', 'nebula'] as const) {
+    for (const theme of ['dark', 'midnight', 'light', 'nebula'] as const) {
       const resolved = resolveEffectiveThemeCandleColors(customSettings, theme);
       expect(resolved.bullishColor).toBe('#FACC15');
       expect(resolved.bearishColor).toBe('#EC4899');

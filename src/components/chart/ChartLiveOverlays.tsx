@@ -411,8 +411,28 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
           } else {
             const computed = precomputedIndicators.get(ind.id);
             if (computed) {
+              const formatCompactVol = (val: number): string => {
+                const abs = Math.abs(val);
+                if (abs >= 1e9) return `${(val / 1e9).toFixed(2)}B`;
+                if (abs >= 1e6) return `${(val / 1e6).toFixed(2)}M`;
+                if (abs >= 1e3) return `${(val / 1e3).toFixed(2)}K`;
+                return val.toFixed(0);
+              };
               const dec =
                 ind.typeId === 'rsi' ||
+                ind.typeId === 'adx' ||
+                ind.typeId === 'stoch' ||
+                ind.typeId === 'stoch_rsi' ||
+                ind.typeId === 'mfi' ||
+                ind.typeId === 'cci' ||
+                ind.typeId === 'williams_r' ||
+                ind.typeId === 'ttm_squeeze' ||
+                ind.typeId === 'rvol' ||
+                ind.typeId === 'cmf' ||
+                ind.typeId === 'ao' ||
+                ind.typeId === 'roc' ||
+                ind.typeId === 'bbw' ||
+                ind.typeId === 'bb_pct_b' ||
                 ind.typeId === 'pace_of_tape'
                   ? 2
                   : effectivePrecision;
@@ -422,14 +442,59 @@ export const ChartIndicatorStatusList: React.FC<ChartIndicatorStatusListProps> =
                   return pt && Number.isFinite(pt.close) ? pt.close.toFixed(dec) : null;
                 })
                 .filter((v): v is string => v !== null);
-              const lineValues = computed.lines
-                .filter((line) => line.key !== 'zero')
-                .map((line) => {
-                  const pt = findPointByTimeSec(line.data, targetTimeSec);
-                  return pt && Number.isFinite(pt.value) ? pt.value.toFixed(dec) : null;
-                })
-                .filter((v): v is string => v !== null);
-              formattedValues = [...candleValues, ...lineValues];
+              if (ind.typeId === 'ttm_squeeze') {
+                const histSeries = computed.histograms?.[0];
+                const histPt = histSeries ? findPointByTimeSec(histSeries.data, targetTimeSec) : null;
+                const sqzOnLine = computed.lines.find((l) => l.key === 'sqzOn');
+                const sqzOffLine = computed.lines.find((l) => l.key === 'sqzOff');
+                const refTime = histPt ? Number(histPt.time) : targetTimeSec;
+                const onMatch = refTime !== null && sqzOnLine ? findPointByTimeSec(sqzOnLine.data, refTime) : null;
+                const offMatch = refTime !== null && sqzOffLine ? findPointByTimeSec(sqzOffLine.data, refTime) : null;
+                const isOn = Boolean(onMatch && refTime !== null && Number(onMatch.time) === refTime);
+                const isOff = Boolean(offMatch && refTime !== null && Number(offMatch.time) === refTime);
+                const sqzTag = isOn ? 'SQZ' : isOff ? 'FIRE' : '';
+                if (histPt && Number.isFinite(histPt.value)) {
+                  formattedValues = sqzTag
+                    ? [histPt.value.toFixed(2), sqzTag]
+                    : [histPt.value.toFixed(2)];
+                }
+              } else if (ind.typeId === 'rvol' || ind.typeId === 'ao') {
+                const histSeries = computed.histograms?.[0];
+                const histPt = histSeries ? findPointByTimeSec(histSeries.data, targetTimeSec) : null;
+                if (histPt && Number.isFinite(histPt.value)) {
+                  formattedValues = [
+                    ind.typeId === 'rvol' ? `${histPt.value.toFixed(2)}x` : histPt.value.toFixed(2),
+                  ];
+                }
+              } else {
+                const lineValues = computed.lines
+                  .filter(
+                    (line) =>
+                      line.key !== 'zero' &&
+                      line.key !== 'guide' &&
+                      line.key !== 'ob' &&
+                      line.key !== 'os' &&
+                      line.key !== 'mid' &&
+                      line.key !== 'baseline' &&
+                      line.key !== 'threshold' &&
+                      line.key !== 'sqzOn' &&
+                      line.key !== 'sqzOff' &&
+                      line.key !== 'sqzNo',
+                  )
+                  .map((line) => {
+                    const pt = findPointByTimeSec(line.data, targetTimeSec);
+                    if (!pt || !Number.isFinite(pt.value)) return null;
+                    if (ind.typeId === 'obv' || ind.typeId === 'ad_line') {
+                      return formatCompactVol(pt.value);
+                    }
+                    if (ind.typeId === 'roc' || ind.typeId === 'bbw') {
+                      return `${pt.value.toFixed(2)}%`;
+                    }
+                    return pt.value.toFixed(dec);
+                  })
+                  .filter((v): v is string => v !== null);
+                formattedValues = [...candleValues, ...lineValues];
+              }
             }
           }
         }

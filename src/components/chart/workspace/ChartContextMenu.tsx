@@ -55,6 +55,10 @@ export interface ChartContextMenuAndModalsProps {
   isMarketProfileActive: boolean;
   vdtProfileEnabled?: boolean;
   liquidityRadarEnabled?: boolean;
+  fiftyTwoWeekEnabled?: boolean;
+  tier1LevelsEnabled?: boolean;
+  tier2SmcEnabled?: boolean;
+  tier4ProEnabled?: boolean;
   indicators: IndicatorConfig[];
   selectedIndicatorId: string | null;
   removeIndicator: AppState['removeIndicator'];
@@ -106,6 +110,10 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
   isMarketProfileActive,
   vdtProfileEnabled,
   liquidityRadarEnabled,
+  fiftyTwoWeekEnabled,
+  tier1LevelsEnabled,
+  tier2SmcEnabled,
+  tier4ProEnabled,
   indicators,
   selectedIndicatorId,
   removeIndicator,
@@ -333,6 +341,10 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
               isMarketProfileActive ||
               Boolean(vdtProfileEnabled) ||
               Boolean(liquidityRadarEnabled) ||
+              Boolean(fiftyTwoWeekEnabled) ||
+              Boolean(tier1LevelsEnabled) ||
+              Boolean(tier2SmcEnabled) ||
+              Boolean(tier4ProEnabled) ||
               visibleDrawings.some(
                 (d) =>
                   d.tool === 'avwap' ||
@@ -400,14 +412,14 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
           {contextMenu.priceAtCursor !== null && contextMenu.priceAtCursor !== undefined && (
             <>
               <div className="context-menu-divider" />
-              <div className="context-menu-group-label" style={{ color: '#2962FF', fontWeight: 600 }}>
+              <div className="context-menu-group-label" style={{ color: '#2962FF' }}>
                 Trade @ ${contextMenu.priceAtCursor >= 1000 ? contextMenu.priceAtCursor.toFixed(2) : contextMenu.priceAtCursor.toFixed(effectivePrecision)}
               </div>
               <button
                 type="button"
                 className="context-menu-item"
                 data-testid="ctx-trade-buy-limit"
-                style={{ color: '#2962FF', fontWeight: 600 }}
+                style={{ color: '#2962FF' }}
                 onClick={() => {
                   placeChartRoutedOrder({
                     side: 'BUY',
@@ -424,7 +436,7 @@ export const ChartContextMenuAndModals: React.FC<ChartContextMenuAndModalsProps>
                 type="button"
                 className="context-menu-item"
                 data-testid="ctx-trade-sell-limit"
-                style={{ color: '#F23645', fontWeight: 600 }}
+                style={{ color: '#F23645' }}
                 onClick={() => {
                   placeChartRoutedOrder({
                     side: 'SELL',

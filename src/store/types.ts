@@ -80,6 +80,20 @@ import {
   MarketProfileSettings,
   VdtTripleProfileSettings,
   type LiquidityRadarSettings,
+  type FiftyTwoWeekHighLowSettings,
+  type CprPivotsSettings,
+  type PrevHighLowSettings,
+  type OrbSettings,
+  type BosChochSettings,
+  type FvgSettings,
+  type ObEqhlSettings,
+  type AutoSrSettings,
+  type Tier2SmcTarget,
+  type AutoFibSettings,
+  type CandlePatternsSettings,
+  type LinRegChannelSettings,
+  type ZigZagSettings,
+  type Tier4OverlayTarget,
   type OrderflowMarkersSettings,
   type CompareOverlayConfig,
   type TelegramAlertConfig,
@@ -135,6 +149,18 @@ export interface UiSessionSnapshot {
   marketProfileSettings?: MarketProfileSettings;
   vdtProfileSettings?: VdtTripleProfileSettings;
   liquidityRadarSettings?: LiquidityRadarSettings;
+  fiftyTwoWeekSettings?: FiftyTwoWeekHighLowSettings;
+  cprPivotsSettings?: CprPivotsSettings;
+  prevHighLowSettings?: PrevHighLowSettings;
+  orbSettings?: OrbSettings;
+  bosChochSettings?: BosChochSettings;
+  fvgSettings?: FvgSettings;
+  obEqhlSettings?: ObEqhlSettings;
+  autoSrSettings?: AutoSrSettings;
+  autoFibSettings?: AutoFibSettings;
+  candlePatternsSettings?: CandlePatternsSettings;
+  linRegChannelSettings?: LinRegChannelSettings;
+  zigZagSettings?: ZigZagSettings;
   footprintSettings?: FootprintDisplaySettings;
   volumeProfileSettings?: VolumeProfileSettings;
   frvpSettings?: VolumeProfileSettings;
@@ -271,6 +297,66 @@ export interface AppState {
   toggleLiquidityRadar: () => void;
   openLiquidityRadarSettingsModal: () => void;
   closeLiquidityRadarSettingsModal: () => void;
+  fiftyTwoWeekSettings: FiftyTwoWeekHighLowSettings;
+  isFiftyTwoWeekSettingsOpen: boolean;
+  updateFiftyTwoWeekSettings: (partial: Partial<FiftyTwoWeekHighLowSettings>) => void;
+  resetFiftyTwoWeekSettings: () => void;
+  toggleFiftyTwoWeek: () => void;
+  openFiftyTwoWeekSettingsModal: () => void;
+  closeFiftyTwoWeekSettingsModal: () => void;
+  cprPivotsSettings: CprPivotsSettings;
+  prevHighLowSettings: PrevHighLowSettings;
+  orbSettings: OrbSettings;
+  tier1LevelsSettingsTarget: 'cpr' | 'prev_hlc' | 'orb' | null;
+  updateCprPivotsSettings: (partial: Partial<CprPivotsSettings>) => void;
+  resetCprPivotsSettings: () => void;
+  toggleCprPivots: () => void;
+  updatePrevHighLowSettings: (partial: Partial<PrevHighLowSettings>) => void;
+  resetPrevHighLowSettings: () => void;
+  togglePrevHighLow: () => void;
+  updateOrbSettings: (partial: Partial<OrbSettings>) => void;
+  resetOrbSettings: () => void;
+  toggleOrb: () => void;
+  openTier1LevelsSettingsModal: (target: 'cpr' | 'prev_hlc' | 'orb') => void;
+  closeTier1LevelsSettingsModal: () => void;
+  bosChochSettings: BosChochSettings;
+  fvgSettings: FvgSettings;
+  obEqhlSettings: ObEqhlSettings;
+  autoSrSettings: AutoSrSettings;
+  tier2SmcSettingsTarget: Tier2SmcTarget | null;
+  updateBosChochSettings: (partial: Partial<BosChochSettings>) => void;
+  resetBosChochSettings: () => void;
+  toggleBosChoch: () => void;
+  updateFvgSettings: (partial: Partial<FvgSettings>) => void;
+  resetFvgSettings: () => void;
+  toggleFvg: () => void;
+  updateObEqhlSettings: (partial: Partial<ObEqhlSettings>) => void;
+  resetObEqhlSettings: () => void;
+  toggleObEqhl: () => void;
+  updateAutoSrSettings: (partial: Partial<AutoSrSettings>) => void;
+  resetAutoSrSettings: () => void;
+  toggleAutoSr: () => void;
+  openTier2SmcSettingsModal: (target: Tier2SmcTarget) => void;
+  closeTier2SmcSettingsModal: () => void;
+  autoFibSettings: AutoFibSettings;
+  candlePatternsSettings: CandlePatternsSettings;
+  linRegChannelSettings: LinRegChannelSettings;
+  zigZagSettings: ZigZagSettings;
+  tier4OverlaySettingsTarget: Tier4OverlayTarget | null;
+  updateAutoFibSettings: (partial: Partial<AutoFibSettings>) => void;
+  resetAutoFibSettings: () => void;
+  toggleAutoFib: () => void;
+  updateCandlePatternsSettings: (partial: Partial<CandlePatternsSettings>) => void;
+  resetCandlePatternsSettings: () => void;
+  toggleCandlePatterns: () => void;
+  updateLinRegChannelSettings: (partial: Partial<LinRegChannelSettings>) => void;
+  resetLinRegChannelSettings: () => void;
+  toggleLinRegChannel: () => void;
+  updateZigZagSettings: (partial: Partial<ZigZagSettings>) => void;
+  resetZigZagSettings: () => void;
+  toggleZigZag: () => void;
+  openTier4OverlaySettingsModal: (target: Tier4OverlayTarget) => void;
+  closeTier4OverlaySettingsModal: () => void;
   footprintSettings: FootprintDisplaySettings;
   volumeProfileSettings: VolumeProfileSettings;
   frvpSettings: VolumeProfileSettings;

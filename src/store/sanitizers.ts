@@ -65,7 +65,47 @@ import {
   type LiquidityRadarGhostWindowSec,
   type LiquidityRadarSensitivity,
   type LiquidityRadarSettings,
+  DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS,
+  type FiftyTwoWeekHighLowSettings,
+  type FiftyTwoWeekLineConfig,
+  type FiftyTwoWeekLineExtend,
+  type FiftyTwoWeekLabelPosition,
+  type FiftyTwoWeekLineStyle,
+  type FiftyTwoWeekSource,
+  DEFAULT_CPR_PIVOTS_SETTINGS,
+  type CprPivotMethod,
+  type CprPivotPeriod,
+  type CprPivotsSettings,
+  DEFAULT_PREV_HLC_SETTINGS,
+  type PrevHighLowSettings,
+  DEFAULT_ORB_SETTINGS,
+  type OrbDurationMinutes,
+  type OrbSettings,
+  type SessionTimezoneMode,
+  DEFAULT_BOS_CHOCH_SETTINGS,
+  type BosChochSettings,
+  type SmcBreakConfirmMode,
+  type SmcMitigationMode,
+  type OrderBlockSourceMode,
+  DEFAULT_FVG_SETTINGS,
+  type FvgSettings,
+  DEFAULT_OB_EQHL_SETTINGS,
+  type ObEqhlSettings,
+  DEFAULT_AUTO_SR_SETTINGS,
+  type AutoSrSettings,
+  DEFAULT_AUTO_FIB_SETTINGS,
+  type AutoFibSettings,
+  DEFAULT_CANDLE_PATTERNS_SETTINGS,
+  type CandlePatternsSettings,
+  type CandlePatternDirectionFilter,
+  DEFAULT_LINREG_CHANNEL_SETTINGS,
+  type LinRegChannelSettings,
+  type LinRegSourceMode,
+  DEFAULT_ZIGZAG_SETTINGS,
+  type ZigZagSettings,
+  type ZigZagMode,
 } from '../types/market';
+import { sanitizeFiftyTwoWeekVisibility } from '../chart-engine/fifty-two-week-hl';
 import {
   cloneDefaultFibLevels,
   getDefaultDrawingStyleForTool,
@@ -825,6 +865,799 @@ export function sanitizeLiquidityRadarSettings(
   };
 }
 
+function sanitizeFiftyTwoWeekLineConfig(
+  raw: unknown,
+  fallback: FiftyTwoWeekLineConfig,
+): FiftyTwoWeekLineConfig {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...fallback };
+  }
+  const r = raw as Record<string, unknown>;
+  const lineStyle: FiftyTwoWeekLineStyle =
+    r.lineStyle === 'solid' || r.lineStyle === 'dashed' || r.lineStyle === 'dotted'
+      ? r.lineStyle
+      : fallback.lineStyle;
+  const color =
+    typeof r.color === 'string' && /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(r.color.trim())
+      ? r.color.trim()
+      : fallback.color;
+  const lineWidth =
+    typeof r.lineWidth === 'number' && Number.isFinite(r.lineWidth)
+      ? Math.max(1, Math.min(4, Math.round(r.lineWidth)))
+      : fallback.lineWidth;
+  const opacity =
+    typeof r.opacity === 'number' && Number.isFinite(r.opacity)
+      ? Math.max(0.1, Math.min(1, Number(r.opacity.toFixed(2))))
+      : fallback.opacity;
+  const labelText =
+    typeof r.labelText === 'string' ? r.labelText.slice(0, 32) : fallback.labelText;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    color,
+    lineWidth,
+    lineStyle,
+    opacity,
+    labelText,
+  };
+}
+
+export function sanitizeFiftyTwoWeekHighLowSettings(
+  raw: unknown,
+  fallback: FiftyTwoWeekHighLowSettings = DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS,
+): FiftyTwoWeekHighLowSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      highLine: { ...fallback.highLine },
+      lowLine: { ...fallback.lowLine },
+      midLine: { ...fallback.midLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const source: FiftyTwoWeekSource =
+    r.source === 'hl' || r.source === 'close' ? r.source : fallback.source;
+  const extendMode: FiftyTwoWeekLineExtend =
+    r.extendMode === 'full' || r.extendMode === 'from_level' || r.extendMode === 'right_half'
+      ? r.extendMode
+      : fallback.extendMode;
+  const labelPosition: FiftyTwoWeekLabelPosition =
+    r.labelPosition === 'right' || r.labelPosition === 'left'
+      ? r.labelPosition
+      : fallback.labelPosition;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const safeNullablePositive = (v: unknown, fb: number | null): number | null => {
+    if (v === null) return null;
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+    return fb;
+  };
+  const lookbackWeeks =
+    typeof r.lookbackWeeks === 'number' && Number.isFinite(r.lookbackWeeks)
+      ? Math.max(1, Math.min(260, Math.round(r.lookbackWeeks)))
+      : fallback.lookbackWeeks;
+  const shadedZoneOpacity =
+    typeof r.shadedZoneOpacity === 'number' && Number.isFinite(r.shadedZoneOpacity)
+      ? Math.max(0, Math.min(0.35, Number(r.shadedZoneOpacity.toFixed(2))))
+      : fallback.shadedZoneOpacity;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    lookbackWeeks,
+    source,
+    extendMode,
+    labelPosition,
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    showPriceInLabel:
+      typeof r.showPriceInLabel === 'boolean' ? r.showPriceInLabel : fallback.showPriceInLabel,
+    showDistancePct:
+      typeof r.showDistancePct === 'boolean' ? r.showDistancePct : fallback.showDistancePct,
+    showDateInLabel:
+      typeof r.showDateInLabel === 'boolean' ? r.showDateInLabel : fallback.showDateInLabel,
+    showShadedZone:
+      typeof r.showShadedZone === 'boolean' ? r.showShadedZone : fallback.showShadedZone,
+    shadedZoneOpacity,
+    highLine: sanitizeFiftyTwoWeekLineConfig(r.highLine, fallback.highLine),
+    lowLine: sanitizeFiftyTwoWeekLineConfig(r.lowLine, fallback.lowLine),
+    midLine: sanitizeFiftyTwoWeekLineConfig(r.midLine, fallback.midLine),
+    coordinateMode,
+    customHighPrice: safeNullablePositive(r.customHighPrice, fallback.customHighPrice),
+    customHighTimeSec: safeNullablePositive(r.customHighTimeSec, fallback.customHighTimeSec),
+    customLowPrice: safeNullablePositive(r.customLowPrice, fallback.customLowPrice),
+    customLowTimeSec: safeNullablePositive(r.customLowTimeSec, fallback.customLowTimeSec),
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+function sanitizeSessionTz(raw: unknown, fb: SessionTimezoneMode): SessionTimezoneMode {
+  return raw === 'auto' || raw === 'ist' || raw === 'utc' || raw === 'ny' || raw === 'london'
+    ? raw
+    : fb;
+}
+
+function sanitizeNullablePosNum(v: unknown, fb: number | null): number | null {
+  if (v === null) return null;
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v;
+  return fb;
+}
+
+export function sanitizeCprPivotsSettings(
+  raw: unknown,
+  fallback: CprPivotsSettings = DEFAULT_CPR_PIVOTS_SETTINGS,
+): CprPivotsSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      cprLine: { ...fallback.cprLine },
+      pivotLine: { ...fallback.pivotLine },
+      resistanceLine: { ...fallback.resistanceLine },
+      supportLine: { ...fallback.supportLine },
+      virginCprLine: { ...fallback.virginCprLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const pivotMethod: CprPivotMethod =
+    r.pivotMethod === 'cpr_standard' ||
+    r.pivotMethod === 'cpr_only' ||
+    r.pivotMethod === 'camarilla' ||
+    r.pivotMethod === 'fibonacci'
+      ? r.pivotMethod
+      : fallback.pivotMethod;
+  const period: CprPivotPeriod =
+    r.period === 'daily' || r.period === 'weekly' || r.period === 'monthly'
+      ? r.period
+      : fallback.period;
+  const extendMode: FiftyTwoWeekLineExtend =
+    r.extendMode === 'full' || r.extendMode === 'from_level' || r.extendMode === 'right_half'
+      ? r.extendMode
+      : fallback.extendMode;
+  const labelPosition: FiftyTwoWeekLabelPosition =
+    r.labelPosition === 'right' || r.labelPosition === 'left'
+      ? r.labelPosition
+      : fallback.labelPosition;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const cprCloudOpacity =
+    typeof r.cprCloudOpacity === 'number' && Number.isFinite(r.cprCloudOpacity)
+      ? Math.max(0, Math.min(0.4, Number(r.cprCloudOpacity.toFixed(2))))
+      : fallback.cprCloudOpacity;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    pivotMethod,
+    period,
+    sessionTimezone: sanitizeSessionTz(r.sessionTimezone, fallback.sessionTimezone),
+    extendMode,
+    labelPosition,
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    showPriceInLabel:
+      typeof r.showPriceInLabel === 'boolean' ? r.showPriceInLabel : fallback.showPriceInLabel,
+    showCprCloud: typeof r.showCprCloud === 'boolean' ? r.showCprCloud : fallback.showCprCloud,
+    cprCloudOpacity,
+    showVirginCpr: typeof r.showVirginCpr === 'boolean' ? r.showVirginCpr : fallback.showVirginCpr,
+    showS3R3: typeof r.showS3R3 === 'boolean' ? r.showS3R3 : fallback.showS3R3,
+    cprLine: sanitizeFiftyTwoWeekLineConfig(r.cprLine, fallback.cprLine),
+    pivotLine: sanitizeFiftyTwoWeekLineConfig(r.pivotLine, fallback.pivotLine),
+    resistanceLine: sanitizeFiftyTwoWeekLineConfig(r.resistanceLine, fallback.resistanceLine),
+    supportLine: sanitizeFiftyTwoWeekLineConfig(r.supportLine, fallback.supportLine),
+    virginCprLine: sanitizeFiftyTwoWeekLineConfig(r.virginCprLine, fallback.virginCprLine),
+    coordinateMode,
+    customPrevHigh: sanitizeNullablePosNum(r.customPrevHigh, fallback.customPrevHigh),
+    customPrevLow: sanitizeNullablePosNum(r.customPrevLow, fallback.customPrevLow),
+    customPrevClose: sanitizeNullablePosNum(r.customPrevClose, fallback.customPrevClose),
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizePrevHighLowSettings(
+  raw: unknown,
+  fallback: PrevHighLowSettings = DEFAULT_PREV_HLC_SETTINGS,
+): PrevHighLowSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      pdhLine: { ...fallback.pdhLine },
+      pdlLine: { ...fallback.pdlLine },
+      pdcLine: { ...fallback.pdcLine },
+      pwhLine: { ...fallback.pwhLine },
+      pwlLine: { ...fallback.pwlLine },
+      pmhLine: { ...fallback.pmhLine },
+      pmlLine: { ...fallback.pmlLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const extendMode: FiftyTwoWeekLineExtend =
+    r.extendMode === 'full' || r.extendMode === 'from_level' || r.extendMode === 'right_half'
+      ? r.extendMode
+      : fallback.extendMode;
+  const labelPosition: FiftyTwoWeekLabelPosition =
+    r.labelPosition === 'right' || r.labelPosition === 'left'
+      ? r.labelPosition
+      : fallback.labelPosition;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    sessionTimezone: sanitizeSessionTz(r.sessionTimezone, fallback.sessionTimezone),
+    extendMode,
+    labelPosition,
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    showPriceInLabel:
+      typeof r.showPriceInLabel === 'boolean' ? r.showPriceInLabel : fallback.showPriceInLabel,
+    showDistancePct:
+      typeof r.showDistancePct === 'boolean' ? r.showDistancePct : fallback.showDistancePct,
+    pdhLine: sanitizeFiftyTwoWeekLineConfig(r.pdhLine, fallback.pdhLine),
+    pdlLine: sanitizeFiftyTwoWeekLineConfig(r.pdlLine, fallback.pdlLine),
+    pdcLine: sanitizeFiftyTwoWeekLineConfig(r.pdcLine, fallback.pdcLine),
+    pwhLine: sanitizeFiftyTwoWeekLineConfig(r.pwhLine, fallback.pwhLine),
+    pwlLine: sanitizeFiftyTwoWeekLineConfig(r.pwlLine, fallback.pwlLine),
+    pmhLine: sanitizeFiftyTwoWeekLineConfig(r.pmhLine, fallback.pmhLine),
+    pmlLine: sanitizeFiftyTwoWeekLineConfig(r.pmlLine, fallback.pmlLine),
+    coordinateMode,
+    customPdh: sanitizeNullablePosNum(r.customPdh, fallback.customPdh),
+    customPdl: sanitizeNullablePosNum(r.customPdl, fallback.customPdl),
+    customPdc: sanitizeNullablePosNum(r.customPdc, fallback.customPdc),
+    customPwh: sanitizeNullablePosNum(r.customPwh, fallback.customPwh),
+    customPwl: sanitizeNullablePosNum(r.customPwl, fallback.customPwl),
+    customPmh: sanitizeNullablePosNum(r.customPmh, fallback.customPmh),
+    customPml: sanitizeNullablePosNum(r.customPml, fallback.customPml),
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeOrbSettings(
+  raw: unknown,
+  fallback: OrbSettings = DEFAULT_ORB_SETTINGS,
+): OrbSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      highLine: { ...fallback.highLine },
+      lowLine: { ...fallback.lowLine },
+      midLine: { ...fallback.midLine },
+      targetLine: { ...fallback.targetLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const durationMinutes: OrbDurationMinutes =
+    r.durationMinutes === 5 ||
+    r.durationMinutes === 15 ||
+    r.durationMinutes === 30 ||
+    r.durationMinutes === 60
+      ? r.durationMinutes
+      : fallback.durationMinutes;
+  const extendMode: FiftyTwoWeekLineExtend =
+    r.extendMode === 'full' || r.extendMode === 'from_level' || r.extendMode === 'right_half'
+      ? r.extendMode
+      : fallback.extendMode;
+  const labelPosition: FiftyTwoWeekLabelPosition =
+    r.labelPosition === 'right' || r.labelPosition === 'left'
+      ? r.labelPosition
+      : fallback.labelPosition;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const orbBoxOpacity =
+    typeof r.orbBoxOpacity === 'number' && Number.isFinite(r.orbBoxOpacity)
+      ? Math.max(0, Math.min(0.4, Number(r.orbBoxOpacity.toFixed(2))))
+      : fallback.orbBoxOpacity;
+  const targetMultiplier1 =
+    typeof r.targetMultiplier1 === 'number' && Number.isFinite(r.targetMultiplier1)
+      ? Math.max(0.25, Math.min(5, Number(r.targetMultiplier1.toFixed(2))))
+      : fallback.targetMultiplier1;
+  const targetMultiplier2 =
+    typeof r.targetMultiplier2 === 'number' && Number.isFinite(r.targetMultiplier2)
+      ? Math.max(0.5, Math.min(10, Number(r.targetMultiplier2.toFixed(2))))
+      : fallback.targetMultiplier2;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    durationMinutes,
+    sessionTimezone: sanitizeSessionTz(r.sessionTimezone, fallback.sessionTimezone),
+    extendMode,
+    labelPosition,
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    showPriceInLabel:
+      typeof r.showPriceInLabel === 'boolean' ? r.showPriceInLabel : fallback.showPriceInLabel,
+    showOrbBox: typeof r.showOrbBox === 'boolean' ? r.showOrbBox : fallback.showOrbBox,
+    orbBoxOpacity,
+    showTargets: typeof r.showTargets === 'boolean' ? r.showTargets : fallback.showTargets,
+    targetMultiplier1,
+    targetMultiplier2,
+    highLine: sanitizeFiftyTwoWeekLineConfig(r.highLine, fallback.highLine),
+    lowLine: sanitizeFiftyTwoWeekLineConfig(r.lowLine, fallback.lowLine),
+    midLine: sanitizeFiftyTwoWeekLineConfig(r.midLine, fallback.midLine),
+    targetLine: sanitizeFiftyTwoWeekLineConfig(r.targetLine, fallback.targetLine),
+    coordinateMode,
+    customOrh: sanitizeNullablePosNum(r.customOrh, fallback.customOrh),
+    customOrl: sanitizeNullablePosNum(r.customOrl, fallback.customOrl),
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeBosChochSettings(
+  raw: unknown,
+  fallback: BosChochSettings = DEFAULT_BOS_CHOCH_SETTINGS,
+): BosChochSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      bullishLine: { ...fallback.bullishLine },
+      bearishLine: { ...fallback.bearishLine },
+      chochLine: { ...fallback.chochLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const confirmMode: SmcBreakConfirmMode =
+    r.confirmMode === 'close' || r.confirmMode === 'wick' ? r.confirmMode : fallback.confirmMode;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    swingLength: clampInt(r.swingLength, 2, 25, fallback.swingLength),
+    confirmMode,
+    showBos: typeof r.showBos === 'boolean' ? r.showBos : fallback.showBos,
+    showChoch: typeof r.showChoch === 'boolean' ? r.showChoch : fallback.showChoch,
+    showSwingLabels:
+      typeof r.showSwingLabels === 'boolean' ? r.showSwingLabels : fallback.showSwingLabels,
+    maxEvents: clampInt(r.maxEvents, 2, 60, fallback.maxEvents),
+    bullishLine: sanitizeFiftyTwoWeekLineConfig(r.bullishLine, fallback.bullishLine),
+    bearishLine: sanitizeFiftyTwoWeekLineConfig(r.bearishLine, fallback.bearishLine),
+    chochLine: sanitizeFiftyTwoWeekLineConfig(r.chochLine, fallback.chochLine),
+    coordinateMode,
+    customLookbackBars:
+      r.customLookbackBars === null
+        ? null
+        : typeof r.customLookbackBars === 'number' && Number.isFinite(r.customLookbackBars) && r.customLookbackBars >= 20
+          ? Math.min(2000, Math.round(r.customLookbackBars))
+          : fallback.customLookbackBars,
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeFvgSettings(
+  raw: unknown,
+  fallback: FvgSettings = DEFAULT_FVG_SETTINGS,
+): FvgSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      bullishZone: { ...fallback.bullishZone },
+      bearishZone: { ...fallback.bearishZone },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const mitigationMode: SmcMitigationMode =
+    r.mitigationMode === 'wick' || r.mitigationMode === 'midpoint' || r.mitigationMode === 'full'
+      ? r.mitigationMode
+      : fallback.mitigationMode;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    minGapAtrMult: clampFloat(r.minGapAtrMult, 0, 3, fallback.minGapAtrMult),
+    mitigationMode,
+    showMitigated: typeof r.showMitigated === 'boolean' ? r.showMitigated : fallback.showMitigated,
+    showMidline: typeof r.showMidline === 'boolean' ? r.showMidline : fallback.showMidline,
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    maxBoxes: clampInt(r.maxBoxes, 1, 40, fallback.maxBoxes),
+    fillOpacity: clampFloat(r.fillOpacity, 0.04, 0.45, fallback.fillOpacity),
+    bullishZone: sanitizeFiftyTwoWeekLineConfig(r.bullishZone, fallback.bullishZone),
+    bearishZone: sanitizeFiftyTwoWeekLineConfig(r.bearishZone, fallback.bearishZone),
+    coordinateMode,
+    customLookbackBars:
+      r.customLookbackBars === null
+        ? null
+        : typeof r.customLookbackBars === 'number' && Number.isFinite(r.customLookbackBars) && r.customLookbackBars >= 20
+          ? Math.min(2000, Math.round(r.customLookbackBars))
+          : fallback.customLookbackBars,
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeObEqhlSettings(
+  raw: unknown,
+  fallback: ObEqhlSettings = DEFAULT_OB_EQHL_SETTINGS,
+): ObEqhlSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      bullObLine: { ...fallback.bullObLine },
+      bearObLine: { ...fallback.bearObLine },
+      eqhLine: { ...fallback.eqhLine },
+      eqlLine: { ...fallback.eqlLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const obSourceMode: OrderBlockSourceMode =
+    r.obSourceMode === 'wick' || r.obSourceMode === 'body' ? r.obSourceMode : fallback.obSourceMode;
+  const mitigationMode: SmcMitigationMode =
+    r.mitigationMode === 'wick' || r.mitigationMode === 'midpoint' || r.mitigationMode === 'full'
+      ? r.mitigationMode
+      : fallback.mitigationMode;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    swingLength: clampInt(r.swingLength, 2, 20, fallback.swingLength),
+    obSourceMode,
+    mitigationMode,
+    showOrderBlocks:
+      typeof r.showOrderBlocks === 'boolean' ? r.showOrderBlocks : fallback.showOrderBlocks,
+    showMitigatedOb:
+      typeof r.showMitigatedOb === 'boolean' ? r.showMitigatedOb : fallback.showMitigatedOb,
+    showObMidline:
+      typeof r.showObMidline === 'boolean' ? r.showObMidline : fallback.showObMidline,
+    maxOrderBlocks: clampInt(r.maxOrderBlocks, 1, 20, fallback.maxOrderBlocks),
+    obFillOpacity: clampFloat(r.obFillOpacity, 0.04, 0.45, fallback.obFillOpacity),
+    showEqhl: typeof r.showEqhl === 'boolean' ? r.showEqhl : fallback.showEqhl,
+    eqhlToleranceAtr: clampFloat(r.eqhlToleranceAtr, 0.05, 1.0, fallback.eqhlToleranceAtr),
+    showSweeps: typeof r.showSweeps === 'boolean' ? r.showSweeps : fallback.showSweeps,
+    maxEqhl: clampInt(r.maxEqhl, 2, 20, fallback.maxEqhl),
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    bullObLine: sanitizeFiftyTwoWeekLineConfig(r.bullObLine, fallback.bullObLine),
+    bearObLine: sanitizeFiftyTwoWeekLineConfig(r.bearObLine, fallback.bearObLine),
+    eqhLine: sanitizeFiftyTwoWeekLineConfig(r.eqhLine, fallback.eqhLine),
+    eqlLine: sanitizeFiftyTwoWeekLineConfig(r.eqlLine, fallback.eqlLine),
+    coordinateMode,
+    customLookbackBars:
+      r.customLookbackBars === null
+        ? null
+        : typeof r.customLookbackBars === 'number' && Number.isFinite(r.customLookbackBars) && r.customLookbackBars >= 20
+          ? Math.min(2000, Math.round(r.customLookbackBars))
+          : fallback.customLookbackBars,
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeAutoSrSettings(
+  raw: unknown,
+  fallback: AutoSrSettings = DEFAULT_AUTO_SR_SETTINGS,
+): AutoSrSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      supportLine: { ...fallback.supportLine },
+      resistanceLine: { ...fallback.resistanceLine },
+      flipLine: { ...fallback.flipLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const extendMode: FiftyTwoWeekLineExtend =
+    r.extendMode === 'full' || r.extendMode === 'from_level' || r.extendMode === 'right_half'
+      ? r.extendMode
+      : fallback.extendMode;
+  const labelPosition: FiftyTwoWeekLabelPosition =
+    r.labelPosition === 'right' || r.labelPosition === 'left'
+      ? r.labelPosition
+      : fallback.labelPosition;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    pivotStrength: clampInt(r.pivotStrength, 3, 25, fallback.pivotStrength),
+    lookbackBars: clampInt(r.lookbackBars, 50, 2000, fallback.lookbackBars),
+    zoneWidthAtr: clampFloat(r.zoneWidthAtr, 0.15, 2.0, fallback.zoneWidthAtr),
+    minTouches: clampInt(r.minTouches, 1, 6, fallback.minTouches),
+    maxZones: clampInt(r.maxZones, 2, 16, fallback.maxZones),
+    extendMode,
+    labelPosition,
+    showZones: typeof r.showZones === 'boolean' ? r.showZones : fallback.showZones,
+    zoneOpacity: clampFloat(r.zoneOpacity, 0.04, 0.35, fallback.zoneOpacity),
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    showTouchCount: typeof r.showTouchCount === 'boolean' ? r.showTouchCount : fallback.showTouchCount,
+    showPriceInLabel:
+      typeof r.showPriceInLabel === 'boolean' ? r.showPriceInLabel : fallback.showPriceInLabel,
+    showRoleReversal:
+      typeof r.showRoleReversal === 'boolean' ? r.showRoleReversal : fallback.showRoleReversal,
+    supportLine: sanitizeFiftyTwoWeekLineConfig(r.supportLine, fallback.supportLine),
+    resistanceLine: sanitizeFiftyTwoWeekLineConfig(r.resistanceLine, fallback.resistanceLine),
+    flipLine: sanitizeFiftyTwoWeekLineConfig(r.flipLine, fallback.flipLine),
+    coordinateMode,
+    customResistancePrice: sanitizeNullablePosNum(r.customResistancePrice, fallback.customResistancePrice),
+    customSupportPrice: sanitizeNullablePosNum(r.customSupportPrice, fallback.customSupportPrice),
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeAutoFibSettings(
+  raw: unknown,
+  fallback: AutoFibSettings = DEFAULT_AUTO_FIB_SETTINGS,
+): AutoFibSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      anchorLine: { ...fallback.anchorLine },
+      goldenLine: { ...fallback.goldenLine },
+      retracementLine: { ...fallback.retracementLine },
+      extensionLine: { ...fallback.extensionLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const labelPosition: FiftyTwoWeekLabelPosition =
+    r.labelPosition === 'right' || r.labelPosition === 'left'
+      ? r.labelPosition
+      : fallback.labelPosition;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    lookbackBars: clampInt(r.lookbackBars, 20, 2000, fallback.lookbackBars),
+    reverseDirection:
+      typeof r.reverseDirection === 'boolean' ? r.reverseDirection : fallback.reverseDirection,
+    extendRight: typeof r.extendRight === 'boolean' ? r.extendRight : fallback.extendRight,
+    showGoldenPocket:
+      typeof r.showGoldenPocket === 'boolean' ? r.showGoldenPocket : fallback.showGoldenPocket,
+    showExtensions:
+      typeof r.showExtensions === 'boolean' ? r.showExtensions : fallback.showExtensions,
+    showDiagonalLeg:
+      typeof r.showDiagonalLeg === 'boolean' ? r.showDiagonalLeg : fallback.showDiagonalLeg,
+    showPrices: typeof r.showPrices === 'boolean' ? r.showPrices : fallback.showPrices,
+    showLabels: typeof r.showLabels === 'boolean' ? r.showLabels : fallback.showLabels,
+    labelPosition,
+    goldenPocketOpacity: clampFloat(r.goldenPocketOpacity, 0.03, 0.4, fallback.goldenPocketOpacity),
+    anchorLine: sanitizeFiftyTwoWeekLineConfig(r.anchorLine, fallback.anchorLine),
+    goldenLine: sanitizeFiftyTwoWeekLineConfig(r.goldenLine, fallback.goldenLine),
+    retracementLine: sanitizeFiftyTwoWeekLineConfig(r.retracementLine, fallback.retracementLine),
+    extensionLine: sanitizeFiftyTwoWeekLineConfig(r.extensionLine, fallback.extensionLine),
+    coordinateMode,
+    customHighPrice: sanitizeNullablePosNum(r.customHighPrice, fallback.customHighPrice),
+    customLowPrice: sanitizeNullablePosNum(r.customLowPrice, fallback.customLowPrice),
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeCandlePatternsSettings(
+  raw: unknown,
+  fallback: CandlePatternsSettings = DEFAULT_CANDLE_PATTERNS_SETTINGS,
+): CandlePatternsSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      bullishStyle: { ...fallback.bullishStyle },
+      bearishStyle: { ...fallback.bearishStyle },
+      neutralStyle: { ...fallback.neutralStyle },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const directionFilter: CandlePatternDirectionFilter =
+    r.directionFilter === 'all' || r.directionFilter === 'bullish' || r.directionFilter === 'bearish'
+      ? r.directionFilter
+      : fallback.directionFilter;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    directionFilter,
+    showEngulfing: typeof r.showEngulfing === 'boolean' ? r.showEngulfing : fallback.showEngulfing,
+    showHammerStar:
+      typeof r.showHammerStar === 'boolean' ? r.showHammerStar : fallback.showHammerStar,
+    showDoji: typeof r.showDoji === 'boolean' ? r.showDoji : fallback.showDoji,
+    showMorningEveningStar:
+      typeof r.showMorningEveningStar === 'boolean'
+        ? r.showMorningEveningStar
+        : fallback.showMorningEveningStar,
+    showInsideBar: typeof r.showInsideBar === 'boolean' ? r.showInsideBar : fallback.showInsideBar,
+    trendFilter: typeof r.trendFilter === 'boolean' ? r.trendFilter : fallback.trendFilter,
+    maxLabels: clampInt(r.maxLabels, 5, 100, fallback.maxLabels),
+    bullishStyle: sanitizeFiftyTwoWeekLineConfig(r.bullishStyle, fallback.bullishStyle),
+    bearishStyle: sanitizeFiftyTwoWeekLineConfig(r.bearishStyle, fallback.bearishStyle),
+    neutralStyle: sanitizeFiftyTwoWeekLineConfig(r.neutralStyle, fallback.neutralStyle),
+    coordinateMode,
+    customLookbackBars:
+      r.customLookbackBars === null
+        ? null
+        : typeof r.customLookbackBars === 'number' &&
+            Number.isFinite(r.customLookbackBars) &&
+            r.customLookbackBars >= 20
+          ? Math.min(2000, Math.round(r.customLookbackBars))
+          : fallback.customLookbackBars,
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeLinRegChannelSettings(
+  raw: unknown,
+  fallback: LinRegChannelSettings = DEFAULT_LINREG_CHANNEL_SETTINGS,
+): LinRegChannelSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      midLine: { ...fallback.midLine },
+      upperLine: { ...fallback.upperLine },
+      lowerLine: { ...fallback.lowerLine },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const source: LinRegSourceMode =
+    r.source === 'close' || r.source === 'hlc3' || r.source === 'hl2' || r.source === 'ohlc4'
+      ? r.source
+      : fallback.source;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    length: clampInt(r.length, 10, 1000, fallback.length),
+    source,
+    upperMult: clampFloat(r.upperMult, 0.25, 5, fallback.upperMult),
+    lowerMult: clampFloat(r.lowerMult, 0.25, 5, fallback.lowerMult),
+    showInnerBands:
+      typeof r.showInnerBands === 'boolean' ? r.showInnerBands : fallback.showInnerBands,
+    extendRight: typeof r.extendRight === 'boolean' ? r.extendRight : fallback.extendRight,
+    showFill: typeof r.showFill === 'boolean' ? r.showFill : fallback.showFill,
+    fillOpacity: clampFloat(r.fillOpacity, 0.02, 0.35, fallback.fillOpacity),
+    showRSquared: typeof r.showRSquared === 'boolean' ? r.showRSquared : fallback.showRSquared,
+    midLine: sanitizeFiftyTwoWeekLineConfig(r.midLine, fallback.midLine),
+    upperLine: sanitizeFiftyTwoWeekLineConfig(r.upperLine, fallback.upperLine),
+    lowerLine: sanitizeFiftyTwoWeekLineConfig(r.lowerLine, fallback.lowerLine),
+    coordinateMode,
+    customLength:
+      r.customLength === null
+        ? null
+        : typeof r.customLength === 'number' &&
+            Number.isFinite(r.customLength) &&
+            r.customLength >= 10
+          ? Math.min(1000, Math.round(r.customLength))
+          : fallback.customLength,
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
+export function sanitizeZigZagSettings(
+  raw: unknown,
+  fallback: ZigZagSettings = DEFAULT_ZIGZAG_SETTINGS,
+): ZigZagSettings {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {
+      ...fallback,
+      bullishLeg: { ...fallback.bullishLeg },
+      bearishLeg: { ...fallback.bearishLeg },
+      visibility: sanitizeFiftyTwoWeekVisibility(fallback.visibility),
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const mode: ZigZagMode =
+    r.mode === 'percent' || r.mode === 'atr' ? r.mode : fallback.mode;
+  const coordinateMode: 'auto' | 'custom' =
+    r.coordinateMode === 'auto' || r.coordinateMode === 'custom'
+      ? r.coordinateMode
+      : fallback.coordinateMode;
+  const clampInt = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, Math.round(v)))
+      : fb;
+  const clampFloat = (v: unknown, min: number, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Number(Math.max(min, Math.min(max, v)).toFixed(2))
+      : fb;
+  return {
+    enabled: typeof r.enabled === 'boolean' ? r.enabled : fallback.enabled,
+    hidden: typeof r.hidden === 'boolean' ? r.hidden : Boolean(fallback.hidden),
+    mode,
+    deviationPct: clampFloat(r.deviationPct, 0.2, 30, fallback.deviationPct),
+    atrMult: clampFloat(r.atrMult, 0.5, 12, fallback.atrMult),
+    depth: clampInt(r.depth, 2, 25, fallback.depth),
+    showPercentLabels:
+      typeof r.showPercentLabels === 'boolean' ? r.showPercentLabels : fallback.showPercentLabels,
+    showPriceLabels:
+      typeof r.showPriceLabels === 'boolean' ? r.showPriceLabels : fallback.showPriceLabels,
+    showPointsDelta:
+      typeof r.showPointsDelta === 'boolean' ? r.showPointsDelta : fallback.showPointsDelta,
+    showUnconfirmedLeg:
+      typeof r.showUnconfirmedLeg === 'boolean'
+        ? r.showUnconfirmedLeg
+        : fallback.showUnconfirmedLeg,
+    bullishLeg: sanitizeFiftyTwoWeekLineConfig(r.bullishLeg, fallback.bullishLeg),
+    bearishLeg: sanitizeFiftyTwoWeekLineConfig(r.bearishLeg, fallback.bearishLeg),
+    coordinateMode,
+    customLookbackBars:
+      r.customLookbackBars === null
+        ? null
+        : typeof r.customLookbackBars === 'number' &&
+            Number.isFinite(r.customLookbackBars) &&
+            r.customLookbackBars >= 20
+          ? Math.min(2000, Math.round(r.customLookbackBars))
+          : fallback.customLookbackBars,
+    visibility: sanitizeFiftyTwoWeekVisibility(r.visibility, fallback.visibility),
+  };
+}
+
 export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   theme: 'dark',
   watchlists: DEFAULT_WATCHLISTS,
@@ -865,6 +1698,18 @@ export const DEFAULT_USER_WORKSPACE_PREFERENCES: UserWorkspacePreferences = {
   vdpSettings: { ...DEFAULT_VDP_SETTINGS },
   vdtProfileSettings: { ...DEFAULT_VDT_TRIPLE_PROFILE_SETTINGS },
   liquidityRadarSettings: { ...DEFAULT_LIQUIDITY_RADAR_SETTINGS },
+  fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings(DEFAULT_FIFTY_TWO_WEEK_HL_SETTINGS),
+  cprPivotsSettings: sanitizeCprPivotsSettings(DEFAULT_CPR_PIVOTS_SETTINGS),
+  prevHighLowSettings: sanitizePrevHighLowSettings(DEFAULT_PREV_HLC_SETTINGS),
+  orbSettings: sanitizeOrbSettings(DEFAULT_ORB_SETTINGS),
+  bosChochSettings: sanitizeBosChochSettings(DEFAULT_BOS_CHOCH_SETTINGS),
+  fvgSettings: sanitizeFvgSettings(DEFAULT_FVG_SETTINGS),
+  obEqhlSettings: sanitizeObEqhlSettings(DEFAULT_OB_EQHL_SETTINGS),
+  autoSrSettings: sanitizeAutoSrSettings(DEFAULT_AUTO_SR_SETTINGS),
+  autoFibSettings: sanitizeAutoFibSettings(DEFAULT_AUTO_FIB_SETTINGS),
+  candlePatternsSettings: sanitizeCandlePatternsSettings(DEFAULT_CANDLE_PATTERNS_SETTINGS),
+  linRegChannelSettings: sanitizeLinRegChannelSettings(DEFAULT_LINREG_CHANNEL_SETTINGS),
+  zigZagSettings: sanitizeZigZagSettings(DEFAULT_ZIGZAG_SETTINGS),
   chartVisibleLogicalRange: null,
   savedLogicalRanges: {},
   scannerPreferences: cloneScannerPreferences(DEFAULT_SCANNER_PREFERENCES),
@@ -898,25 +1743,74 @@ export const VALID_RIGHT_DOCK_TABS = new Set<RightDockTab>([
 
 export const REMOVED_LEGACY_INDICATOR_TYPES = new Set([
   'bar_delta',
-  'wma',
-  'hma',
-  'stoch',
-  'adx',
-  'ichimoku',
-  'obv',
   'pivot',
   'bar_statistics',
 ]);
+
+function sanitizeIndicatorLineStyles(
+  raw: unknown,
+): IndicatorConfig['lineStyles'] | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entries = Object.entries(raw as Record<string, unknown>);
+  const out: NonNullable<IndicatorConfig['lineStyles']> = {};
+  for (const [key, val] of entries.slice(0, 16)) {
+    if (!key || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const item = val as Record<string, unknown>;
+    const clean: NonNullable<IndicatorConfig['lineStyles']>[string] = {};
+    if (typeof item.enabled === 'boolean') clean.enabled = item.enabled;
+    if (typeof item.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(item.color)) {
+      clean.color = item.color;
+    }
+    if (typeof item.lineWidth === 'number' && Number.isFinite(item.lineWidth)) {
+      clean.lineWidth = Math.max(1, Math.min(4, Math.round(item.lineWidth))) as 1 | 2 | 3 | 4;
+    }
+    if (
+      item.lineStyle === 'solid' ||
+      item.lineStyle === 'dashed' ||
+      item.lineStyle === 'dotted'
+    ) {
+      clean.lineStyle = item.lineStyle;
+    }
+    if (Object.keys(clean).length > 0) {
+      out[key] = clean;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 export function inferIndicatorTypeId(rawId: unknown, rawTypeId: unknown): IndicatorTypeId {
   const validTypes: IndicatorTypeId[] = [
     'sma',
     'ema',
+    'ema_ribbon',
+    'hma',
+    'wma',
+    'dema',
     'bb',
+    'keltner',
+    'donchian',
+    'chandelier',
     'vwap',
+    'ichimoku',
+    'psar',
     'rsi',
     'macd',
     'atr',
+    'adx',
+    'stoch',
+    'stoch_rsi',
+    'ttm_squeeze',
+    'mfi',
+    'obv',
+    'cci',
+    'williams_r',
+    'rvol',
+    'cmf',
+    'ad_line',
+    'ao',
+    'roc',
+    'bbw',
+    'bb_pct_b',
     'supertrend',
     'volume',
     'cvd',
@@ -926,6 +1820,30 @@ export function inferIndicatorTypeId(rawId: unknown, rawTypeId: unknown): Indica
     return rawTypeId as IndicatorTypeId;
   }
   const s = typeof rawId === 'string' ? rawId.toLowerCase() : '';
+  if (s.startsWith('ema_ribbon')) return 'ema_ribbon';
+  if (s.startsWith('keltner')) return 'keltner';
+  if (s.startsWith('donchian')) return 'donchian';
+  if (s.startsWith('chandelier')) return 'chandelier';
+  if (s.startsWith('ttm_squeeze')) return 'ttm_squeeze';
+  if (s.startsWith('williams_r')) return 'williams_r';
+  if (s.startsWith('bb_pct_b')) return 'bb_pct_b';
+  if (s.startsWith('bbw')) return 'bbw';
+  if (s.startsWith('ad_line')) return 'ad_line';
+  if (s.startsWith('rvol')) return 'rvol';
+  if (s.startsWith('cmf')) return 'cmf';
+  if (s.startsWith('roc')) return 'roc';
+  if (s === 'ao' || s.startsWith('ao-')) return 'ao';
+  if (s.startsWith('dema')) return 'dema';
+  if (s.startsWith('hma')) return 'hma';
+  if (s.startsWith('wma')) return 'wma';
+  if (s.startsWith('mfi')) return 'mfi';
+  if (s.startsWith('obv')) return 'obv';
+  if (s.startsWith('cci')) return 'cci';
+  if (s.startsWith('ichimoku')) return 'ichimoku';
+  if (s.startsWith('psar')) return 'psar';
+  if (s.startsWith('stoch_rsi')) return 'stoch_rsi';
+  if (s.startsWith('stoch')) return 'stoch';
+  if (s.startsWith('adx')) return 'adx';
   if (s.startsWith('sma')) return 'sma';
   if (s.startsWith('bb') || s.includes('bollinger')) return 'bb';
   if (s.startsWith('vwap')) return 'vwap';
@@ -1419,15 +2337,55 @@ export function sanitizeIndicatorTemplates(raw: unknown): IndicatorTemplate[] {
       ...(typeof rawOv.footprintEnabled === 'boolean'
         ? { footprintEnabled: rawOv.footprintEnabled }
         : {}),
+      ...(typeof rawOv.fiftyTwoWeekEnabled === 'boolean'
+        ? { fiftyTwoWeekEnabled: rawOv.fiftyTwoWeekEnabled }
+        : {}),
+      ...(typeof rawOv.cprPivotsEnabled === 'boolean'
+        ? { cprPivotsEnabled: rawOv.cprPivotsEnabled }
+        : {}),
+      ...(typeof rawOv.prevHighLowEnabled === 'boolean'
+        ? { prevHighLowEnabled: rawOv.prevHighLowEnabled }
+        : {}),
+      ...(typeof rawOv.orbEnabled === 'boolean'
+        ? { orbEnabled: rawOv.orbEnabled }
+        : {}),
+      ...(typeof rawOv.bosChochEnabled === 'boolean'
+        ? { bosChochEnabled: rawOv.bosChochEnabled }
+        : {}),
+      ...(typeof rawOv.fvgEnabled === 'boolean'
+        ? { fvgEnabled: rawOv.fvgEnabled }
+        : {}),
+      ...(typeof rawOv.obEqhlEnabled === 'boolean'
+        ? { obEqhlEnabled: rawOv.obEqhlEnabled }
+        : {}),
+      ...(typeof rawOv.autoSrEnabled === 'boolean'
+        ? { autoSrEnabled: rawOv.autoSrEnabled }
+        : {}),
+      ...(typeof rawOv.autoFibEnabled === 'boolean'
+        ? { autoFibEnabled: rawOv.autoFibEnabled }
+        : {}),
+      ...(typeof rawOv.candlePatternsEnabled === 'boolean'
+        ? { candlePatternsEnabled: rawOv.candlePatternsEnabled }
+        : {}),
+      ...(typeof rawOv.linRegChannelEnabled === 'boolean'
+        ? { linRegChannelEnabled: rawOv.linRegChannelEnabled }
+        : {}),
+      ...(typeof rawOv.zigZagEnabled === 'boolean'
+        ? { zigZagEnabled: rawOv.zigZagEnabled }
+        : {}),
     };
     out.push({
       id,
       name,
       favorite: Boolean(obj.favorite),
-      indicators: rawIndicators.map((ind) => ({
-        ...ind,
-        params: { ...(ind.params ?? {}) },
-      })),
+      indicators: rawIndicators.map((ind) => {
+        const cleanLineStyles = sanitizeIndicatorLineStyles(ind.lineStyles);
+        return {
+          ...ind,
+          params: { ...(ind.params ?? {}) },
+          ...(cleanLineStyles ? { lineStyles: cleanLineStyles } : {}),
+        };
+      }),
       overlays,
       rememberTimeframe: Boolean(obj.rememberTimeframe),
       ...(typeof obj.timeframe === 'string' ? { timeframe: obj.timeframe as Timeframe } : {}),
@@ -1774,6 +2732,10 @@ export function sanitizeUserWorkspacePreferences(
             ...(ind.bands && typeof ind.bands === 'object' && !Array.isArray(ind.bands)
               ? { bands: ind.bands as IndicatorConfig['bands'] }
               : {}),
+            ...(() => {
+              const cleanLineStyles = sanitizeIndicatorLineStyles(ind.lineStyles);
+              return cleanLineStyles ? { lineStyles: cleanLineStyles } : {};
+            })(),
             ...(ind.visibility && typeof ind.visibility === 'object' && !Array.isArray(ind.visibility)
               ? { visibility: ind.visibility as IndicatorConfig['visibility'] }
               : {}),
@@ -1942,6 +2904,18 @@ export function sanitizeUserWorkspacePreferences(
         : { ...DEFAULT_MARKET_PROFILE_SETTINGS },
     vdtProfileSettings: sanitizeVdtTripleProfileSettings(raw.vdtProfileSettings),
     liquidityRadarSettings: sanitizeLiquidityRadarSettings(raw.liquidityRadarSettings),
+    fiftyTwoWeekSettings: sanitizeFiftyTwoWeekHighLowSettings(raw.fiftyTwoWeekSettings),
+    cprPivotsSettings: sanitizeCprPivotsSettings(raw.cprPivotsSettings),
+    prevHighLowSettings: sanitizePrevHighLowSettings(raw.prevHighLowSettings),
+    orbSettings: sanitizeOrbSettings(raw.orbSettings),
+    bosChochSettings: sanitizeBosChochSettings(raw.bosChochSettings),
+    fvgSettings: sanitizeFvgSettings(raw.fvgSettings),
+    obEqhlSettings: sanitizeObEqhlSettings(raw.obEqhlSettings),
+    autoSrSettings: sanitizeAutoSrSettings(raw.autoSrSettings),
+    autoFibSettings: sanitizeAutoFibSettings(raw.autoFibSettings),
+    candlePatternsSettings: sanitizeCandlePatternsSettings(raw.candlePatternsSettings),
+    linRegChannelSettings: sanitizeLinRegChannelSettings(raw.linRegChannelSettings),
+    zigZagSettings: sanitizeZigZagSettings(raw.zigZagSettings),
     chartTabs: Array.isArray(raw.chartTabs)
       ? (raw.chartTabs as unknown[])
           .filter(
